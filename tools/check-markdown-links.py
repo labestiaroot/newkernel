@@ -64,6 +64,12 @@ def check_file(md_path: Path, root: Path) -> list[str]:
             else:
                 resolved = (md_path.parent / path_part).resolve()
 
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                broken.append(f"{rel_md}:{lineno}: out-of-root link '{target}'")
+                continue
+
             if not resolved.exists():
                 broken.append(f"{rel_md}:{lineno}: broken link '{target}'")
 
