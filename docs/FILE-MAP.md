@@ -1,0 +1,29 @@
+# `projects/newkernel` — Repository File & Ownership Map (`FILE-MAP`)
+
+> **Governance:** `craftsman.config.json` (v0.4.0) · [`ADR-003`](./00-inception/ADR-003-monorepo-pinned-refs-and-sod-boundaries.md)  
+> **SoD Boundary:** Production code lives in `coreDirs` (`loader`, `stub`, `stock-kbuild`, `kernel`, `initramfs`, `bootmenu-app`, `tools`, `toolchain`); verification suites live exclusively in `testDirs` (`tests`).
+
+---
+
+## Directory & Artifact Topology
+
+| Path | Role / Scope | Governance Boundary | Charter / Rule Anchor |
+| :--- | :--- | :--- | :--- |
+| `craftsman.config.json` | Studio v0.4.0 SoD, coverage, mutation, and quality gate config | Tier 1 Architect (`Wave 0`) | [`craftsman.config.json`](../craftsman.config.json) |
+| `AGENTS.md` | Project-wide hardware survival, clean-room, and SoD constitution | Tier 1 Architect | [`AGENTS.md`](../AGENTS.md) |
+| `.agents/rules/loader-kernel-safety.md` | Antigravity glob rule for `loader/`, `stub/`, `stock-kbuild/`, `kernel/`, `initramfs/`, `bootmenu-app/`, `tools/`, `toolchain/` | Tier 1 Architect | [`.agents/rules/loader-kernel-safety.md`](../.agents/rules/loader-kernel-safety.md) |
+| `.agents/rules/tests-forensic-sod.md` | Antigravity glob rule enforcing QA SoD and anti-static testing in `tests/` | Tier 1 Architect | [`.agents/rules/tests-forensic-sod.md`](../.agents/rules/tests-forensic-sod.md) |
+| `docs/00-inception/` | Sealed Wave 0 specs (`ADR-001..003`, `LOADER-ABI-CONTRACT.md`, `PRD.md`, `THREAT-MODEL.md`, `SPEC-TO-TEST-MATRIX.md`) | Tier 1 Directors | [`LOADER-ABI-CONTRACT.md`](./00-inception/LOADER-ABI-CONTRACT.md) |
+| `docs/ROADMAP.md` | Wave 0–6 execution plan and exit gates | Tier 1 Architect | [`ROADMAP.md`](./ROADMAP.md) |
+| `docs/FILE-MAP.md` | Canonical repository map (this file) | Tier 1 Architect | [`FILE-MAP.md`](./FILE-MAP.md) |
+| `loader/` | Out-of-tree `kexec_ram.ko` kernel module (`L1` params, `L2` `/proc/kexec_ram/*`, `cpu_down`, `PL310` teardown) | `coreDirs` (Production) | [`loader/README.md`](../loader/README.md) · [`loader/AGENTS.md`](../loader/AGENTS.md) |
+| `stub/` | Position-independent ARMv7 1:1 MMU-off assembly trampoline (`SCTLR` clear, `TLBIALL`/`BPIALL`, copy, `r0/r1/r2` jump) | `coreDirs` (Production) | [`stub/README.md`](../stub/README.md) |
+| `stock-kbuild/` | Stock `3.0.101` `uImage` `__kcrctab` extractor, `Module.symvers` generator, 15-module `.ko` CRC verifier, minimal Kbuild shim | `coreDirs` (Production) | [`stock-kbuild/README.md`](../stock-kbuild/README.md) |
+| `kernel/` | Pinned Mainline `6.12 LTS` ref (`upstream-ref.lock.json`), `imx6q-toraiz-sp16.dts`, `configs/sp16.config`, `fb0` postcode & driver patches | `coreDirs` (Production) | [`kernel/README.md`](../kernel/README.md) · [`kernel/AGENTS.md`](../kernel/AGENTS.md) |
+| `initramfs/` | Minimal `musl`/BusyBox `/init`, `eth0` (`LAN8720A` `${SP16_IP}`), Dropbear SSH, `fb0` band `4/5` writer, `ramoops` reader | `coreDirs` (Production) | [`initramfs/README.md`](../initramfs/README.md) |
+| `bootmenu-app/` | `bootmenu 1.3.0` folder app (`app.ini`, `launch-kernel.sh` preflight, `128 MiB` `tmpfs` staging, RO remount, `TX[102]=1` mute) | `coreDirs` (Production) | [`bootmenu-app/README.md`](../bootmenu-app/README.md) |
+| `tools/` | Build orchestration, clean-room BYO-UPD staging helpers, `fb0` image/postcode tools, QEMU launch helpers | `coreDirs` (Production) | [`tools/AGENTS.md`](../tools/AGENTS.md) |
+| `toolchain/` | Pinned Docker/cross-toolchain specs (`armel softfp` for `3.0.101` `kexec_ram.ko`; `armhf`/`musl` for `6.12 LTS` & `initramfs`) | `coreDirs` (Production) | [`toolchain/README.md`](../toolchain/README.md) |
+| `fixtures/` | Synthetic non-proprietary test fixtures (synthetic FDT blobs, mock `/proc/kallsyms` & ELF headers, test configs) | `dataDirs` (Fixtures) | Read-only during `tests/` runs |
+| `tests/` | Forensic QA suites (`sh tests/run-all.sh`): ABI negative fuzzing, `Module.symvers` tests, `fb0` pixel tests, QEMU boot tests | `testDirs` (QA Only — SoD) | `.agents/rules/tests-forensic-sod.md` |
+| `knowledge-vault/` | Tier 3 local project vault (`_index.md`, playbooks, postmortems, hardware bring-up telemetry) | Institutional Memory | [`knowledge-vault/_index.md`](../knowledge-vault/_index.md) |
