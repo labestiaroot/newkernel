@@ -1,0 +1,12 @@
+{
+  "repo": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
+  "series": "6.12.y",
+  "arch": "arm",
+  "defconfig": "imx_v7_defconfig",
+  "configFragment": "kernel/configs/sp16.config",
+  "dts": "kernel/dts/imx6q-toraiz-sp16.dts",
+  "appendedDtb": true,
+  "preemptRt": true,
+  "gpuStack": "etnaviv",
+  "status": "lock-ready-for-w4"
+}

@@ -1,0 +1,51 @@
+name: HIL Staging Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Bringup validation stage
+        type: choice
+        required: true
+        default: stage-0
+        options:
+          - stage-0
+          - stage-1
+          - stage-2
+          - stage-3
+          - stage-4
+          - stage-5
+          - stage-6
+      dry_run:
+        description: Validate USB staging readiness without hardware execution
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  hil-readiness:
+    name: Verify clean-room & USB staging readiness (${{ inputs.stage }})
+    runs-on: ubuntu-24.04
+    environment: hardware
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run INV-FW-03 clean-room gate
+        run: python3 tools/check-cleanroom.py --root .
+
+      - name: Verify Zero-Flash USB staging readiness
+        run: |
+          echo "HIL Stage: ${{ inputs.stage }}"
+          echo "Dry run:   ${{ inputs.dry_run }}"
+          echo "Policy:    Zero-Flash RAM-only (no writes to /dev/mtd*, /dev/ubi*, /dev/mmcblk0*)"
+          grep -Eq '^run_from=stick$' bootmenu-app/app.ini || { echo "::error::app.ini must enforce run_from=stick"; exit 1; }
+          sha256sum VERSION bootmenu-app/app.ini stock-kbuild/upstream-ref.lock.json kernel/upstream-ref.lock.json
+          if [ -d out ] && [ -n "$(find out -maxdepth 2 -type f)" ]; then
+            echo "== Staged out/ payloads =="
+            find out -type f | sort | xargs sha256sum
+          else
+            echo "No built out/ payloads present yet (expected in pre-Wave 2 stage-0 readiness)."
+          fi

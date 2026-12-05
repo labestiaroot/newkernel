@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint, version, JSON, shell & links
+    runs-on: ubuntu-24.04
+    outputs:
+      has_stock_kbuild: ${{ steps.wave-gates.outputs.has_stock_kbuild }}
+      has_loader: ${{ steps.wave-gates.outputs.has_loader }}
+      has_kernel: ${{ steps.wave-gates.outputs.has_kernel }}
+      has_qemu_smoke: ${{ steps.wave-gates.outputs.has_qemu_smoke }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify VERSION and CHANGELOG
+        run: |
+          grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' VERSION || { echo "::error::VERSION must be X.Y.Z"; exit 1; }
+          python3 tools/changelog.py --check "$(cat VERSION)"
+
+      - name: Compile Python host tools
+        run: python3 -m py_compile tools/*.py
+
+      - name: Validate JSON locks and config
+        run: |
+          for json_file in craftsman.config.json stock-kbuild/upstream-ref.lock.json kernel/upstream-ref.lock.json; do
+            python3 -m json.tool "$json_file" > /dev/null
+          done
+
+      - name: Shell syntax and ShellCheck
+        run: |
+          for f in $(find . -name '*.sh' -not -path './.git/*'); do
+            sh -n "$f" && shellcheck -s sh -S warning "$f"
+          done
+
+      - name: Verify relative Markdown links
+        run: python3 tools/check-markdown-links.py --root .
+
+      - name: Detect staged Wave 1-4 manifests
+        id: wave-gates
+        run: |
+          if [ -f stock-kbuild/build-symvers.sh ]; then
+            echo "has_stock_kbuild=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_stock_kbuild=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f loader/Kbuild ]; then
+            echo "has_loader=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_loader=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f kernel/dts/imx6q-toraiz-sp16.dts ]; then
+            echo "has_kernel=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_kernel=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f tests/qemu-smoke.sh ]; then
+            echo "has_qemu_smoke=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_qemu_smoke=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  cleanroom:
+    name: INV-FW-03 clean-room scan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run clean-room scanner
+        run: python3 tools/check-cleanroom.py --root .
+
+  tests:
+    name: Repository test suite
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite
+        run: sh tests/run-all.sh
+
+  stock-kbuild:
+    name: Wave 1 Stock 3.0.101 kbuild
+    needs: [lint, cleanroom]
+    if: needs.lint.outputs.has_stock_kbuild == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build stock-3.0.101 toolchain
+        if: hashFiles('stock-kbuild/build-symvers.sh') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: toolchain/stock-3.0.101
+          tags: newkernel-stock-3.0.101:1
+          load: true
+          cache-from: type=gha,scope=toolchain-stock-3.0.101
+          cache-to: type=gha,mode=max,scope=toolchain-stock-3.0.101
+      - name: Build stock kbuild symvers
+        if: hashFiles('stock-kbuild/build-symvers.sh') != ''
+        run: sh stock-kbuild/build-symvers.sh
+
+  loader:
+    name: Wave 2 kexec_ram.ko loader
+    needs: [lint, cleanroom, stock-kbuild]
+    if: ${{ always() && needs.lint.outputs.has_loader == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build stock-3.0.101 toolchain
+        if: hashFiles('loader/Kbuild') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: toolchain/stock-3.0.101
+          tags: newkernel-stock-3.0.101:1
+          load: true
+          cache-from: type=gha,scope=toolchain-stock-3.0.101
+          cache-to: type=gha,mode=max,scope=toolchain-stock-3.0.101
+      - name: Build loader module
+        if: hashFiles('loader/Kbuild') != ''
+        run: docker run --rm -v "${PWD}:/workspace" newkernel-stock-3.0.101:1 make -C loader
+
+  kernel-6-12:
+    name: Wave 4 Mainline 6.12 LTS kernel & DTB
+    needs: [lint, cleanroom]
+    if: needs.lint.outputs.has_kernel == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build mainline-6.12 toolchain
+        if: hashFiles('kernel/dts/imx6q-toraiz-sp16.dts') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: toolchain/mainline-6.12
+          tags: newkernel-mainline-6.12:1
+          load: true
+          cache-from: type=gha,scope=toolchain-mainline-6.12
+          cache-to: type=gha,mode=max,scope=toolchain-mainline-6.12
+      - name: Validate DTS & kernel build entrypoints
+        if: hashFiles('kernel/dts/imx6q-toraiz-sp16.dts') != ''
+        run: |
+          if [ -f kernel/build.sh ]; then
+            sh kernel/build.sh
+          else
+            docker run --rm -v "${PWD}:/workspace" newkernel-mainline-6.12:1 dtc -I dts -O dtb -o /dev/null kernel/dts/imx6q-toraiz-sp16.dts
+          fi
+
+  qemu-smoke:
+    name: Wave 4 QEMU smoke test
+    needs: [lint, cleanroom, kernel-6-12]
+    if: ${{ always() && needs.lint.outputs.has_qemu_smoke == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run QEMU smoke check
+        if: hashFiles('tests/qemu-smoke.sh') != ''
+        run: sh tests/qemu-smoke.sh

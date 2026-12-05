@@ -1,0 +1,19 @@
+{
+  "bspRelease": "imx_3.0.101_4.1.1",
+  "vermagic": "3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7",
+  "uImageZImageOffset": 64,
+  "uImageLoadAddr": "0x10008000",
+  "vmlinuxGzipOffset": "0x00004874",
+  "requiredExports": [
+    "cpu_down",
+    "disable_nonboot_cpus",
+    "outer_cache",
+    "setup_mm_for_reboot",
+    "v7_flush_kern_cache_all",
+    "cpu_v7_proc_fin",
+    "cpu_v7_reset",
+    "printk",
+    "kmalloc"
+  ],
+  "status": "lock-ready-for-w1"
+}

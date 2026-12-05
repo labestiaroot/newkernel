@@ -1,0 +1,37 @@
+# Cross-compilation and QEMU smoke-test environment for mainline Linux 6.12.y (i.MX6Q TORAIZ SP-16).
+# Builds imx_v7_defconfig + sp16.config + appended DTB (imx6q-toraiz-sp16.dtb) and runs QEMU vexpress/sabrelite checks.
+
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ARCH=arm \
+    CROSS_COMPILE=arm-linux-gnueabi-
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bc \
+      binutils-arm-linux-gnueabi \
+      binutils-arm-linux-gnueabihf \
+      bison \
+      busybox-static \
+      ca-certificates \
+      cpio \
+      device-tree-compiler \
+      dwarves \
+      file \
+      flex \
+      gcc \
+      gcc-arm-linux-gnueabi \
+      gcc-arm-linux-gnueabihf \
+      kmod \
+      libc6-dev \
+      libelf-dev \
+      libssl-dev \
+      lzop \
+      make \
+      python3 \
+      qemu-system-arm \
+      u-boot-tools \
+      xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace

@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    name: Package, attest & draft release
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify tag matches VERSION and extract release notes
+        id: meta
+        run: |
+          version=$(cat VERSION)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME does not match VERSION $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          python3 tools/changelog.py "$version" > release-notes.md
+
+      - name: Run clean-room and test gates
+        run: |
+          python3 tools/check-cleanroom.py --root .
+          sh tests/run-all.sh
+
+      - name: Build deterministic release bundle and SPDX 2.3 SBOM
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          bundle="newkernel-live-kernel-${version}.zip"
+          sbom="newkernel-${version}.spdx.json"
+          stage_dir=$(mktemp -d)
+          mkdir -p dist "$stage_dir/apps/live-kernel"
+
+          cp LICENSE VERSION CHANGELOG.md "$stage_dir/apps/live-kernel/"
+          cp bootmenu-app/app.ini "$stage_dir/apps/live-kernel/app.ini"
+          mkdir -p "$stage_dir/apps/live-kernel/locks"
+          cp stock-kbuild/upstream-ref.lock.json "$stage_dir/apps/live-kernel/locks/stock-kbuild.upstream-ref.lock.json"
+          cp kernel/upstream-ref.lock.json "$stage_dir/apps/live-kernel/locks/kernel.upstream-ref.lock.json"
+
+          if [ -d out ] && [ -n "$(find out -maxdepth 2 -type f)" ]; then
+            cp -R out/. "$stage_dir/apps/live-kernel/"
+          fi
+
+          find "$stage_dir" -exec touch -d "2026-12-05T00:00:00Z" {} +
+          (
+            cd "$stage_dir"
+            find . -type f | LC_ALL=C sort | TZ=UTC zip -X -q -@ "${GITHUB_WORKSPACE}/dist/${bundle}"
+          )
+          rm -r "$stage_dir"
+
+          zip_sha256=$(sha256sum "dist/${bundle}" | awk '{print $1}')
+          created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          jq -n \
+            --arg ver "$version" \
+            --arg bundle "$bundle" \
+            --arg sha "$zip_sha256" \
+            --arg ts "$created_utc" \
+            --arg repo "$GITHUB_REPOSITORY" \
+            '{
+              spdxVersion: "SPDX-2.3",
+              dataLicense: "CC0-1.0",
+              SPDXID: "SPDXRef-DOCUMENT",
+              name: ("newkernel-" + $ver),
+              documentNamespace: ("https://spdx.org/spdxdocs/" + $repo + "-" + $ver + "-" + $sha),
+              creationInfo: {
+                created: $ts,
+                creators: ["Tool: newkernel-release-workflow"]
+              },
+              packages: [
+                {
+                  name: "newkernel",
+                  SPDXID: "SPDXRef-Package-newkernel",
+                  versionInfo: $ver,
+                  downloadLocation: ("https://github.com/" + $repo + "/releases/tag/v" + $ver),
+                  filesAnalyzed: false,
+                  licenseConcluded: "GPL-2.0-only",
+                  licenseDeclared: "GPL-2.0-only",
+                  checksums: [
+                    {
+                      algorithm: "SHA256",
+                      checksumValue: $sha
+                    }
+                  ],
+                  externalRefs: [
+                    {
+                      referenceCategory: "PACKAGE-MANAGER",
+                      referenceType: "purl",
+                      referenceLocator: ("pkg:generic/newkernel@" + $ver + "?artifact=" + $bundle)
+                    }
+                  ]
+                }
+              ],
+              relationships: [
+                {
+                  spdxElementId: "SPDXRef-DOCUMENT",
+                  relationshipType: "DESCRIBES",
+                  relatedSpdxElement: "SPDXRef-Package-newkernel"
+                }
+              ]
+            }' > "dist/${sbom}"
+
+          (
+            cd dist
+            sha256sum "$bundle" "$sbom" > SHA256SUMS
+          )
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/newkernel-live-kernel-${{ steps.meta.outputs.version }}.zip
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --draft \
+            --title "newkernel ${{ steps.meta.outputs.version }}" \
+            --notes-file release-notes.md \
+            --verify-tag
