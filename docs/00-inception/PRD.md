@@ -16,7 +16,7 @@ clean_room_policy: "INV-FW-03"
 > **Repository / License:** `labestiaroot/newkernel` (`GPL-2.0-only`, private until Wave 6 Red Team Gate)  
 > **Owner (Tier 1):** `product-director` (aligned with `chief-architect` and `security-director`)  
 > **Related Wave 0 Specifications:** [`ROADMAP.md`](../ROADMAP.md) · [`FILE-MAP.md`](../FILE-MAP.md) · [`ADR-001-strategy-a-zero-flash-ram-kexec.md`](./ADR-001-strategy-a-zero-flash-ram-kexec.md) · [`LOADER-ABI-CONTRACT.md`](./LOADER-ABI-CONTRACT.md) · [`THREAT-MODEL.md`](./THREAT-MODEL.md) · [`USER-WORKFLOW-MATRIX.md`](./USER-WORKFLOW-MATRIX.md) · `docs/00-inception/SPEC-TO-TEST-MATRIX.md` (Wave 0 QA Matrix)  
-> **Workspace Truth References:** [`nxp-imx6q-kernel-reference.md`](../../../../docs/01-hardware-specs/nxp-imx6q-kernel-reference.md) · [`HARDWARE-DRIFT-LEDGER.md`](../../../../docs/00-inception/HARDWARE-DRIFT-LEDGER.md) · [`sp16_kexec_guard.c`](../../../sp16-hal/src/common/sp16_kexec_guard.c) · [`bootmenu/README.md`](../../../bootmenu/README.md)
+> **Workspace Truth References:** `sp16-atlas` (`nxp-imx6q-kernel-reference.md`, `HARDWARE-DRIFT-LEDGER.md`), `sp16-hal` (`sp16_kexec_guard.c` / `sp16_kexec_preflight`), and `bootmenu` (`bootmenu 1.3.0` folder-app runner)
 
 ---
 
@@ -52,7 +52,7 @@ Stock `Linux 3.0.101-2790-gc248ed7` blocks modern audio/DSP, container/POSIX, an
 - **Zero Flash Modification:** Pull the FAT32 USB stick and power-cycle (or let `imx2-wdt` reset in `60 s`), and the unit boots 100% unmodified Pioneer `v1.60` from NAND.
 - **USB-to-RAM Chain:** `bootmenu` (`bootmenu-app/` -> staged to `${BOOTMENU_STICK}/apps/live-kernel/` running on a dedicated `128 MiB` `tmpfs`) -> `launch-kernel.sh` (enforcing `sp16_kexec_preflight` invariants) -> `insmod loader/kexec_ram.ko` -> deterministic SMP/DMA/`PL310`/MMU-off quiesce -> `stub/` 1:1 physical jump to `zImage` + `imx6q-toraiz-sp16.dtb` (`+ initramfs`) in DDR3 RAM (`load_addr=0x12000000`).
 - **Modern Mainline Target:** **Mainline Linux 6.12 LTS** with `PREEMPT_RT`, open-source **`etnaviv` / Mesa DRM/KMS** (zero `galcore` blobs), standard `libgpiod` / `spidev` / `pwm-backlight` / `fec` RMII / `fsl_ssi` drivers, and pinned upstream git refs + checksummed `patches/` (zero vendored kernel trees).
-- **Future Wave Workspace Integration:** Integrates cleanly with [`projects/bootmenu`](../../../bootmenu/README.md) (`128 MiB` `tmpfs` folder app runner) and [`projects/sp16-hal/src/common/sp16_kexec_guard.c`](../../../sp16-hal/src/common/sp16_kexec_guard.c) (`sp16_kexec_preflight`) in Waves 1–5.
+- **Future Wave Workspace Integration:** Integrates cleanly with `bootmenu` (`128 MiB` `tmpfs` folder app runner via `bootmenu-app/`) and `sp16-hal` (`sp16_kexec_guard.c` / `sp16_kexec_preflight`) in Waves 1–5.
 
 ---
 

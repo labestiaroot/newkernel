@@ -243,8 +243,17 @@ The `labestiaroot/newkernel` repository MUST remain **private** until ALL of the
 
 ## 6. Cross-References
 
-- [`HARDWARE-DRIFT-LEDGER.md`](../../../../docs/00-inception/HARDWARE-DRIFT-LEDGER.md) — Canonical hardware facts (`FACT-06-01..07`), drift items, and errata (`ERR-01..12`, `QRT-ERR-01..10`)
-- [`THREAT-MODEL-UNIFIED-ATLAS-HAL.md`](../../../../docs/00-inception/THREAT-MODEL-UNIFIED-ATLAS-HAL.md) — Studio baseline threat model for `sp16-hal` and Unified Atlas v2
-- [`ADR-026-universal-sp16-hal-architecture.md`](../../../../docs/00-inception/ADR-026-universal-sp16-hal-architecture.md) — Subsystem 11 (`HAL-44` `sp16_kexec_preflight`) & hardware safety invariants
-- [`projects/pioneer-firmware-atlas/core/safety-preflight.js`](../../../pioneer-firmware-atlas/core/safety-preflight.js) — Static hardware survival gate (`H-05`, `ERR-11`, `ERR-12`, `INV-MS-BL`, `INV-MS-WDG`, `CDC-SPI-32`, `ZERO-FLASH`)
-- [`projects/bootmenu/USAGE.md`](../../../bootmenu/USAGE.md) — `bootmenu` `1.3.0` app packaging, `BOOTMENU_UNIT`, `$LOG_RUN`, and standby contract
+### Internal `newkernel` Specifications
+- [`PRD.md`](./PRD.md) — Product requirements, domain invariants (`INV-NK-01..10`), and Wave `W0..W6` acceptance criteria
+- [`LOADER-ABI-CONTRACT.md`](./LOADER-ABI-CONTRACT.md) — Binding `launch-kernel.sh` exit codes (`0..4`), `L1`/`L2` `/proc/kexec_ram/*` bounds, and 1:1 MMU-off register ABI
+- [`ADR-001-strategy-a-zero-flash-ram-kexec.md`](./ADR-001-strategy-a-zero-flash-ram-kexec.md) — Strategy A Zero-Flash volatile RAM `kexec_ram.ko` handoff architecture
+- [`ADR-002-mainline-6-12-lts-and-zero-uart-diagnostics.md`](./ADR-002-mainline-6-12-lts-and-zero-uart-diagnostics.md) — Mainline `6.12 LTS` target, `/dev/fb0` postcodes, `imx2-wdt` `60 s` auto-recovery, and `ramoops`
+- [`ADR-003-monorepo-pinned-refs-and-sod-boundaries.md`](./ADR-003-monorepo-pinned-refs-and-sod-boundaries.md) — Pinned upstream refs, patch queues, and SoD boundaries
+- [`USER-WORKFLOW-MATRIX.md`](./USER-WORKFLOW-MATRIX.md) — End-to-end operator workflows (`WF-01..WF-06`)
+
+### External Workspace Baseline References (Standalone-Safe Inline Paths)
+- `docs/00-inception/HARDWARE-DRIFT-LEDGER.md` — Canonical hardware facts (`FACT-06-01..07`), drift items, and errata (`ERR-01..12`, `QRT-ERR-01..10`)
+- `docs/00-inception/THREAT-MODEL-UNIFIED-ATLAS-HAL.md` — Studio baseline threat model for `sp16-hal` and Unified Atlas v2
+- `docs/00-inception/ADR-026-universal-sp16-hal-architecture.md` — Subsystem 11 (`HAL-44` `sp16_kexec_preflight`) & hardware safety invariants
+- `projects/pioneer-firmware-atlas/core/safety-preflight.js` — Static hardware survival gate (`H-05`, `ERR-11`, `ERR-12`, `INV-MS-BL`, `INV-MS-WDG`, `CDC-SPI-32`, `ZERO-FLASH`)
+- `projects/bootmenu/USAGE.md` — `bootmenu` `1.3.0` app packaging, `BOOTMENU_UNIT`, `$LOG_RUN`, and standby contract
