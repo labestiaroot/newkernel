@@ -1,0 +1,49 @@
+{
+  "version": "0.4.0",
+  "projectType": "embedded-linux-kernel-loader",
+  "coreDirs": [
+    "loader",
+    "stub",
+    "stock-kbuild",
+    "kernel",
+    "initramfs",
+    "bootmenu-app",
+    "tools",
+    "toolchain"
+  ],
+  "uiDirs": [],
+  "testDirs": [
+    "tests"
+  ],
+  "dataDirs": [
+    "fixtures"
+  ],
+  "docsDir": "docs",
+  "inceptionDocsDir": "docs/00-inception",
+  "knowledgeVaultDir": "knowledge-vault",
+  "enforceSoD": true,
+  "enforceZeroTouchOrchestrator": true,
+  "requireSubagentPromptSections": true,
+  "enforceModelInheritance": true,
+  "enforceFileCollisionLock": true,
+  "forbidPlaceholders": true,
+  "forbidStaticStringTests": true,
+  "requireDualDeliverable": true,
+  "requireTestsPassBeforeStop": true,
+  "testCommand": "sh tests/run-all.sh",
+  "clientTerms": [],
+  "coverageThreshold": {
+    "branches": 90,
+    "functions": 95,
+    "lines": 95
+  },
+  "mutationScoreThreshold": 100,
+  "orchestration": {
+    "defaultEngine": "auto",
+    "preferredFlagship": "inherit",
+    "fastTierAlias": "flash",
+    "tierProfile": "auto",
+    "allowSwarm": true,
+    "allowWorkflows": true
+  }
+}
