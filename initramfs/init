@@ -68,6 +68,7 @@ if [ -r "$PROC_ROOT/cmdline" ]; then
 fi
 
 NET_CIDR=""
+set -f
 for tok in $CMDLINE; do
     case "$tok" in
         sp16_ip=*)
@@ -75,6 +76,7 @@ for tok in $CMDLINE; do
             ;;
     esac
 done
+set +f
 
 if [ -z "$NET_CIDR" ] && [ -n "${SP16_IP:-}" ]; then
     NET_CIDR=$SP16_IP
@@ -124,6 +126,7 @@ fi
 printf 'SP16_STAGE3_INIT_READY\n'
 
 SMOKE=0
+set -f
 for tok in $CMDLINE; do
     case "$tok" in
         sp16_qemu_smoke=1)
@@ -131,6 +134,7 @@ for tok in $CMDLINE; do
             ;;
     esac
 done
+set +f
 
 if [ "$SMOKE" -eq 1 ]; then
     printf 'SP16_QEMU_SMOKE_PASS\n'

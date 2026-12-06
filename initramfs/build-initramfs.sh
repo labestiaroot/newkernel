@@ -9,11 +9,45 @@ WORK_DIR=${WORK_DIR:-$REPO_ROOT/work}
 CROSS_COMPILE=${CROSS_COMPILE:-arm-linux-gnueabihf-}
 CC="${CROSS_COMPILE}gcc"
 CFLAGS=${CFLAGS:--O2}
+SP16_ARM_BUSYBOX=${SP16_ARM_BUSYBOX:-}
+SP16_ARM_DROPBEAR=${SP16_ARM_DROPBEAR:-}
 
 INITRAMFS_WORK="$WORK_DIR/initramfs"
 ROOTFS_DIR="$INITRAMFS_WORK/root"
 OUT_CPIO="$INITRAMFS_WORK/initramfs.cpio.gz"
 MAX_CPIO_BYTES=8388608
+
+verify_arm32_binary() {
+    va_path="$1"
+    va_label="$2"
+
+    if [ ! -f "$va_path" ]; then
+        printf 'error: %s binary not found: %s\n' "$va_label" "$va_path" >&2
+        exit 1
+    fi
+    if command -v file >/dev/null 2>&1; then
+        va_desc=$(file -b -L "$va_path" 2>/dev/null || true)
+        case "$va_desc" in
+            *"ELF 32-bit"*"ARM"*"EABI"*)
+                ;;
+            *)
+                printf 'error: %s must be 32-bit ARM EABI ELF (got: %s)\n' \
+                    "$va_label" "$va_desc" >&2
+                exit 1
+                ;;
+        esac
+    elif command -v "${CROSS_COMPILE}readelf" >/dev/null 2>&1; then
+        va_hdr=$("${CROSS_COMPILE}readelf" -h "$va_path" 2>/dev/null || true)
+        if ! printf '%s\n' "$va_hdr" | grep -q 'Class:.*ELF32' || \
+           ! printf '%s\n' "$va_hdr" | grep -q 'Machine:.*ARM'; then
+            printf 'error: %s must be 32-bit ARM ELF\n' "$va_label" >&2
+            exit 1
+        fi
+    else
+        printf 'error: cannot verify ELF architecture for %s\n' "$va_label" >&2
+        exit 1
+    fi
+}
 
 if ! command -v "$CC" >/dev/null 2>&1; then
     printf 'error: cross-compiler not found: %s\n' "$CC" >&2
@@ -71,7 +105,24 @@ chmod 0755 "$ROOTFS_DIR/bin/sp16-ramoops-probe"
     -o "$ROOTFS_DIR/bin/sp16-rt-tune"
 chmod 0755 "$ROOTFS_DIR/bin/sp16-rt-tune"
 
-# 3. Stage early userspace bring-up script & minimal root account files
+# 3. Stage optional validated ARMv7 userspace binaries (BusyBox / Dropbear)
+if [ -n "$SP16_ARM_BUSYBOX" ]; then
+    verify_arm32_binary "$SP16_ARM_BUSYBOX" "SP16_ARM_BUSYBOX"
+    cp "$SP16_ARM_BUSYBOX" "$ROOTFS_DIR/bin/busybox"
+    chmod 0755 "$ROOTFS_DIR/bin/busybox"
+    for app in sh cat sleep awk sed; do
+        ln -sf busybox "$ROOTFS_DIR/bin/$app"
+    done
+    ln -sf ../bin/busybox "$ROOTFS_DIR/sbin/ip"
+fi
+
+if [ -n "$SP16_ARM_DROPBEAR" ]; then
+    verify_arm32_binary "$SP16_ARM_DROPBEAR" "SP16_ARM_DROPBEAR"
+    cp "$SP16_ARM_DROPBEAR" "$ROOTFS_DIR/usr/sbin/dropbear"
+    chmod 0755 "$ROOTFS_DIR/usr/sbin/dropbear"
+fi
+
+# 4. Stage early userspace bring-up script & minimal root account files
 cp "$SCRIPT_DIR/init" "$ROOTFS_DIR/etc/sp16-init.sh"
 chmod 0755 "$ROOTFS_DIR/etc/sp16-init.sh"
 
@@ -79,7 +130,7 @@ printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOTFS_DIR/etc/passwd"
 printf 'root:x:0:\n' > "$ROOTFS_DIR/etc/group"
 chmod 0644 "$ROOTFS_DIR/etc/passwd" "$ROOTFS_DIR/etc/group"
 
-# 4. Pack deterministic compressed cpio archive
+# 5. Pack deterministic compressed cpio archive
 (
     cd "$ROOTFS_DIR"
     find . | LC_ALL=C sort | cpio --quiet -o -H newc --owner=+0:+0 --reproducible

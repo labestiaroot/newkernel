@@ -34,6 +34,11 @@
 #include "kexec_validate.h"
 #include "kexec_trampoline_abi.h"
 
+#if defined(SP16_HOST_TEST) && !defined(__KERNEL__)
+extern const unsigned char sp16_kexec_trampoline_start[];
+extern const unsigned char sp16_kexec_trampoline_end[];
+#endif
+
 #define SP16_MACH_TYPE_MX6Q_SABRESD 0x0F8CU
 #define SP16_MAX_HOLD_PAGES         16384U
 
@@ -57,29 +62,47 @@
 #define SP16_RAMOOPS_HDR_STAGE      2U
 #define SP16_RAMOOPS_HDR_BAND       0U
 
+#ifdef SP16_HOST_TEST
+#define SP16_TESTABLE
+#else
+#define SP16_TESTABLE static
+#endif
+
 static char *image_path = "";
+#ifndef SP16_HOST_TEST
 module_param(image_path, charp, 0444);
 MODULE_PARM_DESC(image_path, "Absolute tmpfs path to zImage for immediate L1 kexec");
+#endif
 
 static char *cmdline = "";
+#ifndef SP16_HOST_TEST
 module_param(cmdline, charp, 0444);
 MODULE_PARM_DESC(cmdline, "ASCII kernel command line (max 1023 chars)");
+#endif
 
 static unsigned long load_addr = 0x12000000UL;
+#ifndef SP16_HOST_TEST
 module_param(load_addr, ulong, 0444);
 MODULE_PARM_DESC(load_addr, "Physical DDR3 load address (default 0x12000000)");
+#endif
 
 static unsigned long atags_addr = 0x00000000UL;
+#ifndef SP16_HOST_TEST
 module_param(atags_addr, ulong, 0444);
 MODULE_PARM_DESC(atags_addr, "Physical ATAGS address (0 for appended/external DTB)");
+#endif
 
 static unsigned int wdt_timeout_sec = 0U;
+#ifndef SP16_HOST_TEST
 module_param(wdt_timeout_sec, uint, 0444);
 MODULE_PARM_DESC(wdt_timeout_sec, "Optional pre-jump WDOG1 MMIO timeout in seconds (0=disabled, 10..128)");
+#endif
 
 static unsigned int ramoops_probe = 0U;
+#ifndef SP16_HOST_TEST
 module_param(ramoops_probe, uint, 0444);
 MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FF00000 (0|1)");
+#endif
 
 typedef void (*sp16_setup_mm_fn_t)(char mode);
 typedef void (*sp16_flush_cache_fn_t)(void);
@@ -205,6 +228,99 @@ static int sp16_payload_append_page(struct sp16_payload_buf *buf,
 	buf->pages[buf->num_pages] = pg;
 	buf->num_pages++;
 	*out_page = pg;
+	return 0;
+}
+
+static int sp16_payload_read_bytes(const struct sp16_payload_buf *buf,
+				   size_t offset, uint8_t *dst, size_t count)
+{
+	size_t copied;
+
+	if (offset > buf->bytes || count > (buf->bytes - offset)) {
+		return -EINVAL;
+	}
+	copied = 0U;
+	while (copied < count) {
+		size_t pos;
+		size_t pg_idx;
+		size_t pg_off;
+		size_t chunk;
+		const uint8_t *pg_ptr;
+
+		pos = offset + copied;
+		pg_idx = pos / PAGE_SIZE;
+		pg_off = pos % PAGE_SIZE;
+		if (pg_idx >= buf->num_pages || buf->pages[pg_idx] == NULL) {
+			return -EINVAL;
+		}
+		chunk = PAGE_SIZE - pg_off;
+		if (chunk > (count - copied)) {
+			chunk = count - copied;
+		}
+		pg_ptr = (const uint8_t *)page_address(buf->pages[pg_idx]);
+		memcpy(dst + copied, pg_ptr + pg_off, chunk);
+		copied += chunk;
+	}
+	return 0;
+}
+
+static int sp16_payload_validate_zimage(const struct sp16_payload_buf *buf)
+{
+	uint8_t hdr[SP16_ZIMAGE_MIN_SIZE];
+	uint8_t tail_hdr[8];
+	uint32_t magic;
+	uint32_t z_start;
+	uint32_t z_end;
+	uint32_t header_size;
+	size_t tail_len;
+	uint32_t fdt_totalsize;
+	int rc;
+
+	if (buf->bytes < SP16_ZIMAGE_MIN_SIZE ||
+	    buf->bytes > SP16_ZIMAGE_MAX_SIZE) {
+		return -EINVAL;
+	}
+	rc = sp16_payload_read_bytes(buf, 0U, hdr, sizeof(hdr));
+	if (rc != 0) {
+		return rc;
+	}
+	magic = sp16_le32(hdr + 0x24);
+	if (magic != SP16_ZIMAGE_MAGIC) {
+		return -EINVAL;
+	}
+	z_start = sp16_le32(hdr + 0x28);
+	z_end = sp16_le32(hdr + 0x2C);
+	if (z_end < z_start) {
+		return -EINVAL;
+	}
+	header_size = z_end - z_start;
+	if ((size_t)header_size > buf->bytes) {
+		return -EINVAL;
+	}
+	if (buf->bytes > (size_t)header_size) {
+		tail_len = buf->bytes - (size_t)header_size;
+		if (tail_len >= 4U) {
+			size_t to_read;
+
+			to_read = (tail_len >= 8U) ? 8U : 4U;
+			rc = sp16_payload_read_bytes(buf, (size_t)header_size,
+						     tail_hdr, to_read);
+			if (rc != 0) {
+				return rc;
+			}
+			if (sp16_be32(tail_hdr) == SP16_FDT_MAGIC) {
+				if (tail_len < SP16_DTB_MIN_SIZE) {
+					return -EINVAL;
+				}
+				fdt_totalsize = sp16_be32(tail_hdr + 4U);
+				if (fdt_totalsize < SP16_DTB_MIN_SIZE ||
+				    fdt_totalsize > SP16_DTB_MAX_SIZE ||
+				    (size_t)fdt_totalsize > tail_len) {
+					return -EINVAL;
+				}
+			}
+		}
+	}
 	return 0;
 }
 
@@ -526,7 +642,33 @@ static size_t sp16_append_chunks(struct sp16_kexec_chunk *chunks,
 	return cur_count;
 }
 
-static int sp16_kexec_execute_handoff(void)
+SP16_TESTABLE void sp16_kexec_ring0_quiesce_and_jump(
+	sp16_flush_cache_fn_t flush_fn,
+	sp16_setup_mm_fn_t setup_mm_fn,
+	sp16_trampoline_fn_t tramp_fn,
+	uint32_t args_phys)
+{
+	local_irq_disable();
+	local_fiq_disable();
+	flush_fn();
+	outer_flush_all();
+	outer_disable();
+	setup_mm_fn(0);
+	dsb();
+	isb();
+
+	tramp_fn(args_phys);
+
+#ifdef SP16_HOST_TEST
+	return;
+#else
+	while (1) {
+		cpu_relax();
+	}
+#endif
+}
+
+SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 {
 	sp16_setup_mm_fn_t setup_mm_fn;
 	sp16_flush_cache_fn_t flush_fn;
@@ -722,21 +864,9 @@ static int sp16_kexec_execute_handoff(void)
 	       args->entry_phys, args->r1_val, args->r2_val,
 	       args->chunk_count, args->fb_smem_start);
 
-	local_irq_disable();
-	local_fiq_disable();
-	flush_fn();
-	outer_flush_all();
-	outer_disable();
-	setup_mm_fn(0);
-	dsb();
-	isb();
-
 	tramp_fn = (sp16_trampoline_fn_t)(unsigned long)tramp_phys;
-	tramp_fn(args_phys);
-
-	while (1) {
-		cpu_relax();
-	}
+	sp16_kexec_ring0_quiesce_and_jump(flush_fn, setup_mm_fn,
+					  tramp_fn, args_phys);
 	return 0;
 }
 
@@ -837,9 +967,7 @@ static int sp16_load_l1_image(const char *path)
 		return rc;
 	}
 
-	rc = sp16_kexec_validate_zimage((const uint8_t *)page_address(buf.pages[0]),
-					buf.bytes);
-	/* First page validates header; sp16_kexec_validate_zimage only reads +0x24..+0x2F */
+	rc = sp16_payload_validate_zimage(&buf);
 	if (rc != 0) {
 		sp16_payload_free(&buf);
 		return rc;
@@ -1062,6 +1190,7 @@ static int sp16_proc_staging_release(struct inode *inode, struct file *file)
 {
 	struct sp16_staging_session *sess;
 
+	(void)inode;
 	sess = (struct sp16_staging_session *)file->private_data;
 	if (sess == NULL) {
 		return 0;
@@ -1072,6 +1201,7 @@ static int sp16_proc_staging_release(struct inode *inode, struct file *file)
 		if (sess->kind == SP16_PAYLOAD_IMAGE) {
 			if (sess->pending.bytes >= SP16_ZIMAGE_MIN_SIZE &&
 			    sess->pending.bytes >= sess->expected_bytes &&
+			    sp16_payload_validate_zimage(&sess->pending) == 0 &&
 			    sp16_kexec_validate_load_addr((uint32_t)load_addr,
 							  (uint32_t)sess->pending.bytes) == 0) {
 				sp16_payload_replace(&g_state.image, &sess->pending);
@@ -1114,6 +1244,7 @@ static ssize_t sp16_proc_cmdline_write(struct file *file,
 	char *validated;
 	int rc;
 
+	(void)file;
 	if (*ppos != 0) {
 		return -EINVAL;
 	}
@@ -1168,6 +1299,7 @@ static ssize_t sp16_proc_boot_write(struct file *file,
 	char cmd[16];
 	int rc;
 
+	(void)file;
 	if (*ppos != 0) {
 		return -EINVAL;
 	}
@@ -1208,6 +1340,7 @@ static ssize_t sp16_proc_status_read(struct file *file, char __user *ubuf,
 	int len;
 	ssize_t ret;
 
+	(void)file;
 	buf = kmalloc(1536U, GFP_KERNEL);
 	if (buf == NULL) {
 		return -ENOMEM;
@@ -1317,7 +1450,7 @@ static void sp16_cleanup_proc(void)
 	g_state.proc_dir = NULL;
 }
 
-static int __init sp16_kexec_ram_init(void)
+SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 {
 	int rc;
 
@@ -1397,7 +1530,7 @@ static int __init sp16_kexec_ram_init(void)
 	return 0;
 }
 
-static void __exit sp16_kexec_ram_exit(void)
+SP16_TESTABLE void __exit sp16_kexec_ram_exit(void)
 {
 	mutex_lock(&g_state.lock);
 	sp16_cleanup_proc();
@@ -1408,9 +1541,11 @@ static void __exit sp16_kexec_ram_exit(void)
 	printk(KERN_INFO "kexec_ram: unloaded cleanly\n");
 }
 
+#ifndef SP16_HOST_TEST
 module_init(sp16_kexec_ram_init);
 module_exit(sp16_kexec_ram_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("newkernel");
 MODULE_DESCRIPTION("TORAIZ SP-16 volatile DDR3 RAM kexec loader");
+#endif

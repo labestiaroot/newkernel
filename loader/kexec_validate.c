@@ -90,6 +90,9 @@ int sp16_kexec_validate_zimage(const uint8_t *buf, size_t len)
 	uint32_t z_start;
 	uint32_t z_end;
 	uint32_t header_size;
+	const uint8_t *tail;
+	size_t tail_len;
+	uint32_t fdt_totalsize;
 
 	if (buf == NULL) {
 		return -EINVAL;
@@ -109,6 +112,21 @@ int sp16_kexec_validate_zimage(const uint8_t *buf, size_t len)
 	header_size = z_end - z_start;
 	if ((size_t)header_size > len) {
 		return -EINVAL;
+	}
+	if (len > (size_t)header_size) {
+		tail = buf + (size_t)header_size;
+		tail_len = len - (size_t)header_size;
+		if (tail_len >= 4U && sp16_read_be32(tail) == SP16_FDT_MAGIC) {
+			if (tail_len < SP16_DTB_MIN_SIZE) {
+				return -EINVAL;
+			}
+			fdt_totalsize = sp16_read_be32(tail + 4U);
+			if (fdt_totalsize < SP16_DTB_MIN_SIZE ||
+			    fdt_totalsize > SP16_DTB_MAX_SIZE ||
+			    (size_t)fdt_totalsize > tail_len) {
+				return -EINVAL;
+			}
+		}
 	}
 	return 0;
 }

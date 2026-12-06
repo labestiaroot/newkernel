@@ -117,6 +117,42 @@ is_mounted() {
     ' "$im_mounts"
 }
 
+is_mounted_rw() {
+    imr_mp="$1"
+    imr_mounts="$PROC_ROOT/mounts"
+    [ -r "$imr_mounts" ] || return 1
+    awk -v mp="$imr_mp" '
+        $2 == mp {
+            is_rw = 0
+            n = split($4, opts, ",")
+            for (i = 1; i <= n; i++) {
+                if (opts[i] == "rw") {
+                    is_rw = 1
+                }
+            }
+        }
+        END { exit(is_rw ? 0 : 1) }
+    ' "$imr_mounts"
+}
+
+has_traversal() {
+    case "$1" in
+        ..|../*|*/..|*/../*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+is_single_filename() {
+    case "$1" in
+        ""|*/*|*..*|.)
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 # 1. Unit & kernel guard (zero disk mutations prior to this check)
 case "${BOOTMENU_UNIT:-}" in
     sp16)
@@ -162,9 +198,25 @@ case "$RAMOOPS_PROBE" in
         ;;
 esac
 
+if has_traversal "$APP_DIR" || has_traversal "$STAGE_DIR" || has_traversal "$FB_TOOL"; then
+    echo "launch-kernel: path traversal ('..') rejected in directory or tool path" >&2
+    exit "$EXIT_UNIT_GUARD"
+fi
+
 # 2. Payload & SHA-256 guard
+if ! is_single_filename "$IMAGE_NAME"; then
+    echo "launch-kernel: invalid SP16_IMAGE_NAME='$IMAGE_NAME' (must be a single filename)" >&2
+    exit "$EXIT_MISSING_PAYLOAD"
+fi
+
 KO_FILE="$APP_DIR/kexec_ram.ko"
 IMG_FILE="$APP_DIR/$IMAGE_NAME"
+SUMS_FILE="$APP_DIR/SHA256SUMS.txt"
+
+if [ -L "$APP_DIR" ] || [ -L "$STAGE_DIR" ] || [ -L "$KO_FILE" ] || [ -L "$IMG_FILE" ] || [ -L "$SUMS_FILE" ] || [ -L "$FB_TOOL" ]; then
+    echo "launch-kernel: symlink rejected in payload, stage, or tool path" >&2
+    exit "$EXIT_MISSING_PAYLOAD"
+fi
 
 if [ ! -f "$KO_FILE" ]; then
     echo "launch-kernel: missing module payload: $KO_FILE" >&2
@@ -175,7 +227,6 @@ if [ ! -f "$IMG_FILE" ]; then
     exit "$EXIT_MISSING_PAYLOAD"
 fi
 
-SUMS_FILE="$APP_DIR/SHA256SUMS.txt"
 if [ -f "$SUMS_FILE" ]; then
     verify_sha256 "$SUMS_FILE" "kexec_ram.ko" "$KO_FILE" || exit "$EXIT_MISSING_PAYLOAD"
     verify_sha256 "$SUMS_FILE" "$IMAGE_NAME" "$IMG_FILE" || exit "$EXIT_MISSING_PAYLOAD"
@@ -191,6 +242,10 @@ if [ "$PREFLIGHT_ONLY" = "1" ]; then
 fi
 
 # 5. Stage payloads into dedicated tmpfs (never 10 MiB /tmp by default)
+if [ -L "$STAGE_DIR" ]; then
+    echo "launch-kernel: symlink rejected at stage dir: $STAGE_DIR" >&2
+    exit "$EXIT_MISSING_PAYLOAD"
+fi
 if ! mkdir -p "$STAGE_DIR"; then
     echo "launch-kernel: failed to create stage dir: $STAGE_DIR" >&2
     exit "$EXIT_INSMOD_OR_STAGE_FAIL"
@@ -213,14 +268,14 @@ if ! cp "$IMG_FILE" "$STAGE_DIR/$IMAGE_NAME"; then
 fi
 sync
 
-if [ -x "$FB_TOOL" ]; then
+if [ ! -L "$FB_TOOL" ] && [ -x "$FB_TOOL" ]; then
     fb_out=$("$FB_TOOL" --query-paddr --pan-reset 2>&1) || true
     if [ -n "$fb_out" ]; then
         echo "launch-kernel: fb0 pre-handoff: $fb_out"
     fi
 fi
 
-# 6. Detach LOG_RUN FDs from FAT32 stick before daemon shutdown & RO remount
+# 6. Detach LOG_RUN FDs and extra inherited FDs 3..9 from FAT32 stick
 echo "launch-kernel: staged payloads in $STAGE_DIR; detaching log to $CONSOLE_DEV"
 sync
 if ( exec >"$CONSOLE_DEV" 2>/dev/null ); then
@@ -228,6 +283,7 @@ if ( exec >"$CONSOLE_DEV" 2>/dev/null ); then
 else
     exec </dev/null >/dev/null 2>&1
 fi
+exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- || true
 
 # 7. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump)
 for proc in EP085_Main_R run.sh dropbear Xfbdev udevd syslogd klogd; do
@@ -244,17 +300,21 @@ for mnt in "$EMMC_DIR" "$BOOTMENU_STICK"; do
     [ -n "$mnt" ] || continue
     [ "$mnt" != "/" ] && mnt=${mnt%/}
     if is_mounted "$mnt"; then
+        cur_pwd=$(pwd 2>/dev/null || true)
+        case "$cur_pwd" in
+            "$mnt"|"$mnt"/*)
+                cd / 2>/dev/null || true
+                ;;
+        esac
         if ! mount -o remount,ro "$mnt" 2>/dev/null; then
-            cur_pwd=$(pwd 2>/dev/null || true)
-            case "$cur_pwd" in
-                "$mnt"|"$mnt"/*)
-                    cd / 2>/dev/null || true
-                    ;;
-            esac
             if ! umount "$mnt" 2>/dev/null; then
                 echo "launch-kernel: failed to remount RO or unmount $mnt" >&2
                 exit "$EXIT_RO_REMOUNT_FAIL"
             fi
+        fi
+        if is_mounted_rw "$mnt"; then
+            echo "launch-kernel: mount point still rw after remount,ro: $mnt" >&2
+            exit "$EXIT_RO_REMOUNT_FAIL"
         fi
     fi
 done
