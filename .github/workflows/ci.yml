@@ -182,7 +182,7 @@ jobs:
       - name: Install ARMv7 hard-float toolchain and kernel build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf bc bison flex cpio device-tree-compiler libelf-dev libssl-dev xz-utils ccache file
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross linux-libc-dev-armhf-cross bc bison flex cpio device-tree-compiler libelf-dev libssl-dev xz-utils ccache file
       - name: Cache Linux 6.12 LTS source tarball
         uses: actions/cache@v4
         with:
