@@ -249,6 +249,19 @@ VALIDATOR_HARNESS_C = textwrap.dedent(
         put_le32(small + 0x2C, 64U);
         CHECK_INT(sp16_kexec_validate_zimage(small, sizeof(small)), -22, "z_end < z_start");
 
+        /* RT-03: appended FDT validation */
+        memset(small, 0, sizeof(small));
+        put_le32(small + 0x24, 0x016F2818U);
+        put_le32(small + 0x28, 0U);
+        put_le32(small + 0x2C, 64U);
+        put_be32(small + 64U, 0xD00DFEEDU);
+        put_be32(small + 68U, 64U);
+        CHECK_INT(sp16_kexec_validate_zimage(small, 128U), 0, "valid appended FDT");
+        CHECK_INT(sp16_kexec_validate_zimage(small, 84U), -22, "truncated appended FDT < 40B");
+        CHECK_INT(sp16_kexec_validate_zimage(small, 112U), -22, "truncated appended FDT totalsize > tail");
+        put_be32(small + 68U, 32U);
+        CHECK_INT(sp16_kexec_validate_zimage(small, 112U), -22, "invalid appended FDT totalsize < 40");
+
         max_buf = (uint8_t *)calloc(1U, 33554432U);
         CHECK_TRUE(max_buf != NULL, "calloc 32MiB");
         if (max_buf != NULL) {
@@ -645,8 +658,27 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                 echo "mount $*" >> "$SHIM_LOG"
                 case " $* " in
                     *" remount,ro "*)
+                        if [ -n "${PPID:-}" ] && [ -e "/proc/$PPID/fd/3" ]; then
+                            echo "FD3_STILL_OPEN" >> "$SHIM_LOG"
+                        fi
                         if [ "${SHIM_FAIL_REMOUNT:-0}" = "1" ]; then
                             exit 1
+                        fi
+                        if [ "${SHIM_KEEP_RW:-0}" != "1" ] && [ -n "${SP16_PROC_ROOT:-}" ] && [ -w "$SP16_PROC_ROOT/mounts" ]; then
+                            mp=""
+                            for a in "$@"; do mp="$a"; done
+                            awk -v mp="$mp" '{
+                                if ($2 == mp) {
+                                    n = split($4, o, ",")
+                                    out = ""
+                                    for (i = 1; i <= n; i++) {
+                                        val = (o[i] == "rw") ? "ro" : o[i]
+                                        out = (i == 1) ? val : (out "," val)
+                                    }
+                                    $4 = out
+                                }
+                                print
+                            }' "$SP16_PROC_ROOT/mounts" > "$SP16_PROC_ROOT/mounts.new" && mv "$SP16_PROC_ROOT/mounts.new" "$SP16_PROC_ROOT/mounts"
                         fi
                         ;;
                     *" -t tmpfs "*)
@@ -696,6 +728,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                 if [ "${SHIM_FAIL_INSMOD:-0}" = "1" ]; then
                     exit 1
                 fi
+                echo "INSMOD_CONSOLE_MARKER"
                 exit 0
                 """
             ),
@@ -737,15 +770,18 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
         unit: str = "sp16",
         uname_r: str = "3.0.101-2790-gc248ed7",
         fail_remount: str = "0",
+        keep_rw: str = "0",
         fail_insmod: str = "0",
         cmdline: str = "",
+        image_name: str = "zImage-sp16-dtb",
+        app_dir_override: str | None = None,
         args: list[str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env_vars = {
             "PATH": f"{POSIX.to_posix(paths['bin'])}:{base_path}",
             "BOOTMENU_UNIT": unit,
-            "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
+            "BOOTMENU_APP_DIR": app_dir_override or POSIX.to_posix(paths["app"]),
             "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
             "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
             "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
@@ -755,9 +791,11 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             "SP16_SKIP_UNAME_CHECK": "0",
             "SP16_UNAME_R": "",
             "SP16_CMDLINE": cmdline,
+            "SP16_IMAGE_NAME": image_name,
             "SHIM_LOG": POSIX.to_posix(paths["log"]),
             "SHIM_UNAME_R": uname_r,
             "SHIM_FAIL_REMOUNT": fail_remount,
+            "SHIM_KEEP_RW": keep_rw,
             "SHIM_FAIL_INSMOD": fail_insmod,
         }
         proc = POSIX.run(
@@ -844,6 +882,10 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             proc, calls = self._run_launch(paths, fail_remount="1")
 
             self.assertEqual(proc.returncode, 3, msg=proc.stdout + proc.stderr)
+            self.assertIn(
+                "failed to remount RO or unmount",
+                paths["console"].read_text(encoding="utf-8"),
+            )
             self.assertFalse(any(c.startswith("insmod ") for c in calls))
             self.assertTrue(any("remount,ro" in c for c in calls))
             for cpu in (1, 2, 3):
@@ -938,6 +980,129 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                         (paths["app"] / "zImage-sp16-dtb").read_bytes(),
                     )
 
+    def test_log_run_fd_detached_to_console_and_closed_before_remount(self) -> None:
+        with robust_tempdir() as tmpdir:
+            sandbox = Path(tmpdir)
+            paths = self._create_sandbox(sandbox)
+            stick_log_run = paths["stick"] / "log_run.txt"
+            stick_extra_fd = paths["stick"] / "extra_fd.txt"
+            wrapper_sh = sandbox / "wrap_log_run.sh"
+            wrapper_sh.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/bin/sh
+                    exec >"$TEST_STICK_LOG_RUN" 2>&1
+                    exec 3>"$TEST_STICK_EXTRA_FD"
+                    exec sh "$1"
+                    """
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            os.chmod(wrapper_sh, 0o755)
+
+            base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            env_vars = {
+                "PATH": f"{POSIX.to_posix(paths['bin'])}:{base_path}",
+                "BOOTMENU_UNIT": "sp16",
+                "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
+                "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
+                "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
+                "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
+                "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
+                "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+                "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
+                "SP16_SKIP_UNAME_CHECK": "0",
+                "SP16_UNAME_R": "",
+                "SHIM_LOG": POSIX.to_posix(paths["log"]),
+                "SHIM_UNAME_R": "3.0.101-2790-gc248ed7",
+                "TEST_STICK_LOG_RUN": POSIX.to_posix(stick_log_run),
+                "TEST_STICK_EXTRA_FD": POSIX.to_posix(stick_extra_fd),
+            }
+            proc = POSIX.run(
+                ["sh", POSIX.to_posix(wrapper_sh), POSIX.to_posix(LAUNCH_SCRIPT)],
+                env_vars=env_vars,
+                cwd=paths["app"],
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            calls = paths["log"].read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("FD3_STILL_OPEN", calls)
+
+            stick_text = stick_log_run.read_text(encoding="utf-8")
+            console_text = paths["console"].read_text(encoding="utf-8")
+            self.assertIn("launch-kernel: staged payloads", stick_text)
+            self.assertNotIn("INSMOD_CONSOLE_MARKER", stick_text)
+            self.assertIn("INSMOD_CONSOLE_MARKER", console_text)
+
+    def test_remount_ro_still_rw_in_proc_mounts_exits_3_without_insmod(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            before_app = snapshot_tree(paths["app"])
+
+            proc, calls = self._run_launch(paths, keep_rw="1")
+
+            self.assertEqual(proc.returncode, 3, msg=proc.stdout + proc.stderr)
+            self.assertIn(
+                "mount point still rw after remount,ro",
+                paths["console"].read_text(encoding="utf-8"),
+            )
+            self.assertFalse(any(c.startswith("insmod ") for c in calls))
+            self.assertIn(
+                f"mount -o remount,ro {POSIX.to_posix(paths['emmc'])}",
+                calls,
+            )
+            self.assertNotIn(
+                f"mount -o remount,ro {POSIX.to_posix(paths['stick'])}",
+                calls,
+            )
+            for cpu in (1, 2, 3):
+                self.assertEqual(
+                    (paths["sys_cpu"] / f"cpu{cpu}" / "online").read_text(encoding="utf-8").strip(),
+                    "1",
+                )
+            self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    def test_traversal_and_symlink_payload_rejected_with_zero_staging(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            proc, calls = self._run_launch(paths, image_name="../outside.bin")
+            self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+            self.assertFalse(any(c.startswith(("mount ", "insmod ")) for c in calls))
+            self.assertFalse(paths["stage"].exists())
+
+        with robust_tempdir() as tmpdir:
+            sandbox = Path(tmpdir)
+            paths = self._create_sandbox(sandbox)
+            app_pos = POSIX.to_posix(paths["app"])
+            proc, calls = self._run_launch(
+                paths, app_dir_override=f"{app_pos}/../app"
+            )
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            self.assertFalse(
+                any(c.startswith(("mount ", "killall ", "insmod ")) for c in calls),
+                msg=f"calls={calls}",
+            )
+
+        with robust_tempdir() as tmpdir:
+            sandbox = Path(tmpdir)
+            paths = self._create_sandbox(sandbox)
+            outside = sandbox / "outside.bin"
+            outside.write_bytes(b"\x00" * 64)
+            img_link = paths["app"] / "zImage-sp16-dtb"
+            img_link.unlink()
+            try:
+                POSIX.run(
+                    ["ln", "-s", POSIX.to_posix(outside), POSIX.to_posix(img_link)],
+                    cwd=sandbox,
+                )
+                proc, calls = self._run_launch(paths)
+                self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+                self.assertFalse(any(c.startswith(("mount ", "insmod ")) for c in calls))
+                self.assertFalse(paths["stage"].exists())
+            finally:
+                if img_link.is_symlink() or img_link.exists():
+                    img_link.unlink()
+
 
 class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
     """Compiled ABI checks for stub/kexec_trampoline_abi.h and out/kexec_ram.ko."""
@@ -1018,6 +1183,368 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                 hashlib.sha256(symvers_path.read_bytes()).hexdigest(),
                 before_symvers_sha,
             )
+
+    def test_kexec_ram_ring0_quiesce_sequence_c99_host_test(self) -> None:
+        with robust_tempdir() as sandbox:
+            inc = sandbox / "mock_inc"
+            (inc / "linux").mkdir(parents=True)
+            (inc / "asm").mkdir(parents=True)
+
+            mock_headers = {
+                "linux/init.h": "#ifndef _MOCK_INIT_H\n#define _MOCK_INIT_H\n#define __init\n#define __exit\n#endif\n",
+                "linux/module.h": (
+                    "#ifndef _MOCK_MODULE_H\n#define _MOCK_MODULE_H\n"
+                    "#define THIS_MODULE NULL\n"
+                    "#define MODULE_LICENSE(x)\n#define MODULE_AUTHOR(x)\n#define MODULE_DESCRIPTION(x)\n"
+                    "#define module_init(x)\n#define module_exit(x)\n#endif\n"
+                ),
+                "linux/moduleparam.h": "#ifndef _MOCK_MODPARAM_H\n#define _MOCK_MODPARAM_H\n#define module_param(a,b,c)\n#define MODULE_PARM_DESC(a,b)\n#endif\n",
+                "linux/kernel.h": (
+                    "#ifndef _MOCK_KERNEL_H\n#define _MOCK_KERNEL_H\n"
+                    "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+                    "typedef uint8_t u8;\ntypedef uint16_t u16;\ntypedef uint32_t u32;\n"
+                    "typedef long long loff_t;\ntypedef long ssize_t;\n"
+                    "#define __user\n#define __iomem\n"
+                    "#define KERN_INFO \"\"\n#define KERN_WARNING \"\"\n#define KERN_ERR \"\"\n"
+                    "#define printk printf\n"
+                    "static inline int scnprintf(char *b, size_t s, const char *f, ...) { (void)b; (void)s; (void)f; return 0; }\n"
+                    "#endif\n"
+                ),
+                "linux/errno.h": (
+                    "#ifndef _MOCK_LINUX_ERRNO_H\n#define _MOCK_LINUX_ERRNO_H\n"
+                    "#ifndef ENOENT\n#define ENOENT 2\n#endif\n"
+                    "#ifndef EIO\n#define EIO 5\n#endif\n"
+                    "#ifndef ENOMEM\n#define ENOMEM 12\n#endif\n"
+                    "#ifndef EFAULT\n#define EFAULT 14\n#endif\n"
+                    "#ifndef EBUSY\n#define EBUSY 16\n#endif\n"
+                    "#ifndef EINVAL\n#define EINVAL 22\n#endif\n"
+                    "#ifndef ERESTARTSYS\n#define ERESTARTSYS 512\n#endif\n"
+                    "#endif\n"
+                ),
+                "linux/string.h": "#include <string.h>\n",
+                "linux/list.h": (
+                    "#ifndef _MOCK_LIST_H\n#define _MOCK_LIST_H\n"
+                    "struct list_head { struct list_head *next, *prev; };\n"
+                    "static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }\n"
+                    "static inline void list_add(struct list_head *n, struct list_head *h) { (void)n; (void)h; }\n"
+                    "static inline void list_del(struct list_head *e) { (void)e; }\n"
+                    "#define list_for_each_entry_safe(p, n, head, mem) for ((p) = NULL, (n) = NULL; (p) != NULL; (void)(head), (void)(n))\n"
+                    "#endif\n"
+                ),
+                "linux/mutex.h": (
+                    "#ifndef _MOCK_MUTEX_H\n#define _MOCK_MUTEX_H\n"
+                    "struct mutex { int v; };\n"
+                    "static inline void mutex_init(struct mutex *m) { m->v = 0; }\n"
+                    "static inline void mutex_lock(struct mutex *m) { (void)m; }\n"
+                    "static inline void mutex_unlock(struct mutex *m) { (void)m; }\n"
+                    "static inline int mutex_trylock(struct mutex *m) { (void)m; return 1; }\n"
+                    "static inline int mutex_lock_interruptible(struct mutex *m) { (void)m; return 0; }\n"
+                    "#endif\n"
+                ),
+                "linux/mm.h": (
+                    "#ifndef _MOCK_MM_H\n#define _MOCK_MM_H\n"
+                    "#include <linux/list.h>\n"
+                    "#define PAGE_SIZE 4096U\n"
+                    "#define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1U) & ~(PAGE_SIZE - 1U))\n"
+                    "#define MAX_ORDER 11U\n"
+                    "#define GFP_KERNEL 0U\n#define __GFP_ZERO 1U\n"
+                    "struct page { struct list_head lru; void *virt; uint32_t phys; };\n"
+                    "static inline void *page_address(struct page *p) { return p ? p->virt : NULL; }\n"
+                    "static inline unsigned long page_to_phys(struct page *p) { return p ? p->phys : 0UL; }\n"
+                    "static inline unsigned int get_order(size_t s) { (void)s; return 0U; }\n"
+                    "static inline struct page *alloc_page(unsigned int g) { (void)g; return NULL; }\n"
+                    "static inline struct page *alloc_pages(unsigned int g, unsigned int o) { (void)g; (void)o; return NULL; }\n"
+                    "static inline void __free_page(struct page *p) { (void)p; }\n"
+                    "static inline void __free_pages(struct page *p, unsigned int o) { (void)p; (void)o; }\n"
+                    "#endif\n"
+                ),
+                "linux/gfp.h": "#include <linux/mm.h>\n",
+                "linux/slab.h": (
+                    "#ifndef _MOCK_SLAB_H\n#define _MOCK_SLAB_H\n"
+                    "#include <stdlib.h>\n"
+                    "static inline void *kmalloc(size_t s, unsigned int g) { (void)g; return malloc(s); }\n"
+                    "static inline void *kzalloc(size_t s, unsigned int g) { (void)g; return calloc(1U, s); }\n"
+                    "static inline void kfree(const void *p) { free((void *)p); }\n"
+                    "#endif\n"
+                ),
+                "linux/vmalloc.h": (
+                    "#ifndef _MOCK_VMALLOC_H\n#define _MOCK_VMALLOC_H\n"
+                    "#include <stdlib.h>\n"
+                    "static inline void *vmalloc(size_t s) { return malloc(s); }\n"
+                    "static inline void vfree(const void *p) { free((void *)p); }\n"
+                    "#endif\n"
+                ),
+                "linux/fs.h": (
+                    "#ifndef _MOCK_FS_H\n#define _MOCK_FS_H\n"
+                    "#include <linux/kernel.h>\n"
+                    "struct inode { unsigned int i_mode; };\n"
+                    "struct dentry { struct inode *d_inode; };\n"
+                    "struct path { struct dentry *dentry; };\n"
+                    "struct file { struct path f_path; void *private_data; };\n"
+                    "struct file_operations {\n"
+                    "    void *owner;\n"
+                    "    int (*open)(struct inode *, struct file *);\n"
+                    "    ssize_t (*read)(struct file *, char __user *, size_t, loff_t *);\n"
+                    "    ssize_t (*write)(struct file *, const char __user *, size_t, loff_t *);\n"
+                    "    int (*release)(struct inode *, struct file *);\n"
+                    "    int llseek;\n"
+                    "};\n"
+                    "#define O_RDONLY 0\n#define no_llseek 0\n#define default_llseek 1\n"
+                    "#define S_ISREG(m) (((m) & 1U) != 0U)\n"
+                    "#define IS_ERR(p) ((p) == NULL)\n#define PTR_ERR(p) (-2)\n"
+                    "static inline struct file *filp_open(const char *p, int f, int m) { (void)p; (void)f; (void)m; return NULL; }\n"
+                    "static inline int filp_close(struct file *f, void *id) { (void)f; (void)id; return 0; }\n"
+                    "static inline loff_t i_size_read(const struct inode *i) { (void)i; return 0; }\n"
+                    "static inline ssize_t vfs_read(struct file *f, char *b, size_t c, loff_t *p) { (void)f; (void)b; (void)c; (void)p; return 0; }\n"
+                    "static inline ssize_t simple_read_from_buffer(void *t, size_t c, loff_t *p, const void *f, size_t a) { (void)t; (void)c; (void)p; (void)f; (void)a; return 0; }\n"
+                    "#endif\n"
+                ),
+                "linux/proc_fs.h": (
+                    "#ifndef _MOCK_PROC_FS_H\n#define _MOCK_PROC_FS_H\n"
+                    "#include <linux/fs.h>\n"
+                    "struct proc_dir_entry { void *data; };\n"
+                    "static inline struct proc_dir_entry *PDE(const struct inode *i) { (void)i; return NULL; }\n"
+                    "static inline struct proc_dir_entry *proc_mkdir(const char *n, struct proc_dir_entry *p) { (void)n; (void)p; return NULL; }\n"
+                    "static inline struct proc_dir_entry *proc_create_data(const char *n, int m, struct proc_dir_entry *p, const struct file_operations *f, void *d) { (void)n; (void)m; (void)p; (void)f; (void)d; return NULL; }\n"
+                    "static inline void remove_proc_entry(const char *n, struct proc_dir_entry *p) { (void)n; (void)p; }\n"
+                    "#endif\n"
+                ),
+                "linux/cpumask.h": "#ifndef _MOCK_CPUMASK_H\n#define _MOCK_CPUMASK_H\nstatic inline unsigned int num_online_cpus(void) { return 1U; }\n#endif\n",
+                "linux/kallsyms.h": "#ifndef _MOCK_KALLSYMS_H\n#define _MOCK_KALLSYMS_H\nstatic inline unsigned long kallsyms_lookup_name(const char *n) { (void)n; return 0UL; }\n#endif\n",
+                "linux/uaccess.h": (
+                    "#ifndef _MOCK_UACCESS_H\n#define _MOCK_UACCESS_H\n"
+                    "typedef int mm_segment_t;\n#define KERNEL_DS 0\n"
+                    "static inline mm_segment_t get_fs(void) { return 0; }\n"
+                    "static inline void set_fs(mm_segment_t s) { (void)s; }\n"
+                    "static inline unsigned long copy_from_user(void *t, const void *f, unsigned long n) { (void)t; (void)f; (void)n; return 0UL; }\n"
+                    "#endif\n"
+                ),
+                "linux/fb.h": (
+                    "#ifndef _MOCK_FB_H\n#define _MOCK_FB_H\n"
+                    "#include <linux/kernel.h>\n"
+                    "struct fb_var_screeninfo { u32 xres; u32 yres; u32 bits_per_pixel; u32 xoffset; u32 yoffset; };\n"
+                    "struct fb_fix_screeninfo { unsigned long smem_start; u32 smem_len; u32 line_length; };\n"
+                    "struct fb_info { struct fb_var_screeninfo var; struct fb_fix_screeninfo fix; void *screen_base; };\n"
+                    "extern int num_registered_fb;\nextern struct fb_info *registered_fb[1];\n"
+                    "static inline int lock_fb_info(struct fb_info *i) { (void)i; return 0; }\n"
+                    "static inline void unlock_fb_info(struct fb_info *i) { (void)i; }\n"
+                    "static inline int fb_pan_display(struct fb_info *i, struct fb_var_screeninfo *v) { (void)i; (void)v; return 0; }\n"
+                    "#endif\n"
+                ),
+                "asm/page.h": "#ifndef _MOCK_ASM_PAGE_H\n#define _MOCK_ASM_PAGE_H\n#define PAGE_OFFSET 0x80000000UL\n#endif\n",
+                "asm/io.h": (
+                    "#ifndef _MOCK_ASM_IO_H\n#define _MOCK_ASM_IO_H\n"
+                    "#include <linux/kernel.h>\n"
+                    "static inline void *ioremap(unsigned long p, size_t s) { (void)p; (void)s; return NULL; }\n"
+                    "static inline void iounmap(void *p) { (void)p; }\n"
+                    "static inline u16 readw(const volatile void *p) { (void)p; return 0U; }\n"
+                    "static inline void writew(u16 v, volatile void *p) { (void)v; (void)p; }\n"
+                    "static inline void writel(u32 v, volatile void *p) { (void)v; (void)p; }\n"
+                    "static inline void wmb(void) {}\n"
+                    "#endif\n"
+                ),
+                "asm/cacheflush.h": (
+                    "#ifndef _MOCK_CACHEFLUSH_H\n#define _MOCK_CACHEFLUSH_H\n"
+                    "static inline void flush_icache_range(unsigned long s, unsigned long e) { (void)s; (void)e; }\n"
+                    "#endif\n"
+                ),
+                "asm/outercache.h": (
+                    "#ifndef _MOCK_OUTERCACHE_H\n#define _MOCK_OUTERCACHE_H\n"
+                    "void sp16_test_record(const char *ev);\n"
+                    "#define outer_flush_all() sp16_test_record(\"outer_flush\")\n"
+                    "#define outer_disable() sp16_test_record(\"outer_disable\")\n"
+                    "#endif\n"
+                ),
+                "asm/system.h": (
+                    "#ifndef _MOCK_ASM_SYSTEM_H\n#define _MOCK_ASM_SYSTEM_H\n"
+                    "void sp16_test_record(const char *ev);\n"
+                    "#define local_irq_disable() sp16_test_record(\"irq_off\")\n"
+                    "#define local_fiq_disable() sp16_test_record(\"fiq_off\")\n"
+                    "#define dsb() sp16_test_record(\"dsb\")\n"
+                    "#define isb() sp16_test_record(\"isb\")\n"
+                    "#define cpu_relax() do {} while (0)\n"
+                    "#endif\n"
+                ),
+            }
+
+            for rel_h, body in mock_headers.items():
+                (inc / rel_h).write_text(body, encoding="utf-8", newline="\n")
+
+            driver_c = sandbox / "ring0_driver.c"
+            driver_c.write_text(
+                textwrap.dedent(
+                    """\
+                    #include <stdint.h>
+                    #include <stdio.h>
+                    #include <string.h>
+
+                    int num_registered_fb = 0;
+                    struct fb_info *registered_fb[1] = { NULL };
+                    const unsigned char sp16_kexec_trampoline_start[4] = { 0, 0, 0, 0 };
+                    const unsigned char sp16_kexec_trampoline_end[4] = { 0, 0, 0, 0 };
+
+                    typedef void (*sp16_setup_mm_fn_t)(char mode);
+                    typedef void (*sp16_flush_cache_fn_t)(void);
+                    typedef void (*sp16_trampoline_fn_t)(uint32_t args_phys);
+
+                    void sp16_kexec_ring0_quiesce_and_jump(
+                        sp16_flush_cache_fn_t flush_fn,
+                        sp16_setup_mm_fn_t setup_mm_fn,
+                        sp16_trampoline_fn_t tramp_fn,
+                        uint32_t args_phys);
+
+                    static const char *g_events[32];
+                    static size_t g_event_count = 0U;
+
+                    void sp16_test_record(const char *ev)
+                    {
+                        if (g_event_count < 32U) {
+                            g_events[g_event_count++] = ev;
+                        }
+                    }
+
+                    static void mock_flush(void) { sp16_test_record("l1_flush"); }
+                    static void mock_setup_mm(char mode) { (void)mode; sp16_test_record("setup_mm"); }
+                    static void mock_tramp(uint32_t args_phys) { (void)args_phys; sp16_test_record("tramp"); }
+
+                    int main(void)
+                    {
+                        static const char *const expected[9] = {
+                            "irq_off", "fiq_off", "l1_flush", "outer_flush",
+                            "outer_disable", "setup_mm", "dsb", "isb", "tramp"
+                        };
+                        size_t i;
+
+                        sp16_kexec_ring0_quiesce_and_jump(
+                            mock_flush, mock_setup_mm, mock_tramp, 0x16000000U);
+
+                        if (g_event_count != 9U) {
+                            fprintf(stderr, "unexpected event count %lu\\n",
+                                    (unsigned long)g_event_count);
+                            return 1;
+                        }
+                        for (i = 0U; i < 9U; i++) {
+                            if (strcmp(g_events[i], expected[i]) != 0) {
+                                fprintf(stderr, "step %lu: got %s expected %s\\n",
+                                        (unsigned long)i, g_events[i], expected[i]);
+                                return 1;
+                            }
+                        }
+                        printf("RING0_SEQUENCE_OK\\n");
+                        return 0;
+                    }
+                    """
+                ),
+                encoding="utf-8",
+                newline="\n",
+            )
+            bin_path = sandbox / "ring0_driver"
+            comp = POSIX.run(
+                [
+                    "gcc",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DSP16_HOST_TEST",
+                    f"-I{POSIX.to_posix(inc)}",
+                    f"-I{POSIX.to_posix(LOADER_DIR)}",
+                    f"-I{POSIX.to_posix(STUB_DIR)}",
+                    POSIX.to_posix(LOADER_DIR / "kexec_validate.c"),
+                    POSIX.to_posix(LOADER_DIR / "kexec_ram.c"),
+                    POSIX.to_posix(driver_c),
+                    "-o",
+                    POSIX.to_posix(bin_path),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(comp.returncode, 0, msg=comp.stdout + comp.stderr)
+            self.assertEqual(comp.stderr.strip(), "")
+
+            run_proc = POSIX.run([POSIX.to_posix(bin_path)], cwd=sandbox)
+            self.assertEqual(run_proc.returncode, 0, msg=run_proc.stdout + run_proc.stderr)
+            self.assertIn("RING0_SEQUENCE_OK", run_proc.stdout)
+
+    def test_trampoline_arm_assembly_sctlr_0x1005_and_zero_relocs(self) -> None:
+        cross_path = "/opt/sp16/toolchain/bin:/usr/local/bin:/usr/bin:/bin"
+        cross_env = {"PATH": cross_path}
+        with robust_tempdir() as sandbox:
+            obj_path = sandbox / "tramp.o"
+            bin_path = sandbox / "tramp.bin"
+
+            as_proc = POSIX.run(
+                [
+                    "arm-linux-gnueabi-gcc",
+                    "-march=armv7-a",
+                    "-msoft-float",
+                    "-mabi=aapcs-linux",
+                    "-D__ASSEMBLY__",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{POSIX.to_posix(STUB_DIR)}",
+                    "-c",
+                    POSIX.to_posix(STUB_DIR / "kexec_trampoline.S"),
+                    "-o",
+                    POSIX.to_posix(obj_path),
+                ],
+                env_vars=cross_env,
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(as_proc.returncode, 0, msg=as_proc.stdout + as_proc.stderr)
+
+            rel_proc = POSIX.run(
+                ["arm-linux-gnueabi-readelf", "-r", POSIX.to_posix(obj_path)],
+                env_vars=cross_env,
+                cwd=sandbox,
+            )
+            self.assertEqual(rel_proc.returncode, 0, msg=rel_proc.stderr)
+            self.assertIn("There are no relocations in this file.", rel_proc.stdout)
+
+            oc_proc = POSIX.run(
+                [
+                    "arm-linux-gnueabi-objcopy",
+                    "-O",
+                    "binary",
+                    "-j",
+                    ".text",
+                    POSIX.to_posix(obj_path),
+                    POSIX.to_posix(bin_path),
+                ],
+                env_vars=cross_env,
+                cwd=sandbox,
+            )
+            self.assertEqual(oc_proc.returncode, 0, msg=oc_proc.stderr)
+            tramp_size = bin_path.stat().st_size
+            self.assertGreater(tramp_size, 0)
+            self.assertLessEqual(tramp_size, 4096)
+
+            od_proc = POSIX.run(
+                ["arm-linux-gnueabi-objdump", "-d", POSIX.to_posix(obj_path)],
+                env_vars=cross_env,
+                cwd=sandbox,
+            )
+            self.assertEqual(od_proc.returncode, 0, msg=od_proc.stderr)
+            dis = od_proc.stdout
+
+            import re as _re
+
+            m_mrc = _re.search(r"mrc\s+15,\s*0,\s*r4,\s*cr1,\s*cr0,\s*\{0\}", dis)
+            m_bic_i = _re.search(r"bic\s+r4,\s*r4,\s*#4096\b", dis)
+            m_bic_cm = _re.search(r"bic\s+r4,\s*r4,\s*#5\b", dis)
+            m_mcr = _re.search(r"mcr\s+15,\s*0,\s*r4,\s*cr1,\s*cr0,\s*\{0\}", dis)
+            m_bx = _re.search(r"bx\s+r3\b", dis)
+
+            self.assertIsNotNone(m_mrc, msg=dis)
+            self.assertIsNotNone(m_bic_i, msg=dis)
+            self.assertIsNotNone(m_bic_cm, msg=dis)
+            self.assertIsNotNone(m_mcr, msg=dis)
+            self.assertIsNotNone(m_bx, msg=dis)
+            assert m_mrc and m_bic_i and m_bic_cm and m_mcr and m_bx
+            self.assertLess(m_mrc.start(), m_bic_i.start())
+            self.assertLess(m_bic_i.start(), m_mcr.start())
+            self.assertLess(m_bic_cm.start(), m_mcr.start())
+            self.assertLess(m_mcr.start(), m_bx.start())
 
 
 if __name__ == "__main__":
