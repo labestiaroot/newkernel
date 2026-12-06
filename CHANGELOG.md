@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
+### Added
+- Wave 3 Stage 2 Zero-UART framebuffer postcode writer (`initramfs/fb_postcode/`: [initramfs/fb_postcode/fb_postcode.c](initramfs/fb_postcode/fb_postcode.c), [initramfs/fb_postcode/fb_postcode.h](initramfs/fb_postcode/fb_postcode.h), [initramfs/fb_postcode/sp16-fb-postcode.c](initramfs/fb_postcode/sp16-fb-postcode.c), [initramfs/fb_postcode/Makefile](initramfs/fb_postcode/Makefile)) driving deterministic `800x480` RGB565 diagnostic bands.
+- Wave 3 Stage 2 Zero-UART `ramoops` / `pstore` retention probe (`initramfs/ramoops/`: [initramfs/ramoops/sp16_ramoops.c](initramfs/ramoops/sp16_ramoops.c), [initramfs/ramoops/sp16_ramoops.h](initramfs/ramoops/sp16_ramoops.h), [initramfs/ramoops/sp16-ramoops-probe.c](initramfs/ramoops/sp16-ramoops-probe.c), [initramfs/ramoops/Makefile](initramfs/ramoops/Makefile)) inspecting and validating the upper DDR3 retention window (`0x4FF00000..0x4FFFFFFF`).
+- Stage 2 bring-up runbook ([docs/01-bringup/STAGE2-ZERO-UART-RUNBOOK.md](docs/01-bringup/STAGE2-ZERO-UART-RUNBOOK.md)) covering Band 0-5 visual postcodes, `WDOG1` recovery timing, and `ramoops` post-reboot retrieval.
+
+### Changed
+- Extended `loader/kexec_ram.ko` ([loader/kexec_ram.c](loader/kexec_ram.c)) with Band 0 Amber `fb0` postcode signaling, `sp16_fb_paddr` resolution, i.MX6 `WDOG1` MMIO dead-man timer arming (`wdt_timeout_sec`), and `ramoops` retention marker emission (`ramoops_probe`).
+- Extended [bootmenu-app/launch-kernel.sh](bootmenu-app/launch-kernel.sh) to validate and forward `SP16_WDT_TIMEOUT_SEC` and `SP16_RAMOOPS_PROBE` parameters into `kexec_ram.ko` preflight and staging.
+- Updated [.github/workflows/ci.yml](.github/workflows/ci.yml) `tests` job to build and verify `initramfs/fb_postcode/` and `initramfs/ramoops/` (`-std=c99 -Wall -Wextra -Werror` into `work/build-diag/` with clean source tree check) and updated `loader` job to verify `wdt_timeout_sec` and `ramoops_probe` module parameters via `modinfo`.
+- Bumped project version in [VERSION](VERSION) to `0.3.0`.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

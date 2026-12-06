@@ -46,6 +46,9 @@ int sp16_kexec_validate_image_path(const char *path);
 int sp16_kexec_validate_boot_trigger(const char *buf, size_t len,
 				     size_t image_bytes, uint32_t online_cpus,
 				     int busy);
+int sp16_kexec_validate_wdt_timeout(uint32_t timeout_sec);
+uint16_t sp16_kexec_wdt_wcr_value(uint16_t cur_wcr, uint32_t timeout_sec);
+int sp16_kexec_append_fb_paddr(char *cmdline, size_t cap, uint32_t fb_paddr);
 
 #ifdef __cplusplus
 }

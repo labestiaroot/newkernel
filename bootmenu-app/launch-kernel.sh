@@ -55,6 +55,10 @@ SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
 [ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
 [ "$SYS_CPU_ROOT" != "/" ] && SYS_CPU_ROOT=${SYS_CPU_ROOT%/}
 
+WDT_TIMEOUT_SEC=${SP16_WDT_TIMEOUT_SEC-0}
+RAMOOPS_PROBE=${SP16_RAMOOPS_PROBE-0}
+FB_TOOL=${SP16_FB_TOOL:-$APP_DIR/sp16-fb-postcode}
+
 verify_sha256() {
     vs_manifest="$1"
     vs_name="$2"
@@ -138,6 +142,26 @@ if [ "$SKIP_UNAME_CHECK" != "1" ]; then
     esac
 fi
 
+case "$WDT_TIMEOUT_SEC" in
+    ""|*[!0-9]*)
+        echo "launch-kernel: invalid SP16_WDT_TIMEOUT_SEC='$WDT_TIMEOUT_SEC' (expected 0 or 10..128)" >&2
+        exit "$EXIT_UNIT_GUARD"
+        ;;
+esac
+if [ "${#WDT_TIMEOUT_SEC}" -gt 3 ] || { [ "$WDT_TIMEOUT_SEC" -ne 0 ] && { [ "$WDT_TIMEOUT_SEC" -lt 10 ] || [ "$WDT_TIMEOUT_SEC" -gt 128 ]; }; }; then
+    echo "launch-kernel: out-of-range SP16_WDT_TIMEOUT_SEC='$WDT_TIMEOUT_SEC' (expected 0 or 10..128)" >&2
+    exit "$EXIT_UNIT_GUARD"
+fi
+
+case "$RAMOOPS_PROBE" in
+    0|1)
+        ;;
+    *)
+        echo "launch-kernel: invalid SP16_RAMOOPS_PROBE='$RAMOOPS_PROBE' (expected 0 or 1)" >&2
+        exit "$EXIT_UNIT_GUARD"
+        ;;
+esac
+
 # 2. Payload & SHA-256 guard
 KO_FILE="$APP_DIR/kexec_ram.ko"
 IMG_FILE="$APP_DIR/$IMAGE_NAME"
@@ -189,6 +213,13 @@ if ! cp "$IMG_FILE" "$STAGE_DIR/$IMAGE_NAME"; then
 fi
 sync
 
+if [ -x "$FB_TOOL" ]; then
+    fb_out=$("$FB_TOOL" --query-paddr --pan-reset 2>&1) || true
+    if [ -n "$fb_out" ]; then
+        echo "launch-kernel: fb0 pre-handoff: $fb_out"
+    fi
+fi
+
 # 6. Detach LOG_RUN FDs from FAT32 stick before daemon shutdown & RO remount
 echo "launch-kernel: staged payloads in $STAGE_DIR; detaching log to $CONSOLE_DEV"
 sync
@@ -236,16 +267,20 @@ for cpu_num in 1 2 3; do
     fi
 done
 
+set -- "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME"
 if [ -n "$CMDLINE" ]; then
-    if ! insmod "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME" "cmdline=$CMDLINE"; then
-        echo "launch-kernel: insmod kexec_ram.ko failed" >&2
-        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
-    fi
-else
-    if ! insmod "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME"; then
-        echo "launch-kernel: insmod kexec_ram.ko failed" >&2
-        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
-    fi
+    set -- "$@" "cmdline=$CMDLINE"
+fi
+if [ "$WDT_TIMEOUT_SEC" -ne 0 ]; then
+    set -- "$@" "wdt_timeout_sec=$WDT_TIMEOUT_SEC"
+fi
+if [ "$RAMOOPS_PROBE" = "1" ]; then
+    set -- "$@" "ramoops_probe=1"
+fi
+
+if ! insmod "$@"; then
+    echo "launch-kernel: insmod kexec_ram.ko failed" >&2
+    exit "$EXIT_INSMOD_OR_STAGE_FAIL"
 fi
 
 exit "$EXIT_OK"

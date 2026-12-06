@@ -37,6 +37,26 @@
 #define SP16_MACH_TYPE_MX6Q_SABRESD 0x0F8CU
 #define SP16_MAX_HOLD_PAGES         16384U
 
+#define SP16_IMX2_WDT_PHYS          0x020BC000UL
+#define SP16_IMX2_WDT_WCR           0x00U
+#define SP16_IMX2_WDT_WSR           0x02U
+#define SP16_IMX2_WDT_WDE           (1U << 2)
+#define SP16_IMX2_WDT_SEQ1          0x5555U
+#define SP16_IMX2_WDT_SEQ2          0xAAAAU
+
+#define SP16_FB0_WIDTH              800U
+#define SP16_FB0_HEIGHT             480U
+#define SP16_FB0_BPP                16U
+#define SP16_FB0_STRIDE             1600U
+#define SP16_FB0_SMEM_MIN           768000U
+#define SP16_FB0_BAND0_PIXELS       64000U
+#define SP16_FB0_BAND0_AMBER        0xFC00U
+
+#define SP16_RAMOOPS_HDR_MAGIC      0x53503136U
+#define SP16_RAMOOPS_HDR_VERSION    1U
+#define SP16_RAMOOPS_HDR_STAGE      2U
+#define SP16_RAMOOPS_HDR_BAND       0U
+
 static char *image_path = "";
 module_param(image_path, charp, 0444);
 MODULE_PARM_DESC(image_path, "Absolute tmpfs path to zImage for immediate L1 kexec");
@@ -52,6 +72,14 @@ MODULE_PARM_DESC(load_addr, "Physical DDR3 load address (default 0x12000000)");
 static unsigned long atags_addr = 0x00000000UL;
 module_param(atags_addr, ulong, 0444);
 MODULE_PARM_DESC(atags_addr, "Physical ATAGS address (0 for appended/external DTB)");
+
+static unsigned int wdt_timeout_sec = 0U;
+module_param(wdt_timeout_sec, uint, 0444);
+MODULE_PARM_DESC(wdt_timeout_sec, "Optional pre-jump WDOG1 MMIO timeout in seconds (0=disabled, 10..128)");
+
+static unsigned int ramoops_probe = 0U;
+module_param(ramoops_probe, uint, 0444);
+MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FF00000 (0|1)");
 
 typedef void (*sp16_setup_mm_fn_t)(char mode);
 typedef void (*sp16_flush_cache_fn_t)(void);
@@ -286,6 +314,155 @@ static int sp16_relocate_payload_conflicts(struct sp16_payload_buf *buf,
 	return 0;
 }
 
+static uint32_t sp16_crc32_ieee(const uint8_t *data, size_t len)
+{
+	uint32_t crc;
+	size_t i;
+	unsigned int bit;
+
+	crc = 0xFFFFFFFFU;
+	for (i = 0U; i < len; i++) {
+		crc ^= (uint32_t)data[i];
+		for (bit = 0U; bit < 8U; bit++) {
+			if ((crc & 1U) != 0U) {
+				crc = (crc >> 1) ^ 0xEDB88320U;
+			} else {
+				crc >>= 1;
+			}
+		}
+	}
+	return crc ^ 0xFFFFFFFFU;
+}
+
+static void sp16_put_le32(uint8_t *dst, uint32_t val)
+{
+	dst[0] = (uint8_t)(val & 0xFFU);
+	dst[1] = (uint8_t)((val >> 8) & 0xFFU);
+	dst[2] = (uint8_t)((val >> 16) & 0xFFU);
+	dst[3] = (uint8_t)((val >> 24) & 0xFFU);
+}
+
+static void sp16_fb0_prepare_and_band0(char *cmdline_buf, size_t cap,
+				       uint32_t *out_fb_paddr)
+{
+	struct fb_info *info;
+	struct fb_var_screeninfo var;
+	uint32_t fb_paddr;
+	u16 __iomem *fb_px;
+	size_t i;
+
+	*out_fb_paddr = 0U;
+	if (num_registered_fb <= 0) {
+		return;
+	}
+	info = registered_fb[0];
+	if (info == NULL) {
+		return;
+	}
+	if (!lock_fb_info(info)) {
+		return;
+	}
+
+	if (info->var.xoffset != 0U || info->var.yoffset != 0U) {
+		var = info->var;
+		var.xoffset = 0U;
+		var.yoffset = 0U;
+		fb_pan_display(info, &var);
+	}
+
+	fb_paddr = (uint32_t)info->fix.smem_start;
+	*out_fb_paddr = fb_paddr;
+	if (fb_paddr != 0U) {
+		if (sp16_kexec_append_fb_paddr(cmdline_buf, cap, fb_paddr) != 0) {
+			printk(KERN_WARNING
+			       "kexec_ram: skipped sp16_fb_paddr cmdline append (fb=0x%08x)\n",
+			       fb_paddr);
+		}
+	}
+
+	if (info->screen_base != NULL &&
+	    info->var.xres == SP16_FB0_WIDTH &&
+	    info->var.yres == SP16_FB0_HEIGHT &&
+	    info->var.bits_per_pixel == SP16_FB0_BPP &&
+	    info->fix.line_length == SP16_FB0_STRIDE &&
+	    info->fix.smem_len >= SP16_FB0_SMEM_MIN) {
+		fb_px = (u16 __iomem *)info->screen_base;
+		for (i = 0U; i < SP16_FB0_BAND0_PIXELS; i++) {
+			writew((u16)SP16_FB0_BAND0_AMBER, fb_px + i);
+		}
+		wmb();
+	}
+
+	unlock_fb_info(info);
+}
+
+static int sp16_write_ramoops_marker(uint32_t fb_paddr, uint32_t wdt_armed_sec)
+{
+	void __iomem *base;
+	uint8_t hdr[32];
+	uint32_t hdr_crc;
+	size_t i;
+
+	base = ioremap(SP16_RAMOOPS_START, PAGE_SIZE);
+	if (base == NULL) {
+		printk(KERN_ERR "kexec_ram: ioremap ramoops marker region failed\n");
+		return -ENOMEM;
+	}
+
+	memset(hdr, 0, sizeof(hdr));
+	sp16_put_le32(hdr + 0, SP16_RAMOOPS_HDR_MAGIC);
+	hdr[4] = (uint8_t)(SP16_RAMOOPS_HDR_VERSION & 0xFFU);
+	hdr[5] = (uint8_t)((SP16_RAMOOPS_HDR_VERSION >> 8) & 0xFFU);
+	hdr[6] = (uint8_t)SP16_RAMOOPS_HDR_STAGE;
+	hdr[7] = (uint8_t)SP16_RAMOOPS_HDR_BAND;
+	sp16_put_le32(hdr + 8, 1U);
+	sp16_put_le32(hdr + 12, wdt_armed_sec);
+	sp16_put_le32(hdr + 16, fb_paddr);
+	sp16_put_le32(hdr + 20, 0U);
+	sp16_put_le32(hdr + 24, 0U);
+	hdr_crc = sp16_crc32_ieee(hdr, 28U);
+	sp16_put_le32(hdr + 28, hdr_crc);
+
+	for (i = 0U; i < 8U; i++) {
+		writel(sp16_le32(hdr + (i * 4U)),
+		       (volatile void __iomem *)((u32 __iomem *)base + i));
+	}
+	wmb();
+	iounmap(base);
+	return 0;
+}
+
+static int sp16_arm_imx2_wdt(uint32_t timeout_sec)
+{
+	void __iomem *wdt_base;
+	uint16_t cur_wcr;
+	uint16_t new_wcr;
+
+	if (timeout_sec < 10U || timeout_sec > 128U) {
+		return -EINVAL;
+	}
+	wdt_base = ioremap(SP16_IMX2_WDT_PHYS, PAGE_SIZE);
+	if (wdt_base == NULL) {
+		printk(KERN_ERR "kexec_ram: ioremap WDOG1 MMIO failed\n");
+		return -ENOMEM;
+	}
+
+	cur_wcr = readw((const volatile void __iomem *)((const u8 __iomem *)wdt_base + SP16_IMX2_WDT_WCR));
+	new_wcr = sp16_kexec_wdt_wcr_value(cur_wcr, timeout_sec);
+
+	writew((u16)(new_wcr & (uint16_t)(~SP16_IMX2_WDT_WDE)),
+	       (volatile void __iomem *)((u8 __iomem *)wdt_base + SP16_IMX2_WDT_WCR));
+	writew(new_wcr,
+	       (volatile void __iomem *)((u8 __iomem *)wdt_base + SP16_IMX2_WDT_WCR));
+	writew((u16)SP16_IMX2_WDT_SEQ1,
+	       (volatile void __iomem *)((u8 __iomem *)wdt_base + SP16_IMX2_WDT_WSR));
+	writew((u16)SP16_IMX2_WDT_SEQ2,
+	       (volatile void __iomem *)((u8 __iomem *)wdt_base + SP16_IMX2_WDT_WSR));
+	wmb();
+	iounmap(wdt_base);
+	return 0;
+}
+
 static uint32_t sp16_query_fb0_smem_start(void)
 {
 	struct fb_info *info;
@@ -377,6 +554,10 @@ static int sp16_kexec_execute_handoff(void)
 
 	if (g_state.image.bytes < SP16_ZIMAGE_MIN_SIZE) {
 		return -ENOENT;
+	}
+	if (sp16_kexec_validate_wdt_timeout((uint32_t)wdt_timeout_sec) != 0 ||
+	    ramoops_probe > 1U) {
+		return -EINVAL;
 	}
 	if (num_online_cpus() != 1U) {
 		return -EBUSY;
@@ -497,7 +678,8 @@ static int sp16_kexec_execute_handoff(void)
 						 &g_state.initrd, initrd_dst);
 	}
 
-	fb_smem_start = sp16_query_fb0_smem_start();
+	sp16_fb0_prepare_and_band0(g_state.cmdline, sizeof(g_state.cmdline),
+				   &fb_smem_start);
 
 	memcpy(tramp_virt, (const void *)sp16_kexec_trampoline_start, tramp_size);
 	memset(args, 0, sizeof(*args));
@@ -512,6 +694,27 @@ static int sp16_kexec_execute_handoff(void)
 
 	flush_icache_range((unsigned long)tramp_virt,
 			   (unsigned long)tramp_virt + PAGE_SIZE);
+
+	if (ramoops_probe == 1U) {
+		rc = sp16_write_ramoops_marker(fb_smem_start,
+					       (uint32_t)wdt_timeout_sec);
+		if (rc != 0) {
+			__free_pages(chunks_page, chunks_order);
+			__free_page(args_page);
+			__free_page(tramp_page);
+			return rc;
+		}
+	}
+
+	if (wdt_timeout_sec >= 10U && wdt_timeout_sec <= 128U) {
+		rc = sp16_arm_imx2_wdt((uint32_t)wdt_timeout_sec);
+		if (rc != 0) {
+			__free_pages(chunks_page, chunks_order);
+			__free_page(args_page);
+			__free_page(tramp_page);
+			return rc;
+		}
+	}
 
 	g_state.booting = 1;
 	printk(KERN_INFO
@@ -1040,9 +1243,12 @@ static ssize_t sp16_proc_status_read(struct file *file, char __user *ubuf,
 			"atags_addr=0x%08lx\n"
 			"online_cpus=%u\n"
 			"fb0_smem_start=0x%08x\n"
+			"wdt_timeout_sec=%u\n"
+			"ramoops_probe=%u\n"
 			"cmdline=%s\n",
 			state_str, img_b, dtb_b, initrd_b,
 			load_addr, atags_addr, cpus, fb_smem,
+			wdt_timeout_sec, ramoops_probe,
 			g_state.cmdline);
 
 	mutex_unlock(&g_state.lock);
@@ -1117,6 +1323,14 @@ static int __init sp16_kexec_ram_init(void)
 
 	memset(&g_state, 0, sizeof(g_state));
 	mutex_init(&g_state.lock);
+
+	rc = sp16_kexec_validate_wdt_timeout((uint32_t)wdt_timeout_sec);
+	if (rc != 0) {
+		return rc;
+	}
+	if (ramoops_probe > 1U) {
+		return -EINVAL;
+	}
 
 	rc = sp16_kexec_validate_load_addr((uint32_t)load_addr, 0U);
 	if (rc != 0) {
