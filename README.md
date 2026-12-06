@@ -1,58 +1,125 @@
-# newkernel — Volatile RAM Linux 6.12 LTS Bringup for TORAIZ SP-16
+# `newkernel` — Zero-Flash Mainline Linux 6.12 LTS for TORAIZ SP-16
 
-Certified **Zero-Flash** mainline Linux `6.12.120` LTS (`imx_v7_defconfig` + `PREEMPT_RT` + `etnaviv`) live-boot environment for the Pioneer DJ **TORAIZ SP-16** (`i.MX6Q`, stock `3.0.101-2790-gc248ed7`), launched purely into DRAM from a removable FAT32 USB stick via `bootmenu` and a stock-compatible `kexec_ram.ko` loader.
+> **Non-destructive, RAM-only live Linux `6.12.120` LTS (`ARMv7` + `PREEMPT` + IRQ threading + `etnaviv`/Mesa) for the Pioneer DJ TORAIZ SP-16 (`i.MX6Q`), launched from a removable FAT32 USB stick via `bootmenu 1.3.0` and `kexec_ram.ko`.**
+>
+> Unplug the USB stick and power-cycle the unit at any time to boot straight back into untouched stock firmware.
 
-> **Safety & Zero-Flash Invariant:** `newkernel` never writes to `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/dev/subucom_spi0.0`, or `/dev/ttymxc1`, and never opens `/dev/watchdog` in userland. Removing the USB stick and power-cycling restores stock firmware immediately.
+| Attribute | Specification |
+| :--- | :--- |
+| **Target Hardware** | Pioneer DJ TORAIZ SP-16 (`MCIMX6Q5EYM10AD`, `1 GiB` DDR3, stock `Linux 3.0.101-2790-gc248ed7`) |
+| **Target Kernel** | Mainline Linux `6.12.120` LTS (`ARMv7`, `PREEMPT` + IRQ threading + `etnaviv`/Mesa, zero `galcore` blobs) |
+| **Boot Mode** | Strategy A Zero-Flash Volatile DRAM `kexec` via `bootmenu 1.3.0` (`0` flash/NAND/eMMC writes) |
+| **Version & License** | `v1.0.0` · `GPL-2.0-only` ([`LICENSE`](LICENSE)) |
+| **Verification Status** | Host (`65/65` tests), Mutation (`12/12` / `31/31` killed), Red Team (`10/10` local, `23/23` `sp16_safety_preflight`), QEMU ARMv7 (`3/3` live `6.12.120` boots), Chaos ASan/UBSan (`120` C + `400` CLI/sh `0` errors) — **Physical SP-16 HIL bring-up pending** |
 
-## Repository Layout
+---
 
-| Path | Purpose | Status |
-| --- | --- | --- |
-| [VERSION](VERSION) | Semantic version (`1.0.0`) | Certified (`Wave 6`) |
-| [CHANGELOG.md](CHANGELOG.md) | Release notes (Keep a Changelog 1.1.0, `0.0.1`–`1.0.0`) | Certified (`Wave 6`) |
-| [LICENSE](LICENSE) | `GPL-2.0-only` license text | Certified (`Wave 0`) |
-| [bootmenu-app/app.ini](bootmenu-app/app.ini) | `bootmenu` folder-app descriptor (`Live Kernel (RAM)`) | Certified (`Wave 0–2`) |
-| [bootmenu-app/launch-kernel.sh](bootmenu-app/launch-kernel.sh) | `bootmenu 1.3.0` preflight, RO remount, `TX[102]=1` mute & kexec launcher | Certified (`Wave 2–3`) |
-| [stock-kbuild/upstream-ref.lock.json](stock-kbuild/upstream-ref.lock.json) | Pinned stock `3.0.101` (`imx_3.0.101_4.1.1`) kbuild & `Module.symvers` (`5,099` exports) | Certified (`Wave 1`) |
-| [loader/kexec_ram.c](loader/kexec_ram.c) | Stock-ABI `kexec_ram.ko` (`L1`/`L2` staging, `cpu_down(1..3)`, `PL310`, `WDOG1`, `ramoops`) | Certified (`Wave 2–3`) |
-| [stub/kexec_trampoline.S](stub/kexec_trampoline.S) | ARMv7 1:1 identity-mapped MMU-off trampoline (`<= 4 KiB`) | Certified (`Wave 2`) |
-| [kernel/upstream-ref.lock.json](kernel/upstream-ref.lock.json) | Pinned mainline `6.12.120` LTS (`imx6q-toraiz-sp16.dts`) upstream lock | Certified (`Wave 4–5`) |
-| [kernel/dts/imx6q-toraiz-sp16.dts](kernel/dts/imx6q-toraiz-sp16.dts) | Mainline `i.MX6Q` DTS (`usdhc3` RO, `usbh1`, `i2c1`, `ssi1..3`, `ecspi1 @1` ONLY, `ecspi3`, `ecspi5`, `uart2`) | Certified (`Wave 4–5`) |
-| [initramfs/build-initramfs.sh](initramfs/build-initramfs.sh) | Stage 3–5 `armhf` initramfs builder (`stage3_init`, `fb_postcode`, `ramoops`, `rt_audio`) | Certified (`Wave 3–5`) |
-| [toolchain/stock-3.0.101/Dockerfile](toolchain/stock-3.0.101/Dockerfile) | Digest-pinned container for stock `3.0.101` out-of-tree `kexec_ram.ko` | Certified (`Wave 6`) |
-| [toolchain/mainline-6.12/Dockerfile](toolchain/mainline-6.12/Dockerfile) | Digest-pinned container for mainline `6.12.120` `zImage` + DTB + QEMU | Certified (`Wave 6`) |
-| [tools/check-cleanroom.py](tools/check-cleanroom.py) | `INV-FW-03` clean-room & secret-hygiene scanner | Certified (`Wave 0–6`) |
-| [tools/changelog.py](tools/changelog.py) | `CHANGELOG.md` parser and version gate | Certified (`Wave 0–6`) |
-| [tools/check-markdown-links.py](tools/check-markdown-links.py) | Relative Markdown link verifier | Certified (`Wave 0–6`) |
-| [tools/stage-usb.ps1](tools/stage-usb.ps1) | Hardened removable-FAT32 USB-only (`DriveType=2`, `BusType=USB`) stager | Certified (`Wave 6`) |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Wave 0–6 execution plan & Stage 0–5 bring-up runbooks | Certified (`Wave 0–6`) |
-| [tests/run-all.sh](tests/run-all.sh) | Forensic QA verification harness (Waves 0–6 + QEMU smoke) | Certified (`Wave 0–6`) |
+## Boot Flow (`Strategy A` RAM Handoff)
 
-## Hardware & Bringup Constraints
+```mermaid
+flowchart LR
+    USB["FAT32 USB Stick<br/>apps/live-kernel/"] --> BM["bootmenu 1.3.0<br/>autoexec.bin"]
+    BM --> SH["launch-kernel.sh<br/>remount,ro + LOG_RUN -> /dev/console"]
+    SH --> KO["kexec_ram.ko<br/>cpu_down(1..3) + PL310 off"]
+    KO --> STUB["ARMv7 1:1 MMU-Off Stub<br/>SCTLR clear + relocate"]
+    STUB --> LINUX["Linux 6.12.120 LTS + /init<br/>DTB + fb0 + eth0"]
+```
 
-- **No exposed UART on production PCBs:** Bringup diagnostics rely on `fb0` postcode rendering (`initramfs/fb_postcode/`), `ramoops`/`pstore` retention (`0x4FF00000..0x4FFFFFFF`), `imx2-wdt` recovery, and `eth0` (`LAN8720A-CP`, IPv4) SSH/netconsole capture (`${SP16_IP}`).
-- **Exact stock vermagic:** Out-of-tree `kexec_ram.ko` targets `3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7`.
-- **Safe handoff:** Before `kexec` execution, `$LOG_RUN` is redirected away from USB storage, filesystems are remounted read-only (`MS_REMOUNT | MS_RDONLY`), non-boot CPUs (`cpu_down(1..3)`) are parked, and `PL310` outer cache is disabled cleanly.
-- **Clean-room rule (`INV-FW-03`):** Never commit official firmware binaries, `dm-crypt` key filenames/bytes, private RFC 1918 LAN IPs, non-placeholder MAC addresses, or local host paths.
+---
 
-## Local Verification (`v1.0.0`, Waves 0–6)
+## Does This Include Everything to Deploy? (In the Box vs. BYO)
+
+| Component | Included / Source | Contents & Notes |
+| :--- | :--- | :--- |
+| **Included in `newkernel` / Release Zip (`apps/live-kernel/`)** | Built by [`.github/workflows/release.yml`](.github/workflows/release.yml) or local build | `app.ini`, `launch-kernel.sh`, `hello_probe.ko`, `kexec_ram.ko`, `zImage-sp16-dtb` (`Linux 6.12.120` + `imx6q-toraiz-sp16.dtb` + minimal `/init` + `sp16-fb-postcode`, `sp16-ramoops-probe`, `sp16-rt-tune`), `imx6q-toraiz-sp16.dtb`, `locks/`, `SHA256SUMS.txt` |
+| **Provided Separately (`bootmenu 1.3.0`)** | User-supplied on FAT32 USB root | `autoexec.bin` on the root of your FAT32 MBR USB stick to launch the `apps/live-kernel/` folder app |
+| **Optional for Interactive SSH (`eth0`)** | BYO static `ARMv7` binaries at build time | Static `ARMv7` `busybox` (`/bin/sh`, `/sbin/ip`) & `dropbear` + your SSH public key passed via `SP16_ARM_BUSYBOX` / `SP16_ARM_DROPBEAR` when running [`kernel/build.sh`](kernel/build.sh) |
+
+---
+
+## 3-Step Quick Start
+
+1. **Stage onto a `bootmenu`-enabled FAT32 USB stick:**
+   - **Option A (Release Zip):** Extract `newkernel-live-kernel-1.0.0.zip` (`apps/live-kernel/`) onto the root of your FAT32 MBR USB stick alongside `bootmenu 1.3.0` (`autoexec.bin`).
+   - **Option B (Windows Stager):** Verify first with `-DryRun`, then stage onto your removable FAT32 USB drive (`DriveType=2`, `BusType=USB`):
+     ```powershell
+     .\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out -DryRun
+     .\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out
+     ```
+2. **Launch on SP-16:** Insert the USB stick, power on into `bootmenu`, and select **Live Kernel (RAM)**.
+3. **Return to stock:** Unplug the USB stick and power-cycle the SP-16 to boot unmodified stock firmware.
+
+> **First-Time Bring-Up & Full Build Guide:** See [USAGE.md](USAGE.md) for full cross-compilation instructions, USB directory layout, optional SSH setup, and staged safe bring-up (`Stage 0` -> `Stage 1` -> `Stage 2` -> `Stage 3`).
+
+---
+
+## Zero-UART Visual Diagnostics (`fb0` Postcodes)
+
+Production SP-16 PCBs have no exposed UART header. Every stage paints an `800x480` RGB565 horizontal band on `fb0`, backed by `WDOG1` (`60 s` automatic recovery reset) and `ramoops` (`0x4FF00000..0x4FFFFFFF`):
+
+| Band | Color | Stage / Meaning |
+| :---: | :--- | :--- |
+| **`0`** | **Amber** | `kexec_ram.ko` armed (`WDOG1` + `ramoops` marker written, pre-jump quiesce) |
+| **`1`** | **Cyan** | `ARMv7` `1:1` MMU-off stub relocating `zImage-sp16-dtb` |
+| **`2`** | **Blue** | Mainline `Linux 6.12.120` kernel `fb0` early boot |
+| **`3`** | **Magenta** | `/init` (`stage3_init`) mounted `/proc`, `/sys`, `/dev` & collected `ramoops` |
+| **`4`** | **Yellow** | `eth0` (`LAN8720A-CP`, `${SP16_IP}`) network interface configured |
+| **`5`** | **Green** | Userspace ready (Dropbear SSH listening when bundled) |
+| **`ERR`** | **Red** | Fatal preflight / mount / init failure (preserved in `ramoops`, `WDOG1` recovers) |
+
+---
+
+## Safety & Clean-Room Invariants
+
+- **Zero-Flash (`ZERO-FLASH`):** `newkernel` never writes to `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/dev/subucom_spi0.0`, or `/dev/ttymxc1`, and never opens `/dev/watchdog` in userland.
+- **Exact Stock `vermagic`:** Out-of-tree `kexec_ram.ko` and `hello_probe.ko` match `3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7` against [`stock-kbuild/Module.symvers`](stock-kbuild/Module.symvers) (`5,099` exports).
+- **Safe Handoff:** Before `kexec`, `$LOG_RUN` detaches to `/dev/console`, filesystems remount read-only (`MS_REMOUNT | MS_RDONLY`), `cpu_down(1..3)` parks secondary cores, and `PL310` outer cache flushes and disables cleanly.
+- **Clean-Room (`INV-FW-03`):** Zero proprietary binaries, `dm-crypt` key filenames/bytes, private RFC 1918 LAN IPs, non-placeholder MAC addresses, OCOTP serials, or local host paths.
+
+---
+
+## Documentation & Governance
+
+| Document | Scope |
+| :--- | :--- |
+| [USAGE.md](USAGE.md) | End-to-end build, USB layout, SSH setup & safe staged bring-up (`Stage 0`–`Stage 3`) |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor workflow, clean-room `INV-FW-03`, SoD rules & local test gates |
+| [SECURITY.md](SECURITY.md) | Hardware safety guardrails, vulnerability disclosure & supply-chain policy |
+| [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog `1.1.0` release history (`0.0.1`–`1.0.0`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Wave 0–6 roadmap and Stage 0–5 bring-up checkpoints |
+| [docs/FILE-MAP.md](docs/FILE-MAP.md) | Repository topology and directory ownership boundaries |
+| [docs/02-qa/WAVE6-CERTIFICATION-REPORT.md](docs/02-qa/WAVE6-CERTIFICATION-REPORT.md) | Forensic QA (`65/65`), Mutation (`12/12` / `31/31`), Chaos & Red Team (`10/10`) certification report |
+
+---
+
+## Repository Layout & Local Verification
+
+| Path | Role |
+| :--- | :--- |
+| [`VERSION`](VERSION) / [`CHANGELOG.md`](CHANGELOG.md) | Semantic version (`1.0.0`) and release notes |
+| [`bootmenu-app/`](bootmenu-app/README.md) | `bootmenu 1.3.0` folder-app descriptor (`app.ini`) and `launch-kernel.sh` preflight launcher |
+| [`stock-kbuild/`](stock-kbuild/README.md) | Stock `3.0.101` `Module.symvers` (`5,099` symbols), Kbuild prep, and `hello_probe.ko` |
+| [`loader/`](loader/README.md) & [`stub/`](stub/README.md) | `kexec_ram.ko` (`L1`/`L2` ABI, `WDOG1`, `ramoops`), C99 validator, and `<= 4 KiB` ARMv7 stub |
+| [`kernel/`](kernel/README.md) & [`initramfs/`](initramfs/README.md) | Pinned `6.12.120` LTS config, `imx6q-toraiz-sp16.dts`, `/init`, `fb_postcode`, `ramoops`, `rt_audio` |
+| [`toolchain/`](toolchain/README.md) & [`tools/`](tools/AGENTS.md) | Digest-pinned Dockerfiles, clean-room/changelog/link gates, and `stage-usb.ps1` |
+| [`tests/`](tests/README.md) | Forensic test suites (`Wave 0`–`Wave 6` + `qemu-smoke.sh`) |
+
+Run the full host verification suite locally:
 
 ```sh
 python3 -m py_compile tools/*.py stock-kbuild/*.py tests/*.py
 python3 tools/changelog.py --check "$(cat VERSION)"
 python3 tools/check-cleanroom.py --root .
 python3 tools/check-markdown-links.py --root .
+python3 -m unittest discover -s tests -v
 sh tests/run-all.sh
+sh tests/qemu-smoke.sh   # Requires built out/zImage-sp16-dtb + qemu-system-arm
 ```
 
-On Windows PowerShell, stage verified artifacts strictly onto a removable FAT32 USB drive (`DriveType -eq 2`, `BusType -eq 'USB'`):
+---
 
-```powershell
-.\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out -DryRun
-```
+## License & Affiliation
 
-## License
-
-Licensed under the GNU General Public License v2.0 only (`GPL-2.0-only`). See [LICENSE](LICENSE).
+Licensed under the GNU General Public License v2.0 only (`GPL-2.0-only`). See [`LICENSE`](LICENSE).
 
 This is an independent community project and is not affiliated with or endorsed by Pioneer DJ or AlphaTheta.
