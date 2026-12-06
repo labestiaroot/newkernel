@@ -525,7 +525,8 @@ class TestWave4DtbAndImageArtifacts(unittest.TestCase):
             self.assertIn('status = "disabled";', gpmi_block)
 
             mmc2_block = extract_dts_block(dts, "mmc@2198000 {")
-            self.assertIn('status = "disabled";', mmc2_block)
+            self.assertIn('status = "okay";', mmc2_block)
+            self.assertIn("read-only;", mmc2_block)
 
             anaclk1_block = extract_dts_block(dts, "anaclk1 {")
             freq_line = next(

@@ -64,6 +64,13 @@ chmod 0755 "$ROOTFS_DIR/bin/sp16-fb-postcode"
     -o "$ROOTFS_DIR/bin/sp16-ramoops-probe"
 chmod 0755 "$ROOTFS_DIR/bin/sp16-ramoops-probe"
 
+"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
+    -I"$SCRIPT_DIR/rt_audio" \
+    "$SCRIPT_DIR/rt_audio/sp16_rt_guard.c" \
+    "$SCRIPT_DIR/rt_audio/sp16-rt-tune.c" \
+    -o "$ROOTFS_DIR/bin/sp16-rt-tune"
+chmod 0755 "$ROOTFS_DIR/bin/sp16-rt-tune"
+
 # 3. Stage early userspace bring-up script & minimal root account files
 cp "$SCRIPT_DIR/init" "$ROOTFS_DIR/etc/sp16-init.sh"
 chmod 0755 "$ROOTFS_DIR/etc/sp16-init.sh"

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- Wave 5 Stage 4 & 5 hardware peripherals, ASoC audio routing, and PREEMPT_RT support in [kernel/dts/imx6q-toraiz-sp16.dts](kernel/dts/imx6q-toraiz-sp16.dts) and [kernel/configs/sp16.config](kernel/configs/sp16.config): `usdhc3` (`ro`), `usbh1`, `i2c1` (`ak4458`), `audmux`/`ssi1..3`, `ecspi1 @1` ONLY (`@0` omitted for `ZERO-FLASH` safety), `ecspi3`, `ecspi5`, `uart2`, and RT/ASoC/MMC/USB/SPI/I2C kconfig options.
+- Wave 5 real-time audio tuning & guard CLI (`initramfs/rt_audio/`: [initramfs/rt_audio/sp16-rt-tune.c](initramfs/rt_audio/sp16-rt-tune.c), [initramfs/rt_audio/sp16_rt_guard.c](initramfs/rt_audio/sp16_rt_guard.c), [initramfs/rt_audio/sp16_rt_guard.h](initramfs/rt_audio/sp16_rt_guard.h), [initramfs/rt_audio/Makefile](initramfs/rt_audio/Makefile)) integrated into [initramfs/build-initramfs.sh](initramfs/build-initramfs.sh).
+- Stage 4 & 5 Peripherals & RT bring-up runbook ([docs/01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md](docs/01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md)).
+- Wave 5 forensic peripheral/DTS/RT verification suite (`tests/test_wave5_peripherals.py`).
+
+### Changed
+- Updated [.github/workflows/ci.yml](.github/workflows/ci.yml) `tests` job step `Build Stage 2-5 diagnostic and RT host tools` to build and verify `initramfs/rt_audio/` (`work/build-diag/sp16-rt-tune`) with clean `initramfs/` source tree enforcement.
+- Bumped project version in [VERSION](VERSION) to `0.5.0`.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
