@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-06
+
+### Added
+- Wave 6 Strategy A v1.0.0 release certification and deterministic USB bundle pipeline in [.github/workflows/release.yml](.github/workflows/release.yml) building `out/hello_probe.ko`, `out/kexec_ram.ko`, `out/zImage-sp16-dtb` (`<= 16 MiB`), and `out/imx6q-toraiz-sp16.dtb`, staging `apps/live-kernel/` (`app.ini`, `launch-kernel.sh`, `locks/`, inner `SHA256SUMS.txt`), generating SPDX 2.3 SBOM, and attesting build provenance.
+- USB staging security hardening (`RT-04`, `RT-05`, `RT-08`) in [tools/stage-usb.ps1](tools/stage-usb.ps1): NUL/UNC/`..` path-traversal rejection, recursive `ReparsePoint`/symlink/junction blocking, canonical root prefix validation, `Set-StrictMode -Version Latest` single-file array safety, `FAT32` + `Get-Partition`/`Get-Disk` `BusType=USB` enforcement, and `sp16_safety_preflight` `PASS` compliance.
+- Supply-chain SHA pinning (`RT-10`): pinned `FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` in [toolchain/stock-3.0.101/Dockerfile](toolchain/stock-3.0.101/Dockerfile) and [toolchain/mainline-6.12/Dockerfile](toolchain/mainline-6.12/Dockerfile), and pinned all GitHub Actions `uses:` references across [.github/workflows/ci.yml](.github/workflows/ci.yml), [.github/workflows/hil.yml](.github/workflows/hil.yml), and [.github/workflows/release.yml](.github/workflows/release.yml) to immutable 40-character commit SHAs.
+- Wave 0–6 complete Strategy A certification across `stock-kbuild/`, `loader/`, `stub/`, `bootmenu-app/`, `kernel/`, `initramfs/`, `tools/`, `docs/`, and `tests/`.
+
+### Changed
+- Added `gcc-arm-linux-gnueabi`, `binutils-arm-linux-gnueabi`, and `device-tree-compiler` installation to the `tests` job in [.github/workflows/ci.yml](.github/workflows/ci.yml) so ARMv7 stub disassembly and DTB tests execute natively in CI.
+- Updated [README.md](README.md) repository status table and verification guide for `v1.0.0` (Waves 0–6 complete).
+- Bumped project version in [VERSION](VERSION) to `1.0.0`.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
