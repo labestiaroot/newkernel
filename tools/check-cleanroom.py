@@ -4,7 +4,7 @@
 Checks text files under --root for:
   - Private RFC 1918 IPv4 literals (excluding loopback, unspecified, and RFC 5737 doc ranges)
   - Non-placeholder MAC addresses (excluding all-zeros, broadcast, and XX placeholders)
-  - Host user home paths (Windows drive Users, POSIX /home/<user>, macOS /Users/<user>)
+  - Host user home paths (Windows drive Users, WSL/MSYS /mnt/<drive>/Users/<user>, POSIX /home/<user>, macOS /Users/<user>)
   - Forbidden dm-crypt key filenames, PEM private keys, and literal unit key hex digests
 """
 import argparse
@@ -48,6 +48,7 @@ ALLOWED_MACS = frozenset({
 
 HOST_PATH_RE = re.compile(
     r"(?:[A-Za-z]:[\\/]+Users[\\/]+[A-Za-z0-9._-]+"
+    r"|(?<![A-Za-z0-9_])(?:/mnt)?/[A-Za-z]/Users/[A-Za-z0-9._-]+"
     r"|(?<![A-Za-z0-9_])/(?:home|Users)/[A-Za-z0-9._-]+)"
 )
 

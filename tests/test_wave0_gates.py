@@ -219,13 +219,16 @@ class TestGovernanceAndLockfiles(unittest.TestCase):
 
     def test_craftsman_config_contract(self) -> None:
         cfg = json.loads((REPO_ROOT / "craftsman.config.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg.get("version"), "0.4.0")
+        self.assertEqual(cfg.get("version"), "0.4.1")
+        self.assertEqual(cfg.get("orchestration", {}).get("quotaProfile"), "balanced")
+        self.assertEqual(cfg.get("auditLedgerMaxBytes"), 5242880)
         self.assertIs(cfg.get("enforceSoD"), True)
         self.assertEqual(cfg.get("testDirs"), ["tests"])
         self.assertIs(cfg.get("forbidStaticStringTests"), True)
         self.assertIs(cfg.get("forbidPlaceholders"), True)
         self.assertEqual(cfg.get("mutationScoreThreshold"), 100)
         self.assertEqual(cfg.get("testCommand"), "sh tests/run-all.sh")
+        self.assertIn("sh tests/run-all.sh", cfg.get("testCommands", []))
         core_dirs = set(cfg.get("coreDirs", []))
         test_dirs = set(cfg.get("testDirs", []))
         self.assertTrue(core_dirs.isdisjoint(test_dirs))
@@ -243,16 +246,24 @@ class TestGovernanceAndLockfiles(unittest.TestCase):
         self.assertEqual(lock.get("vmlinuxGzipOffset"), "0x00004874")
         required_exports = {
             "cpu_down",
-            "disable_nonboot_cpus",
             "outer_cache",
+            "printk",
+            "__kmalloc",
+            "module_layout",
+            "kallsyms_lookup_name",
+        }
+        required_kallsyms_lookup = {
+            "disable_nonboot_cpus",
             "setup_mm_for_reboot",
             "v7_flush_kern_cache_all",
             "cpu_v7_proc_fin",
             "cpu_v7_reset",
-            "printk",
-            "kmalloc",
         }
-        self.assertTrue(required_exports.issubset(set(lock.get("requiredExports", []))))
+        self.assertEqual(set(lock.get("requiredExports", [])), required_exports)
+        self.assertEqual(
+            set(lock.get("requiredKallsymsLookup", [])),
+            required_kallsyms_lookup,
+        )
 
     def test_kernel_upstream_ref_lock(self) -> None:
         lock = json.loads(
