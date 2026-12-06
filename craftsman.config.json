@@ -1,5 +1,5 @@
 {
-  "version": "0.4.0",
+  "version": "0.4.1",
   "projectType": "embedded-linux-kernel-loader",
   "coreDirs": [
     "loader",
@@ -31,6 +31,11 @@
   "requireDualDeliverable": true,
   "requireTestsPassBeforeStop": true,
   "testCommand": "sh tests/run-all.sh",
+  "testCommands": [
+    "sh tests/run-all.sh",
+    "python3 -m unittest discover -s tests -v"
+  ],
+  "auditLedgerMaxBytes": 5242880,
   "clientTerms": [],
   "coverageThreshold": {
     "branches": 90,
@@ -43,6 +48,7 @@
     "preferredFlagship": "inherit",
     "fastTierAlias": "flash",
     "tierProfile": "auto",
+    "quotaProfile": "balanced",
     "allowSwarm": true,
     "allowWorkflows": true
   }

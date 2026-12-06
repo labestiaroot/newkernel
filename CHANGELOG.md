@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-05
+
+### Added
+- Wave 1 `stock-kbuild` symbol extractor (`stock-kbuild/extract_symvers.py`) generating `stock-kbuild/Module.symvers` with `15/15` stock `.ko` CRC parity and `vermagic` ABI validation (`--check-abi`).
+- Minimal out-of-tree Kbuild `3.0.101` preparation and Stage 0 probe builder (`stock-kbuild/build-symvers.sh`) compiling `out/hello_probe.ko` under `arm-linux-gnueabi` (`softfp`).
+- Active `stock-kbuild` CI job in [.github/workflows/ci.yml](.github/workflows/ci.yml) on `ubuntu-24.04` with direct `arm-linux-gnueabi` + Kbuild tooling, `work/cache` tarball caching, `modinfo` + `--check-abi` gates, and `stage0-hello-probe-ko` artifact upload; extended `lint` Python compilation and shell checks for `stock-kbuild/`.
+- Git tracking exception `!stock-kbuild/Module.symvers` in [.gitignore](.gitignore) while keeping `work/` and `out/` `.symvers` artifacts ignored.
+
+### Changed
+- Upgraded Studio governance in [craftsman.config.json](craftsman.config.json) to `v0.4.1` (`testCommands`, `auditLedgerMaxBytes: 5242880`, and `orchestration.quotaProfile: "balanced"`).
+- Bumped project version in [VERSION](VERSION) to `0.1.0`.
+
 ## [0.0.1] - 2026-12-05
 
 ### Added

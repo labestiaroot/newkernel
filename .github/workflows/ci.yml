@@ -27,7 +27,12 @@ jobs:
           python3 tools/changelog.py --check "$(cat VERSION)"
 
       - name: Compile Python host tools
-        run: python3 -m py_compile tools/*.py
+        run: |
+          if compgen -G "stock-kbuild/*.py" > /dev/null; then
+            python3 -m py_compile tools/*.py stock-kbuild/*.py
+          else
+            python3 -m py_compile tools/*.py
+          fi
 
       - name: Validate JSON locks and config
         run: |
@@ -37,7 +42,7 @@ jobs:
 
       - name: Shell syntax and ShellCheck
         run: |
-          for f in $(find . -name '*.sh' -not -path './.git/*'); do
+          for f in $(find . -name '*.sh' -not -path './.git/*' -not -path './work/*' -not -path './out/*' -not -path './build/*'); do
             sh -n "$f" && shellcheck -s sh -S warning "$f"
           done
 
@@ -91,19 +96,31 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Build stock-3.0.101 toolchain
-        if: hashFiles('stock-kbuild/build-symvers.sh') != ''
-        uses: docker/build-push-action@v6
+      - name: Install ARMv7 toolchain and Kbuild dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi bc bison flex libelf-dev libssl-dev kmod xz-utils
+      - name: Cache Linux 3.0.101 source tarball
+        uses: actions/cache@v4
         with:
-          context: toolchain/stock-3.0.101
-          tags: newkernel-stock-3.0.101:1
-          load: true
-          cache-from: type=gha,scope=toolchain-stock-3.0.101
-          cache-to: type=gha,mode=max,scope=toolchain-stock-3.0.101
-      - name: Build stock kbuild symvers
-        if: hashFiles('stock-kbuild/build-symvers.sh') != ''
-        run: sh stock-kbuild/build-symvers.sh
+          path: work/cache
+          key: stock-kbuild-3.0.101-${{ hashFiles('stock-kbuild/upstream-ref.lock.json', 'stock-kbuild/build-symvers.sh') }}
+          restore-keys: |
+            stock-kbuild-3.0.101-
+      - name: Prepare stock 3.0.101 Kbuild and build Stage 0 hello_probe.ko
+        env:
+          WORK_DIR: work
+          CACHE_DIR: work/cache
+        run: |
+          sh stock-kbuild/build-symvers.sh
+          modinfo out/hello_probe.ko
+          python3 stock-kbuild/extract_symvers.py --check-abi out/hello_probe.ko --symvers stock-kbuild/Module.symvers
+      - name: Upload Stage 0 hello_probe.ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0-hello-probe-ko
+          path: out/hello_probe.ko
+          if-no-files-found: error
 
   loader:
     name: Wave 2 kexec_ram.ko loader

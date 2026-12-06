@@ -7,6 +7,7 @@ dist/
 *.mod.c
 *.mod
 *.symvers
+!stock-kbuild/Module.symvers
 *.order
 *.dtb
 *.dtbo
