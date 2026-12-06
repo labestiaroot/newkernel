@@ -1,0 +1,304 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * sp16-rt-tune.c - CLI for SMP IRQ affinity dry-run, cyclictest p99 gating,
+ *                  galcore absence check, and VFPv3 FPSCR FZ|DN verification.
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include "sp16_rt_guard.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define SP16_RT_READ_CAP 65536U
+
+enum rt_cli_mode {
+	RT_MODE_NONE = 0,
+	RT_MODE_DRY_RUN = 1,
+	RT_MODE_CHECK_P99 = 2,
+	RT_MODE_CHECK_NO_GALCORE = 3,
+	RT_MODE_VERIFY_FPSCR = 4
+};
+
+static int is_ascii_space(char ch)
+{
+	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+static int is_ascii_digit(char ch)
+{
+	return ch >= '0' && ch <= '9';
+}
+
+static int parse_u32_decimal(const char *s, uint32_t *out)
+{
+	char *end = NULL;
+	unsigned long val;
+	size_t i;
+
+	if (s == NULL || s[0] == '\0') {
+		return -EINVAL;
+	}
+	for (i = 0U; s[i] != '\0'; i++) {
+		if (!is_ascii_digit(s[i])) {
+			return -EINVAL;
+		}
+	}
+
+	errno = 0;
+	val = strtoul(s, &end, 10);
+	if (errno != 0 || end == s || *end != '\0' || val > (unsigned long)UINT32_MAX) {
+		return -EINVAL;
+	}
+
+	*out = (uint32_t)val;
+	return 0;
+}
+
+static int read_text_file(const char *path, char *buf, size_t cap)
+{
+	int fd;
+	size_t total = 0U;
+
+	if (path == NULL || buf == NULL || cap < 2U) {
+		return -EINVAL;
+	}
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		return -errno;
+	}
+
+	while (total + 1U < cap) {
+		ssize_t n = read(fd, buf + total, (cap - 1U) - total);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			close(fd);
+			return -errno;
+		}
+		if (n == 0) {
+			break;
+		}
+		total += (size_t)n;
+	}
+
+	close(fd);
+	buf[total] = '\0';
+	return 0;
+}
+
+static int run_dry_run_interrupts(const char *path)
+{
+	static char buf[SP16_RT_READ_CAP];
+	const char *p;
+
+	if (read_text_file(path, buf, sizeof(buf)) != 0) {
+		fprintf(stderr, "error: cannot read '%s': %s\n", path, strerror(errno));
+		return 1;
+	}
+
+	p = buf;
+	while (*p != '\0') {
+		const char *line_end;
+		const char *cur;
+		const char *colon;
+		const char *irq_start;
+		const char *irq_end;
+		const char *name_end;
+		const char *name_start;
+		size_t irq_len;
+		size_t name_len;
+		char irq_str[32];
+		char name_str[128];
+		int all_digits = 1;
+		uint32_t mask;
+		size_t i;
+
+		line_end = strchr(p, '\n');
+		if (line_end == NULL) {
+			line_end = p + strlen(p);
+		}
+
+		cur = p;
+		while (cur < line_end && (*cur == ' ' || *cur == '\t')) {
+			cur++;
+		}
+
+		colon = memchr(cur, ':', (size_t)(line_end - cur));
+		if (colon != NULL && colon > cur) {
+			irq_start = cur;
+			irq_end = colon;
+			while (irq_end > irq_start &&
+			       (irq_end[-1] == ' ' || irq_end[-1] == '\t')) {
+				irq_end--;
+			}
+			irq_len = (size_t)(irq_end - irq_start);
+			if (irq_len == 0U || irq_len >= sizeof(irq_str)) {
+				all_digits = 0;
+			} else {
+				for (i = 0U; i < irq_len; i++) {
+					if (!is_ascii_digit(irq_start[i])) {
+						all_digits = 0;
+						break;
+					}
+				}
+			}
+
+			if (all_digits != 0) {
+				memcpy(irq_str, irq_start, irq_len);
+				irq_str[irq_len] = '\0';
+
+				name_end = line_end;
+				while (name_end > (colon + 1) && is_ascii_space(name_end[-1])) {
+					name_end--;
+				}
+				name_start = name_end;
+				while (name_start > (colon + 1) && !is_ascii_space(name_start[-1])) {
+					name_start--;
+				}
+				name_len = (size_t)(name_end - name_start);
+				if (name_len == 0U) {
+					snprintf(name_str, sizeof(name_str), "unknown");
+				} else {
+					if (name_len >= sizeof(name_str)) {
+						name_len = sizeof(name_str) - 1U;
+					}
+					memcpy(name_str, name_start, name_len);
+					name_str[name_len] = '\0';
+				}
+
+				mask = sp16_irq_affinity_mask_for_name(name_str);
+				printf("%s %s -> mask=0x%x\n", irq_str, name_str, mask);
+			}
+		}
+
+		p = (*line_end == '\n') ? (line_end + 1) : line_end;
+	}
+
+	return 0;
+}
+
+static int run_check_no_galcore(const char *path)
+{
+	static char buf[SP16_RT_READ_CAP];
+
+	if (read_text_file(path, buf, sizeof(buf)) != 0) {
+		fprintf(stderr, "error: cannot read '%s': %s\n", path, strerror(errno));
+		return 1;
+	}
+
+	if (sp16_modules_has_galcore(buf) != 0) {
+		fprintf(stderr, "error: galcore module detected in '%s'\n", path);
+		return 1;
+	}
+
+	printf("NO_GALCORE_OK\n");
+	return 0;
+}
+
+static void print_usage(const char *prog)
+{
+	fprintf(stderr,
+		"Usage:\n"
+		"  %s --dry-run --proc-interrupts <file>\n"
+		"  %s --check-p99 <us>\n"
+		"  %s --check-no-galcore <proc_modules_file>\n"
+		"  %s --verify-fpscr\n",
+		prog, prog, prog, prog);
+}
+
+int main(int argc, char **argv)
+{
+	enum rt_cli_mode mode = RT_MODE_NONE;
+	const char *irq_file = NULL;
+	const char *modules_file = NULL;
+	const char *p99_arg = NULL;
+	uint32_t p99_us = 0U;
+	uint32_t fpscr;
+	int i;
+
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--dry-run") == 0) {
+			if (mode != RT_MODE_NONE && mode != RT_MODE_DRY_RUN) {
+				print_usage(argv[0]);
+				return 1;
+			}
+			mode = RT_MODE_DRY_RUN;
+		} else if (strcmp(argv[i], "--proc-interrupts") == 0) {
+			if ((i + 1) >= argc) {
+				print_usage(argv[0]);
+				return 1;
+			}
+			irq_file = argv[++i];
+		} else if (strcmp(argv[i], "--check-p99") == 0) {
+			if (mode != RT_MODE_NONE || (i + 1) >= argc) {
+				print_usage(argv[0]);
+				return 1;
+			}
+			mode = RT_MODE_CHECK_P99;
+			p99_arg = argv[++i];
+		} else if (strcmp(argv[i], "--check-no-galcore") == 0) {
+			if (mode != RT_MODE_NONE || (i + 1) >= argc) {
+				print_usage(argv[0]);
+				return 1;
+			}
+			mode = RT_MODE_CHECK_NO_GALCORE;
+			modules_file = argv[++i];
+		} else if (strcmp(argv[i], "--verify-fpscr") == 0) {
+			if (mode != RT_MODE_NONE) {
+				print_usage(argv[0]);
+				return 1;
+			}
+			mode = RT_MODE_VERIFY_FPSCR;
+		} else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+			print_usage(argv[0]);
+			return 0;
+		} else {
+			fprintf(stderr, "error: unknown option '%s'\n", argv[i]);
+			print_usage(argv[0]);
+			return 1;
+		}
+	}
+
+	switch (mode) {
+	case RT_MODE_DRY_RUN:
+		if (irq_file == NULL) {
+			fprintf(stderr, "error: --dry-run requires --proc-interrupts <file>\n");
+			return 1;
+		}
+		return run_dry_run_interrupts(irq_file);
+	case RT_MODE_CHECK_P99:
+		if (parse_u32_decimal(p99_arg, &p99_us) != 0) {
+			fprintf(stderr, "error: invalid --check-p99 value '%s'\n", p99_arg);
+			return 1;
+		}
+		if (sp16_rt_check_cyclictest_p99(p99_us) != 0) {
+			fprintf(stderr, "error: cyclictest p99 %u us >= %u us limit\n",
+				p99_us, SP16_CYCLICTEST_P99_LIMIT_US);
+			return 1;
+		}
+		printf("CYCLICTEST_P99_OK %u\n", p99_us);
+		return 0;
+	case RT_MODE_CHECK_NO_GALCORE:
+		return run_check_no_galcore(modules_file);
+	case RT_MODE_VERIFY_FPSCR:
+		fpscr = sp16_fpscr_enable_current_thread();
+		if ((fpscr & SP16_FPSCR_FZ_DN) != SP16_FPSCR_FZ_DN) {
+			fprintf(stderr, "error: FPSCR FZ|DN bits not set (0x%08x)\n", fpscr);
+			return 1;
+		}
+		printf("FPSCR_FZ_DN_OK 0x%08x\n", fpscr);
+		return 0;
+	default:
+		print_usage(argv[0]);
+		return 1;
+	}
+}
