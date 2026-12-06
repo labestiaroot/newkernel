@@ -1,0 +1,576 @@
+"""Wave 4 forensic black-box QA tests for mainline Linux 6.12 LTS, DTS, and initramfs.
+
+Covers W4-01/02 (kernel lockfile, zero vendoring, DTB/zImage-dtb ABI), W4-03
+(compiled stage3_init.c CLI & initramfs/init POSIX sh sandbox), and
+tests/qemu-smoke.sh CLI failure/help guards.
+
+Uses non-skipping when_present checks for out/ artifacts and robust_tempdir()
+for Windows/WSL2 file-lock resilience.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Iterator
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+KERNEL_DIR = REPO_ROOT / "kernel"
+INITRAMFS_DIR = REPO_ROOT / "initramfs"
+FB_POSTCODE_DIR = INITRAMFS_DIR / "fb_postcode"
+INIT_SCRIPT = INITRAMFS_DIR / "init"
+QEMU_SMOKE_SCRIPT = REPO_ROOT / "tests" / "qemu-smoke.sh"
+
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@contextlib.contextmanager
+def robust_tempdir() -> Iterator[Path]:
+    """Create a temp directory with retry cleanup for transient Windows/WSL file locks."""
+    tmp_path = Path(tempfile.mkdtemp(prefix="sp16_wave4_"))
+    try:
+        yield tmp_path
+    finally:
+        for attempt in range(10):
+            try:
+                shutil.rmtree(tmp_path)
+                break
+            except OSError:
+                if attempt == 9:
+                    shutil.rmtree(tmp_path, ignore_errors=True)
+                else:
+                    time.sleep(0.05)
+
+
+def snapshot_tree(root: Path) -> dict[str, str]:
+    """Return a deterministic relative-path -> SHA-256 digest map for all files."""
+    digests: dict[str, str] = {}
+    if not root.exists():
+        return digests
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(root).as_posix()
+            digests[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return digests
+
+
+class PosixRunner:
+    """Run POSIX commands (gcc, sh, dtc, compiled CLIs) natively or via wsl.exe."""
+
+    def __init__(self) -> None:
+        self.use_wsl = False
+        self.wsl_exe: str | None = None
+        if os.name == "nt":
+            wsl_path = shutil.which("wsl.exe") or shutil.which("wsl")
+            if wsl_path:
+                self.use_wsl = True
+                self.wsl_exe = wsl_path
+
+    def to_posix(self, path: Path) -> str:
+        resolved = path.resolve()
+        if not self.use_wsl:
+            return str(resolved)
+        assert self.wsl_exe is not None
+        proc = subprocess.run(
+            [self.wsl_exe, "--exec", "wslpath", "-u", str(resolved)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+        win_str = str(resolved)
+        if len(win_str) >= 2 and win_str[1] == ":":
+            drive = win_str[0].lower()
+            rest = win_str[2:].replace("\\", "/")
+            return f"/mnt/{drive}{rest}"
+        return win_str.replace("\\", "/")
+
+    def run(
+        self,
+        argv: list[str],
+        *,
+        env_vars: dict[str, str] | None = None,
+        cwd: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if env_vars:
+            cmd = ["env", *(f"{k}={v}" for k, v in env_vars.items()), *argv]
+        else:
+            cmd = list(argv)
+
+        if self.use_wsl:
+            assert self.wsl_exe is not None
+            full_cmd = [self.wsl_exe, "--exec", *cmd]
+        else:
+            full_cmd = cmd
+
+        return subprocess.run(
+            full_cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+
+POSIX = PosixRunner()
+
+
+def extract_dts_block(dts_text: str, node_header: str) -> str:
+    """Return the braced block text for a DTS node matching ``node_header``."""
+    idx = dts_text.find(node_header)
+    if idx < 0:
+        raise AssertionError(f"DTS node not found: {node_header}")
+    brace_start = dts_text.find("{", idx)
+    if brace_start < 0:
+        raise AssertionError(f"Opening brace not found for DTS node: {node_header}")
+    depth = 0
+    for pos in range(brace_start, len(dts_text)):
+        ch = dts_text[pos]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return dts_text[brace_start : pos + 1]
+    raise AssertionError(f"Unclosed DTS node block: {node_header}")
+
+
+def parse_dts_cells(prop_line: str) -> list[int]:
+    """Parse ``<0x00 0x13 ...>`` integer cells from a DTS property assignment."""
+    match = re.search(r"<([^>]+)>", prop_line)
+    if not match:
+        raise AssertionError(f"No angle-bracket cell list found in: {prop_line!r}")
+    return [int(tok, 0) for tok in match.group(1).split()]
+
+
+class TestWave4LockfileAndZeroVendoring(unittest.TestCase):
+    """Validate pinned 6.12.120 lockfile and INV-NK-09 zero vendored kernel source."""
+
+    def test_kernel_lockfile_pinned_and_artifacts_present(self) -> None:
+        lock_path = KERNEL_DIR / "upstream-ref.lock.json"
+        self.assertTrue(lock_path.is_file(), f"Missing {lock_path}")
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(lock.get("series"), "6.12.y")
+        self.assertEqual(lock.get("version"), "6.12.120")
+        self.assertEqual(lock.get("arch"), "arm")
+        self.assertEqual(lock.get("defconfig"), "imx_v7_defconfig")
+        self.assertRegex(str(lock.get("tarballSha256", "")), SHA256_HEX_RE)
+        self.assertTrue(str(lock.get("tarballUrl", "")).startswith("https://cdn.kernel.org/"))
+        self.assertIs(lock.get("appendedDtb"), True)
+        self.assertIs(lock.get("preemptRt"), True)
+        self.assertEqual(lock.get("gpuStack"), "etnaviv")
+
+        cfg_path = REPO_ROOT / str(lock.get("configFragment"))
+        dts_path = REPO_ROOT / str(lock.get("dts"))
+        self.assertTrue(cfg_path.is_file(), f"Missing {cfg_path}")
+        self.assertGreater(cfg_path.stat().st_size, 0)
+        self.assertTrue(dts_path.is_file(), f"Missing {dts_path}")
+        self.assertGreater(dts_path.stat().st_size, 0)
+
+    def test_zero_vendored_upstream_kernel_trees(self) -> None:
+        forbidden_dirs = ("arch", "drivers", "mm", "fs", "net", "sound", "crypto", "security")
+        for base in (REPO_ROOT, KERNEL_DIR):
+            for name in forbidden_dirs:
+                candidate = base / name
+                self.assertFalse(
+                    candidate.exists(),
+                    f"INV-NK-09 violation: vendored upstream kernel dir present: {candidate}",
+                )
+
+
+class TestWave4Stage3InitCompiledCAndSandbox(unittest.TestCase):
+    """W4-03 / WF-05 / M-01: Compiled stage3_init CLI + initramfs/init sh sandbox."""
+
+    def test_stage3_init_compiles_c99_and_enforces_zero_flash_and_cmdline(self) -> None:
+        with robust_tempdir() as sandbox:
+            bin_path = sandbox / "stage3_init"
+            before_initramfs = snapshot_tree(INITRAMFS_DIR)
+
+            comp = POSIX.run(
+                [
+                    "gcc",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{POSIX.to_posix(INITRAMFS_DIR)}",
+                    POSIX.to_posix(INITRAMFS_DIR / "stage3_init.c"),
+                    POSIX.to_posix(FB_POSTCODE_DIR / "fb_postcode.c"),
+                    "-o",
+                    POSIX.to_posix(bin_path),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(comp.returncode, 0, msg=comp.stdout + comp.stderr)
+            self.assertEqual(comp.stderr.strip(), "")
+
+            mounts_file = sandbox / "mounts"
+            valid_mounts = (
+                "tmpfs /run tmpfs rw,nosuid,nodev,mode=0755 0 0\n"
+                "proc /proc proc rw,nosuid,nodev,noexec 0 0\n"
+                "sysfs /sys sysfs rw,nosuid,nodev,noexec 0 0\n"
+                "/dev/mtdblock5 /mnt/nand jffs2 ro 0 0\n"
+            )
+            mounts_file.write_text(valid_mounts, encoding="utf-8", newline="\n")
+            ok_proc = POSIX.run(
+                [POSIX.to_posix(bin_path), "--check-mounts", POSIX.to_posix(mounts_file)],
+                cwd=sandbox,
+            )
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("SP16_ZERO_FLASH_OK", ok_proc.stdout)
+
+            rw_vectors = [
+                "/dev/mtdblock5 /mnt/flash jffs2 rw,relatime 0 0\n",
+                "/dev/ubi0_0 /data ubifs rw 0 0\n",
+                "/dev/mmcblk0p1 /mnt/emmc vfat rw 0 0\n",
+                "/dev/mmcblk0p2 /mnt/emmc2 ext4 nosuid,rw,noatime 0 0\n",
+            ]
+            for rw_line in rw_vectors:
+                with self.subTest(rw_mount=rw_line.strip()):
+                    mounts_file.write_text(
+                        valid_mounts + rw_line, encoding="utf-8", newline="\n"
+                    )
+                    before_sha = hashlib.sha256(mounts_file.read_bytes()).hexdigest()
+                    bad_proc = POSIX.run(
+                        [
+                            POSIX.to_posix(bin_path),
+                            "--check-mounts",
+                            POSIX.to_posix(mounts_file),
+                        ],
+                        cwd=sandbox,
+                    )
+                    self.assertEqual(bad_proc.returncode, 1, msg=bad_proc.stdout + bad_proc.stderr)
+                    self.assertIn("SP16_ZERO_FLASH_VIOLATION", bad_proc.stdout)
+                    self.assertEqual(
+                        hashlib.sha256(mounts_file.read_bytes()).hexdigest(),
+                        before_sha,
+                    )
+
+            cmdline_file = sandbox / "cmdline"
+            cmdline_cases = [
+                ("console=ttymxc0,115200 sp16_qemu_smoke=1 panic=-1\n", 0, "SP16_CMDLINE_MATCH"),
+                ("console=ttymxc0,115200 sp16_qemu_smoke=0 panic=-1\n", 1, "SP16_CMDLINE_MISS"),
+                ("console=ttymxc0,115200 my_sp16_qemu_smoke=1 panic=-1\n", 1, "SP16_CMDLINE_MISS"),
+                ("sp16_qemu_smoke=10\n", 1, "SP16_CMDLINE_MISS"),
+            ]
+            for cmdline_text, expected_rc, expected_marker in cmdline_cases:
+                with self.subTest(cmdline=cmdline_text.strip()):
+                    cmdline_file.write_text(cmdline_text, encoding="utf-8", newline="\n")
+                    proc = POSIX.run(
+                        [
+                            POSIX.to_posix(bin_path),
+                            "--check-cmdline",
+                            POSIX.to_posix(cmdline_file),
+                            "sp16_qemu_smoke=1",
+                        ],
+                        cwd=sandbox,
+                    )
+                    self.assertEqual(proc.returncode, expected_rc, msg=proc.stdout + proc.stderr)
+                    self.assertIn(expected_marker, proc.stdout)
+
+            self.assertEqual(before_initramfs, snapshot_tree(INITRAMFS_DIR))
+
+    def _create_init_sandbox(
+        self,
+        root: Path,
+        *,
+        mounts_text: str,
+        cmdline_text: str,
+        with_keys: bool = True,
+    ) -> dict[str, Path]:
+        bin_dir = root / "bin"
+        proc_dir = root / "proc"
+        sys_dir = root / "sys"
+        fb_dev = root / "fb0"
+        keys_file = root / "authorized_keys"
+        ip_log = root / "ip.log"
+        db_log = root / "dropbear.log"
+        fb_log = root / "fb.log"
+
+        for d in (bin_dir, proc_dir, sys_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        fb_dev.write_bytes(b"\x00" * 16)
+        (proc_dir / "mounts").write_text(mounts_text, encoding="utf-8", newline="\n")
+        (proc_dir / "cmdline").write_text(cmdline_text, encoding="utf-8", newline="\n")
+        for f in (ip_log, db_log, fb_log):
+            f.write_text("", encoding="utf-8", newline="\n")
+
+        if with_keys:
+            keys_file.write_text(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnlySandbox test@example.invalid\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+        ip_shim = bin_dir / "ip"
+        ip_shim.write_text(
+            "#!/bin/sh\necho \"$*\" >> \"$MOCK_IP_LOG\"\nexit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.chmod(ip_shim, 0o755)
+
+        db_shim = bin_dir / "dropbear"
+        db_shim.write_text(
+            "#!/bin/sh\necho \"$*\" >> \"$MOCK_DB_LOG\"\nexit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.chmod(db_shim, 0o755)
+
+        fb_shim = bin_dir / "sp16-fb-postcode"
+        fb_shim.write_text(
+            "#!/bin/sh\necho \"$*\" >> \"$MOCK_FB_LOG\"\nexit 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        os.chmod(fb_shim, 0o755)
+
+        return {
+            "proc": proc_dir,
+            "sys": sys_dir,
+            "fb_dev": fb_dev,
+            "keys": keys_file,
+            "ip_shim": ip_shim,
+            "db_shim": db_shim,
+            "fb_shim": fb_shim,
+            "ip_log": ip_log,
+            "db_log": db_log,
+            "fb_log": fb_log,
+        }
+
+    def _run_init_sandbox(self, paths: dict[str, Path]) -> subprocess.CompletedProcess[str]:
+        env_vars = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "SP16_SANDBOX_MODE": "1",
+            "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
+            "SP16_SYS_ROOT": POSIX.to_posix(paths["sys"]),
+            "SP16_FB_DEV": POSIX.to_posix(paths["fb_dev"]),
+            "SP16_FB_TOOL": POSIX.to_posix(paths["fb_shim"]),
+            "SP16_IP_CMD": POSIX.to_posix(paths["ip_shim"]),
+            "SP16_DROPBEAR_BIN": POSIX.to_posix(paths["db_shim"]),
+            "SP16_DROPBEAR_KEYS": POSIX.to_posix(paths["keys"]),
+            "MOCK_IP_LOG": POSIX.to_posix(paths["ip_log"]),
+            "MOCK_DB_LOG": POSIX.to_posix(paths["db_log"]),
+            "MOCK_FB_LOG": POSIX.to_posix(paths["fb_log"]),
+        }
+        return POSIX.run(["sh", POSIX.to_posix(INIT_SCRIPT)], env_vars=env_vars, cwd=REPO_ROOT)
+
+    def test_init_script_sandbox_happy_fallback_missing_keys_and_rw_rejection(self) -> None:
+        ro_mounts = "tmpfs /run tmpfs rw 0 0\n/dev/mmcblk0p1 /mnt/emmc vfat ro 0 0\n"
+
+        # 1. Happy path with RFC 5737 test IP sp16_ip=192.0.2.16/24
+        with robust_tempdir() as sandbox:
+            paths = self._create_init_sandbox(
+                sandbox,
+                mounts_text=ro_mounts,
+                cmdline_text="console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n",
+                with_keys=True,
+            )
+            proc = self._run_init_sandbox(paths)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("SP16_ZERO_FLASH_OK", proc.stdout)
+            self.assertIn("SP16_NET_UP: eth0 192.0.2.16/24", proc.stdout)
+            self.assertIn("SP16_SSH_READY", proc.stdout)
+            self.assertIn("SP16_STAGE3_INIT_READY", proc.stdout)
+
+            ip_calls = paths["ip_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("addr add 192.0.2.16/24 dev eth0", ip_calls)
+            db_calls = paths["db_log"].read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(db_calls), 1)
+            self.assertIn("-s", db_calls[0])
+            self.assertIn("-g", db_calls[0])
+            fb_calls = paths["fb_log"].read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(fb_calls), 2)
+            self.assertIn("--band 4", fb_calls[0])
+            self.assertIn("--band 5", fb_calls[1])
+
+        # 2. Link-local fallback when sp16_ip omitted
+        with robust_tempdir() as sandbox:
+            paths = self._create_init_sandbox(
+                sandbox,
+                mounts_text=ro_mounts,
+                cmdline_text="console=ttymxc0,115200\n",
+                with_keys=True,
+            )
+            proc = self._run_init_sandbox(paths)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("SP16_NET_UP: eth0 169.254.16.16/16", proc.stdout)
+            ip_calls = paths["ip_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("addr add 169.254.16.16/16 dev eth0", ip_calls)
+
+        # 3. Missing authorized_keys refuses to launch dropbear
+        with robust_tempdir() as sandbox:
+            paths = self._create_init_sandbox(
+                sandbox,
+                mounts_text=ro_mounts,
+                cmdline_text="console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n",
+                with_keys=False,
+            )
+            proc = self._run_init_sandbox(paths)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertNotIn("SP16_SSH_READY", proc.stdout)
+            self.assertEqual(paths["db_log"].read_text(encoding="utf-8").strip(), "")
+            fb_calls = paths["fb_log"].read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(fb_calls), 1)
+            self.assertIn("--band 4", fb_calls[0])
+
+        # 4. Simulated RW /dev/mmcblk0p1 aborts with zero network/SSH/FB calls
+        with robust_tempdir() as sandbox:
+            paths = self._create_init_sandbox(
+                sandbox,
+                mounts_text=ro_mounts + "/dev/mmcblk0p1 /mnt/emmc vfat rw,relatime 0 0\n",
+                cmdline_text="console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n",
+                with_keys=True,
+            )
+            proc = self._run_init_sandbox(paths)
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            self.assertIn("SP16_ZERO_FLASH_VIOLATION", proc.stdout)
+            self.assertEqual(paths["ip_log"].read_text(encoding="utf-8").strip(), "")
+            self.assertEqual(paths["db_log"].read_text(encoding="utf-8").strip(), "")
+            self.assertEqual(paths["fb_log"].read_text(encoding="utf-8").strip(), "")
+
+
+class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
+    """Syntax and CLI argument guard checks for tests/qemu-smoke.sh."""
+
+    def test_qemu_smoke_sh_syntax_help_and_missing_image_guard(self) -> None:
+        self.assertTrue(QEMU_SMOKE_SCRIPT.is_file(), f"Missing {QEMU_SMOKE_SCRIPT}")
+
+        syntax_proc = POSIX.run(["sh", "-n", POSIX.to_posix(QEMU_SMOKE_SCRIPT)], cwd=REPO_ROOT)
+        self.assertEqual(syntax_proc.returncode, 0, msg=syntax_proc.stderr)
+
+        help_proc = POSIX.run(
+            ["sh", POSIX.to_posix(QEMU_SMOKE_SCRIPT), "--help"], cwd=REPO_ROOT
+        )
+        self.assertEqual(help_proc.returncode, 0, msg=help_proc.stdout + help_proc.stderr)
+        self.assertIn("Usage: qemu-smoke.sh", help_proc.stdout)
+
+        with robust_tempdir() as sandbox:
+            missing_img = sandbox / "does-not-exist-zImage"
+            fail_proc = POSIX.run(
+                [
+                    "sh",
+                    POSIX.to_posix(QEMU_SMOKE_SCRIPT),
+                    "--image",
+                    POSIX.to_posix(missing_img),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(fail_proc.returncode, 1)
+            self.assertIn("not found", fail_proc.stderr)
+
+
+class TestWave4DtbAndImageArtifacts(unittest.TestCase):
+    """W4-02 / M-12: Non-skipping DTB and appended zImage-sp16-dtb checks when present."""
+
+    def test_dtb_properties_when_present(self) -> None:
+        dtb_path = REPO_ROOT / "out" / "imx6q-toraiz-sp16.dtb"
+        if dtb_path.is_file():
+            before_sha = hashlib.sha256(dtb_path.read_bytes()).hexdigest()
+
+            proc = POSIX.run(
+                ["dtc", "-I", "dtb", "-O", "dts", "-q", POSIX.to_posix(dtb_path)],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            dts = proc.stdout
+
+            self.assertIn('compatible = "pioneer,toraiz-sp16\\0fsl,imx6q";', dts)
+
+            eth_block = extract_dts_block(dts, "ethernet@2188000 {")
+            self.assertIn('phy-mode = "rmii";', eth_block)
+            self.assertNotIn('phy-mode = "rgmii"', eth_block)
+            phy_block = extract_dts_block(eth_block, "ethernet-phy@1 {")
+            reg_line = next(
+                ln for ln in phy_block.splitlines() if "reg =" in ln
+            )
+            self.assertEqual(parse_dts_cells(reg_line), [1])
+
+            ramoops_block = extract_dts_block(dts, "ramoops@4ff00000 {")
+            ramoops_reg = next(
+                ln for ln in ramoops_block.splitlines() if "reg =" in ln
+            )
+            self.assertEqual(parse_dts_cells(ramoops_reg), [0x4FF00000, 0x100000])
+
+            bl_idx = dts.find('compatible = "pwm-backlight";')
+            self.assertGreater(bl_idx, 0)
+            bl_open = dts.rfind("{", 0, bl_idx)
+            bl_close = dts.find("};", bl_idx)
+            self.assertGreater(bl_open, 0)
+            self.assertGreater(bl_close, bl_open)
+            bl_section = dts[bl_open:bl_close]
+            levels_line = next(
+                ln for ln in bl_section.splitlines() if "brightness-levels =" in ln
+            )
+            self.assertEqual(
+                parse_dts_cells(levels_line),
+                [0x00, 0x13, 0x2C, 0x5B, 0x9E, 0xF8],
+            )
+
+            gpmi_block = extract_dts_block(dts, "nand-controller@112000 {")
+            self.assertIn('status = "disabled";', gpmi_block)
+
+            mmc2_block = extract_dts_block(dts, "mmc@2198000 {")
+            self.assertIn('status = "disabled";', mmc2_block)
+
+            anaclk1_block = extract_dts_block(dts, "anaclk1 {")
+            freq_line = next(
+                ln for ln in anaclk1_block.splitlines() if "clock-frequency =" in ln
+            )
+            self.assertEqual(parse_dts_cells(freq_line), [22579200])
+
+            self.assertEqual(
+                hashlib.sha256(dtb_path.read_bytes()).hexdigest(),
+                before_sha,
+            )
+
+    def test_zimage_sp16_dtb_appended_fdt_when_present(self) -> None:
+        img_path = REPO_ROOT / "out" / "zImage-sp16-dtb"
+        if img_path.is_file():
+            before_sha = hashlib.sha256(img_path.read_bytes()).hexdigest()
+            data = img_path.read_bytes()
+
+            self.assertGreater(len(data), 64)
+            self.assertLessEqual(len(data), 16777216)
+
+            zimage_magic = struct.unpack_from("<I", data, 0x24)[0]
+            self.assertEqual(zimage_magic, 0x016F2818)
+
+            z_start, z_end = struct.unpack_from("<II", data, 0x28)
+            self.assertGreater(z_end, z_start)
+            zimage_len = z_end - z_start
+            self.assertLess(zimage_len, len(data))
+
+            fdt_magic, fdt_totalsize = struct.unpack_from(">II", data, zimage_len)
+            self.assertEqual(fdt_magic, 0xD00DFEED)
+            self.assertEqual(fdt_totalsize, len(data) - zimage_len)
+
+            dtb_path = REPO_ROOT / "out" / "imx6q-toraiz-sp16.dtb"
+            if dtb_path.is_file():
+                self.assertEqual(
+                    hashlib.sha256(data[zimage_len:]).hexdigest(),
+                    hashlib.sha256(dtb_path.read_bytes()).hexdigest(),
+                )
+
+            self.assertEqual(
+                hashlib.sha256(img_path.read_bytes()).hexdigest(),
+                before_sha,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

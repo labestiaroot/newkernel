@@ -1,0 +1,471 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * stage3_init.c - Static ARMv7 PID 1 /init and Zero-Flash mount verifier
+ *
+ * Mounts early virtual filesystems (devtmpfs, proc, sysfs, tmpfs, pstore),
+ * verifies ZERO-FLASH (no RW mounts on flash/eMMC block/MTD nodes), paints
+ * /dev/fb0 Band 4 (Yellow, 0xFFE0), emits deterministic console markers, and
+ * either exits cleanly for QEMU smoke tests or hands off to /etc/sp16-init.sh.
+ */
+
+#define _XOPEN_SOURCE 700
+
+#include "fb_postcode/fb_postcode.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/reboot.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/reboot.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SP16_READ_BUF_CAP 16384U
+
+static int is_space_char(char ch)
+{
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+static int is_flash_dev_node(const char *dev, size_t dev_len)
+{
+	const char *node;
+	size_t node_len;
+
+	if (dev == NULL || dev_len < 6U) {
+		return 0;
+	}
+	if (strncmp(dev, "/dev/", 5U) != 0) {
+		return 0;
+	}
+	node = dev + 5;
+	node_len = dev_len - 5U;
+
+	if (node_len >= 3U && strncmp(node, "mtd", 3U) == 0) {
+		return 1;
+	}
+	if (node_len >= 3U && strncmp(node, "ubi", 3U) == 0) {
+		return 1;
+	}
+	if (node_len >= 7U && strncmp(node, "mmcblk0", 7U) == 0) {
+		return 1;
+	}
+	return 0;
+}
+
+static int opts_contain_rw(const char *opts, size_t opts_len)
+{
+	size_t i;
+	size_t tok_start;
+
+	if (opts == NULL || opts_len == 0U) {
+		return 0;
+	}
+
+	tok_start = 0U;
+	for (i = 0U; i <= opts_len; i++) {
+		if (i == opts_len || opts[i] == ',') {
+			size_t tok_len = i - tok_start;
+			if (tok_len == 2U &&
+			    opts[tok_start] == 'r' &&
+			    opts[tok_start + 1U] == 'w') {
+				return 1;
+			}
+			tok_start = i + 1U;
+		}
+	}
+	return 0;
+}
+
+int sp16_mounts_have_rw_flash(const char *mounts_text)
+{
+	const char *p;
+
+	if (mounts_text == NULL) {
+		return 0;
+	}
+
+	p = mounts_text;
+	while (*p != '\0') {
+		const char *line_end;
+		const char *cur;
+		const char *dev = NULL;
+		size_t dev_len = 0U;
+		const char *opts = NULL;
+		size_t opts_len = 0U;
+		int col;
+
+		line_end = strchr(p, '\n');
+		if (line_end == NULL) {
+			line_end = p + strlen(p);
+		}
+
+		cur = p;
+		for (col = 0; col < 4 && cur < line_end; col++) {
+			const char *tok_end;
+
+			while (cur < line_end && (*cur == ' ' || *cur == '\t' || *cur == '\r')) {
+				cur++;
+			}
+			if (cur >= line_end) {
+				break;
+			}
+			tok_end = cur;
+			while (tok_end < line_end && !is_space_char(*tok_end)) {
+				tok_end++;
+			}
+			if (col == 0) {
+				dev = cur;
+				dev_len = (size_t)(tok_end - cur);
+			} else if (col == 3) {
+				opts = cur;
+				opts_len = (size_t)(tok_end - cur);
+			}
+			cur = tok_end;
+		}
+
+		if (dev != NULL && opts != NULL &&
+		    is_flash_dev_node(dev, dev_len) &&
+		    opts_contain_rw(opts, opts_len)) {
+			return 1;
+		}
+
+		p = (*line_end == '\n') ? (line_end + 1) : line_end;
+	}
+
+	return 0;
+}
+
+int sp16_cmdline_has_flag(const char *cmdline, const char *flag)
+{
+	size_t flag_len;
+	const char *p;
+
+	if (cmdline == NULL || flag == NULL || flag[0] == '\0') {
+		return 0;
+	}
+
+	flag_len = strlen(flag);
+	p = cmdline;
+	while (*p != '\0') {
+		const char *tok_end;
+		size_t tok_len;
+
+		while (*p != '\0' && is_space_char(*p)) {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		tok_end = p;
+		while (*tok_end != '\0' && !is_space_char(*tok_end)) {
+			tok_end++;
+		}
+		tok_len = (size_t)(tok_end - p);
+		if (tok_len == flag_len && strncmp(p, flag, flag_len) == 0) {
+			return 1;
+		}
+		p = tok_end;
+	}
+
+	return 0;
+}
+
+static int read_text_file(const char *path, char *buf, size_t cap, size_t *out_len)
+{
+	int fd;
+	size_t total = 0U;
+
+	if (path == NULL || buf == NULL || cap < 2U) {
+		return -EINVAL;
+	}
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		return -errno;
+	}
+
+	while (total + 1U < cap) {
+		ssize_t n = read(fd, buf + total, (cap - 1U) - total);
+		if (n < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			close(fd);
+			return -errno;
+		}
+		if (n == 0) {
+			break;
+		}
+		total += (size_t)n;
+	}
+
+	close(fd);
+	buf[total] = '\0';
+	if (out_len != NULL) {
+		*out_len = total;
+	}
+	return 0;
+}
+
+static void trim_trailing_eol(char *buf)
+{
+	size_t len;
+
+	if (buf == NULL) {
+		return;
+	}
+	len = strlen(buf);
+	while (len > 0U && (buf[len - 1U] == '\n' || buf[len - 1U] == '\r')) {
+		buf[--len] = '\0';
+	}
+}
+
+static void ensure_dir_and_mount(const char *src, const char *target,
+				 const char *fstype, unsigned long flags,
+				 const char *data)
+{
+	if (mkdir(target, 0755) < 0 && errno != EEXIST) {
+		return;
+	}
+	if (mount(src, target, fstype, flags, data) < 0) {
+		if (errno != EBUSY && errno != EEXIST) {
+			fprintf(stderr, "stage3_init: mount %s on %s: %s\n",
+				fstype, target, strerror(errno));
+		}
+	}
+}
+
+static void reopen_console_stdio(void)
+{
+	int cfd = open("/dev/console", O_RDWR);
+
+	if (cfd >= 0) {
+		(void)dup2(cfd, STDIN_FILENO);
+		(void)dup2(cfd, STDOUT_FILENO);
+		(void)dup2(cfd, STDERR_FILENO);
+		if (cfd > STDERR_FILENO) {
+			(void)close(cfd);
+		}
+	}
+	(void)setvbuf(stdout, NULL, _IONBF, 0);
+	(void)setvbuf(stderr, NULL, _IONBF, 0);
+}
+
+static void mount_early_filesystems(void)
+{
+	ensure_dir_and_mount("devtmpfs", "/dev", "devtmpfs", 0UL, NULL);
+	reopen_console_stdio();
+	ensure_dir_and_mount("proc", "/proc", "proc", 0UL, NULL);
+	ensure_dir_and_mount("sysfs", "/sys", "sysfs", 0UL, NULL);
+	ensure_dir_and_mount("tmpfs", "/run", "tmpfs", 0UL, "mode=0755");
+	if (mkdir("/sys/fs", 0755) == 0 || errno == EEXIST) {
+		ensure_dir_and_mount("pstore", "/sys/fs/pstore", "pstore", 0UL, NULL);
+	}
+	if (mkdir("/tmp", 01777) < 0 && errno != EEXIST) {
+		fprintf(stderr, "stage3_init: mkdir /tmp: %s\n", strerror(errno));
+	}
+}
+
+static void paint_band4_if_available(void)
+{
+	struct fb_fix_screeninfo finfo;
+	struct fb_var_screeninfo vinfo;
+	void *map;
+	int fd;
+
+	fd = open("/dev/fb0", O_RDWR);
+	if (fd < 0) {
+		return;
+	}
+
+	if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) == 0 &&
+	    ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) == 0 &&
+	    finfo.smem_len >= SP16_FB_SMEM_LEN &&
+	    finfo.line_length == SP16_FB_STRIDE &&
+	    vinfo.xres == SP16_FB_WIDTH &&
+	    vinfo.yres == SP16_FB_HEIGHT &&
+	    vinfo.bits_per_pixel == SP16_FB_BPP) {
+		map = mmap(NULL, (size_t)SP16_FB_SMEM_LEN, PROT_READ | PROT_WRITE,
+			   MAP_SHARED, fd, (off_t)0);
+		if (map != MAP_FAILED) {
+			(void)sp16_fb_paint_band((uint8_t *)map,
+						  (size_t)SP16_FB_SMEM_LEN,
+						  SP16_FB_BAND_4);
+			munmap(map, (size_t)SP16_FB_SMEM_LEN);
+		}
+	}
+
+	close(fd);
+}
+
+static int run_check_mounts_cli(const char *path)
+{
+	static char buf[SP16_READ_BUF_CAP];
+
+	if (read_text_file(path, buf, sizeof(buf), NULL) != 0) {
+		fprintf(stderr, "stage3_init: cannot read '%s': %s\n",
+			path, strerror(errno));
+		return 1;
+	}
+
+	if (sp16_mounts_have_rw_flash(buf) != 0) {
+		printf("SP16_ZERO_FLASH_VIOLATION\n");
+		fflush(stdout);
+		return 1;
+	}
+
+	printf("SP16_ZERO_FLASH_OK\n");
+	fflush(stdout);
+	return 0;
+}
+
+static int run_check_cmdline_cli(const char *path, const char *flag)
+{
+	static char buf[SP16_READ_BUF_CAP];
+	const char *target = (flag != NULL) ? flag : "sp16_qemu_smoke=1";
+
+	if (read_text_file(path, buf, sizeof(buf), NULL) != 0) {
+		fprintf(stderr, "stage3_init: cannot read '%s': %s\n",
+			path, strerror(errno));
+		return 1;
+	}
+
+	if (sp16_cmdline_has_flag(buf, target) != 0) {
+		printf("SP16_CMDLINE_MATCH\n");
+		fflush(stdout);
+		return 0;
+	}
+
+	printf("SP16_CMDLINE_MISS\n");
+	fflush(stdout);
+	return 1;
+}
+
+static int run_pid1_init(void)
+{
+	static char cpus_buf[256];
+	static char mounts_buf[SP16_READ_BUF_CAP];
+	static char cmdline_buf[SP16_READ_BUF_CAP];
+	struct utsname u;
+	int zero_flash_bad = 0;
+
+	mount_early_filesystems();
+
+	printf("SP16_STAGE3_INIT_START\n");
+	fflush(stdout);
+
+	if (uname(&u) == 0) {
+		printf("SP16_UNAME: %s %s %s\n", u.sysname, u.release, u.machine);
+	} else {
+		printf("SP16_UNAME: unknown\n");
+	}
+	fflush(stdout);
+
+	if (read_text_file("/sys/devices/system/cpu/online", cpus_buf,
+			   sizeof(cpus_buf), NULL) == 0) {
+		trim_trailing_eol(cpus_buf);
+		printf("SP16_CPUS_ONLINE: %s\n", cpus_buf);
+	} else {
+		printf("SP16_CPUS_ONLINE: unknown\n");
+	}
+	fflush(stdout);
+
+	if (read_text_file("/proc/mounts", mounts_buf, sizeof(mounts_buf), NULL) == 0) {
+		zero_flash_bad = sp16_mounts_have_rw_flash(mounts_buf);
+	}
+	if (zero_flash_bad != 0) {
+		printf("SP16_ZERO_FLASH_VIOLATION\n");
+	} else {
+		printf("SP16_ZERO_FLASH_OK\n");
+	}
+	fflush(stdout);
+
+	paint_band4_if_available();
+
+	if (read_text_file("/proc/cmdline", cmdline_buf, sizeof(cmdline_buf), NULL) == 0 &&
+	    sp16_cmdline_has_flag(cmdline_buf, "sp16_qemu_smoke=1") != 0) {
+		struct timespec ts;
+
+		printf("SP16_STAGE3_INIT_READY\n");
+		fflush(stdout);
+		printf("SP16_QEMU_SMOKE_PASS\n");
+		fflush(stdout);
+		sync();
+		ts.tv_sec = 0;
+		ts.tv_nsec = 100000000L;
+		(void)nanosleep(&ts, NULL);
+		(void)reboot(LINUX_REBOOT_CMD_RESTART);
+		(void)reboot(LINUX_REBOOT_CMD_POWER_OFF);
+		(void)reboot(LINUX_REBOOT_CMD_HALT);
+		for (;;) {
+			pause();
+		}
+	}
+
+	if (zero_flash_bad == 0 &&
+	    access("/bin/sh", X_OK) == 0 &&
+	    access("/etc/sp16-init.sh", X_OK) == 0) {
+		char *sh_argv[3];
+		sh_argv[0] = "/bin/sh";
+		sh_argv[1] = "/etc/sp16-init.sh";
+		sh_argv[2] = NULL;
+		execv("/bin/sh", sh_argv);
+	}
+
+	printf("SP16_STAGE3_INIT_READY\n");
+	fflush(stdout);
+
+	for (;;) {
+		while (waitpid(-1, NULL, WNOHANG) > 0) {
+		}
+		sleep(1U);
+	}
+
+	return 0;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc >= 2 && strcmp(argv[1], "--check-mounts") == 0) {
+		if (argc != 3) {
+			fprintf(stderr, "Usage: %s --check-mounts <path>\n", argv[0]);
+			return 1;
+		}
+		return run_check_mounts_cli(argv[2]);
+	}
+
+	if (argc >= 2 && strcmp(argv[1], "--check-cmdline") == 0) {
+		if (argc < 3 || argc > 4) {
+			fprintf(stderr, "Usage: %s --check-cmdline <path> [flag]\n", argv[0]);
+			return 1;
+		}
+		return run_check_cmdline_cli(argv[2], (argc == 4) ? argv[3] : NULL);
+	}
+
+	if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+		fprintf(stderr,
+			"Usage:\n"
+			"  %s                        Run as PID 1 /init\n"
+			"  %s --check-mounts <path>  Verify ZERO-FLASH on mounts file\n"
+			"  %s --check-cmdline <path> [flag]\n",
+			argv[0], argv[0], argv[0]);
+		return 0;
+	}
+
+	if (getpid() != 1 && argc > 1) {
+		fprintf(stderr, "stage3_init: unknown option '%s'\n", argv[1]);
+		return 1;
+	}
+
+	return run_pid1_init();
+}

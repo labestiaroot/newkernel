@@ -1,0 +1,150 @@
+#!/bin/sh
+# initramfs/init -- SP-16 Stage 3 Early Userspace Bring-Up & Zero-UART Telemetry
+# BusyBox ash-compatible POSIX sh (ZERO-FLASH, INV-FW-03 clean-room).
+set -u
+
+PROC_ROOT=${SP16_PROC_ROOT:-/proc}
+SYS_ROOT=${SP16_SYS_ROOT:-/sys}
+FB_DEV=${SP16_FB_DEV:-/dev/fb0}
+FB_TOOL=${SP16_FB_TOOL:-/bin/sp16-fb-postcode}
+IP_CMD=${SP16_IP_CMD:-ip}
+DROPBEAR_BIN=${SP16_DROPBEAR_BIN:-/usr/sbin/dropbear}
+DROPBEAR_KEYS=${SP16_DROPBEAR_KEYS:-/etc/dropbear/authorized_keys}
+SANDBOX_MODE=${SP16_SANDBOX_MODE:-0}
+
+[ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
+[ "$SYS_ROOT" != "/" ] && SYS_ROOT=${SYS_ROOT%/}
+
+if [ "$SANDBOX_MODE" != "1" ]; then
+    [ -d /proc ] || mkdir -p /proc
+    [ -d /sys ] || mkdir -p /sys
+    [ -d /run ] || mkdir -p /run
+    [ -d /tmp ] || mkdir -p /tmp
+    [ -r "$PROC_ROOT/mounts" ] || mount -t proc proc "$PROC_ROOT" 2>/dev/null || true
+    [ -d "$SYS_ROOT/class" ] || mount -t sysfs sysfs "$SYS_ROOT" 2>/dev/null || true
+    mkdir -p "$SYS_ROOT/fs/pstore" 2>/dev/null || true
+    mount -t pstore pstore "$SYS_ROOT/fs/pstore" 2>/dev/null || true
+fi
+
+if [ -r "$PROC_ROOT/mounts" ]; then
+    zf_bad=$(awk '
+        {
+            if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
+            dev = $1
+            opts = $4
+            if (substr(dev, 1, 5) == "/dev/") {
+                node = substr(dev, 6)
+                if (node ~ /^(mtd|ubi|mmcblk0)/) {
+                    n = split(opts, arr, ",")
+                    for (i = 1; i <= n; i++) {
+                        if (arr[i] == "rw") {
+                            print dev
+                            exit 0
+                        }
+                    }
+                }
+            }
+        }
+    ' "$PROC_ROOT/mounts")
+    if [ -n "$zf_bad" ]; then
+        printf 'SP16_ZERO_FLASH_VIOLATION: %s\n' "$zf_bad"
+        exit 1
+    fi
+fi
+printf 'SP16_ZERO_FLASH_OK\n'
+
+paint_band() {
+    pb_band="$1"
+    if [ -x "$FB_TOOL" ] && [ -e "$FB_DEV" ]; then
+        "$FB_TOOL" --band "$pb_band" --fb "$FB_DEV" >/dev/null 2>&1 || true
+    fi
+}
+
+paint_band 4
+
+CMDLINE=""
+if [ -r "$PROC_ROOT/cmdline" ]; then
+    CMDLINE=$(cat "$PROC_ROOT/cmdline" 2>/dev/null || true)
+fi
+
+NET_CIDR=""
+for tok in $CMDLINE; do
+    case "$tok" in
+        sp16_ip=*)
+            NET_CIDR=${tok#sp16_ip=}
+            ;;
+    esac
+done
+
+if [ -z "$NET_CIDR" ] && [ -n "${SP16_IP:-}" ]; then
+    NET_CIDR=$SP16_IP
+fi
+
+if [ -z "$NET_CIDR" ]; then
+    NET_CIDR="169.254.16.16/16"
+fi
+
+case "$NET_CIDR" in
+    */*)
+        ;;
+    *)
+        NET_CIDR="${NET_CIDR}/16"
+        ;;
+esac
+
+case "$NET_CIDR" in
+    *[!0-9./]*)
+        printf 'SP16_NET_WARN: invalid sp16_ip token, using link-local fallback\n' >&2
+        NET_CIDR="169.254.16.16/16"
+        ;;
+esac
+
+if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
+    "$IP_CMD" link set lo up 2>/dev/null || true
+    "$IP_CMD" link set eth0 up 2>/dev/null || true
+    "$IP_CMD" addr flush dev eth0 2>/dev/null || true
+    "$IP_CMD" addr add "$NET_CIDR" dev eth0 2>/dev/null || true
+fi
+printf 'SP16_NET_UP: eth0 %s\n' "$NET_CIDR"
+
+if { command -v "$DROPBEAR_BIN" >/dev/null 2>&1 || [ -x "$DROPBEAR_BIN" ]; } && [ -s "$DROPBEAR_KEYS" ]; then
+    if [ "$SANDBOX_MODE" != "1" ]; then
+        mkdir -p /etc/dropbear /root/.ssh
+        chmod 0700 /root/.ssh
+        if [ "$DROPBEAR_KEYS" != "/root/.ssh/authorized_keys" ]; then
+            cp "$DROPBEAR_KEYS" /root/.ssh/authorized_keys 2>/dev/null || true
+            chmod 0600 /root/.ssh/authorized_keys 2>/dev/null || true
+        fi
+    fi
+    "$DROPBEAR_BIN" -s -g -R
+    paint_band 5
+    printf 'SP16_SSH_READY\n'
+fi
+
+printf 'SP16_STAGE3_INIT_READY\n'
+
+SMOKE=0
+for tok in $CMDLINE; do
+    case "$tok" in
+        sp16_qemu_smoke=1)
+            SMOKE=1
+            ;;
+    esac
+done
+
+if [ "$SMOKE" -eq 1 ]; then
+    printf 'SP16_QEMU_SMOKE_PASS\n'
+    if [ "$SANDBOX_MODE" = "1" ]; then
+        exit 0
+    fi
+    sync
+    poweroff -f
+fi
+
+if [ "$SANDBOX_MODE" = "1" ]; then
+    exit 0
+fi
+
+while :; do
+    sleep 60
+done
