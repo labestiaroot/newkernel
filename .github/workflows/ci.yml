@@ -28,10 +28,10 @@ jobs:
 
       - name: Compile Python host tools
         run: |
-          if compgen -G "stock-kbuild/*.py" > /dev/null; then
-            python3 -m py_compile tools/*.py stock-kbuild/*.py
-          else
-            python3 -m py_compile tools/*.py
+          shopt -s nullglob
+          py_files=(tools/*.py stock-kbuild/*.py loader/*.py tests/*.py)
+          if [ ${#py_files[@]} -gt 0 ]; then
+            python3 -m py_compile "${py_files[@]}"
           fi
 
       - name: Validate JSON locks and config
@@ -86,6 +86,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Verify host C compiler availability
+        run: gcc --version
       - name: Run test suite
         run: sh tests/run-all.sh
 
@@ -125,23 +127,41 @@ jobs:
   loader:
     name: Wave 2 kexec_ram.ko loader
     needs: [lint, cleanroom, stock-kbuild]
-    if: ${{ always() && needs.lint.outputs.has_loader == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' }}
+    if: ${{ always() && needs.lint.outputs.has_loader == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' && needs.stock-kbuild.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Build stock-3.0.101 toolchain
-        if: hashFiles('loader/Kbuild') != ''
-        uses: docker/build-push-action@v6
+      - name: Install ARMv7 toolchain and Kbuild dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi bc bison flex libelf-dev libssl-dev kmod xz-utils
+      - name: Cache Linux 3.0.101 source tarball
+        uses: actions/cache@v4
         with:
-          context: toolchain/stock-3.0.101
-          tags: newkernel-stock-3.0.101:1
-          load: true
-          cache-from: type=gha,scope=toolchain-stock-3.0.101
-          cache-to: type=gha,mode=max,scope=toolchain-stock-3.0.101
-      - name: Build loader module
-        if: hashFiles('loader/Kbuild') != ''
-        run: docker run --rm -v "${PWD}:/workspace" newkernel-stock-3.0.101:1 make -C loader
+          path: work/cache
+          key: stock-kbuild-3.0.101-${{ hashFiles('stock-kbuild/upstream-ref.lock.json', 'stock-kbuild/build-symvers.sh') }}
+          restore-keys: |
+            stock-kbuild-3.0.101-
+      - name: Build stock 3.0.101 Kbuild, stub, and Wave 2 kexec_ram.ko
+        env:
+          WORK_DIR: work
+          CACHE_DIR: work/cache
+          OUT_DIR: out
+          CROSS_COMPILE: arm-linux-gnueabi-
+        run: |
+          sh stock-kbuild/build-symvers.sh
+          sh loader/build-loader.sh
+          make -C stub
+          [ -s work/build-stub/kexec_trampoline.bin ]
+          [ "$(wc -c < work/build-stub/kexec_trampoline.bin)" -le 4096 ]
+          modinfo out/kexec_ram.ko
+          python3 stock-kbuild/extract_symvers.py --check-abi out/kexec_ram.ko --symvers stock-kbuild/Module.symvers
+      - name: Upload Stage 1 kexec_ram.ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-kexec-ram-ko
+          path: out/kexec_ram.ko
+          if-no-files-found: error
 
   kernel-6-12:
     name: Wave 4 Mainline 6.12 LTS kernel & DTB

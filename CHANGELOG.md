@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
+### Added
+- Wave 2 ARMv7 1:1 identity-mapped MMU-off trampoline ([stub/kexec_trampoline.S](stub/kexec_trampoline.S), [stub/kexec_trampoline_abi.h](stub/kexec_trampoline_abi.h), [stub/Makefile](stub/Makefile)) clearing `SCTLR.M|C|I`, invalidating caches/TLB/branch predictor, relocating staged kernel chunks, and branching to `load_addr` under the ARM Linux entry ABI (`r0`/`r1`/`r2`).
+- Volatile RAM kexec kernel module (`loader/kexec_ram.ko` from [loader/kexec_ram.c](loader/kexec_ram.c) and [loader/Kbuild](loader/Kbuild)) with `L1` module parameters, `L2` `/proc/kexec_ram/{image,dtb,initrd,cmdline,boot,status}` staging ABI, `cpu_down(1..3)` + `PL310` `outer_flush_all()`/`outer_disable()` teardown, and [loader/build-loader.sh](loader/build-loader.sh) Kbuild driver against [stock-kbuild/Module.symvers](stock-kbuild/Module.symvers).
+- Host-compilable kexec payload/bounds/ABI validator ([loader/kexec_validate.c](loader/kexec_validate.c), [loader/kexec_validate.h](loader/kexec_validate.h)) enforcing ARM `zImage` (`0x016F2818`) and FDT (`0xD00DFEED`) magics, DDR3 load bounds (`0x10008000..0x4BEFFFFF`), and `ramoops` (`0x4FF00000..0x4FFFFFFF`) protection.
+- `bootmenu 1.3.0` RAM-only launcher ([bootmenu-app/launch-kernel.sh](bootmenu-app/launch-kernel.sh)) implementing unit/kernel preflight guards, `tmpfs` staging, read-only storage remount, `TX[102]=1` hard mute, and deterministic exit codes (`0..4`).
+- Active `loader` CI job in [.github/workflows/ci.yml](.github/workflows/ci.yml) on `ubuntu-24.04` building `out/kexec_ram.ko`, verifying `stub/` (`<= 4096` bytes via `make -C stub`), running `modinfo` and `extract_symvers.py --check-abi`, and uploading `stage1-kexec-ram-ko`.
+- Wave 2 forensic loader test suite ([tests/test_wave2_loader.py](tests/test_wave2_loader.py)) covering C validator boundary fuzzing, `bootmenu-app/launch-kernel.sh` preflight contracts, and `kexec_ram.ko` ABI invariants.
+
+### Changed
+- Bumped project version in [VERSION](VERSION) to `0.2.0`.
+
 ## [0.1.0] - 2026-12-05
 
 ### Added

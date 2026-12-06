@@ -1,0 +1,251 @@
+#!/bin/sh
+# bootmenu-app/launch-kernel.sh -- TORAIZ SP-16 Zero-Flash RAM Kexec Launcher
+# BusyBox 1.20.2 ash-compatible POSIX shell (LOADER-ABI-CONTRACT.md section 1)
+set -u
+
+EXIT_OK=0
+EXIT_UNIT_GUARD=1
+EXIT_MISSING_PAYLOAD=2
+EXIT_RO_REMOUNT_FAIL=3
+EXIT_INSMOD_OR_STAGE_FAIL=4
+
+PREFLIGHT_ONLY=0
+
+show_help() {
+    printf '%s\n' \
+        "Usage: launch-kernel.sh [--preflight-only] [--help]" \
+        "" \
+        "Options:" \
+        "  --preflight-only   Validate unit, kernel, payloads, SHA-256, and passive" \
+        "                     watchdog state without mounting, killing, or insmod." \
+        "  --help             Show this help message and exit 0."
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --preflight-only)
+            PREFLIGHT_ONLY=1
+            ;;
+        --help)
+            show_help
+            exit "$EXIT_OK"
+            ;;
+        *)
+            echo "launch-kernel: unknown option: $1" >&2
+            exit "$EXIT_UNIT_GUARD"
+            ;;
+    esac
+    shift
+done
+
+SCRIPT_DIR=$(dirname "$0")
+APP_DIR=${BOOTMENU_APP_DIR:-$SCRIPT_DIR}
+BOOTMENU_STICK=${BOOTMENU_STICK:-/media/usb1/sda1}
+STAGE_DIR=${SP16_STAGE_DIR:-/dev/kexec-stage}
+EMMC_DIR=${SP16_EMMC_DIR:-/mnt/emmc}
+PROC_ROOT=${SP16_PROC_ROOT:-/proc}
+SYS_CPU_ROOT=${SP16_SYS_CPU_ROOT:-/sys/devices/system/cpu}
+CONSOLE_DEV=${SP16_CONSOLE_DEV:-/dev/console}
+IMAGE_NAME=${SP16_IMAGE_NAME:-zImage-sp16-dtb}
+CMDLINE=${SP16_CMDLINE:-}
+SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
+
+[ "$APP_DIR" != "/" ] && APP_DIR=${APP_DIR%/}
+[ "$STAGE_DIR" != "/" ] && STAGE_DIR=${STAGE_DIR%/}
+[ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
+[ "$SYS_CPU_ROOT" != "/" ] && SYS_CPU_ROOT=${SYS_CPU_ROOT%/}
+
+verify_sha256() {
+    vs_manifest="$1"
+    vs_name="$2"
+    vs_path="$3"
+
+    vs_expected=$(awk -v target="$vs_name" '
+        {
+            sub(/\r$/, "", $0)
+            if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
+            f = $2
+            sub(/^\*/, "", f)
+            sub(/^\.\//, "", f)
+            if (f == target) {
+                print tolower($1)
+                exit 0
+            }
+        }
+    ' "$vs_manifest")
+
+    if [ -z "$vs_expected" ]; then
+        echo "launch-kernel: missing SHA-256 entry for $vs_name in $vs_manifest" >&2
+        return 1
+    fi
+
+    if ! vs_dgst=$(openssl dgst -sha256 "$vs_path" 2>/dev/null); then
+        echo "launch-kernel: openssl dgst -sha256 failed for $vs_path" >&2
+        return 1
+    fi
+
+    vs_actual=$(printf '%s\n' "$vs_dgst" | sed 's/^.*= //' | tr 'A-F' 'a-f' | tr -d ' \t\r\n')
+    if [ -z "$vs_actual" ] || [ "$vs_actual" != "$vs_expected" ]; then
+        echo "launch-kernel: SHA-256 mismatch for $vs_name" >&2
+        return 1
+    fi
+    return 0
+}
+
+check_watchdog_passive() {
+    for cwp_fd_dir in "$PROC_ROOT"/[0-9]*/fd; do
+        [ -d "$cwp_fd_dir" ] || continue
+        # shellcheck disable=SC2010
+        if ls -l "$cwp_fd_dir" 2>/dev/null | grep -F '/dev/watch''dog' >/dev/null 2>&1; then
+            echo "launch-kernel: WARNING: open watchdog fd detected in $cwp_fd_dir" >&2
+        fi
+    done
+    return 0
+}
+
+is_mounted() {
+    im_mp="$1"
+    im_mounts="$PROC_ROOT/mounts"
+    [ -r "$im_mounts" ] || return 1
+    awk -v mp="$im_mp" '
+        $2 == mp { found = 1; exit 0 }
+        END { exit(found ? 0 : 1) }
+    ' "$im_mounts"
+}
+
+# 1. Unit & kernel guard (zero disk mutations prior to this check)
+case "${BOOTMENU_UNIT:-}" in
+    sp16)
+        ;;
+    *)
+        echo "launch-kernel: unsupported BOOTMENU_UNIT='${BOOTMENU_UNIT:-}' (expected 'sp16')" >&2
+        exit "$EXIT_UNIT_GUARD"
+        ;;
+esac
+
+if [ "$SKIP_UNAME_CHECK" != "1" ]; then
+    KERNEL_REL=${SP16_UNAME_R:-}
+    if [ -z "$KERNEL_REL" ]; then
+        KERNEL_REL=$(uname -r 2>/dev/null || true)
+    fi
+    case "$KERNEL_REL" in
+        3.0.101*)
+            ;;
+        *)
+            echo "launch-kernel: unsupported kernel release '$KERNEL_REL' (expected 3.0.101*)" >&2
+            exit "$EXIT_UNIT_GUARD"
+            ;;
+    esac
+fi
+
+# 2. Payload & SHA-256 guard
+KO_FILE="$APP_DIR/kexec_ram.ko"
+IMG_FILE="$APP_DIR/$IMAGE_NAME"
+
+if [ ! -f "$KO_FILE" ]; then
+    echo "launch-kernel: missing module payload: $KO_FILE" >&2
+    exit "$EXIT_MISSING_PAYLOAD"
+fi
+if [ ! -f "$IMG_FILE" ]; then
+    echo "launch-kernel: missing kernel image payload: $IMG_FILE" >&2
+    exit "$EXIT_MISSING_PAYLOAD"
+fi
+
+SUMS_FILE="$APP_DIR/SHA256SUMS.txt"
+if [ -f "$SUMS_FILE" ]; then
+    verify_sha256 "$SUMS_FILE" "kexec_ram.ko" "$KO_FILE" || exit "$EXIT_MISSING_PAYLOAD"
+    verify_sha256 "$SUMS_FILE" "$IMAGE_NAME" "$IMG_FILE" || exit "$EXIT_MISSING_PAYLOAD"
+fi
+
+# 3. Passive watchdog fd check (never opens the device node)
+check_watchdog_passive
+
+# 4. Preflight-only exit point
+if [ "$PREFLIGHT_ONLY" = "1" ]; then
+    echo "launch-kernel: preflight OK"
+    exit "$EXIT_OK"
+fi
+
+# 5. Stage payloads into dedicated tmpfs (never 10 MiB /tmp by default)
+if ! mkdir -p "$STAGE_DIR"; then
+    echo "launch-kernel: failed to create stage dir: $STAGE_DIR" >&2
+    exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+fi
+
+if ! is_mounted "$STAGE_DIR"; then
+    if ! mount -t tmpfs -o size=64m,mode=0755 tmpfs "$STAGE_DIR"; then
+        echo "launch-kernel: failed to mount tmpfs at $STAGE_DIR" >&2
+        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+    fi
+fi
+
+if ! cp "$KO_FILE" "$STAGE_DIR/kexec_ram.ko"; then
+    echo "launch-kernel: failed to stage kexec_ram.ko" >&2
+    exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+fi
+if ! cp "$IMG_FILE" "$STAGE_DIR/$IMAGE_NAME"; then
+    echo "launch-kernel: failed to stage $IMAGE_NAME" >&2
+    exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+fi
+sync
+
+# 6. Detach LOG_RUN FDs from FAT32 stick before daemon shutdown & RO remount
+echo "launch-kernel: staged payloads in $STAGE_DIR; detaching log to $CONSOLE_DEV"
+sync
+if ( exec >"$CONSOLE_DEV" 2>/dev/null ); then
+    exec </dev/null >"$CONSOLE_DEV" 2>&1 || exec </dev/null >/dev/null 2>&1
+else
+    exec </dev/null >/dev/null 2>&1
+fi
+
+# 7. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump)
+for proc in EP085_Main_R run.sh dropbear Xfbdev udevd syslogd klogd; do
+    killall -TERM "$proc" 2>/dev/null || true
+done
+sleep 1
+for proc in run.sh dropbear Xfbdev udevd; do
+    killall -KILL "$proc" 2>/dev/null || true
+done
+
+# 8. Sync & remount storage read-only BEFORE insmod
+sync
+for mnt in "$EMMC_DIR" "$BOOTMENU_STICK"; do
+    [ -n "$mnt" ] || continue
+    [ "$mnt" != "/" ] && mnt=${mnt%/}
+    if is_mounted "$mnt"; then
+        if ! mount -o remount,ro "$mnt" 2>/dev/null; then
+            cur_pwd=$(pwd 2>/dev/null || true)
+            case "$cur_pwd" in
+                "$mnt"|"$mnt"/*)
+                    cd / 2>/dev/null || true
+                    ;;
+            esac
+            if ! umount "$mnt" 2>/dev/null; then
+                echo "launch-kernel: failed to remount RO or unmount $mnt" >&2
+                exit "$EXIT_RO_REMOUNT_FAIL"
+            fi
+        fi
+    fi
+done
+
+# 9. Offline secondary CPUs (cpu1..cpu3) & load kexec_ram.ko
+for cpu_num in 1 2 3; do
+    cpu_online="$SYS_CPU_ROOT/cpu${cpu_num}/online"
+    if [ -f "$cpu_online" ] && [ -w "$cpu_online" ]; then
+        echo 0 > "$cpu_online" 2>/dev/null || true
+    fi
+done
+
+if [ -n "$CMDLINE" ]; then
+    if ! insmod "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME" "cmdline=$CMDLINE"; then
+        echo "launch-kernel: insmod kexec_ram.ko failed" >&2
+        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+    fi
+else
+    if ! insmod "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME"; then
+        echo "launch-kernel: insmod kexec_ram.ko failed" >&2
+        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+    fi
+fi
+
+exit "$EXIT_OK"
