@@ -1,7 +1,7 @@
 # Cross-compilation and QEMU smoke-test environment for mainline Linux 6.12.y (i.MX6Q TORAIZ SP-16).
 # Builds imx_v7_defconfig + sp16.config + appended DTB (imx6q-toraiz-sp16.dtb) and runs QEMU vexpress/sabrelite checks.
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 ENV DEBIAN_FRONTEND=noninteractive \
     ARCH=arm \

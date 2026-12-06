@@ -1,20 +1,21 @@
 # `projects/newkernel` — Local Knowledge Vault Index (Tier 3)
 
-> **Governance:** Agentic Craftsman Suite v0.4.0 (`INV-19` Tier 3 Sovereign Vault)  
+> **Governance:** Agentic Craftsman Suite v0.4.1 (`INV-19` Tier 3 Sovereign Vault)  
 > **Inception Specs:** [`PRD.md`](../docs/00-inception/PRD.md) · [`LOADER-ABI-CONTRACT.md`](../docs/00-inception/LOADER-ABI-CONTRACT.md) · [`ROADMAP.md`](../docs/ROADMAP.md) · [`FILE-MAP.md`](../docs/FILE-MAP.md)
 
-This vault records `projects/newkernel`-specific architectural notes, kexec/ABI lessons learned, kernel bring-up postmortems, and physical SP-16 telemetry captured across Waves 0–6.
+This vault records `projects/newkernel`-specific architectural notes, kexec/ABI lessons learned, kernel bring-up postmortems, and physical/emulated SP-16 telemetry captured across Waves 0–6.
 
 ---
 
-## Vault Structure & Seeded Anchors
+## Vault Structure & Seeded Notes
 
-| Section | Directory | Purpose |
+| Section | Directory | Purpose & Notes |
 | :--- | :--- | :--- |
-| **Playbooks** | `01-playbooks/` | Reusable procedures for BYO-UPD `__kcrctab` extraction, `fb0` postcode debugging, and Strategy A safe testing. |
-| **Postmortems** | `02-postmortems/` | Root-cause analyses of any `kexec_ram` hang, `PL310` cache fault, `MODVERSIONS` drift, or DTS bring-up trap. |
+| **Playbooks** | `01-playbooks/` | [`pb-imx6q-mainline-kexec-bringup.md`](./01-playbooks/pb-imx6q-mainline-kexec-bringup.md) — Strategy A `3.0.101` symvers, `launch-kernel.sh` safety sequence, `kexec_ram.ko` Ring-0 quiesce, and `stage-usb.ps1` hardening. |
+| **Forensics** | `02-forensics/` | [`w1-stock-uimage-and-ko-abi-dossier.md`](./02-forensics/w1-stock-uimage-and-ko-abi-dossier.md) — Wave 1 read-only ELF, `uImage`, `__kcrctab` (`5,099` symbols), and `15/15` stock `.ko` ABI dossier. |
+| **Postmortems** | `02-postmortems/` | [`pm-w4-dt-anaclk1-and-initramfs-console.md`](./02-postmortems/pm-w4-dt-anaclk1-and-initramfs-console.md) — Wave 4 `anaclk1` DT panic, QEMU `imx_ipu_init` stall, rootless CPIO `/dev/console` stdio reopen, and Wave 6 Red Team / L4 mutation catches. |
 | **Architecture Decisions** | `03-architecture-decisions/` | Cross-links to sealed Wave 0 ADRs in `docs/00-inception/` (`ADR-001`, `ADR-002`, `ADR-003`). |
-| **Agent & HW Telemetry** | `04-agent-telemetry/` | Wave execution metrics, QEMU verification logs, and sanitized on-device `dmesg` / `ramoops` bring-up reports. |
+| **Agent & HW Telemetry** | `04-agent-telemetry/` | [`wave0-to-wave6-summary.md`](./04-agent-telemetry/wave0-to-wave6-summary.md) — Wave 0–6 execution ledger, PRs `#1..#5` CI status, and Wave 6 QA / Red Team / Chaos / Mutation certification metrics. |
 
 ---
 

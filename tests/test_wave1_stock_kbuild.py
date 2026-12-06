@@ -156,6 +156,7 @@ def build_synthetic_ko(
     cleanup_offset: int = CLEANUP_MODULE_OFFSET,
     e_flags: int = EF_ARM_EABI_VER5,
     reloc_type: int = R_ARM_ABS32,
+    exported_crcs: list[tuple[str, int]] | None = None,
 ) -> bytes:
     """Build a minimal valid ELF32-ARM ET_REL .ko module for ABI tests."""
     if versions is None:
@@ -175,17 +176,23 @@ def build_synthetic_ko(
 
     this_module_data = b"\x00" * this_module_size
 
-    strtab_data = b"\x00init_module\x00cleanup_module\x00"
+    strtab_buf = bytearray(b"\x00init_module\x00cleanup_module\x00")
     init_name_off = 1
     cleanup_name_off = len(b"\x00init_module\x00")
 
-    symtab_data = b"".join(
-        [
-            struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0),
-            struct.pack("<IIIBBH", init_name_off, 0, 0, 0x12, 0, 1),
-            struct.pack("<IIIBBH", cleanup_name_off, 0, 0, 0x12, 0, 1),
-        ]
-    )
+    symtab_parts = [
+        struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0),
+        struct.pack("<IIIBBH", init_name_off, 0, 0, 0x12, 0, 1),
+        struct.pack("<IIIBBH", cleanup_name_off, 0, 0, 0x12, 0, 1),
+    ]
+    for exp_name, exp_crc in exported_crcs or []:
+        crc_sym_off = len(strtab_buf)
+        strtab_buf.extend(f"__crc_{exp_name}\x00".encode("ascii"))
+        symtab_parts.append(
+            struct.pack("<IIIBBH", crc_sym_off, exp_crc, 0, 0x10, 0, 0xFFF1)
+        )
+    strtab_data = bytes(strtab_buf)
+    symtab_data = b"".join(symtab_parts)
 
     rel_data = b"".join(
         [
@@ -612,6 +619,261 @@ class TestWave1ExtractorAndAbiFuzzing(unittest.TestCase):
                 hashlib.sha256(symvers_path.read_bytes()).hexdigest(),
                 before_symvers_sha,
             )
+
+    def test_verify_stock_ko_dir_15_pass_14_fail_and_15_crc_flip_fail(self) -> None:
+        exports = [
+            ("module_layout", 0x39B98A92, "EXPORT_SYMBOL", 0x80090000),
+            ("printk", 0x27E1A049, "EXPORT_SYMBOL", 0x80350000),
+        ]
+        uimage_bytes, kallsyms_text = build_synthetic_uimage_and_kallsyms(exports)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            uimage_path = sandbox / "uImage"
+            kallsyms_path = sandbox / "kallsyms.txt"
+            ko_dir = sandbox / "stock_kos"
+            ko_dir.mkdir()
+            uimage_path.write_bytes(uimage_bytes)
+            kallsyms_path.write_text(kallsyms_text, encoding="utf-8")
+
+            (ko_dir / "mod_00.ko").write_bytes(
+                build_synthetic_ko(
+                    versions=[("module_layout", 0x39B98A92), ("printk", 0x27E1A049)],
+                    exported_crcs=[("sp16_shared_sym", 0x11223344)],
+                )
+            )
+            (ko_dir / "mod_01.ko").write_bytes(
+                build_synthetic_ko(
+                    versions=[
+                        ("module_layout", 0x39B98A92),
+                        ("sp16_shared_sym", 0x11223344),
+                    ]
+                )
+            )
+            for idx in range(2, 15):
+                (ko_dir / f"mod_{idx:02d}.ko").write_bytes(
+                    build_synthetic_ko(
+                        versions=[("module_layout", 0x39B98A92), ("printk", 0x27E1A049)]
+                    )
+                )
+
+            out_symvers = sandbox / "Module.symvers"
+            out_manifest = sandbox / "symvers-manifest.json"
+            ok_proc = run_extractor(
+                "--uimage",
+                str(uimage_path),
+                "--kallsyms",
+                str(kallsyms_path),
+                "--out-symvers",
+                str(out_symvers),
+                "--out-manifest",
+                str(out_manifest),
+                "--verify-stock-ko-dir",
+                str(ko_dir),
+            )
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stdout + ok_proc.stderr)
+            manifest = json.loads(out_manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest.get("verifiedStockModules", [])), 15)
+            for mod_rep in manifest["verifiedStockModules"]:
+                self.assertEqual(mod_rep["missingSymbols"], 0)
+                self.assertEqual(mod_rep["crcMismatches"], 0)
+
+            # Kill M-06b: 14 .ko modules must fail (< 15)
+            mod14 = ko_dir / "mod_14.ko"
+            mod14.unlink()
+            fail_sym14 = sandbox / "fail14.symvers"
+            fail_man14 = sandbox / "fail14.json"
+            proc14 = run_extractor(
+                "--uimage",
+                str(uimage_path),
+                "--kallsyms",
+                str(kallsyms_path),
+                "--out-symvers",
+                str(fail_sym14),
+                "--out-manifest",
+                str(fail_man14),
+                "--verify-stock-ko-dir",
+                str(ko_dir),
+            )
+            self.assertNotEqual(proc14.returncode, 0)
+            self.assertIn("require >= 15", proc14.stderr)
+            self.assertFalse(fail_sym14.exists())
+            self.assertFalse(fail_man14.exists())
+
+            # Kill M-06c: 15 .ko modules with 1-bit flipped CRC in #15 must fail
+            mod14.write_bytes(
+                build_synthetic_ko(
+                    versions=[("module_layout", 0x39B98A93), ("printk", 0x27E1A049)]
+                )
+            )
+            fail_sym15 = sandbox / "fail15.symvers"
+            fail_man15 = sandbox / "fail15.json"
+            proc15 = run_extractor(
+                "--uimage",
+                str(uimage_path),
+                "--kallsyms",
+                str(kallsyms_path),
+                "--out-symvers",
+                str(fail_sym15),
+                "--out-manifest",
+                str(fail_man15),
+                "--verify-stock-ko-dir",
+                str(ko_dir),
+            )
+            self.assertNotEqual(proc15.returncode, 0)
+            self.assertIn("CRC mismatch", proc15.stderr)
+            self.assertFalse(fail_sym15.exists())
+            self.assertFalse(fail_man15.exists())
+
+    def test_override_sym_and_error_paths_preserve_disk(self) -> None:
+        exports = [("printk", 0x27E1A049, "EXPORT_SYMBOL", 0x80350000)]
+        uimage_bytes, kallsyms_text = build_synthetic_uimage_and_kallsyms(exports)
+        real_ksymtab_start = next(
+            line.split()[0]
+            for line in kallsyms_text.splitlines()
+            if line.endswith(" __start___ksymtab")
+        )
+        broken_kallsyms = kallsyms_text.replace(
+            f"{real_ksymtab_start} R __start___ksymtab",
+            "00000000 R __start___ksymtab",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            uimage_path = sandbox / "uImage"
+            kallsyms_path = sandbox / "kallsyms.txt"
+            out_sym = sandbox / "Module.symvers"
+            out_man = sandbox / "symvers.json"
+            uimage_path.write_bytes(uimage_bytes)
+            kallsyms_path.write_text(broken_kallsyms, encoding="utf-8")
+
+            ok_override = run_extractor(
+                "--uimage",
+                str(uimage_path),
+                "--kallsyms",
+                str(kallsyms_path),
+                "--out-symvers",
+                str(out_sym),
+                "--out-manifest",
+                str(out_man),
+                "--override-sym",
+                f"__start___ksymtab=0x{real_ksymtab_start}",
+            )
+            self.assertEqual(
+                ok_override.returncode, 0, msg=ok_override.stdout + ok_override.stderr
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            uimage_path = sandbox / "uImage"
+            kallsyms_path = sandbox / "kallsyms.txt"
+            uimage_path.write_bytes(uimage_bytes)
+            kallsyms_path.write_text(kallsyms_text, encoding="utf-8")
+            symvers_ok = sandbox / "Module.symvers"
+            symvers_ok.write_text(
+                "0x39b98a92\tmodule_layout\tvmlinux\tEXPORT_SYMBOL\n"
+                "0x27e1a049\tprintk\tvmlinux\tEXPORT_SYMBOL\n",
+                encoding="utf-8",
+            )
+            bad_symvers = sandbox / "Bad.symvers"
+            bad_symvers.write_text("0x12345678\tprintk\tvmlinux\n", encoding="utf-8")
+
+            tiny_uimage = sandbox / "tiny_uImage"
+            tiny_uimage.write_bytes(b"\x00" * 32)
+            dcrc_bad = bytearray(uimage_bytes)
+            dcrc_bad[24] ^= 0x01
+            dcrc_uimage = sandbox / "dcrc_uImage"
+            dcrc_uimage.write_bytes(bytes(dcrc_bad))
+            nogz_uimage = sandbox / "nogz_uImage"
+            raw_hdr = struct.pack(">7I", UIMAGE_MAGIC, 0, 0, 16, 0x10008000, 0x10008000, 0)
+            nogz_uimage.write_bytes(raw_hdr + b"\x00" * (64 - len(raw_hdr)) + b"\xAA" * 16)
+
+            non_elf_ko = sandbox / "non_elf.ko"
+            non_elf_ko.write_bytes(b"NOPE" + b"\x00" * 64)
+            hardfloat_ko = sandbox / "hardfloat.ko"
+            hardfloat_ko.write_bytes(
+                build_synthetic_ko(e_flags=EF_ARM_EABI_VER5 | EF_ARM_ABI_FLOAT_HARD)
+            )
+            bad_reloc_ko = sandbox / "bad_reloc.ko"
+            bad_reloc_ko.write_bytes(build_synthetic_ko(reloc_type=99))
+            bad_off_ko = sandbox / "bad_off.ko"
+            bad_off_ko.write_bytes(build_synthetic_ko(init_offset=0x10))
+            missing_sym_ko = sandbox / "missing_sym.ko"
+            missing_sym_ko.write_bytes(
+                build_synthetic_ko(versions=[("nonexistent_sym", 0x12345678)])
+            )
+
+            before = snapshot_tree(sandbox)
+            bad_invocations = [
+                ("--check-abi", str(non_elf_ko)),
+                ("--uimage", str(uimage_path)),
+                (
+                    "--uimage",
+                    str(uimage_path),
+                    "--kallsyms",
+                    str(kallsyms_path),
+                    "--out-symvers",
+                    str(sandbox / "unused.sym"),
+                    "--out-manifest",
+                    str(sandbox / "unused.json"),
+                    "--override-sym",
+                    "bad_no_equals",
+                ),
+                (
+                    "--uimage",
+                    str(uimage_path),
+                    "--kallsyms",
+                    str(kallsyms_path),
+                    "--out-symvers",
+                    str(sandbox / "unused.sym"),
+                    "--out-manifest",
+                    str(sandbox / "unused.json"),
+                    "--override-sym",
+                    "sym=nothex",
+                ),
+                (
+                    "--uimage",
+                    str(tiny_uimage),
+                    "--kallsyms",
+                    str(kallsyms_path),
+                    "--out-symvers",
+                    str(sandbox / "unused.sym"),
+                    "--out-manifest",
+                    str(sandbox / "unused.json"),
+                ),
+                (
+                    "--uimage",
+                    str(dcrc_uimage),
+                    "--kallsyms",
+                    str(kallsyms_path),
+                    "--out-symvers",
+                    str(sandbox / "unused.sym"),
+                    "--out-manifest",
+                    str(sandbox / "unused.json"),
+                ),
+                (
+                    "--uimage",
+                    str(nogz_uimage),
+                    "--kallsyms",
+                    str(kallsyms_path),
+                    "--out-symvers",
+                    str(sandbox / "unused.sym"),
+                    "--out-manifest",
+                    str(sandbox / "unused.json"),
+                ),
+                ("--check-abi", str(non_elf_ko), "--symvers", str(symvers_ok)),
+                ("--check-abi", str(hardfloat_ko), "--symvers", str(symvers_ok)),
+                ("--check-abi", str(bad_reloc_ko), "--symvers", str(symvers_ok)),
+                ("--check-abi", str(bad_off_ko), "--symvers", str(symvers_ok)),
+                ("--check-abi", str(missing_sym_ko), "--symvers", str(symvers_ok)),
+                ("--check-abi", str(bad_off_ko), "--symvers", str(bad_symvers)),
+            ]
+            for argv in bad_invocations:
+                with self.subTest(argv=argv):
+                    proc = run_extractor(*argv)
+                    self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+            self.assertEqual(before, snapshot_tree(sandbox))
 
 
 if __name__ == "__main__":

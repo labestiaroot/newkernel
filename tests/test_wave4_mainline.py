@@ -572,6 +572,84 @@ class TestWave4DtbAndImageArtifacts(unittest.TestCase):
                 before_sha,
             )
 
+    def test_dts_compiles_from_source_and_enforces_invariants_when_headers_present(self) -> None:
+        dts_path = KERNEL_DIR / "dts" / "imx6q-toraiz-sp16.dts"
+        linux_src = REPO_ROOT / "work" / "src" / "linux-6.12.120"
+        linux_inc = linux_src / "include"
+        imx_dts = linux_src / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx"
+        if dts_path.is_file() and linux_inc.is_dir() and imx_dts.is_dir():
+            out_dir = REPO_ROOT / "out"
+            before_out = snapshot_tree(out_dir)
+            with robust_tempdir() as sandbox:
+                pre_dts = sandbox / "sp16.pre.dts"
+                tmp_dtb = sandbox / "sp16.dtb"
+
+                cpp_proc = POSIX.run(
+                    [
+                        "cpp",
+                        "-nostdinc",
+                        f"-I{POSIX.to_posix(linux_inc)}",
+                        f"-I{POSIX.to_posix(imx_dts)}",
+                        f"-I{POSIX.to_posix(dts_path.parent)}",
+                        "-undef",
+                        "-x",
+                        "assembler-with-cpp",
+                        POSIX.to_posix(dts_path),
+                        "-o",
+                        POSIX.to_posix(pre_dts),
+                    ],
+                    cwd=REPO_ROOT,
+                )
+                self.assertEqual(cpp_proc.returncode, 0, msg=cpp_proc.stdout + cpp_proc.stderr)
+
+                dtc_compile = POSIX.run(
+                    [
+                        "dtc",
+                        "-I",
+                        "dts",
+                        "-O",
+                        "dtb",
+                        "-q",
+                        "-o",
+                        POSIX.to_posix(tmp_dtb),
+                        POSIX.to_posix(pre_dts),
+                    ],
+                    cwd=REPO_ROOT,
+                )
+                self.assertEqual(
+                    dtc_compile.returncode, 0, msg=dtc_compile.stdout + dtc_compile.stderr
+                )
+
+                dtc_decompile = POSIX.run(
+                    ["dtc", "-I", "dtb", "-O", "dts", "-q", POSIX.to_posix(tmp_dtb)],
+                    cwd=REPO_ROOT,
+                )
+                self.assertEqual(
+                    dtc_decompile.returncode,
+                    0,
+                    msg=dtc_decompile.stdout + dtc_decompile.stderr,
+                )
+                dts_out = dtc_decompile.stdout
+
+                eth_block = extract_dts_block(dts_out, "ethernet@2188000 {")
+                self.assertIn('phy-mode = "rmii";', eth_block)
+                self.assertNotIn('phy-mode = "rgmii"', eth_block)
+
+                ramoops_block = extract_dts_block(dts_out, "ramoops@4ff00000 {")
+                ramoops_reg = next(
+                    ln for ln in ramoops_block.splitlines() if "reg =" in ln
+                )
+                self.assertEqual(parse_dts_cells(ramoops_reg), [0x4FF00000, 0x100000])
+
+                gpmi_block = extract_dts_block(dts_out, "nand-controller@112000 {")
+                self.assertIn('status = "disabled";', gpmi_block)
+
+                mmc2_block = extract_dts_block(dts_out, "mmc@2198000 {")
+                self.assertIn('status = "okay";', mmc2_block)
+                self.assertIn("read-only;", mmc2_block)
+
+            self.assertEqual(before_out, snapshot_tree(out_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

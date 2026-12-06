@@ -882,7 +882,33 @@ class TestWave3LaunchKernelStage2Flags(unittest.TestCase):
         )
 
         shims = {
-            "mount": "#!/bin/sh\necho \"mount $*\" >> \"$SHIM_LOG\"\nexit 0\n",
+            "mount": textwrap.dedent(
+                """\
+                #!/bin/sh
+                echo "mount $*" >> "$SHIM_LOG"
+                case " $* " in
+                    *" remount,ro "*)
+                        if [ "${SHIM_KEEP_RW:-0}" != "1" ] && [ -n "${SP16_PROC_ROOT:-}" ] && [ -w "$SP16_PROC_ROOT/mounts" ]; then
+                            mp=""
+                            for a in "$@"; do mp="$a"; done
+                            awk -v mp="$mp" '{
+                                if ($2 == mp) {
+                                    n = split($4, o, ",")
+                                    out = ""
+                                    for (i = 1; i <= n; i++) {
+                                        val = (o[i] == "rw") ? "ro" : o[i]
+                                        out = (i == 1) ? val : (out "," val)
+                                    }
+                                    $4 = out
+                                }
+                                print
+                            }' "$SP16_PROC_ROOT/mounts" > "$SP16_PROC_ROOT/mounts.new" && mv "$SP16_PROC_ROOT/mounts.new" "$SP16_PROC_ROOT/mounts"
+                        fi
+                        ;;
+                esac
+                exit 0
+                """
+            ),
             "umount": "#!/bin/sh\necho \"umount $*\" >> \"$SHIM_LOG\"\nexit 0\n",
             "sync": "#!/bin/sh\necho \"sync\" >> \"$SHIM_LOG\"\nexit 0\n",
             "killall": "#!/bin/sh\necho \"killall $*\" >> \"$SHIM_LOG\"\nexit 0\n",

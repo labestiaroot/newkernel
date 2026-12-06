@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -25,13 +25,54 @@ jobs:
         run: |
           version=$(cat VERSION)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME does not match VERSION $version"; exit 1; }
+          [ "$version" = "${GITHUB_REF_NAME#v}" ] || { echo "::error::VERSION $version != ${GITHUB_REF_NAME#v}"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           python3 tools/changelog.py "$version" > release-notes.md
 
-      - name: Run clean-room and test gates
+      - name: Install ARMv7 softfp + hardfp toolchains and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross linux-libc-dev-armhf-cross bc bison flex cpio device-tree-compiler libelf-dev libssl-dev kmod xz-utils ccache file zip jq
+
+      - name: Cache upstream kernel tarballs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: work/cache
+          key: release-tarballs-${{ hashFiles('stock-kbuild/upstream-ref.lock.json', 'kernel/upstream-ref.lock.json') }}
+          restore-keys: |
+            release-tarballs-
+
+      - name: Cache kernel ccache objects
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.ccache
+          key: mainline-6.12-ccache-${{ hashFiles('kernel/**') }}
+          restore-keys: |
+            mainline-6.12-ccache-
+
+      - name: Run clean-room, diagnostic host build, and test gates
         run: |
           python3 tools/check-cleanroom.py --root .
+          make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
+          make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
+          make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
           sh tests/run-all.sh
+
+      - name: Build stock 3.0.101 modules, kexec_ram.ko, and Mainline 6.12 LTS kernel
+        run: |
+          WORK_DIR=work CACHE_DIR=work/cache sh stock-kbuild/build-symvers.sh
+          modinfo out/hello_probe.ko
+          python3 stock-kbuild/extract_symvers.py --check-abi out/hello_probe.ko --symvers stock-kbuild/Module.symvers
+
+          WORK_DIR=work CACHE_DIR=work/cache OUT_DIR=out CROSS_COMPILE=arm-linux-gnueabi- sh loader/build-loader.sh
+          modinfo out/kexec_ram.ko
+          python3 stock-kbuild/extract_symvers.py --check-abi out/kexec_ram.ko --symvers stock-kbuild/Module.symvers
+
+          WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" sh kernel/build.sh
+          [ -s out/zImage-sp16-dtb ]
+          [ -s out/imx6q-toraiz-sp16.dtb ]
+          zimage_size=$(wc -c < out/zImage-sp16-dtb)
+          [ "$zimage_size" -le 16777216 ]
 
       - name: Build deterministic release bundle and SPDX 2.3 SBOM
         run: |
@@ -39,19 +80,26 @@ jobs:
           bundle="newkernel-live-kernel-${version}.zip"
           sbom="newkernel-${version}.spdx.json"
           stage_dir=$(mktemp -d)
-          mkdir -p dist "$stage_dir/apps/live-kernel"
+          mkdir -p dist "$stage_dir/apps/live-kernel/locks"
 
           cp LICENSE VERSION CHANGELOG.md "$stage_dir/apps/live-kernel/"
           cp bootmenu-app/app.ini "$stage_dir/apps/live-kernel/app.ini"
-          mkdir -p "$stage_dir/apps/live-kernel/locks"
+          cp bootmenu-app/launch-kernel.sh "$stage_dir/apps/live-kernel/launch-kernel.sh"
+          chmod 0755 "$stage_dir/apps/live-kernel/launch-kernel.sh"
           cp stock-kbuild/upstream-ref.lock.json "$stage_dir/apps/live-kernel/locks/stock-kbuild.upstream-ref.lock.json"
           cp kernel/upstream-ref.lock.json "$stage_dir/apps/live-kernel/locks/kernel.upstream-ref.lock.json"
 
-          if [ -d out ] && [ -n "$(find out -maxdepth 2 -type f)" ]; then
-            cp -R out/. "$stage_dir/apps/live-kernel/"
-          fi
+          for artifact in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb; do
+            [ -s "$artifact" ] || { echo "::error::Missing or empty build artifact: $artifact"; exit 1; }
+            cp "$artifact" "$stage_dir/apps/live-kernel/"
+          done
 
-          find "$stage_dir" -exec touch -d "2026-12-05T00:00:00Z" {} +
+          (
+            cd "$stage_dir/apps/live-kernel"
+            find . -type f ! -name 'SHA256SUMS.txt' | LC_ALL=C sort | xargs sha256sum | sed 's|  \./|  |' > SHA256SUMS.txt
+          )
+
+          find "$stage_dir" -exec touch -d "2026-12-06T00:00:00Z" {} +
           (
             cd "$stage_dir"
             find . -type f | LC_ALL=C sort | TZ=UTC zip -X -q -@ "${GITHUB_WORKSPACE}/dist/${bundle}"
@@ -115,7 +163,7 @@ jobs:
           )
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: dist/newkernel-live-kernel-${{ steps.meta.outputs.version }}.zip
 

@@ -6,14 +6,20 @@ immutability on rejection paths. Adversarial clean-room vectors are synthesized
 dynamically at runtime so this test file itself stays INV-FW-03 clean-room safe.
 """
 import configparser
+import contextlib
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import unittest
 from pathlib import Path
+from typing import Iterator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -21,6 +27,24 @@ DOCS_INCEPTION_DIR = REPO_ROOT / "docs" / "00-inception"
 
 PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME)\b")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+@contextlib.contextmanager
+def robust_tempdir() -> Iterator[Path]:
+    """Create a temp directory with retry cleanup for transient Windows locks."""
+    tmp_path = Path(tempfile.mkdtemp(prefix="sp16_wave0_"))
+    try:
+        yield tmp_path
+    finally:
+        for attempt in range(10):
+            try:
+                shutil.rmtree(tmp_path)
+                break
+            except OSError:
+                if attempt == 9:
+                    shutil.rmtree(tmp_path, ignore_errors=True)
+                else:
+                    time.sleep(0.05)
 
 
 def snapshot_tree(root: Path) -> dict[str, str]:
@@ -109,11 +133,34 @@ class TestCleanRoomGate(unittest.TestCase):
             self.assertEqual(before, after)
 
     def test_sandbox_missing_root_exits_nonzero(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            missing = Path(tmpdir) / "nonexistent-dir"
+        with robust_tempdir() as sandbox:
+            missing = sandbox / "nonexistent-dir"
             proc = run_tool("check-cleanroom.py", "--root", str(missing))
             self.assertEqual(proc.returncode, 1)
             self.assertIn("Root directory not found", proc.stderr)
+
+    def test_sandbox_exclude_tests_binary_skip_and_non_utf8(self) -> None:
+        with robust_tempdir() as sandbox:
+            tests_dir = sandbox / "tests"
+            core_dir = sandbox / "core"
+            tests_dir.mkdir()
+            core_dir.mkdir()
+            rfc1918_sample = "ip=" + ".".join(["192", "168", "50", "10"]) + "\n"
+            (tests_dir / "sample.txt").write_text(rfc1918_sample, encoding="utf-8")
+            (core_dir / "clean.txt").write_text("safe=1\n", encoding="utf-8")
+            (core_dir / "blob.bin").write_bytes(rfc1918_sample.encode("ascii"))
+            (core_dir / "nul_blob.dat").write_bytes(b"\x00\x01" + rfc1918_sample.encode("ascii"))
+            (core_dir / "non_utf8.txt").write_bytes(b"\xff\xfe\xfd\x80\n")
+
+            without_excl = run_tool("check-cleanroom.py", "--root", str(sandbox))
+            self.assertEqual(without_excl.returncode, 1)
+            self.assertIn("tests/sample.txt", without_excl.stdout)
+
+            with_excl = run_tool(
+                "check-cleanroom.py", "--root", str(sandbox), "--exclude-tests"
+            )
+            self.assertEqual(with_excl.returncode, 0, msg=with_excl.stdout + with_excl.stderr)
+            self.assertIn("clean-room OK", with_excl.stdout)
 
 
 class TestChangelogGate(unittest.TestCase):
@@ -213,6 +260,42 @@ class TestMarkdownLinksGate(unittest.TestCase):
             self.assertEqual(before_broken, after_broken)
             self.assertEqual([p for p in after_broken if p.endswith(".tmp")], [])
 
+    def test_sandbox_out_of_root_anchors_queries_root_links_and_missing_root(self) -> None:
+        with robust_tempdir() as sandbox:
+            docs_sub = sandbox / "docs" / "sub"
+            docs_sub.mkdir(parents=True)
+            (sandbox / "TOP.md").write_text("# Top\n", encoding="utf-8")
+            (sandbox / "docs" / "with space.md").write_text("# Space\n", encoding="utf-8")
+            (docs_sub / "valid.md").write_text(
+                "# Valid\n"
+                "- [SelfAnchor](#local-only)\n"
+                "- [Root](/TOP.md#sec)\n"
+                "- [Query](/TOP.md?raw=1)\n"
+                "- [Angle](<../with%20space.md>)\n"
+                "- [Titled](../with%20space.md \"title\")\n"
+                "~~~\n"
+                "- [IgnoredTilde](does/not/exist.md)\n"
+                "~~~\n",
+                encoding="utf-8",
+            )
+            ok_proc = run_tool("check-markdown-links.py", "--root", str(sandbox))
+            self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("markdown-links OK", ok_proc.stdout)
+
+            (docs_sub / "escape.md").write_text(
+                "# Escape\n- [Outside](../../../outside.md)\n",
+                encoding="utf-8",
+            )
+            bad_proc = run_tool("check-markdown-links.py", "--root", str(sandbox))
+            self.assertEqual(bad_proc.returncode, 1, msg=bad_proc.stdout + bad_proc.stderr)
+            self.assertIn("out-of-root link '../../../outside.md'", bad_proc.stdout)
+
+            missing_proc = run_tool(
+                "check-markdown-links.py", "--root", str(sandbox / "no-such-root")
+            )
+            self.assertEqual(missing_proc.returncode, 1)
+            self.assertIn("Root directory not found", missing_proc.stderr)
+
 
 class TestGovernanceAndLockfiles(unittest.TestCase):
     """Schema and contract checks for craftsman.config.json and upstream lockfiles."""
@@ -279,29 +362,553 @@ class TestGovernanceAndLockfiles(unittest.TestCase):
         self.assertEqual(lock.get("dts"), "kernel/dts/imx6q-toraiz-sp16.dts")
 
 
+def validate_app_ini_contract(ini_text: str) -> None:
+    """Strictly validate bootmenu-app/app.ini zero-flash contract."""
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read_string("[bootmenu]\n" + ini_text)
+    section = parser["bootmenu"]
+
+    if section.get("data") != "none":
+        raise ValueError(f"invalid data={section.get('data')!r}")
+    if section.get("gui") != "none":
+        raise ValueError(f"invalid gui={section.get('gui')!r}")
+    exe_val = section.get("exe", "")
+    if exe_val != "launch-kernel.sh" or ";" in exe_val or "/" in exe_val:
+        raise ValueError(f"invalid exe={exe_val!r}")
+    if section.get("run_from") != "stick":
+        raise ValueError(f"invalid run_from={section.get('run_from')!r}")
+    if not section.get("name", "").strip() or not section.get("description", "").strip():
+        raise ValueError("missing name or description")
+
+    for key, value in section.items():
+        combined = f"{key}={value}"
+        for forbidden in ("/dev/mtd", "/dev/ubi", "/dev/mmcblk0"):
+            if forbidden in combined:
+                raise ValueError(f"forbidden flash path in {combined!r}")
+
+
 class TestBootmenuAppDescriptor(unittest.TestCase):
     """Contract validation for bootmenu-app/app.ini."""
 
     def test_bootmenu_app_ini_zero_flash_contract(self) -> None:
         ini_path = REPO_ROOT / "bootmenu-app" / "app.ini"
         raw_text = ini_path.read_text(encoding="utf-8")
+        validate_app_ini_contract(raw_text)
 
-        parser = configparser.ConfigParser(interpolation=None)
-        parser.read_string("[bootmenu]\n" + raw_text)
-        section = parser["bootmenu"]
+        tampered_cases = [
+            ("data=rw", raw_text.replace("data=none", "data=rw")),
+            ("gui=fb", raw_text.replace("gui=none", "gui=fb")),
+            ("exe=bad;cmd", raw_text.replace("exe=launch-kernel.sh", "exe=bad;cmd")),
+            ("run_from=nand", raw_text.replace("run_from=stick", "run_from=nand")),
+        ]
+        for label, bad_ini in tampered_cases:
+            with self.subTest(tampered=label):
+                with self.assertRaises(ValueError):
+                    validate_app_ini_contract(bad_ini)
 
-        self.assertEqual(section.get("data"), "none")
-        self.assertEqual(section.get("gui"), "none")
-        self.assertEqual(section.get("exe"), "launch-kernel.sh")
-        self.assertEqual(section.get("run_from"), "stick")
-        self.assertTrue(section.get("name", "").strip())
-        self.assertTrue(section.get("description", "").strip())
 
-        for key, value in section.items():
-            combined = f"{key}={value}"
-            self.assertNotIn("/dev/mtd", combined)
-            self.assertNotIn("/dev/ubi", combined)
-            self.assertNotIn("/dev/mmcblk0", combined)
+def _find_powershell() -> tuple[str, bool]:
+    """Return (ps_exe, is_windows_ps) on Windows, WSL2, or Linux CI."""
+    if os.name == "nt":
+        ps = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if ps:
+            return ps, ps.lower().endswith("powershell.exe")
+        raise RuntimeError("No PowerShell executable found on Windows PATH")
+    pwsh = shutil.which("pwsh")
+    if pwsh:
+        return pwsh, False
+    wsl_win_ps = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+    if wsl_win_ps.is_file():
+        return str(wsl_win_ps), True
+    raise RuntimeError("Neither pwsh nor Windows powershell.exe found")
+
+
+def _to_ps_path(path: Path, is_windows_ps: bool) -> str:
+    abs_path = os.path.abspath(str(path))
+    if os.name == "nt" or not is_windows_ps:
+        return abs_path
+    match = re.match(r"^/mnt/([a-zA-Z])(/.*)?$", abs_path)
+    if match:
+        drive = match.group(1).upper()
+        rest = (match.group(2) or "\\").replace("/", "\\")
+        return f"{drive}:{rest}"
+    parent_proc = subprocess.run(
+        ["wslpath", "-w", os.path.dirname(abs_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if parent_proc.returncode == 0 and parent_proc.stdout.strip():
+        return parent_proc.stdout.strip().rstrip("\\") + "\\" + os.path.basename(abs_path)
+    return abs_path
+
+
+_WIN_TEMP_IN_WSL_CACHE: Path | None = None
+
+
+@contextlib.contextmanager
+def _ps_accessible_tempdir(is_windows_ps: bool) -> Iterator[Path]:
+    """Create a temp dir accessible via local drive path (no UNC) to PowerShell."""
+    global _WIN_TEMP_IN_WSL_CACHE
+    if os.name != "nt" and is_windows_ps:
+        if _WIN_TEMP_IN_WSL_CACHE is None:
+            cmd_proc = subprocess.run(
+                ["/mnt/c/Windows/System32/cmd.exe", "/c", "echo", "%TEMP%"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            win_tmp = cmd_proc.stdout.strip()
+            wsl_proc = subprocess.run(
+                ["wslpath", "-u", win_tmp],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            _WIN_TEMP_IN_WSL_CACHE = Path(wsl_proc.stdout.strip())
+        tmp_path = Path(tempfile.mkdtemp(prefix="sp16_usb_", dir=str(_WIN_TEMP_IN_WSL_CACHE)))
+    else:
+        tmp_path = Path(tempfile.mkdtemp(prefix="sp16_usb_"))
+    try:
+        yield tmp_path
+    finally:
+        for attempt in range(10):
+            try:
+                shutil.rmtree(tmp_path)
+                break
+            except OSError:
+                if attempt == 9:
+                    shutil.rmtree(tmp_path, ignore_errors=True)
+                else:
+                    time.sleep(0.05)
+
+
+class TestStageUsbGuard(unittest.TestCase):
+    """Black-box PowerShell safety guard tests for tools/stage-usb.ps1."""
+
+    STAGE_USB_PS1 = REPO_ROOT / "tools" / "stage-usb.ps1"
+
+    def _run_sandboxed_stage_usb(
+        self,
+        ps_exe: str,
+        is_windows_ps: bool,
+        *,
+        drive_letter: str,
+        source_dir_arg: str,
+        mock_drive_type: int,
+        mock_fs: str,
+        mock_bus: str,
+        inject_nul: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        with _ps_accessible_tempdir(is_windows_ps) as runner_dir:
+            runner_ps1 = runner_dir / "run_stage_usb_sandbox.ps1"
+            runner_ps1.write_text(
+                textwrap.dedent(
+                    """\
+                    param(
+                        [string]$ScriptPath,
+                        [string]$DriveLetter,
+                        [string]$SourceDirArg,
+                        [int]$MockDriveType,
+                        [string]$MockFs,
+                        [string]$MockBus,
+                        [int]$InjectNul
+                    )
+                    $ErrorActionPreference = 'Stop'
+                    function Get-CimInstance {
+                        param([string]$ClassName, [string]$Filter)
+                        [PSCustomObject]@{ DriveType = $MockDriveType; FileSystem = $MockFs }
+                    }
+                    function Get-Partition {
+                        param([string]$DriveLetter)
+                        [PSCustomObject]@{ DriveLetter = $DriveLetter }
+                    }
+                    function Get-Disk {
+                        param([Parameter(ValueFromPipeline=$true)]$InputObject)
+                        process { [PSCustomObject]@{ BusType = $MockBus } }
+                    }
+                    $src = $SourceDirArg
+                    if ($InjectNul -eq 1) {
+                        $src = $SourceDirArg + [char]0 + 'bad'
+                    }
+                    $driveName = $DriveLetter.TrimEnd(':').ToUpperInvariant()
+                    $createdMockDrive = $false
+                    if (-not (Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue)) {
+                        $null = New-PSDrive -Name $driveName -PSProvider FileSystem -Root ([System.IO.Path]::GetTempPath()) -Scope Script
+                        $createdMockDrive = $true
+                    }
+                    try {
+                        & $ScriptPath -DriveLetter $DriveLetter -SourceDir $src -DryRun
+                    } finally {
+                        if ($createdMockDrive) {
+                            Remove-PSDrive -Name $driveName -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                    """
+                ),
+                encoding="utf-8",
+            )
+            cmd = [
+                ps_exe,
+                "-NoProfile",
+            ]
+            if is_windows_ps:
+                cmd.extend(["-ExecutionPolicy", "Bypass"])
+            cmd.extend(
+                [
+                    "-File",
+                    _to_ps_path(runner_ps1, is_windows_ps),
+                    "-ScriptPath",
+                    _to_ps_path(self.STAGE_USB_PS1, is_windows_ps),
+                    "-DriveLetter",
+                    drive_letter,
+                    "-SourceDirArg",
+                    source_dir_arg,
+                    "-MockDriveType",
+                    str(mock_drive_type),
+                    "-MockFs",
+                    mock_fs,
+                    "-MockBus",
+                    mock_bus,
+                    "-InjectNul",
+                    "1" if inject_nul else "0",
+                ]
+            )
+            return subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+
+    def test_real_windows_fixed_drive_c_refused(self) -> None:
+        ps_exe, is_windows_ps = _find_powershell()
+        if is_windows_ps:
+            with _ps_accessible_tempdir(is_windows_ps) as sandbox:
+                (sandbox / "payload.bin").write_bytes(b"ok")
+                before = snapshot_tree(sandbox)
+                cmd = [
+                    ps_exe,
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    _to_ps_path(self.STAGE_USB_PS1, is_windows_ps),
+                    "-DriveLetter",
+                    "C",
+                    "-SourceDir",
+                    _to_ps_path(sandbox, is_windows_ps),
+                    "-DryRun",
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertIn("DriveType=3", proc.stdout + proc.stderr)
+                self.assertEqual(before, snapshot_tree(sandbox))
+
+    def test_sandboxed_stage_usb_guards_happy_and_rejection_vectors(self) -> None:
+        ps_exe, is_windows_ps = _find_powershell()
+
+        with _ps_accessible_tempdir(is_windows_ps) as sandbox:
+            src_dir = sandbox / "single_file_src"
+            src_dir.mkdir()
+            (src_dir / "zImage-sp16-dtb").write_bytes(b"\x00" * 64)
+            bad_dir = sandbox / "subucom_spi0.0"
+            bad_dir.mkdir()
+            (bad_dir / "payload.bin").write_bytes(b"ok")
+            src_ps = _to_ps_path(src_dir, is_windows_ps)
+            bad_dir_ps = _to_ps_path(bad_dir, is_windows_ps)
+            before = snapshot_tree(src_dir)
+            before_bad = snapshot_tree(bad_dir)
+
+            cases = [
+                {
+                    "label": "happy_single_file",
+                    "src": src_ps,
+                    "dtype": 2,
+                    "fs": "FAT32",
+                    "bus": "USB",
+                    "nul": False,
+                    "expect_zero": True,
+                },
+                {
+                    "label": "fixed_drive_type3",
+                    "src": src_ps,
+                    "dtype": 3,
+                    "fs": "FAT32",
+                    "bus": "USB",
+                    "nul": False,
+                    "expect_zero": False,
+                },
+                {
+                    "label": "ntfs_filesystem",
+                    "src": src_ps,
+                    "dtype": 2,
+                    "fs": "NTFS",
+                    "bus": "USB",
+                    "nul": False,
+                    "expect_zero": False,
+                },
+                {
+                    "label": "sata_bustype",
+                    "src": src_ps,
+                    "dtype": 2,
+                    "fs": "FAT32",
+                    "bus": "SATA",
+                    "nul": False,
+                    "expect_zero": False,
+                },
+                {
+                    "label": "forbidden_existing_subucom",
+                    "src": bad_dir_ps,
+                    "dtype": 2,
+                    "fs": "FAT32",
+                    "bus": "USB",
+                    "nul": False,
+                    "expect_zero": False,
+                },
+                {
+                    "label": "forbidden_subucom",
+                    "src": "C:\\subucom_spi0.0",
+                    "dtype": 2,
+                    "fs": "FAT32",
+                    "bus": "USB",
+                    "nul": False,
+                    "expect_zero": False,
+                },
+                {
+                    "label": "forbidden_dev_mtd",
+                    "src": "/dev/mtd0",
+                    "dtype": 2,
+                    "fs": "FAT32",
+                    "bus": "USB",
+                    "nul": False,
+                    "expect_zero": False,
+                },
+                {
+                    "label": "nul_byte",
+                    "src": src_ps,
+                    "dtype": 2,
+                    "fs": "FAT32",
+                    "bus": "USB",
+                    "nul": True,
+                    "expect_zero": False,
+                },
+                {
+                    "label": "unc_path",
+                    "src": "\\\\server\\share\\dir",
+                    "dtype": 2,
+                    "fs": "FAT32",
+                    "bus": "USB",
+                    "nul": False,
+                    "expect_zero": False,
+                },
+                {
+                    "label": "traversal_dotdot",
+                    "src": src_ps + "\\..\\bad",
+                    "dtype": 2,
+                    "fs": "FAT32",
+                    "bus": "USB",
+                    "nul": False,
+                    "expect_zero": False,
+                },
+            ]
+            cases_json = sandbox / "cases.json"
+            cases_json.write_text(json.dumps(cases), encoding="utf-8")
+            batch_ps1 = sandbox / "run_batch.ps1"
+            batch_ps1.write_text(
+                textwrap.dedent(
+                    """\
+                    param([string]$ScriptPath, [string]$CasesPath)
+                    $ErrorActionPreference = 'Stop'
+                    $cases = Get-Content -LiteralPath $CasesPath -Raw | ConvertFrom-Json
+                    $createdMockDrive = $false
+                    if (-not (Get-PSDrive -Name 'E' -ErrorAction SilentlyContinue)) {
+                        $null = New-PSDrive -Name 'E' -PSProvider FileSystem -Root ([System.IO.Path]::GetDirectoryName($CasesPath)) -Scope Script
+                        $createdMockDrive = $true
+                    }
+                    $results = @()
+                    try {
+                        foreach ($c in $cases) {
+                            $res = & {
+                                $mockType = [int]$c.dtype
+                                $mockFs = [string]$c.fs
+                                $mockBus = [string]$c.bus
+                                function Get-CimInstance {
+                                    param([string]$ClassName, [string]$Filter)
+                                    [PSCustomObject]@{ DriveType = $mockType; FileSystem = $mockFs }
+                                }
+                                function Get-Partition {
+                                    param([string]$DriveLetter)
+                                    [PSCustomObject]@{ DriveLetter = $DriveLetter }
+                                }
+                                function Get-Disk {
+                                    param([Parameter(ValueFromPipeline=$true)]$InputObject)
+                                    process { [PSCustomObject]@{ BusType = $mockBus } }
+                                }
+                                $s = [string]$c.src
+                                if ($c.nul) { $s = $s + [char]0 + 'bad' }
+                                $global:LASTEXITCODE = 0
+                                try {
+                                    $txt = (& $ScriptPath -DriveLetter 'E' -SourceDir $s -DryRun 2>&1 | Out-String)
+                                    $code = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+                                    [PSCustomObject]@{ label = $c.label; rc = $code; out = $txt }
+                                } catch {
+                                    [PSCustomObject]@{ label = $c.label; rc = 1; out = $_.Exception.Message }
+                                }
+                            }
+                            $results += $res
+                        }
+                    } finally {
+                        if ($createdMockDrive) {
+                            Remove-PSDrive -Name 'E' -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                    $results | ConvertTo-Json -Compress
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            cmd = [ps_exe, "-NoProfile"]
+            if is_windows_ps:
+                cmd.extend(["-ExecutionPolicy", "Bypass"])
+            cmd.extend(
+                [
+                    "-File",
+                    _to_ps_path(batch_ps1, is_windows_ps),
+                    "-ScriptPath",
+                    _to_ps_path(self.STAGE_USB_PS1, is_windows_ps),
+                    "-CasesPath",
+                    _to_ps_path(cases_json, is_windows_ps),
+                ]
+            )
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            parsed = json.loads(proc.stdout.strip())
+            by_label = {item["label"]: item for item in parsed}
+
+            for case in cases:
+                with self.subTest(case=case["label"]):
+                    entry = by_label[case["label"]]
+                    if case["expect_zero"]:
+                        self.assertEqual(entry["rc"], 0, msg=entry["out"])
+                        self.assertIn("BusType=USB", entry["out"])
+                        self.assertIn("zImage-sp16-dtb", entry["out"])
+                    else:
+                        self.assertNotEqual(entry["rc"], 0, msg=entry["out"])
+                        if case["label"] in (
+                            "forbidden_existing_subucom",
+                            "forbidden_subucom",
+                            "forbidden_dev_mtd",
+                        ):
+                            self.assertIn(
+                                "unsafe flash device reference",
+                                entry["out"].lower(),
+                                msg=entry["out"],
+                            )
+            self.assertEqual(before, snapshot_tree(src_dir))
+            self.assertEqual(before_bad, snapshot_tree(bad_dir))
+
+    def test_sandboxed_stage_usb_rejects_reparse_point_junction_or_symlink(self) -> None:
+        ps_exe, is_windows_ps = _find_powershell()
+
+        with _ps_accessible_tempdir(is_windows_ps) as sandbox:
+            target_dir = sandbox / "real_target"
+            target_dir.mkdir()
+            (target_dir / "payload.bin").write_bytes(b"data")
+            link_dir = sandbox / "reparse_src"
+
+            try:
+                if is_windows_ps:
+                    target_win = _to_ps_path(target_dir, True)
+                    link_win = _to_ps_path(link_dir, True)
+                    mk_cmd = (
+                        ["cmd.exe", "/c", "mklink", "/J", link_win, target_win]
+                        if os.name == "nt"
+                        else [
+                            "/mnt/c/Windows/System32/cmd.exe",
+                            "/c",
+                            "mklink",
+                            "/J",
+                            link_win,
+                            target_win,
+                        ]
+                    )
+                    mk_proc = subprocess.run(
+                        mk_cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                    self.assertEqual(mk_proc.returncode, 0, msg=mk_proc.stdout + mk_proc.stderr)
+                else:
+                    os.symlink(target_dir, link_dir)
+
+                proc = self._run_sandboxed_stage_usb(
+                    ps_exe,
+                    is_windows_ps,
+                    drive_letter="E",
+                    source_dir_arg=_to_ps_path(link_dir, is_windows_ps),
+                    mock_drive_type=2,
+                    mock_fs="FAT32",
+                    mock_bus="USB",
+                )
+                self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertIn("reparse point", (proc.stdout + proc.stderr).lower())
+            finally:
+                if link_dir.exists() or link_dir.is_symlink():
+                    if is_windows_ps:
+                        link_win = _to_ps_path(link_dir, True)
+                        del_cmd = (
+                            ["cmd.exe", "/c", "rmdir", link_win]
+                            if os.name == "nt"
+                            else ["/mnt/c/Windows/System32/cmd.exe", "/c", "rmdir", link_win]
+                        )
+                        del_proc = subprocess.run(
+                            del_cmd,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            check=False,
+                        )
+                        if del_proc.returncode != 0:
+                            if link_dir.is_symlink():
+                                link_dir.unlink()
+                            elif link_dir.exists():
+                                os.rmdir(link_dir)
+                    else:
+                        os.unlink(link_dir)
 
 
 class TestWave0ExitGateIntegrity(unittest.TestCase):
