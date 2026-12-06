@@ -1,0 +1,5 @@
+obj-m += kexec_ram.o
+kexec_ram-y := kexec_ram_mod.o kexec_validate.o kexec_trampoline.o
+
+ccflags-y += -I$(src) -Werror=implicit-function-declaration
+asflags-y += -I$(src)
