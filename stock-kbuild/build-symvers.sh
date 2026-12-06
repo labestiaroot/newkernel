@@ -126,13 +126,16 @@ make -j"$JOBS" -C "$KSRC_DIR" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" modules_pr
 make -j"$JOBS" -C "$KSRC_DIR" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" scripts/mod/modpost
 
 HELLO_DIR="$REPO_ROOT/loader/hello_probe"
-if [ -f "$HELLO_DIR/Makefile" ]; then
-  mkdir -p "$OUT_DIR"
+if [ -f "$HELLO_DIR/Makefile" ] && [ -f "$HELLO_DIR/hello_probe.c" ]; then
+  HELLO_BUILD_DIR="$WORK_DIR/build-hello-probe"
+  mkdir -p "$OUT_DIR" "$HELLO_BUILD_DIR"
+  cp "$HELLO_DIR/hello_probe.c" "$HELLO_BUILD_DIR/hello_probe.c"
+  cp "$HELLO_DIR/Makefile" "$HELLO_BUILD_DIR/Makefile"
   make -C "$KSRC_DIR" ARCH=arm CROSS_COMPILE="$CROSS_COMPILE" \
-    M="$HELLO_DIR" \
+    M="$HELLO_BUILD_DIR" \
     KBUILD_EXTRA_SYMBOLS="$SYMVERS_FILE" \
     modules
-  cp "$HELLO_DIR/hello_probe.ko" "$OUT_DIR/hello_probe.ko"
+  cp "$HELLO_BUILD_DIR/hello_probe.ko" "$OUT_DIR/hello_probe.ko"
   python3 "$SCRIPT_DIR/extract_symvers.py" \
     --check-abi "$OUT_DIR/hello_probe.ko" \
     --symvers "$SYMVERS_FILE"

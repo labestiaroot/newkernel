@@ -9,6 +9,11 @@ dist/
 *.symvers
 !stock-kbuild/Module.symvers
 *.order
+*.cmd
+.*.cmd
+.tmp_versions/
+Module.markers
+modules.order
 *.dtb
 *.dtbo
 zImage*
