@@ -538,7 +538,19 @@ class TestStageUsbGuard(unittest.TestCase):
                     if ($InjectNul -eq 1) {
                         $src = $SourceDirArg + [char]0 + 'bad'
                     }
-                    & $ScriptPath -DriveLetter $DriveLetter -SourceDir $src -DryRun
+                    $driveName = $DriveLetter.TrimEnd(':').ToUpperInvariant()
+                    $createdMockDrive = $false
+                    if (-not (Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue)) {
+                        $null = New-PSDrive -Name $driveName -PSProvider FileSystem -Root ([System.IO.Path]::GetTempPath()) -Scope Script
+                        $createdMockDrive = $true
+                    }
+                    try {
+                        & $ScriptPath -DriveLetter $DriveLetter -SourceDir $src -DryRun
+                    } finally {
+                        if ($createdMockDrive) {
+                            Remove-PSDrive -Name $driveName -Force -ErrorAction SilentlyContinue
+                        }
+                    }
                     """
                 ),
                 encoding="utf-8",
@@ -727,36 +739,47 @@ class TestStageUsbGuard(unittest.TestCase):
                     param([string]$ScriptPath, [string]$CasesPath)
                     $ErrorActionPreference = 'Stop'
                     $cases = Get-Content -LiteralPath $CasesPath -Raw | ConvertFrom-Json
+                    $createdMockDrive = $false
+                    if (-not (Get-PSDrive -Name 'E' -ErrorAction SilentlyContinue)) {
+                        $null = New-PSDrive -Name 'E' -PSProvider FileSystem -Root ([System.IO.Path]::GetDirectoryName($CasesPath)) -Scope Script
+                        $createdMockDrive = $true
+                    }
                     $results = @()
-                    foreach ($c in $cases) {
-                        $res = & {
-                            $mockType = [int]$c.dtype
-                            $mockFs = [string]$c.fs
-                            $mockBus = [string]$c.bus
-                            function Get-CimInstance {
-                                param([string]$ClassName, [string]$Filter)
-                                [PSCustomObject]@{ DriveType = $mockType; FileSystem = $mockFs }
+                    try {
+                        foreach ($c in $cases) {
+                            $res = & {
+                                $mockType = [int]$c.dtype
+                                $mockFs = [string]$c.fs
+                                $mockBus = [string]$c.bus
+                                function Get-CimInstance {
+                                    param([string]$ClassName, [string]$Filter)
+                                    [PSCustomObject]@{ DriveType = $mockType; FileSystem = $mockFs }
+                                }
+                                function Get-Partition {
+                                    param([string]$DriveLetter)
+                                    [PSCustomObject]@{ DriveLetter = $DriveLetter }
+                                }
+                                function Get-Disk {
+                                    param([Parameter(ValueFromPipeline=$true)]$InputObject)
+                                    process { [PSCustomObject]@{ BusType = $mockBus } }
+                                }
+                                $s = [string]$c.src
+                                if ($c.nul) { $s = $s + [char]0 + 'bad' }
+                                $global:LASTEXITCODE = 0
+                                try {
+                                    $txt = (& $ScriptPath -DriveLetter 'E' -SourceDir $s -DryRun 2>&1 | Out-String)
+                                    $code = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
+                                    [PSCustomObject]@{ label = $c.label; rc = $code; out = $txt }
+                                } catch {
+                                    [PSCustomObject]@{ label = $c.label; rc = 1; out = $_.Exception.Message }
+                                }
                             }
-                            function Get-Partition {
-                                param([string]$DriveLetter)
-                                [PSCustomObject]@{ DriveLetter = $DriveLetter }
-                            }
-                            function Get-Disk {
-                                param([Parameter(ValueFromPipeline=$true)]$InputObject)
-                                process { [PSCustomObject]@{ BusType = $mockBus } }
-                            }
-                            $s = [string]$c.src
-                            if ($c.nul) { $s = $s + [char]0 + 'bad' }
-                            $global:LASTEXITCODE = 0
-                            try {
-                                $txt = (& $ScriptPath -DriveLetter 'E' -SourceDir $s -DryRun 2>&1 | Out-String)
-                                $code = if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }
-                                [PSCustomObject]@{ label = $c.label; rc = $code; out = $txt }
-                            } catch {
-                                [PSCustomObject]@{ label = $c.label; rc = 1; out = $_.Exception.Message }
-                            }
+                            $results += $res
                         }
-                        $results += $res
+                    } finally {
+                        if ($createdMockDrive) {
+                            Remove-PSDrive -Name 'E' -Force -ErrorAction SilentlyContinue
+                        }
                     }
                     $results | ConvertTo-Json -Compress
                     """
