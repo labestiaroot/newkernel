@@ -1,0 +1,285 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+
+resolve_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$REPO_ROOT/$1" ;;
+  esac
+}
+
+DTB_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dtb-only)
+      DTB_ONLY=1
+      ;;
+    *)
+      echo "error: unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+WORK_DIR=$(resolve_path "${WORK_DIR:-work}")
+CACHE_DIR=$(resolve_path "${CACHE_DIR:-$WORK_DIR/cache}")
+OUT_DIR=$(resolve_path "${OUT_DIR:-out}")
+CROSS_COMPILE=${CROSS_COMPILE:-arm-linux-gnueabihf-}
+SKIP_INITRAMFS=${SKIP_INITRAMFS:-0}
+
+LOCK_FILE="$SCRIPT_DIR/upstream-ref.lock.json"
+CONFIG_FRAGMENT="$SCRIPT_DIR/configs/sp16.config"
+DTS_FILE="$SCRIPT_DIR/dts/imx6q-toraiz-sp16.dts"
+PATCH_SERIES="$SCRIPT_DIR/patches/series"
+
+for req in "$LOCK_FILE" "$CONFIG_FRAGMENT" "$DTS_FILE" "$PATCH_SERIES"; do
+  if [ ! -f "$req" ]; then
+    echo "error: required kernel artifact missing: $req" >&2
+    exit 1
+  fi
+done
+
+if ! command -v "${CROSS_COMPILE}gcc" >/dev/null 2>&1; then
+  echo "error: cross compiler not found in PATH: ${CROSS_COMPILE}gcc" >&2
+  exit 1
+fi
+
+KERNEL_CC="${CROSS_COMPILE}gcc"
+if command -v ccache >/dev/null 2>&1; then
+  KERNEL_CC="ccache ${CROSS_COMPILE}gcc"
+fi
+
+LOCK_INFO=$(python3 - "$LOCK_FILE" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    data = json.load(handle)
+
+for key in ("version", "tarballUrl", "tarballSha256", "arch", "defconfig"):
+    val = data.get(key, "")
+    if not val:
+        sys.stderr.write(f"error: upstream-ref.lock.json missing {key}\n")
+        sys.exit(1)
+    print(val)
+PY
+)
+
+KVER=$(printf '%s\n' "$LOCK_INFO" | sed -n '1p')
+TARBALL_URL=$(printf '%s\n' "$LOCK_INFO" | sed -n '2p')
+TARBALL_SHA256=$(printf '%s\n' "$LOCK_INFO" | sed -n '3p')
+KARCH=$(printf '%s\n' "$LOCK_INFO" | sed -n '4p')
+DEFCONFIG=$(printf '%s\n' "$LOCK_INFO" | sed -n '5p')
+
+mkdir -p "$WORK_DIR" "$CACHE_DIR" "$OUT_DIR"
+TARBALL="$CACHE_DIR/linux-$KVER.tar.xz"
+
+verify_sha256() {
+  target_file=$1
+  expected_sha=$2
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha=$(sha256sum "$target_file" | awk '{print $1}')
+  else
+    actual_sha=$(openssl dgst -sha256 "$target_file" | awk '{print $NF}')
+  fi
+  [ "$actual_sha" = "$expected_sha" ]
+}
+
+if [ ! -f "$TARBALL" ]; then
+  PART_FILE="$TARBALL.part"
+  rm -f "$PART_FILE"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL -o "$PART_FILE" "$TARBALL_URL"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$PART_FILE" "$TARBALL_URL"
+  else
+    echo "error: neither curl nor wget is available to fetch $TARBALL_URL" >&2
+    exit 1
+  fi
+  mv "$PART_FILE" "$TARBALL"
+fi
+
+if ! verify_sha256 "$TARBALL" "$TARBALL_SHA256"; then
+  echo "error: SHA-256 verification failed for $TARBALL (expected $TARBALL_SHA256)" >&2
+  rm -f "$TARBALL"
+  exit 1
+fi
+
+KSRC_BASE="$WORK_DIR/src"
+KSRC_DIR="$KSRC_BASE/linux-$KVER"
+EXTRACT_STAMP="$KSRC_DIR/.extracted.ok"
+
+if [ ! -f "$EXTRACT_STAMP" ]; then
+  mkdir -p "$KSRC_BASE"
+  tar -xJf "$TARBALL" -C "$KSRC_BASE"
+  : > "$EXTRACT_STAMP"
+fi
+
+PATCH_STAMP="$KSRC_DIR/.sp16-patches.ok"
+if [ ! -f "$PATCH_STAMP" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|'#'*)
+        continue
+        ;;
+    esac
+    patch_name=$(printf '%s\n' "$line" | awk '{print $1}')
+    patch_path="$SCRIPT_DIR/patches/$patch_name"
+    if [ ! -f "$patch_path" ]; then
+      echo "error: listed kernel patch missing: $patch_path" >&2
+      exit 1
+    fi
+    if patch -d "$KSRC_DIR" -p1 -N --dry-run < "$patch_path" >/dev/null 2>&1; then
+      patch -d "$KSRC_DIR" -p1 -N --batch < "$patch_path"
+    elif ! patch -d "$KSRC_DIR" -p1 -R --dry-run < "$patch_path" >/dev/null 2>&1; then
+      echo "error: failed to apply kernel patch: $patch_path" >&2
+      exit 1
+    fi
+  done < "$PATCH_SERIES"
+  : > "$PATCH_STAMP"
+fi
+
+DTS_TARGET_DIR="$KSRC_DIR/arch/arm/boot/dts/nxp/imx"
+if [ ! -d "$DTS_TARGET_DIR" ]; then
+  echo "error: expected i.MX DTS directory missing: $DTS_TARGET_DIR" >&2
+  exit 1
+fi
+cp "$DTS_FILE" "$DTS_TARGET_DIR/imx6q-toraiz-sp16.dts"
+
+INITRAMFS_CPIO=""
+if [ "$DTB_ONLY" = "0" ] && [ "$SKIP_INITRAMFS" != "1" ]; then
+  INITRAMFS_SCRIPT="$REPO_ROOT/initramfs/build-initramfs.sh"
+  if [ -f "$INITRAMFS_SCRIPT" ]; then
+    WORK_DIR="$WORK_DIR" sh "$INITRAMFS_SCRIPT"
+  fi
+  for cand in \
+    "$WORK_DIR/initramfs/initramfs.cpio.gz" \
+    "$WORK_DIR/initramfs/initramfs.cpio" \
+    "$OUT_DIR/initramfs-sp16.cpio.gz" \
+    "$OUT_DIR/initramfs.cpio.gz" \
+    "$OUT_DIR/initramfs-sp16.cpio" \
+    "$OUT_DIR/initramfs.cpio"; do
+    if [ -f "$cand" ]; then
+      INITRAMFS_CPIO="$cand"
+      break
+    fi
+  done
+  if [ -z "$INITRAMFS_CPIO" ]; then
+    echo "error: initramfs archive not found after running $INITRAMFS_SCRIPT" >&2
+    exit 1
+  fi
+fi
+
+BUILD_DIR="$WORK_DIR/build-kernel-6.12"
+mkdir -p "$BUILD_DIR"
+
+KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-builder}
+KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-sp16-cleanroom}
+export KBUILD_BUILD_USER KBUILD_BUILD_HOST
+
+JOBS=1
+if command -v nproc >/dev/null 2>&1; then
+  JOBS=$(nproc)
+fi
+
+if [ ! -f "$KSRC_DIR/arch/$KARCH/configs/$DEFCONFIG" ]; then
+  if [ "$DEFCONFIG" = "imx_v7_defconfig" ] && [ -f "$KSRC_DIR/arch/$KARCH/configs/imx_v6_v7_defconfig" ]; then
+    DEFCONFIG="imx_v6_v7_defconfig"
+  else
+    echo "error: defconfig missing: $KSRC_DIR/arch/$KARCH/configs/$DEFCONFIG" >&2
+    exit 1
+  fi
+fi
+
+make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" "$DEFCONFIG"
+
+TMP_INITRAMFS_CFG=""
+cleanup_tmp_cfg() {
+  if [ -n "$TMP_INITRAMFS_CFG" ] && [ -f "$TMP_INITRAMFS_CFG" ]; then
+    rm -f "$TMP_INITRAMFS_CFG"
+  fi
+}
+trap cleanup_tmp_cfg EXIT
+
+if [ -n "$INITRAMFS_CPIO" ]; then
+  TMP_INITRAMFS_CFG="$BUILD_DIR/.sp16-initramfs.fragment"
+  printf 'CONFIG_INITRAMFS_SOURCE="%s"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n' "$INITRAMFS_CPIO" > "$TMP_INITRAMFS_CFG"
+  "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
+else
+  "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT"
+fi
+
+make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" olddefconfig
+
+DTB_REL="nxp/imx/imx6q-toraiz-sp16.dtb"
+make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" "$DTB_REL"
+
+BUILT_DTB="$BUILD_DIR/arch/arm/boot/dts/$DTB_REL"
+if [ ! -f "$BUILT_DTB" ]; then
+  echo "error: DTB was not produced: $BUILT_DTB" >&2
+  exit 1
+fi
+cp "$BUILT_DTB" "$OUT_DIR/imx6q-toraiz-sp16.dtb"
+
+python3 - "$OUT_DIR/imx6q-toraiz-sp16.dtb" <<'PY'
+import struct
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    data = f.read()
+if len(data) < 40:
+    sys.stderr.write("error: DTB too small\n")
+    sys.exit(1)
+magic, totalsize = struct.unpack_from(">II", data, 0)
+if magic != 0xD00DFEED or totalsize != len(data):
+    sys.stderr.write(f"error: invalid DTB header magic=0x{magic:08x} totalsize={totalsize} len={len(data)}\n")
+    sys.exit(1)
+print(f"DTB OK: {sys.argv[1]} ({len(data)} bytes)")
+PY
+
+if [ "$DTB_ONLY" = "1" ]; then
+  exit 0
+fi
+
+make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" zImage
+
+BUILT_ZIMAGE="$BUILD_DIR/arch/arm/boot/zImage"
+if [ ! -f "$BUILT_ZIMAGE" ]; then
+  echo "error: zImage was not produced: $BUILT_ZIMAGE" >&2
+  exit 1
+fi
+
+OUT_ZIMAGE_DTB="$OUT_DIR/zImage-sp16-dtb"
+cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" > "$OUT_ZIMAGE_DTB"
+
+python3 - "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" "$OUT_ZIMAGE_DTB" <<'PY'
+import struct
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    zimg = f.read()
+with open(sys.argv[2], "rb") as f:
+    dtb = f.read()
+with open(sys.argv[3], "rb") as f:
+    comb = f.read()
+
+if len(comb) > 16777216:
+    sys.stderr.write(f"error: zImage-sp16-dtb exceeds 16 MiB ({len(comb)} bytes)\n")
+    sys.exit(1)
+if len(zimg) < 64:
+    sys.stderr.write("error: zImage too small\n")
+    sys.exit(1)
+(zmagic,) = struct.unpack_from("<I", zimg, 0x24)
+if zmagic != 0x016F2818:
+    sys.stderr.write(f"error: invalid ARM zImage magic 0x{zmagic:08x}\n")
+    sys.exit(1)
+(fdt_magic,) = struct.unpack_from(">I", comb, len(zimg))
+if fdt_magic != 0xD00DFEED:
+    sys.stderr.write(f"error: invalid appended FDT magic 0x{fdt_magic:08x}\n")
+    sys.exit(1)
+print(f"zImage-sp16-dtb OK: {sys.argv[3]} ({len(comb)} bytes = zImage {len(zimg)} + dtb {len(dtb)})")
+PY

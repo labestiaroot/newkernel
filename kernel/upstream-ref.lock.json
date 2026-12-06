@@ -1,6 +1,9 @@
 {
   "repo": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
   "series": "6.12.y",
+  "version": "6.12.120",
+  "tarballUrl": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz",
+  "tarballSha256": "00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24",
   "arch": "arm",
   "defconfig": "imx_v7_defconfig",
   "configFragment": "kernel/configs/sp16.config",
@@ -8,5 +11,5 @@
   "appendedDtb": true,
   "preemptRt": true,
   "gpuStack": "etnaviv",
-  "status": "lock-ready-for-w4"
+  "status": "w4-pinned"
 }
