@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-05
+
+### Added
+- Wave 4 Stage 3 Mainline Linux `6.12.120` LTS (`PREEMPT_RT` + `etnaviv`) build system ([kernel/upstream-ref.lock.json](kernel/upstream-ref.lock.json), [kernel/configs/sp16.config](kernel/configs/sp16.config), [kernel/dts/imx6q-toraiz-sp16.dts](kernel/dts/imx6q-toraiz-sp16.dts), [kernel/build.sh](kernel/build.sh)) producing appended-DTB `out/zImage-sp16-dtb` and `out/imx6q-toraiz-sp16.dtb`.
+- Minimal `armhf` Stage 3 initramfs runtime ([initramfs/stage3_init.c](initramfs/stage3_init.c), [initramfs/init](initramfs/init), [initramfs/build-initramfs.sh](initramfs/build-initramfs.sh)) mounting `/proc`/`/sys`/`/dev`, bringing up `eth0` (`LAN8720A-CP`), collecting `ramoops` retention logs, and painting Stage 3 `fb0` visual postcodes.
+- Stage 3 Mainline `6.12 LTS` bring-up runbook ([docs/01-bringup/STAGE3-MAINLINE-6-12-RUNBOOK.md](docs/01-bringup/STAGE3-MAINLINE-6-12-RUNBOOK.md)).
+- Wave 4 QEMU ARM boot smoke harness (`tests/qemu-smoke.sh`) and mainline kernel/DTS/initramfs verification suite (`tests/test_wave4_mainline.py`).
+
+### Changed
+- Activated native `ubuntu-24.04` `kernel-6-12` and `qemu-smoke` CI jobs in [.github/workflows/ci.yml](.github/workflows/ci.yml) with `arm-linux-gnueabihf` + `ccache` + kernel tarball caching, `<= 16 MiB` `zImage-sp16-dtb` gate, `stage3-mainline-6-12-zimage-dtb` artifact handoff, and `qemu-system-arm` boot verification.
+- Bumped project version in [VERSION](VERSION) to `0.4.0`.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added

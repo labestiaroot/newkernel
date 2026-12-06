@@ -179,32 +179,57 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - name: Build mainline-6.12 toolchain
-        if: hashFiles('kernel/dts/imx6q-toraiz-sp16.dts') != ''
-        uses: docker/build-push-action@v6
-        with:
-          context: toolchain/mainline-6.12
-          tags: newkernel-mainline-6.12:1
-          load: true
-          cache-from: type=gha,scope=toolchain-mainline-6.12
-          cache-to: type=gha,mode=max,scope=toolchain-mainline-6.12
-      - name: Validate DTS & kernel build entrypoints
-        if: hashFiles('kernel/dts/imx6q-toraiz-sp16.dts') != ''
+      - name: Install ARMv7 hard-float toolchain and kernel build dependencies
         run: |
-          if [ -f kernel/build.sh ]; then
-            sh kernel/build.sh
-          else
-            docker run --rm -v "${PWD}:/workspace" newkernel-mainline-6.12:1 dtc -I dts -O dtb -o /dev/null kernel/dts/imx6q-toraiz-sp16.dts
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf bc bison flex cpio device-tree-compiler libelf-dev libssl-dev xz-utils ccache file
+      - name: Cache Linux 6.12 LTS source tarball
+        uses: actions/cache@v4
+        with:
+          path: work/cache
+          key: mainline-6.12-tarball-${{ hashFiles('kernel/upstream-ref.lock.json') }}
+          restore-keys: |
+            mainline-6.12-tarball-
+      - name: Cache kernel ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: mainline-6.12-ccache-${{ hashFiles('kernel/**') }}
+          restore-keys: |
+            mainline-6.12-ccache-
+      - name: Build Mainline 6.12 LTS kernel, appended DTB, and initramfs
+        run: |
+          WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" sh kernel/build.sh
+          [ -s out/zImage-sp16-dtb ]
+          [ -s out/imx6q-toraiz-sp16.dtb ]
+          zimage_size=$(wc -c < out/zImage-sp16-dtb)
+          echo "out/zImage-sp16-dtb size: ${zimage_size} bytes (max: 16777216)"
+          [ "$zimage_size" -le 16777216 ]
+          ls -lh out/
+      - name: Upload Stage 3 Mainline 6.12 LTS kernel and DTB artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage3-mainline-6-12-zimage-dtb
+          path: |
+            out/zImage-sp16-dtb
+            out/imx6q-toraiz-sp16.dtb
+          if-no-files-found: error
 
   qemu-smoke:
     name: Wave 4 QEMU smoke test
     needs: [lint, cleanroom, kernel-6-12]
-    if: ${{ always() && needs.lint.outputs.has_qemu_smoke == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' }}
+    if: ${{ always() && needs.lint.outputs.has_qemu_smoke == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' && needs.kernel-6-12.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Download Stage 3 Mainline 6.12 LTS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: stage3-mainline-6-12-zimage-dtb
+          path: out
+      - name: Install QEMU ARM emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
       - name: Run QEMU smoke check
-        if: hashFiles('tests/qemu-smoke.sh') != ''
         run: sh tests/qemu-smoke.sh
