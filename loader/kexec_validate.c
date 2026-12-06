@@ -289,3 +289,111 @@ int sp16_kexec_validate_boot_trigger(const char *buf, size_t len,
 	}
 	return 0;
 }
+
+int sp16_kexec_validate_wdt_timeout(uint32_t timeout_sec)
+{
+	if (timeout_sec == 0U) {
+		return 0;
+	}
+	if (timeout_sec >= 10U && timeout_sec <= 128U) {
+		return 0;
+	}
+	return -EINVAL;
+}
+
+uint16_t sp16_kexec_wdt_wcr_value(uint16_t cur_wcr, uint32_t timeout_sec)
+{
+	uint32_t clamped;
+	uint16_t cleared;
+	uint16_t wt_field;
+
+	clamped = timeout_sec;
+	if (clamped < 1U) {
+		clamped = 1U;
+	} else if (clamped > 128U) {
+		clamped = 128U;
+	}
+	cleared = (uint16_t)(cur_wcr & (uint16_t)(~0xFF08U));
+	wt_field = (uint16_t)((((clamped * 2U) - 1U) & 0xFFU) << 8);
+	return (uint16_t)(cleared | wt_field | 0x0004U);
+}
+
+static void sp16_fmt_hex8(char *dst, uint32_t val)
+{
+	static const char hex_digits[] = "0123456789abcdef";
+	size_t i;
+
+	for (i = 0U; i < 8U; i++) {
+		dst[i] = hex_digits[(val >> (28U - (4U * (uint32_t)i))) & 0xFU];
+	}
+}
+
+static int sp16_cmdline_has_fb_paddr(const char *cmdline, size_t len)
+{
+	static const char key[] = "sp16_fb_paddr=";
+	const size_t key_len = 14U;
+	size_t i;
+
+	if (len < key_len) {
+		return 0;
+	}
+	for (i = 0U; i <= len - key_len; i++) {
+		if ((i == 0U || cmdline[i - 1U] == ' ') &&
+		    memcmp(cmdline + i, key, key_len) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int sp16_kexec_append_fb_paddr(char *cmdline, size_t cap, uint32_t fb_paddr)
+{
+	static const char prefix[] = "sp16_fb_paddr=0x";
+	const size_t prefix_len = 16U;
+	const size_t hex_len = 8U;
+	size_t cur_len;
+	size_t add_len;
+	size_t pos;
+
+	if (cmdline == NULL || cap == 0U) {
+		return -EINVAL;
+	}
+	if ((fb_paddr & 0xFFFU) != 0U) {
+		return -EINVAL;
+	}
+	if (fb_paddr < 0x10000000U || fb_paddr >= SP16_RAMOOPS_START) {
+		return -EINVAL;
+	}
+
+	cur_len = 0U;
+	while (cur_len < cap && cmdline[cur_len] != '\0') {
+		cur_len++;
+	}
+	if (cur_len >= cap) {
+		return -EINVAL;
+	}
+	if (sp16_cmdline_has_fb_paddr(cmdline, cur_len)) {
+		return 0;
+	}
+
+	add_len = prefix_len + hex_len + ((cur_len > 0U) ? 1U : 0U);
+	if (cur_len > SP16_CMDLINE_MAX_LEN ||
+	    add_len > (SP16_CMDLINE_MAX_LEN - cur_len)) {
+		return -EINVAL;
+	}
+	if ((cur_len + add_len + 1U) > cap) {
+		return -EINVAL;
+	}
+
+	pos = cur_len;
+	if (cur_len > 0U) {
+		cmdline[pos] = ' ';
+		pos++;
+	}
+	memcpy(cmdline + pos, prefix, prefix_len);
+	pos += prefix_len;
+	sp16_fmt_hex8(cmdline + pos, fb_paddr);
+	pos += hex_len;
+	cmdline[pos] = '\0';
+	return 0;
+}
