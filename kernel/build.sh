@@ -208,13 +208,53 @@ cleanup_tmp_cfg() {
 }
 trap cleanup_tmp_cfg EXIT
 
+# Build-time fragment for values that need absolute paths (never committed to
+# configs/sp16.config, which must stay host-path free).
+TMP_INITRAMFS_CFG="$BUILD_DIR/.sp16-initramfs.fragment"
+: > "$TMP_INITRAMFS_CFG"
 if [ -n "$INITRAMFS_CPIO" ]; then
-  TMP_INITRAMFS_CFG="$BUILD_DIR/.sp16-initramfs.fragment"
-  printf 'CONFIG_INITRAMFS_SOURCE="%s"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n' "$INITRAMFS_CPIO" > "$TMP_INITRAMFS_CFG"
-  "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
-else
-  "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT"
+  printf 'CONFIG_INITRAMFS_SOURCE="%s"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n' "$INITRAMFS_CPIO" >> "$TMP_INITRAMFS_CFG"
 fi
+
+# SDMA RAM-script firmware (linux-firmware imx/sdma/sdma-imx6q.bin, see
+# firmware/README.md). Built into the kernel image with EXTRA_FIRMWARE so
+# imx-sdma (=y) finds it at probe without userspace or /lib/firmware.
+# Optional: if the blob is missing the build still succeeds and imx-sdma falls
+# back to the i.MX6Q ROM scripts (SSI audio DMA uses ROM scripts; ECSPI TX DMA
+# needs the RAM script mcu_2_ecspi, without it spi-imx is expected to fall
+# back to PIO).
+# The blob is NOT kept in this repo (INV-FW-03, no proprietary blobs): it is
+# fetched at build time from linux-firmware.git at a pinned commit into the
+# build directory and checked against its SHA-256. SP16_SDMA_FW=<file> uses a
+# local copy instead; SP16_SDMA_FW=none skips it (ROM scripts only).
+SDMA_FW_DIR="$BUILD_DIR/firmware"
+SDMA_FW_REL="imx/sdma/sdma-imx6q.bin"
+SDMA_FW_SHA256="8295b3a4e1aa7b41cabca166da2357848fd172203893e94ecb84fe42143f495e"
+SDMA_FW_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/imx/sdma/sdma-imx6q.bin?id=100fdccfa910d30b5cdf62a85e016687b45ca270"
+sdma_fw_ok() { [ -f "$1" ] && [ "$(sha256sum "$1" | awk '{print $1}')" = "$SDMA_FW_SHA256" ]; }
+mkdir -p "$SDMA_FW_DIR/imx/sdma"
+if [ "${SP16_SDMA_FW:-}" = "none" ]; then
+  rm -f "$SDMA_FW_DIR/$SDMA_FW_REL"
+elif [ -n "${SP16_SDMA_FW:-}" ]; then
+  cp "$SP16_SDMA_FW" "$SDMA_FW_DIR/$SDMA_FW_REL"
+elif ! sdma_fw_ok "$SDMA_FW_DIR/$SDMA_FW_REL"; then
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 -o "$SDMA_FW_DIR/$SDMA_FW_REL.tmp" "$SDMA_FW_URL" \
+      && mv "$SDMA_FW_DIR/$SDMA_FW_REL.tmp" "$SDMA_FW_DIR/$SDMA_FW_REL" \
+      || rm -f "$SDMA_FW_DIR/$SDMA_FW_REL.tmp"
+  fi
+fi
+if [ -f "$SDMA_FW_DIR/$SDMA_FW_REL" ] && ! sdma_fw_ok "$SDMA_FW_DIR/$SDMA_FW_REL"; then
+  echo "error: $SDMA_FW_REL SHA-256 mismatch, refusing to build it in" >&2
+  exit 1
+fi
+if [ -f "$SDMA_FW_DIR/$SDMA_FW_REL" ]; then
+  printf 'CONFIG_EXTRA_FIRMWARE="%s"\nCONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$SDMA_FW_REL" "$SDMA_FW_DIR" >> "$TMP_INITRAMFS_CFG"
+else
+  echo "warning: $SDMA_FW_DIR/$SDMA_FW_REL missing; imx-sdma will use ROM scripts only" >&2
+fi
+
+"$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
 
 make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" olddefconfig
 
