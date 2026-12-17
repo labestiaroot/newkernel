@@ -4,7 +4,7 @@ title: "Governance, Clean-Room Tooling, Container Toolchains, CI/HIL/Release & W
 domain: qa-governance
 topic: tooling-ci-cleanroom-and-wave-tests
 status: active
-verified_commit: 9d2036f256fd4c5ff7a917aa4376b7d65a7a345b
+verified_commit: 0f2e6a9320ad7117d32c5ca95f37c46b96463e35
 code_anchors:
   - craftsman.config.json
   - .agents/rules/loader-kernel-safety.md

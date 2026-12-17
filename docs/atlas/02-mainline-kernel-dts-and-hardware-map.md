@@ -4,11 +4,12 @@ title: "Mainline Linux 6.12 LTS Build, i.MX6Q Device Tree & sp16-hal Silicon Map
 domain: mainline-kernel
 topic: linux612-dts-and-sp16hal-alignment
 status: active
-verified_commit: 9d2036f256fd4c5ff7a917aa4376b7d65a7a345b
+verified_commit: 0f2e6a9320ad7117d32c5ca95f37c46b96463e35
 code_anchors:
   - kernel/upstream-ref.lock.json
   - kernel/build.sh
   - kernel/patches/series
+  - kernel/patches/0001-asoc-ak4458-add-ak4452-compatible.patch
   - kernel/configs/sp16.config
   - kernel/dts/imx6q-toraiz-sp16.dts
 ---
@@ -32,9 +33,10 @@ code_anchors:
 
 ### 1.2 Kconfig Fragment Drift (`kernel/configs/sp16.config`) `[ADJUDICATED-GAP]`
 
-- **Verified Config Highlights `[OBSERVED-CODE-VERIFIED]`:** `CONFIG_LOCALVERSION="-sp16"`, `CONFIG_ARM_APPENDED_DTB=y`, `CONFIG_ARM_ATAG_DTB_COMPAT=y`, `CONFIG_DRM_ETNAVIV=y`, `CONFIG_DRM_IMX=y`, `CONFIG_DRM_IMX_LDB=y`, `CONFIG_FB_SIMPLE=y`, `CONFIG_IMX2_WDT=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_GPIO_CDEV=y`, `CONFIG_FEC=y`, `CONFIG_SMSC_PHY=y`, `# CONFIG_MTD is not set`, `# CONFIG_IPV6 is not set`.
-- **`PA-04` (`P1`, Preemption & Core 3 Isolation) `[RESOLVED HF-02]`:** Honest vanilla `6.12.120` RT baseline adopted: `CONFIG_PREEMPT=y` + `CONFIG_IRQ_FORCED_THREADING=y` + `CONFIG_NO_HZ_FULL=y` with `nohz_full=3 rcu_nocbs=3` bootargs; `upstream-ref.lock.json` updated to `preemptRt: false` (no `CONFIG_PREEMPT_RT=y`). Triple-SSI ASoC machine driver remains Wave 8 scope.
-- **`PA-03b` (`P0`, Empty Patch Series):** `kernel/patches/series` (`L1-2`) contains comments only (`0` patches). Mainline `6.12` therefore has no kernel-side `fb_postcode` writer for Bands `1..3` / `ERR`.
+- **Verified Config Highlights `[OBSERVED-CODE-VERIFIED]`:** `CONFIG_LOCALVERSION="-sp16"`, `CONFIG_ARM_APPENDED_DTB=y`, `CONFIG_ARM_ATAG_DTB_COMPAT=y`, `CONFIG_DRM_ETNAVIV=y`, `CONFIG_DRM_IMX=y`, `CONFIG_DRM_IMX_LDB=y`, `CONFIG_FB_SIMPLE=y`, `CONFIG_IMX2_WDT=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_GPIO_CDEV=y`, `CONFIG_FEC=y`, `CONFIG_SMSC_PHY=y`, `CONFIG_SND_SOC_AK4458=y`, `CONFIG_SND_SOC_AK5386=y`, `CONFIG_SND_SIMPLE_CARD=y`, `# CONFIG_MTD is not set`, `# CONFIG_IPV6 is not set`.
+- **`PA-04` (`P1`, Preemption & Core 3 Isolation) `[RESOLVED HF-02]`:** Honest vanilla `6.12.120` RT baseline adopted: `CONFIG_PREEMPT=y` + `CONFIG_IRQ_FORCED_THREADING=y` + `CONFIG_NO_HZ_FULL=y` with `nohz_full=3 rcu_nocbs=3` bootargs; `upstream-ref.lock.json` updated to `preemptRt: false` (no `CONFIG_PREEMPT_RT=y`).
+- **`PA-03a` (`P0`, Triple-SSI ASoC) `[RESOLVED Wave 8]`:** `kernel/patches/series` now applies `kernel/patches/0001-asoc-ak4458-add-ak4452-compatible.patch` (registers `asahi-kasei,ak4452` in `sound/soc/codecs/ak4458.c` with a 2-channel `ak4452-aif` DAI, `S16_LE`/`S20_3LE`/`S24_LE`/`S32_LE`); `kernel/configs/sp16.config` adds `CONFIG_SND_SOC_AK5386=y`; DTS adds `ak4452_io@12`, `ak4452_dsf@13`, `ak5386_in`, `ak5386_dsf`, and `sound_sp16` simple-audio-card with 3 dai-links.
+- **`PA-03b` (`P0`, Empty Patch Series):** `kernel/patches/series` (`L1-2`) now contains `0001-asoc-ak4458-add-ak4452-compatible.patch` (1 patch); kernel-side `fb_postcode` writer for Bands `1..3` / `ERR` remains unimplemented (empty beyond this patch).
 - **`PA-09` (`P2`, Panel LVDS Kconfig):** `CONFIG_DRM_PANEL_LVDS` is unset in `sp16.config` (`&ldb` relies on legacy inline `display-timings`).
 
 ---
@@ -57,14 +59,11 @@ code_anchors:
 
 ## 3. Audio, Storage & Peripheral Bus Bring-Up (`PA-03a`, `PA-05`, `PA-10`, `PA-18`)
 
-### 3.1 Triple-SSI Audio & `CY2302SXI-1` Clocking (`PA-03a` `P0`) `[ADJUDICATED-GAP]`
+### 3.1 Triple-SSI Audio & `CY2302SXI-1` Clocking (`PA-03a` `P0`) `[RESOLVED Wave 8]`
 
-- **Declared Now:** `anaclk1: anaclk1` (`22,579,200 Hz`, `L50-54`), `&i2c1` (`ak4458: dac@10` with `GPIO4_IO30` reset, `L186-201`), `&audmux` (`status = "okay"`, `L100`), `&ssi1..&ssi3` (`status = "okay"`, `L371-381`).
-- **Missing Hardware Bindings Blocking Wave 5 Audio:**
-  - `ak4452@12` (`IC6600` Send/Return / Phones) and `ak4452@13` (`IC6000` Cue) under `&i2c1` (`i2c-0` alias).
-  - `GPIO7_IO12` (`CLK_CONT`) clock enable control and `anaclk1` -> `pll4_audio_main_clk` -> `&ssi1..&ssi3` parent/rate bindings.
-  - `&audmux` internal/external port routing (`AUD4` <-> `SSI1` `16ch S16_LE TDM256`; `AUD5` <-> `SSI2` clock master `CBM_CFM` raw `S24_LE`; `AUD6` <-> `SSI3` clock slave `CBS_CFS`).
-  - ASoC machine card (`simple-audio-card` / `audio-graph-card` or custom Triple-SSI SP-16 machine glue).
+- **Wave 8 Bring-Up (Resolved):** `anaclk1: anaclk1` (`22,579,200 Hz`, `L50-54`), `&i2c1` (`ak4458: dac@10` with `GPIO4_IO30` reset, `L186-201`, now `#sound-dai-cells = <0>`), plus `ak4452_io: dac@12` (`IC6600` Send/Return / Phones) and `ak4452_dsf: dac@13` (`IC6000` Prophet-6 DSF Send) under `&i2c1` (`i2c-0` alias); `ak5386_in` (`IC5203` Input ADC) and `ak5386_dsf` (`IC6001` Prophet-6 DSF Return ADC) nodes; `&audmux` (`status = "okay"`, `L100`) with 6 port nodes (`mux-ssi1`/`mux-aud4` SSI1<->AUD4, `mux-ssi2`/`mux-aud5` SSI2<->AUD5, `mux-ssi3`/`mux-aud6` SSI3<->AUD6); `&ssi1..&ssi3` (`status = "okay"`, `L371-381`, now with `assigned-clocks`/`assigned-clock-rates = 22579200`); `sound_sp16` `simple-audio-card` with 3 dai-links (ak4458 TDM 16ch, ak4452-io, ak4452-dsf); `&clks` routes `PLL4_AUDIO` via `IMX6QDL_CLK_LVDS1_IN` (`anaclk1`); `&gpio7` `audio-clk-gate-hog` drives `GPIO7_IO12` `CLK_CONT` high to enable `IC3500`/`IC3502`.
+- **Kconfig:** `CONFIG_SND_SOC_AK4458=y` + `CONFIG_SND_SOC_AK5386=y` + `CONFIG_SND_SIMPLE_CARD=y`.
+- **Codec Patch:** `kernel/patches/0001-asoc-ak4458-add-ak4452-compatible.patch` adds `asahi-kasei,ak4452` compatible + 2-channel `ak4452-aif` DAI to `sound/soc/codecs/ak4458.c`.
 
 ### 3.2 `eMMC` (`&usdhc3`) `ZERO-FLASH` Alignment (`PA-05` / `P0-02`) `[RESOLVED HF-02]`
 
@@ -74,11 +73,11 @@ code_anchors:
 
 | Bus / Controller | Current DTS (`imx6q-toraiz-sp16.dts`) | Missing Silicon Binding (`QRT1001` / `HF-02`) |
 | :--- | :--- | :--- |
-| **`&ecspi1` (`L103-115`)** | `subucom@1` (`M2` `IC8008` `spidev`, `4 MHz`, `GPIO4_IO10`), `@0` (`M1` updater) omitted for `ZERO-FLASH` | Missing `GPIO5_IO30` / `GPIO5_IO31` (`XREADY1`/`XREADY2`); userspace must implement `3 ms` timer + `128 B` protocol + `Trap C` |
-| **`&ecspi3` (`L117-130`)** | `strip@0` (`AD7147` touch strip, `SPI_MODE_3`, `6 MHz`, `GPIO4_IO24`) | Muxes `GPIO4_IO25` (`iMX_CDC_Pcon`) and `GPIO4_IO28` (`iMX_CDC_xINT`) in pinctrl without binding regulator/hog or IRQ |
+| **`&ecspi1` (`L103-115`)** | `subucom@1` (`M2` `IC8008` `spidev`, `4 MHz`, `GPIO4_IO10`), `@0` (`M1` updater) omitted for `ZERO-FLASH`; pinctrl now binds `GPIO5_IO30`/`GPIO5_IO31` (`XREADY1`/`XREADY2`, `H-05` safe inputs) `[RESOLVED Wave 8]` | Userspace must implement `3 ms` timer + `128 B` protocol + `Trap C` |
+| **`&ecspi3` (`L117-130`)** | `strip@0` (`AD7147` touch strip, `SPI_MODE_3`, `6 MHz`, `GPIO4_IO24`); pinctrl now documents `GPIO4_IO25` (`cdc_pcon`, Q8043 `V+3R3D`) and `GPIO4_IO28` (`cdc_int`, active-LOW IRQ) `[RESOLVED Wave 8]` | Regulator/hog or IRQ binding still pending userspace |
 | **`&ecspi5` (`L132-144`)** | `dac@0` (`DAC7811` analog filter cutoff, `4 MHz`, `GPIO1_IO17`) | Requires `0x1000 \| code` framing via `spidev` (`[4..3276]`) matching `sp16_rt_guard.c#sp16_dac7811_encode_word` |
-| **`&uart2` (`L389-393`)** | Plain TTY `/dev/ttymxc1` (`R3`/`R5` `GPIO_7`/`GPIO_8` `QRT-ERR-01`) | Missing `GPIO1_IO05` (`MIDI_PASS`) control and `SND_SERIAL_GENERIC` / `serdev` `31,250` baud MIDI binding |
-| **`&usbh1` (`L395-400`)** | `dr_mode = "host"; disable-over-current;` | Bypasses `IC502 TPS2557DRB` (`5V/500mA`) fault line `GPIO4_IO14` (`USBPWR_OC`, `PA-18`) |
+| **`&uart2` (`L389-393`)** | Plain TTY `/dev/ttymxc1` (`R3`/`R5` `GPIO_7`/`GPIO_8` `QRT-ERR-01`); now binds `serdev` `serial-midi` at `31250` baud and `&gpio1` `midi-pass-hog` (`GPIO1_IO05` `MIDI_PASS`, output-low) `[RESOLVED Wave 8]` | `MIDI_PASS` THRU gate control in userspace |
+| **`&usbh1` (`L395-400`)** | `dr_mode = "host"`; now wires `pinctrl_usbh1` binding `GPIO4_IO14` (`USBPWR_OC`, `IC502 TPS2557DRB`), `over-current-active-low` replaces `disable-over-current` (`PA-18`) `[RESOLVED Wave 8]` | `IC502` `5V/500mA` fault handling in userspace |
 
 ---
 

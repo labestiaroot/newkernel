@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 - Code-First Architecture Atlas (`docs/atlas/INDEX.md`, `docs/atlas/01..04.md`, and `docs/atlas/newkernel-atlas-index.json`) anchored to commit `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b`, documenting the full boot handoff, Linux `6.12.120` DTS/`sp16-hal` silicon map, Zero-UART/RT runtime, QA/CI/Go-Public blockers (`HF-01..HF-04`), and updated `docs/FILE-MAP.md` and `knowledge-vault/_index.md` references.
+- Wave 8 Triple-SSI ASoC/ak4452: kernel patch `kernel/patches/0001-asoc-ak4458-add-ak4452-compatible.patch` (registered in `kernel/patches/series`, adds `asahi-kasei,ak4452` to `sound/soc/codecs/ak4458.c`), `CONFIG_SND_SOC_AK5386=y` in `kernel/configs/sp16.config`, DTS `ak4452_io@12`, `ak4452_dsf@13`, `ak5386_in`, `ak5386_dsf`, `&audmux` 6 port nodes (SSI1<->AUD4, SSI2<->AUD5, SSI3<->AUD6), `sound_sp16` simple-audio-card with 3 dai-links, `PLL4_AUDIO` via `anaclk1` (22579200 Hz) + `GPIO7_IO12` CLK_CONT.
+- Wave 8 DTS GPIOs: `&ecspi1` XREADY1/2 (`GPIO5_IO30/31`), `&ecspi3` `GPIO4_IO25/28`, `&uart2` serial-midi 31250 + `GPIO1_IO05` MIDI_PASS, `&usbh1` over-current-active-low `GPIO4_IO14`.
+- Wave 8 Prophet-6 CLI `initramfs/rt_audio/sp16-dsf-probe.c` installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` (`--encode-code`, `--write-sim` with O_NOFOLLOW + fstat + forbidden-path blacklist + 50 ms slew + [4..3276] clamp + 0x1000|code, `--check-relay` ERR-11 pin 133=0, `--check-teardown` RED-09 slave-first order).
+- Wave 8 forensic suite `tests/test_wave8_silicon_audio.py` (89 total tests).
 
 ### Changed
 - Upgraded studio governance to `agentic-orchestrator v0.5.2` across `craftsman.config.json`, `AGENTS.md`, `.agents/rules/`, and normalized doc frontmatter statuses (`docs/FILE-MAP.md`, `knowledge-vault/_index.md`).

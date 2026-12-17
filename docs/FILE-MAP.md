@@ -31,3 +31,13 @@
 | `fixtures/` | Synthetic non-proprietary test fixtures (synthetic FDT blobs, mock `/proc/kallsyms` & ELF headers, test configs) | `dataDirs` (Fixtures) | Read-only during `tests/` runs |
 | `tests/` | Forensic QA suites (`sh tests/run-all.sh`): ABI negative fuzzing, `Module.symvers` tests, `fb0` pixel tests, QEMU boot tests | `testDirs` (QA Only — SoD) | `.agents/rules/tests-forensic-sod.md` |
 | `knowledge-vault/` | Tier 3 local project vault (`_index.md`, playbooks, postmortems, hardware bring-up telemetry) | Institutional Memory | [`knowledge-vault/_index.md`](../knowledge-vault/_index.md) |
+
+---
+
+## Wave 8 Artifacts (`2026-12-17`)
+
+| Path | Role / Scope | Governance Boundary |
+| :--- | :--- | :--- |
+| `kernel/patches/0001-asoc-ak4458-add-ak4452-compatible.patch` | ASoC patch registering `asahi-kasei,ak4452` compatible + 2-channel `ak4452-aif` DAI in `sound/soc/codecs/ak4458.c` (registered in `kernel/patches/series`) | `coreDirs` (Production) |
+| `initramfs/rt_audio/sp16-dsf-probe.c` | Prophet-6 `DAC7811` safe bring-up & Triple-SSI CLI (`--encode-code`, `--write-sim`, `--check-relay`, `--check-teardown`), installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` | `coreDirs` (Production) |
+| `tests/test_wave8_silicon_audio.py` | Wave 8 forensic suite covering Triple-SSI ASoC, ak4452 patch, DTS GPIOs & `sp16-dsf-probe` (part of 89 total tests) | `testDirs` (QA Only — SoD) |
