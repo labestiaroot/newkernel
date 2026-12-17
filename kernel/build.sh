@@ -208,13 +208,30 @@ cleanup_tmp_cfg() {
 }
 trap cleanup_tmp_cfg EXIT
 
+# Build-time fragment for values that need absolute paths (never committed to
+# configs/sp16.config, which must stay host-path free).
+TMP_INITRAMFS_CFG="$BUILD_DIR/.sp16-initramfs.fragment"
+: > "$TMP_INITRAMFS_CFG"
 if [ -n "$INITRAMFS_CPIO" ]; then
-  TMP_INITRAMFS_CFG="$BUILD_DIR/.sp16-initramfs.fragment"
-  printf 'CONFIG_INITRAMFS_SOURCE="%s"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n' "$INITRAMFS_CPIO" > "$TMP_INITRAMFS_CFG"
-  "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
-else
-  "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT"
+  printf 'CONFIG_INITRAMFS_SOURCE="%s"\nCONFIG_INITRAMFS_COMPRESSION_GZIP=y\n' "$INITRAMFS_CPIO" >> "$TMP_INITRAMFS_CFG"
 fi
+
+# SDMA RAM-script firmware (linux-firmware imx/sdma/sdma-imx6q.bin, see
+# firmware/README.md). Built into the kernel image with EXTRA_FIRMWARE so
+# imx-sdma (=y) finds it at probe without userspace or /lib/firmware.
+# Optional: if the blob is missing the build still succeeds and imx-sdma falls
+# back to the i.MX6Q ROM scripts (SSI audio DMA uses ROM scripts; ECSPI TX DMA
+# needs the RAM script mcu_2_ecspi, without it spi-imx is expected to fall
+# back to PIO).
+SDMA_FW_DIR="$SCRIPT_DIR/firmware"
+SDMA_FW_REL="imx/sdma/sdma-imx6q.bin"
+if [ -f "$SDMA_FW_DIR/$SDMA_FW_REL" ]; then
+  printf 'CONFIG_EXTRA_FIRMWARE="%s"\nCONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$SDMA_FW_REL" "$SDMA_FW_DIR" >> "$TMP_INITRAMFS_CFG"
+else
+  echo "warning: $SDMA_FW_DIR/$SDMA_FW_REL missing; imx-sdma will use ROM scripts only" >&2
+fi
+
+"$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
 
 make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" olddefconfig
 
