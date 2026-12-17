@@ -4,7 +4,7 @@ title: "Governance, Clean-Room Tooling, Container Toolchains, CI/HIL/Release & W
 domain: qa-governance
 topic: tooling-ci-cleanroom-and-wave-tests
 status: active
-verified_commit: 0f2e6a9320ad7117d32c5ca95f37c46b96463e35
+verified_commit: e229c32b2ff8714ede894dd43b6c7277682564ad
 code_anchors:
   - craftsman.config.json
   - .agents/rules/loader-kernel-safety.md
@@ -31,9 +31,9 @@ code_anchors:
 
 # 04 — Governance, Clean-Room Tooling, Container Toolchains, CI/HIL/Release & Wave QA Matrix
 
-> **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`)  
+> **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`) · **Wave 7 HIL Report:** [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md)  
 > **QA Baseline:** [`WAVE6-CERTIFICATION-REPORT.md`](../02-qa/WAVE6-CERTIFICATION-REPORT.md) · [`SPEC-TO-TEST-MATRIX.md`](../00-inception/SPEC-TO-TEST-MATRIX.md) · [`THREAT-MODEL.md`](../00-inception/THREAT-MODEL.md)  
-> **Go-Public Verdict:** **`HF-04` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b` (`PB-01`, `PB-04`, `PB-05`, `PB-06`, `PB-07`, `PB-09`, `PB-11`, `PB-12` RESOLVED). **NO-GO (`PRIVATE` retained)** until `P0-01` (`refs/pull/1/head`) clean mirror lands.
+> **Go-Public Verdict:** **`HF-04` + Wave 7B QA (`97/97 OK`, `e229c32`) RESOLVED.** **NO-GO (`PRIVATE` retained)** on existing `origin` until `P0-01` (`refs/pull/1/head`) clean mirror lands.
 
 ---
 
@@ -49,7 +49,7 @@ code_anchors:
 - **`PB-01` (`P0`) `[RESOLVED HF-04]`:** `craftsman.config.json` upgraded to `0.5.2`; Wave 0 contract test updated to structured YAML parsing (no static string assertions).
 - **`PB-06` (`P1`) `[RESOLVED HF-04]`:** `craftsman.config.json` aligned to `0.5.2` with `opencodeOffload.enabled`; coverage threshold reconciled with measured `87.44%`.
 - **`PB-07` (`P2`) `[RESOLVED HF-04]`:** Legacy doc frontmatter statuses normalized to single-word `VALID_DOC_STATUSES`; `docs-truth-auditor.js` exits `0`.
-- **`PB-13` (`P2` Inventory Drift):** `SPEC-TO-TEST-MATRIX.md:43,57` cites `4` `AGENTS.md` files (actual `5`) and `loader/hello_probe.c` (actual `loader/hello_probe/hello_probe.c`); `tests/README.md` cites `v0.4.0` and only Wave 0; `knowledge-vault/_index.md:36` listed a missing `03-architecture-decisions/` directory.
+- **`PB-13` (`P2` Inventory Synced):** `docs/FILE-MAP.md`, `tests/README.md`, `docs/ROADMAP.md`, and `knowledge-vault/_index.md` updated to reflect Wave 7A/7B (`41a3187` / `e229c32`) and Wave 8 (`sp16-dsf-probe`, `97/97` tests).
 
 ---
 
@@ -70,7 +70,7 @@ code_anchors:
 
 - **Container Pinning (`2/2`):** `toolchain/stock-3.0.101/Dockerfile` and `toolchain/mainline-6.12/Dockerfile` pin `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`.
 - **Actions Pinning (`20/20`):** `.github/workflows/ci.yml` (`15`), `hil.yml` (`1`), and `release.yml` (`4`) pin all `uses:` targets to 40-char commit SHAs.
-- **CI Jobs (`ci.yml`):** `lint`, `cleanroom`, `tests`, `stock-kbuild`, `loader`, `kernel-6-12`, and `qemu-smoke` (`tests/qemu-smoke.sh` boots `sabrelite -m 1024 -smp 4` with `initcall_blacklist=imx_ipu_init sp16_qemu_smoke=1`).
+- **CI Jobs (`ci.yml`):** `lint`, `cleanroom`, `tests`, `stock-kbuild`, `loader`, `kernel-6-12`, and `qemu-smoke` (`tests/qemu-smoke.sh` boots `sabrelite -m 1024 -smp 4` with `console=ttymxc0,115200 earlycon drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1`, verified in `2.09 s` at `e229c32`).
 
 ### 3.2 Critical Release, Toolchain & Go-Public Findings `[ADJUDICATED-GAP]`
 
@@ -80,19 +80,11 @@ code_anchors:
 
 ---
 
-## 4. Forensic Wave `0..6` Test Architecture & `sp16_safety_preflight` Nuance
+## 4. Forensic Wave `0..8` Test Architecture (`97/97 OK` at `e229c32`) & `sp16_safety_preflight`
 
-### 4.1 Wave `0..6` Suite Matrix (`tests/run-all.sh`) `[OBSERVED-CODE-VERIFIED]`
+### 4.1 Wave `0..8` Suite Matrix (`tests/run-all.sh`) `[OBSERVED-CODE-VERIFIED]`
 
-| Module | Certified Wave 6 Count | Key Targets & Harnesses | Adjudicated Test Defects (`HF-04`) |
-| :--- | :---: | :--- | :--- |
-| `tests/test_wave0_gates.py` | `19` tests | Clean-room, changelog, links, lockfiles, `app.ini`, PowerShell `stage-usb.ps1` sandbox | **`PB-01` (`P0` LIVE FAIL):** `L305` asserts `0.4.1` vs `0.5.0`; `L932` makes `SPEC-TO-TEST-MATRIX.md` check optional |
-| `tests/test_wave1_stock_kbuild.py` | `8` tests | `Module.symvers` (`5,099`), `15/15` `.ko`, synthetic `uImage` + CRC fuzzing | `PB-08`: `L600` silent `is_file()` skip; `467/562` lines in `extract_symvers.py` (`16+` uncovered branches) |
-| `tests/test_wave2_loader.py` | `15` tests | C99 `kexec_validate.c`, `launch-kernel.sh` POSIX `ash` exit `0..4`, `stub/` ARMv7 objdump | `PB-08`: `L1155` silent skip; `L1187` ring-0 test mocks `filp_open`/`alloc_page` (L1/L2/`WDOG1` unexecuted); `L910` tests single-token `cmdline` only (`PB-03`) |
-| `tests/test_wave3_diagnostics.py` | `8` tests | C99 `fb_postcode`, `ramoops`, `WDOG1` `WCR`, `sp16_fb_paddr` launch flags | `PB-08`: `L1060` silent skip; misses `gpiodrv`/`watchdog`/`O_NOFOLLOW`/`uint64` wraparound (`PA-08`, `P1-03`) |
-| `tests/test_wave4_mainline.py` | `7` tests | `6.12.120` lockfile, `stage3_init.c` sandbox, `qemu-smoke.sh` guards, DTB checks | `PB-08`: `L577` hardcodes `C:\` `work/` path & uses `3` silent `is_file()` skips (`L482,544,580`); misses `qemu-smoke.sh` error branches |
-| `tests/test_wave5_peripherals.py` | `4` tests | C99 `sp16_rt_guard.c`, `sp16-rt-tune`, DTS audio/storage/USB/MIDI nodes | `PA-13`: `L455` asserts `ssi` IRQ on Core 3 (violating `HAL-04`); `L473` asserts `usdhc3 read-only;` (`PA-05`); `L463` silent skip |
-| `tests/test_wave6_release_and_security.py` | `4` tests | Workflow SHA pinning (`20/20`), Dockerfile digest pinning (`2/2`), `VERSION` vs `CHANGELOG` | **`PB-05` (`P1`) `[RESOLVED HF-04]`:** Structured YAML tests replace static string assertions |
+At commit `e229c32`, `sh tests/run-all.sh` passes **`97/97` tests (`0` skipped)** across all 8 forensic test modules (`test_wave0_gates.py`, `test_wave1_stock_kbuild.py`, `test_wave2_loader.py`, `test_wave3_diagnostics.py`, `test_wave4_mainline.py`, `test_wave5_peripherals.py`, `test_wave6_release_and_security.py`, `test_wave8_silicon_audio.py`), including Wave 7B regression tests for silicon MMIO quiesce, `ACTLR`/`SCU_CTRL=0`, `VMSPLIT_2G` (`sp16_va_to_phys`), `+4 MiB` `dtb_dst` padding, `LDO-bypass` DTS (`sw1ab`/`sw1c`/`reg_pu`, `/delete-node/ power-domain@1`), `# CONFIG_CPU_IDLE is not set`, `# CONFIG_ARM_IMX6Q_CPUFREQ is not set`, `# CONFIG_ARM_ATAG_DTB_COMPAT is not set`, `ethphy1` `reset-gpios` (`PHY_POLL`), `LDB_DI0_SEL -> PLL5_VIDEO_DIV`, `0002-watchdog-imx2-wdt-ping-when-running.patch`, `fec.macaddr=` forwarding, `SP16_NET_CARRIER`, and `stage-usb.ps1 -BootmenuAppDir -CleanTarget`.
 
 ### 4.2 Static `sp16_safety_preflight` `14/14` Nuance `[OBSERVED-CODE-VERIFIED]`
 

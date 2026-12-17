@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "license": "GPL-2.0-only",
   "cleanRoomPolicy": "INV-FW-03",
-  "verifiedCommit": "0f2e6a9320ad7117d32c5ca95f37c46b96463e35",
+  "verifiedCommit": "e229c32b2ff8714ede894dd43b6c7277682564ad",
   "codeAtlasSummary": {
     "indexedFiles": 26,
     "indexedSymbols": 281,
@@ -77,22 +77,22 @@
     "INV-FW-03"
   ],
   "hardwareBindings": {
-    "soc": "NXP MCIMX6Q5EYM10AD (i.MX6Quad, 996 MHz, ARMv7-A)",
+    "soc": "NXP MCIMX6Q5EYM10AD (i.MX6Quad rev 1.5 / TO1.5, 996 MHz, ARMv7-A)",
     "board": "DWX3864 MAIN ASSY",
     "ddr3Range": "0x10000000..0x4FFFFFFF (1 GiB)",
-    "ramoopsRange": "0x4FF00000..0x4FFFFFFF (1 MiB)",
+    "ramoopsRange": "0x4FF00000..0x4FFFFFFF (1 MiB; warm-reset U-Boot relocation overlaps 0x4FF00000, candidate untouched 0x4F000000..0x4FEFFFFF)",
     "defaultLoadAddr": "0x12000000",
     "stockKernel": "3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7",
-    "mainlineKernel": "6.12.120",
-    "display": "CWX4352 800x480 LVDS0 RGB565 (33 MHz / 59.53 Hz) + PWM2 backlight",
-    "ethernet": "IC2602 LAN8720A-CP RMII PHYAD=1 100Base-TX",
+    "mainlineKernel": "6.12.120-sp16",
+    "display": "CWX4352 800x480 LVDS0 RGB565 (33 MHz / PLL5_VIDEO_DIV) + PWM2 backlight",
+    "ethernet": "IC2602 LAN8720A-CP RMII PHYAD=1 100Base-TX (PHY_POLL, GPIO2_IO14 reset)",
     "audioCodecs": [
       "AK4458VN (i2c-0 0x10, SSI1 16ch TDM256)",
       "AK4452VN IC6600 (i2c-0 0x12, SSI2/3 S24_LE)",
       "AK4452VN IC6000 (i2c-0 0x13, SSI2/3 S24_LE)"
     ],
     "audioClock": "IC3502 CY2302SXI-1 anaclk1 22579200 Hz + GPIO7_IO12 CLK_CONT",
-    "pmic": "IC800 PFUZE100 (i2c-1 0x08, GPIO7_IO13 IRQ)"
+    "pmic": "IC800 PFUZE100 (i2c-1 0x08, LDO-bypass SW1AB=1.25V SW1C=1.25V vddpu=disabled, GPIO7_IO13 IRQ)"
   },
   "adjudicationCounts": {
     "pass2aConfirmed": 18,
@@ -123,10 +123,16 @@
   },
   "knownGaps": [
     {
-      "id": "HIL-BRINGUP",
+      "id": "HIL-SSH-SMP-AUDIO",
       "severity": "P1",
-      "hotfix": "HIL",
-      "summary": "Physical SP-16 HIL bring-up validation pending (Wave 7)"
+      "hotfix": "Wave 7B",
+      "summary": "Initial 6.12.120-sp16 kernel + /init + LCD Tux/Bands 4-5 verified live on physical SP-16; live SSH, 4-core SMP, and Triple-SSI/cyclictest await next single HIL boot on 41a3187/e229c32"
+    },
+    {
+      "id": "STAGE5A-PD-PU-ETNAVIV",
+      "severity": "P2",
+      "hotfix": "Stage 5A",
+      "summary": "Re-enabling pd_pu (power-domain@1) and etnaviv/vpu requires initializing VDD_PU in LDO_FET_FULL_ON (0x1f) bypass at 1.25V on SW1C"
     },
     {
       "id": "SP16HAL-LINUX612",
@@ -142,11 +148,12 @@
     }
   ],
   "resolvedHotfixes": {
-    "verifiedCommit": "0f2e6a9320ad7117d32c5ca95f37c46b96463e35",
+    "verifiedCommit": "e229c32b2ff8714ede894dd43b6c7277682564ad",
     "HF-01": "RESOLVED (PA-01, PA-02, PA-11, PA-12, PA-14, PA-15, PB-02, PB-03, PB-10, NEW-3a)",
     "HF-02": "RESOLVED (PA-03, PA-04, PA-05, PA-09, PA-10, PA-18, NEW-1, NEW-2)",
     "HF-03": "RESOLVED (PA-06, PA-07, PA-08, PA-13, P1-03, P1-06, NEW-3b)",
     "HF-04": "RESOLVED (PA-16, PA-17, PB-01, PB-04, PB-05, PB-06, PB-07, PB-08, PB-09, PB-11, PB-12, PB-13, P0-01 partial)",
-    "Wave8": "RESOLVED (PA-03a, PA-10, PA-18, sp16-dsf-probe, Triple-SSI ASoC, ak4452 codec, DTS GPIOs)"
+    "Wave8": "RESOLVED (PA-03a, PA-10, PA-18, sp16-dsf-probe, Triple-SSI ASoC, ak4452 codec, DTS GPIOs)",
+    "Wave7AB": "RESOLVED (e8da542..41a3187..e229c32: 11 real-hardware silicon bugs fixed, 97/97 tests OK, 2.09s QEMU SMP smoke)"
   }
 }

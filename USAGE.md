@@ -25,7 +25,7 @@
 2. **Optional Static ARMv7 `busybox` + `dropbear` + `authorized_keys`:** Only needed if you want an interactive `eth0` SSH shell on top of the built-in minimal `initramfs` and diagnostic binaries (via `SP16_ARM_BUSYBOX` and `SP16_ARM_DROPBEAR` during `initramfs` build).
 
 > [!NOTE]
-> **Verification Scope (`v1.0.0`):** `newkernel` is certified across host QA (`65/65` tests PASS), sandboxed mutation testing (`12/12` `M-01..M-12` killed), Red Team / `INV-FW-03` audits (`10/10` PASS, `23/23` `sp16_safety_preflight` PASS), and **QEMU ARMv7 `sabrelite` (`3/3` live `6.12.120-sp16` boots)** — see [`docs/02-qa/WAVE6-CERTIFICATION-REPORT.md`](docs/02-qa/WAVE6-CERTIFICATION-REPORT.md). Physical on-device SP-16 Hardware-in-the-Loop (`HIL`) bring-up is the next field validation step; always follow the staged bring-up sequence in Section 6.
+> **Verification Scope (`v1.0.0` + Wave 7A/7B `41a3187` / `e229c32`):** Host/CI QA passes **`97/97` tests** (`sh tests/run-all.sh`), QEMU ARMv7 `sabrelite` boots 4-core SMP `6.12.120-sp16` cleanly (`2.09 s`), and Wave 7A/7B achieved the **first-ever Mainline `6.12.120-sp16` kernel + `/init` boot on physical SP-16 hardware** (`SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up`, Tux + Bands `4/5` on real LCD). See [`docs/HIL-WAVE7-REPORT.md`](docs/HIL-WAVE7-REPORT.md) for the 11 physical-silicon fixes in `41a3187` and the open next-boot checklist (live SSH, 4-core SMP, and Triple-SSI audio).
 
 ---
 
@@ -64,10 +64,10 @@ Format a removable USB flash drive with an **MBR** partition table and a single 
    (cd /mnt/usb_stick/apps/live-kernel && sha256sum -c SHA256SUMS.txt)
    ```
 2. **Stage from Windows PowerShell (`tools/stage-usb.ps1`):**
-   If staging local build artifacts from `./out` (together with `bootmenu-app/app.ini` and `bootmenu-app/launch-kernel.sh`) onto drive letter `E:`, always dry-run first:
+   If staging local build artifacts from `./out` (together with `./bootmenu-app` via `-BootmenuAppDir` and optional `-CleanTarget` pruning) onto drive letter `E:`, always dry-run first:
    ```powershell
-   .\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out -DryRun
-   .\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out
+   .\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out -BootmenuAppDir .\bootmenu-app -CleanTarget -DryRun
+   .\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out -BootmenuAppDir .\bootmenu-app -CleanTarget
    ```
    [`tools/stage-usb.ps1`](tools/stage-usb.ps1) refuses fixed disks (`DriveType != 2`), non-FAT32 volumes, non-USB buses (`BusType != USB`), symlinks/junctions (`ReparsePoint`), path traversal (`..`), and any reference to `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/dev/subucom_spi0.0`, or `/dev/ttymxc1`, and writes `SHA256SUMS.txt` atomically.
 
@@ -112,7 +112,7 @@ The default [`initramfs/build-initramfs.sh`](initramfs/build-initramfs.sh) build
    sh initramfs/build-initramfs.sh
    ```
 2. Place your SSH public key(s) in `/etc/dropbear/authorized_keys` (or `SP16_DROPBEAR_KEYS`) inside the initramfs rootfs before running `WORK_DIR=/tmp/sp16-nk-work sh kernel/build.sh`.
-3. [`initramfs/init`](initramfs/init) brings `eth0` up using `sp16_ip=${SP16_IP}/24` from the kernel command line (or `${SP16_IP}`, defaulting to link-local **`169.254.16.16/16`** if unset) and launches Dropbear with **`-s -g -R`** (key-only authentication; password and empty-password root logins disabled).
+3. [`initramfs/init`](initramfs/init) brings `eth0` up using `sp16_ip=${SP16_IP}/24` from the kernel command line (or `${SP16_IP}`, defaulting to link-local **`169.254.16.16/16`** if unset), waits up to `6 s` for `eth0` carrier (`SP16_NET_CARRIER`), and launches Dropbear with **`-s -g -j -k`** (key-only authentication; `-R` auto-generates host keys when absent; password and empty-password root logins disabled). `launch-kernel.sh` also forwards the stock `eth0` MAC automatically via `fec.macaddr=`.
 4. Connect from your workstation:
    ```sh
    ssh -i "${SP16_SSH_KEY}" -o IdentitiesOnly=yes "root@${SP16_IP}"
@@ -142,7 +142,7 @@ Execute stages sequentially on the SP-16, verifying each stage before advancing:
 | Band | Row Range (`y`) | RGB565 Hex | Colour | Boot Checkpoint |
 | :---: | :---: | :---: | :--- | :--- |
 | **`0`** | `0 .. 79` | `0xFC00` | **Amber** | Pre-handoff / `kexec_ram.ko` quiesce (`cpu_down(1..3)`, `PL310` disable) |
-| **`1`** | `80 .. 159` | `0x07FF` | **Cyan** | ARM `zImage` decompressor (`decompress_kernel`) |
+| **`1`** | `80 .. 159` | `0x07FF` | **Cyan** | `stub/kexec_trampoline.S` (`1:1` MMU-off chunk relocation before jump) |
 | **`2`** | `160 .. 239` | `0x001F` | **Blue** | Kernel `stext` / Early MMU bring-up |
 | **`3`** | `240 .. 319` | `0xF81F` | **Magenta** | `setup_arch` / Device Tree (`imx6q-toraiz-sp16.dtb`) parse |
 | **`4`** | `320 .. 399` | `0xFFE0` | **Yellow** | Embedded `initramfs` `/init` userspace start |

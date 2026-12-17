@@ -4,12 +4,13 @@ title: "Mainline Linux 6.12 LTS Build, i.MX6Q Device Tree & sp16-hal Silicon Map
 domain: mainline-kernel
 topic: linux612-dts-and-sp16hal-alignment
 status: active
-verified_commit: 0f2e6a9320ad7117d32c5ca95f37c46b96463e35
+verified_commit: e229c32b2ff8714ede894dd43b6c7277682564ad
 code_anchors:
   - kernel/upstream-ref.lock.json
   - kernel/build.sh
   - kernel/patches/series
   - kernel/patches/0001-asoc-ak4458-add-ak4452-compatible.patch
+  - kernel/patches/0002-watchdog-imx2-wdt-ping-when-running.patch
   - kernel/configs/sp16.config
   - kernel/dts/imx6q-toraiz-sp16.dts
 ---
@@ -31,13 +32,13 @@ code_anchors:
 - `[RESOLVED HF-04]` **`PA-17` (WSL2 / `D:\` Policy):** `kernel/build.sh` defaults out-of-tree `WORK_DIR`/`CACHE_DIR`/`OUT_DIR` (no `C:\` build trees) per `wsl2-d-drive-build-policy.md`.
 - `[RESOLVED HF-03]` **`NEW-3b` (BusyBox/Dropbear Env Wiring):** `kernel/build.sh` forwards `SP16_ARM_BUSYBOX`/`SP16_ARM_DROPBEAR`/`SP16_ARM_KEYS` + out-of-tree `WORK_DIR` + `-ffile-prefix-map` into `initramfs/build-initramfs.sh`.
 
-### 1.2 Kconfig Fragment Drift (`kernel/configs/sp16.config`) `[ADJUDICATED-GAP]`
+### 1.2 Kconfig Fragment (`kernel/configs/sp16.config`) & Wave 7B Silicon Fixes `[OBSERVED-HW-LIVE]` / `[OBSERVED-CODE-VERIFIED]`
 
-- **Verified Config Highlights `[OBSERVED-CODE-VERIFIED]`:** `CONFIG_LOCALVERSION="-sp16"`, `CONFIG_ARM_APPENDED_DTB=y`, `CONFIG_ARM_ATAG_DTB_COMPAT=y`, `CONFIG_DRM_ETNAVIV=y`, `CONFIG_DRM_IMX=y`, `CONFIG_DRM_IMX_LDB=y`, `CONFIG_FB_SIMPLE=y`, `CONFIG_IMX2_WDT=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_GPIO_CDEV=y`, `CONFIG_FEC=y`, `CONFIG_SMSC_PHY=y`, `CONFIG_SND_SOC_AK4458=y`, `CONFIG_SND_SOC_AK5386=y`, `CONFIG_SND_SIMPLE_CARD=y`, `# CONFIG_MTD is not set`, `# CONFIG_IPV6 is not set`.
-- **`PA-04` (`P1`, Preemption & Core 3 Isolation) `[RESOLVED HF-02]`:** Honest vanilla `6.12.120` RT baseline adopted: `CONFIG_PREEMPT=y` + `CONFIG_IRQ_FORCED_THREADING=y` + `CONFIG_NO_HZ_FULL=y` with `nohz_full=3 rcu_nocbs=3` bootargs; `upstream-ref.lock.json` updated to `preemptRt: false` (no `CONFIG_PREEMPT_RT=y`).
-- **`PA-03a` (`P0`, Triple-SSI ASoC) `[RESOLVED Wave 8]`:** `kernel/patches/series` now applies `kernel/patches/0001-asoc-ak4458-add-ak4452-compatible.patch` (registers `asahi-kasei,ak4452` in `sound/soc/codecs/ak4458.c` with a 2-channel `ak4452-aif` DAI, `S16_LE`/`S20_3LE`/`S24_LE`/`S32_LE`); `kernel/configs/sp16.config` adds `CONFIG_SND_SOC_AK5386=y`; DTS adds `ak4452_io@12`, `ak4452_dsf@13`, `ak5386_in`, `ak5386_dsf`, and `sound_sp16` simple-audio-card with 3 dai-links.
-- **`PA-03b` (`P0`, Empty Patch Series):** `kernel/patches/series` (`L1-2`) now contains `0001-asoc-ak4458-add-ak4452-compatible.patch` (1 patch); kernel-side `fb_postcode` writer for Bands `1..3` / `ERR` remains unimplemented (empty beyond this patch).
-- **`PA-09` (`P2`, Panel LVDS Kconfig):** `CONFIG_DRM_PANEL_LVDS` is unset in `sp16.config` (`&ldb` relies on legacy inline `display-timings`).
+- **Verified Config Highlights (`sp16.config`):** `CONFIG_LOCALVERSION="-sp16"`, `CONFIG_ARM_APPENDED_DTB=y`, `# CONFIG_ARM_ATAG_DTB_COMPAT is not set` (`41a3187`), `# CONFIG_CPU_IDLE is not set` (`41a3187`), `# CONFIG_ARM_IMX6Q_CPUFREQ is not set` (`41a3187`), `CONFIG_DRM_ETNAVIV=y`, `CONFIG_DRM_IMX=y`, `CONFIG_DRM_IMX_LDB=y`, `CONFIG_DRM_PANEL_LVDS=y`, `CONFIG_FB_SIMPLE=y`, `CONFIG_IMX2_WDT=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` (`41a3187`), `CONFIG_PSTORE_RAM=y`, `CONFIG_GPIO_CDEV=y`, `CONFIG_FEC=y`, `CONFIG_SMSC_PHY=y`, `CONFIG_SND_SOC_AK4458=y`, `CONFIG_SND_SOC_AK5386=y`, `CONFIG_SND_SIMPLE_CARD=y`, `# CONFIG_MTD is not set`, `# CONFIG_IPV6 is not set`.
+- **`PA-04` (`P1`, Preemption & Core 3 Isolation) `[RESOLVED HF-02 + 41a3187]`:** Honest vanilla `6.12.120` RT baseline: `CONFIG_PREEMPT=y` + `CONFIG_IRQ_FORCED_THREADING=y` + `CONFIG_NO_HZ_FULL=y` with `nohz_full=3 rcu_nocbs=3` bootargs; `CPU_IDLE=n` and `ARM_IMX6Q_CPUFREQ=n` lock deterministic `996 MHz` under fixed `1.25 V` LDO-bypass rails; `upstream-ref.lock.json` sets `preemptRt: false`.
+- **`PA-03a` (`P0`, Triple-SSI ASoC) `[RESOLVED Wave 8]`:** `kernel/patches/series` applies `0001-asoc-ak4458-add-ak4452-compatible.patch`; `sp16.config` sets `CONFIG_SND_SOC_AK5386=y`; DTS adds `ak4452_io@12`, `ak4452_dsf@13`, `ak5386_in`, `ak5386_dsf`, and `sound_sp16` simple-audio-card with 3 dai-links.
+- **Wave 7B Watchdog & Patch-Loop Fix (`41a3187`):** `kernel/patches/series` now also applies `0002-watchdog-imx2-wdt-ping-when-running.patch` (`imx2_wdt_ping(wdog)` inside `imx2_wdt_is_running()` so running `WDOG1` reloads `60 s` at probe time), and `kernel/build.sh` drops the stale `.sp16-patches.ok` gate so new series patches always apply on cached `$KSRC_DIR`.
+- **`PA-09` (`P2`, Panel LVDS Kconfig) `[RESOLVED HF-02 + 41a3187]`:** `CONFIG_DRM_PANEL_LVDS=y` enabled; `&ldb` uses `panel_cwx4352` (`panel-lvds`, `jeida-18`, `backlight = <&pwm_backlight>`) and `&clks` routes `IMX6QDL_CLK_LDB_DI0_SEL -> IMX6QDL_CLK_PLL5_VIDEO_DIV` for `TO1.5` LVDS0 display timing (`[OBSERVED-HW-LIVE]`).
 
 ---
 
@@ -45,15 +46,15 @@ code_anchors:
 
 | Silicon / Board Node | `imx6q-toraiz-sp16.dts` State | Layer 1 (`QRT1001` / `Megasonda` / Errata) Truth | Status / Gap |
 | :--- | :--- | :--- | :--- |
-| **SoC & Memory** | `MCIMX6Q5EYM10AD`, `memory@10000000` (`1 GiB`) | `i.MX6Q` `996 MHz` (`1,016,612 KiB` RAM, `0` swap) | `[OBSERVED-HW-LIVE]` Match |
-| **`ramoops@4ff00000`** | `0x4ff00000..0x4fffffff` (`record=0x20000`, `console=0x40000`, `ftrace=0x20000`, `pmsg=0x20000`) | Upper `1 MiB` DDR3 retention ring; `kexec_ram.c` marker relocated to tail `0x4FFFF000` (`HF-01` RESOLVED) | `[RESOLVED HF-01]` `PA-11` |
-| **`backlight` (`L57-62`)** | `pwm_backlight: pwm-backlight`, `&pwm2` `50 kHz`, levels `0, 19, 44, 91, 158, 248` | Steps match `INV-MS-BL` (`0x13, 0x2c, 0x5b, 0x9e, 0xf8`); renamed to `pwm_backlight: pwm-backlight` (`INV-MS-BL`), bound to `panel-lvds` under `&ldb/lvds-channel@0` (`HF-02` RESOLVED) | `[RESOLVED HF-02]` **`NEW-1`** |
-| **`&ldb` (`CWX4352`, `L319-343`)** | `lvds-channel@0` (`panel-lvds`, `jeida-18`, `33 MHz`, `800x480`) | Matches `QRT-ERR-02` (`LVDS0`, `59.53 Hz` live); `panel_cwx4352` (`panel-lvds`) + `backlight` phandle (`HF-02` RESOLVED); `simple-framebuffer` early handoff retained Wave 8 | `[RESOLVED HF-02]` `PA-03b`, `PA-09` |
-| **`&fec` (`IC2602`, `L146-168`)** | `rmii`, `phy-handle = <&ethphy1>` (`reg=<1>`), `GPIO2_IO14` reset, `GPIO2_IO13` IRQ, `ENET_REF_CLK` `SION` | Matches `ERR-05` (`LAN8720A-CP`, `PHYAD=1`, `100Base-TX`, IPv4-only) | `[OBSERVED-HW-LIVE]` Match |
-| **`&pmic` (`PFUZE100`, `L209-316`)** | `i2c2` (`0x08`), `GPIO7_IO13` IRQ (`461`), `15` regulator nodes; `&reg_vdd3p0` bound to `vgen6_reg` (`3.3 V`) | `SW1AB`/`SW1C` constrained to `1.25 V`; `vdd1p1`/`vdd2p5` re-bound | `[RESOLVED HF-02]` **`NEW-2`** |
-| **`&gpio5` (`ERR-11`, `L170-180`)** | `dsf-thru-hog`: `GPIO5_IO05` `output-low` (`0`) | Locks `SEL_xDSF_THRU = 0` runtime mode (`1` = Factory Audio Test Mode) | `[OBSERVED-HW-LIVE]` Match |
-| **`&gpmi` (`L182-184`)** | `status = "disabled";` + `# CONFIG_MTD is not set` | Eliminates NAND (`MTD`/`UBI`) writes in `6.12` | `[OBSERVED-CODE-VERIFIED]` Match |
-| **`&wdog1` (`L412-415`)** | `status = "okay"; timeout-sec = <60>;` | Hardware `60 s` rescue; userland must NEVER open `/dev/watchdog` (`INV-MS-WDG`) | `[OBSERVED-HW-LIVE]` Match |
+| **SoC, L2 & Memory** | `MCIMX6Q5EYM10AD`, `memory@10000000` (`1 GiB`), `&cpu0` capped `<= 996 MHz` (`/delete-property/ pu-supply`) | `[OBSERVED-HW-LIVE]` `i.MX6Q rev 1.5 (TO1.5)`, `L2C-310` `16-way 1024 kB` (`CACHE_ID 0x410000c7`, `AUX_CTRL 0x76470001`), `CAAM Era 4`, `SNVS RTC` | `[OBSERVED-HW-LIVE]` Match (`41a3187`) |
+| **`ramoops@4ff00000`** | `0x4ff00000..0x4fffffff` (`record=0x20000`, `console=0x40000`, `ftrace=0x20000`, `pmsg=0x20000`) | `[OBSERVED-HW-LIVE]` Registers in `6.12`; however Pioneer `U-Boot` relocates over `0x4ff00000` on warm `WDOG1` reset (untouched candidate: `0x4f000000..0x4fefffff`) | `[OBSERVED-HW-LIVE]` `ramoops` active |
+| **`backlight` (`L60-65`)** | `pwm_backlight: pwm-backlight`, `&pwm2` `50 kHz`, levels `0, 19, 44, 91, 158, 248` | `[OBSERVED-HW-LIVE]` `imx-drm` + `panel-lvds` `CWX4352` + `pwm-backlight` rendered Tux + Bands `4/5` on real LCD (`INV-MS-BL` clean) | `[OBSERVED-HW-LIVE]` Match |
+| **`&ldb` (`CWX4352`, `L67-92,620-636`)** | `lvds-channel@0` (`panel-lvds`, `jeida-18`, `33 MHz`, `800x480`), `LDB_DI0_SEL -> PLL5_VIDEO_DIV` | `[OBSERVED-HW-LIVE]` Matches `QRT-ERR-02` (`LVDS0`, `TO1.5` `PLL5_VIDEO_DIV` clock routing added in `41a3187`) | `[OBSERVED-HW-LIVE]` Match |
+| **`&fec` (`IC2602`, `L366-393`)** | `rmii`, `phy-handle = <&ethphy1>` (`reg=<1>`, `reset-gpios = <&gpio2 14>`, `PHY_POLL`), `50 MHz` `ENET_REF_CLK` | `[OBSERVED-HW-LIVE]` `SMSC LAN8710/LAN8720` `PHYAD=1` probed (`err=0`); `41a3187` `CPU_IDLE=n` + `ethphy1` reset fixes `FEC_OPEN_1` freeze (awaiting SSH HIL check) | `[OBSERVED-HW-LIVE]` / `[PENDING-HIL-VERIFICATION]` |
+| **`&pmic` (`PFUZE100`) & `&gpc`** | `i2c2` (`0x08`), `sw1ab`/`sw1c`/`reg_pu` locked `1250000 uV` (`regulator-allow-bypass`); `&gpc/pgc /delete-node/ power-domain@1`; `&gpu_*`/`&vpu` disabled | `[OBSERVED-HW-LIVE]` `PFUZE100` (`Full layer: 2, Metal layer: 1`) runs LDO-bypass (`SW1AB=1.25V`, `SW1C=1.25V`, `vddpu=disabled`). Stage 5A must set `VDD_PU` `LDO_FET_FULL_ON` (`0x1F`) before re-enabling `pd_pu` | `[OBSERVED-HW-LIVE]` Fixed (`41a3187`) |
+| **`&usdhc3` (`8 GB` eMMC) & `&usbh1`** | `usdhc3` `status = "okay"` (`8-bit`, `non-removable`), `&usbh1` `disable-over-current` + `GPIO4_IO14` pinctrl | `[OBSERVED-HW-LIVE]` `mmcblk0: mmc0:0001 008G30 7.28 GiB` (`p1`/`boot0`/`boot1`/`rpmb`), `USBH1 EHCI` `ci_hdrc.0` probed cleanly | `[OBSERVED-HW-LIVE]` Match |
+| **`&gpio5` (`ERR-11`) & `&gpmi`** | `dsf-thru-hog` (`GPIO5_IO05=0`), `&gpmi` `status = "disabled"` + `!CONFIG_MTD` | Locks `SEL_xDSF_THRU = 0` runtime mode (`1` = Factory Test); zero NAND exposure (`ZERO-FLASH`) | `[OBSERVED-CODE-VERIFIED]` Match |
+| **`&wdog1` (`L740-743`)** | `status = "okay"; timeout-sec = <60>;` + `0002-watchdog-imx2-wdt-ping-when-running.patch` | Hardware `60 s` rescue; `41a3187` forces `WSR` service ping in `imx2_wdt_probe()` when already running | `[OBSERVED-CODE-VERIFIED]` Fixed (`41a3187`) |
 
 ---
 
@@ -77,7 +78,7 @@ code_anchors:
 | **`&ecspi3` (`L117-130`)** | `strip@0` (`AD7147` touch strip, `SPI_MODE_3`, `6 MHz`, `GPIO4_IO24`); pinctrl now documents `GPIO4_IO25` (`cdc_pcon`, Q8043 `V+3R3D`) and `GPIO4_IO28` (`cdc_int`, active-LOW IRQ) `[RESOLVED Wave 8]` | Regulator/hog or IRQ binding still pending userspace |
 | **`&ecspi5` (`L132-144`)** | `dac@0` (`DAC7811` analog filter cutoff, `4 MHz`, `GPIO1_IO17`) | Requires `0x1000 \| code` framing via `spidev` (`[4..3276]`) matching `sp16_rt_guard.c#sp16_dac7811_encode_word` |
 | **`&uart2` (`L389-393`)** | Plain TTY `/dev/ttymxc1` (`R3`/`R5` `GPIO_7`/`GPIO_8` `QRT-ERR-01`); now binds `serdev` `serial-midi` at `31250` baud and `&gpio1` `midi-pass-hog` (`GPIO1_IO05` `MIDI_PASS`, output-low) `[RESOLVED Wave 8]` | `MIDI_PASS` THRU gate control in userspace |
-| **`&usbh1` (`L395-400`)** | `dr_mode = "host"`; now wires `pinctrl_usbh1` binding `GPIO4_IO14` (`USBPWR_OC`, `IC502 TPS2557DRB`), `over-current-active-low` replaces `disable-over-current` (`PA-18`) `[RESOLVED Wave 8]` | `IC502` `5V/500mA` fault handling in userspace |
+| **`&usbh1` (`L712-719`)** | `dr_mode = "host"`; `pinctrl_usbh1` binds `GPIO4_IO14` (`USBPWR_OC`, `IC502 TPS2557DRB`), while `disable-over-current;` prevents spurious EHCI OC trips (`KEY_COL4` cannot mux to `USB_H1_OC`) (`5d18e50`) `[OBSERVED-HW-LIVE]` | `IC502` `5V/500mA` fault monitoring via `GPIO4_IO14` in userspace |
 
 ---
 

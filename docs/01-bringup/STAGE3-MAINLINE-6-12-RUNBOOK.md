@@ -4,7 +4,7 @@ title: "Stage 3 Mainline Linux 6.12.120 LTS Minimal Bring-Up Runbook"
 type: operational-runbook
 version: "1.0.0"
 status: active
-date: "2026-12-06"
+date: "2026-12-17"
 branch: "w4/mainline-6-12-lts-minimal"
 parent_specs:
   - "../00-inception/LOADER-ABI-CONTRACT.md"
@@ -17,14 +17,14 @@ clean_room_policy: "INV-FW-03"
 
 > **Workflow Anchor:** `WF-05` (Stage 3 / Epic `E4`) & `WF-05-BP1..BP3` in [`USER-WORKFLOW-MATRIX.md`](../00-inception/USER-WORKFLOW-MATRIX.md)  
 > **Binding Contracts:** [`LOADER-ABI-CONTRACT.md`](../00-inception/LOADER-ABI-CONTRACT.md) · [`ADR-001`](../00-inception/ADR-001-strategy-a-zero-flash-ram-kexec.md) · [`ADR-002`](../00-inception/ADR-002-mainline-6-12-lts-and-zero-uart-diagnostics.md) · [`ADR-003`](../00-inception/ADR-003-monorepo-pinned-refs-and-sod-boundaries.md) · [`THREAT-MODEL.md`](../00-inception/THREAT-MODEL.md) · [`SPEC-TO-TEST-MATRIX.md`](../00-inception/SPEC-TO-TEST-MATRIX.md)  
-> **Companion Bring-Up Guide:** [`STAGE2-ZERO-UART-RUNBOOK.md`](./STAGE2-ZERO-UART-RUNBOOK.md)  
+> **Companion Bring-Up Guide:** [`STAGE2-ZERO-UART-RUNBOOK.md`](./STAGE2-ZERO-UART-RUNBOOK.md) · [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md)  
 > **Clean-Room Law (`INV-FW-03`):** Use `${SP16_IP}` (or RFC 5737 documentation examples such as `192.0.2.16/24` and link-local `169.254.16.16/16`) and `${WORKSPACE_ROOT}` for host paths. Zero literal RFC 1918 IPv4 addresses, real MACs (`XX:XX:XX:XX:XX:XX`), OCOTP serials, host user paths, or `dm-crypt` key filenames/bytes are permitted.
 
 ---
 
 ## Overview & Stage 3 (`WF-05`) Architecture
 
-**Stage 3 (`WF-05`)** boots pinned **Mainline Linux `6.12.120`** (`PREEMPT_RT` + `etnaviv` + `imx6q-toraiz-sp16.dtb` appended via `CONFIG_ARM_APPENDED_DTB=y` + embedded `initramfs`) purely in volatile DDR3 RAM (`load_addr=0x12000000`) on the Pioneer DJ TORAIZ SP-16 (`MCIMX6Q5EYM10AD`, `DWX3864`), without writing a single byte to internal GPMI-NAND (`/dev/mtd*`) or eMMC (`/dev/mmcblk0*`).
+**Stage 3 (`WF-05`)** boots pinned **Mainline Linux `6.12.120`** (`CONFIG_PREEMPT=y` + `CONFIG_IRQ_FORCED_THREADING=y` + `nohz_full=3 rcu_nocbs=3` + `CWX4352` LVDS `imx-drm` + `imx6q-toraiz-sp16.dtb` appended via `CONFIG_ARM_APPENDED_DTB=y` + embedded `initramfs`; `etnaviv`/`pd_pu` deferred to Stage 5A) purely in volatile DDR3 RAM (`load_addr=0x12000000`) on the Pioneer DJ TORAIZ SP-16 (`MCIMX6Q5EYM10AD`, `DWX3864`), without writing a single byte to internal GPMI-NAND (`/dev/mtd*`).
 
 ```mermaid
 flowchart TD
@@ -46,9 +46,9 @@ Per [`kernel/upstream-ref.lock.json`](../../kernel/upstream-ref.lock.json), [`ke
 
 | Artifact / Path | Purpose | Key Invariants |
 | :--- | :--- | :--- |
-| [`kernel/upstream-ref.lock.json`](../../kernel/upstream-ref.lock.json) | Pinned Mainline `6.12.y` (`6.12.120`) metadata | `arch: arm`, `defconfig: imx_v7_defconfig`, `preemptRt: true`, `gpuStack: etnaviv`, `appendedDtb: true`. |
-| `kernel/configs/sp16.config` | SP-16 kernel config fragment | Enables `PREEMPT_RT`, `DRM_ETNAVIV`, `CONFIG_ARM_APPENDED_DTB=y`, `CONFIG_INITRAMFS_SOURCE`, `pstore`/`ramoops`, `libgpiod` v2, `spidev`. |
-| `kernel/dts/imx6q-toraiz-sp16.dts` | SP-16 `DWX3864` Device Tree | `FEC0` `phy-mode = "rmii"` (`LAN8720A-CP` `PHYAD=1`), `LVDS0` (`33 MHz`), `PWM2`, `PFUZE100` (`i2c-1 @ 0x08`), `uSDHC3`, `gpmi-nand` RO/disabled, `reserved-memory` `ramoops` (`0x4FF00000`, `1 MiB`). |
+| [`kernel/upstream-ref.lock.json`](../../kernel/upstream-ref.lock.json) | Pinned Mainline `6.12.y` (`6.12.120`) metadata | `arch: arm`, `defconfig: imx_v7_defconfig`, `preemptRt: false` (`PREEMPT+IRQ_FORCED_THREADING`), `gpuStack: etnaviv` (deferred to Stage 5A on LDO-bypass), `appendedDtb: true`. |
+| `kernel/configs/sp16.config` | SP-16 kernel config fragment | Sets `PREEMPT` + `IRQ_FORCED_THREADING`, `# CONFIG_CPU_IDLE is not set`, `# CONFIG_ARM_IMX6Q_CPUFREQ is not set`, `# CONFIG_ARM_ATAG_DTB_COMPAT is not set`, `CONFIG_DRM_PANEL_LVDS=y`, `CONFIG_ARM_APPENDED_DTB=y`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y`, `pstore`/`ramoops`, `libgpiod` v2, `spidev`. |
+| `kernel/dts/imx6q-toraiz-sp16.dts` | SP-16 `DWX3864` Device Tree | `FEC0` `rmii` (`LAN8720A-CP` `PHYAD=1`, `ethphy1` `GPIO2_IO14` reset, `PHY_POLL`), `LVDS0` `CWX4352` (`PLL5_VIDEO_DIV`), `PWM2`, `PFUZE100` LDO-bypass (`1.25 V` `sw1ab`/`sw1c`/`reg_pu`, `/delete-node/ power-domain@1`), `uSDHC3`, `gpmi` disabled, `ramoops@4ff00000`. |
 | `initramfs/stage3_init.c` & `initramfs/init` | Embedded Stage 3 `/init` userspace | Mounts `proc`, `sysfs`, `devtmpfs`, `debugfs`, `pstore`, paints Band `4`/`5`, configures `eth0`, starts key-only Dropbear SSH. |
 | `initramfs/build-initramfs.sh` | Reproducible `initramfs` builder | Compiles static `musl`/BusyBox/Stage 3 initramfs archive (`CPIO`) for `CONFIG_INITRAMFS_SOURCE`. |
 | `kernel/build.sh` | Reproducible `6.12.120` kernel & DTB builder | Fetches/verifies pinned `linux-6.12.120.tar.xz`, builds DTB + `zImage`, appends DTB -> `out/zImage-sp16-dtb` (`<= 16 MiB`). |
@@ -90,8 +90,9 @@ sh tests/qemu-smoke.sh
 | :--- | :--- | :--- |
 | `Linux version 6.12.120` | Kernel decompressor + `stext` | Confirms `zImage-sp16-dtb` decompression, appended DTB parse, and `6.12.120` early boot under ARMv7 `sabrelite`. |
 | `SP16_STAGE3_INIT_START` | Embedded `/init` (`initramfs/stage3_init.c`) | Confirms embedded `initramfs` executed `/init` cleanly without external USB/NAND rootfs. |
-| `SP16_STAGE3_MOUNTS_OK` | `proc` / `sysfs` / `devtmpfs` / `pstore` | Confirms virtual filesystems and `pstore` (`ramoops`) mount cleanly with zero `/dev/mtd*` or `/dev/mmcblk0*` RW mounts. |
-| `SP16_STAGE3_NET_READY` | Network / SSH initialization | Confirms `eth0` configuration parser (`sp16_ip=` / fallback) and SSH daemon readiness path. |
+| `SP16_CPUS_ONLINE: 0-3` | SMP bring-up in QEMU (`-smp 4`) | Confirms 4-core SMP bring-up (`drm_kms_helper.fbdev_emulation=0` in `tests/qemu-smoke.sh`, `2.09 s`). |
+| `SP16_ZERO_FLASH_OK` | `proc` / `sysfs` / `devtmpfs` / `pstore` | Confirms virtual filesystems and `pstore` (`ramoops`) mount cleanly with zero `/dev/mtd*` or `/dev/mmcblk0*` RW mounts. |
+| `SP16_STAGE3_INIT_READY` | Network / SSH initialization | Confirms `eth0` configuration parser (`sp16_ip=` / fallback) and Dropbear SSH readiness path. |
 | `SP16_QEMU_SMOKE_PASS` | End of smoke harness | Confirms clean end-to-end boot and bounded shutdown (`rc=0`). |
 
 - **Zero Persistent Disk Writes:** `tests/qemu-smoke.sh` runs purely against volatile RAM (`-M sabrelite` with `-nographic` / `-snapshot` and no writable NAND/eMMC block images), leaving `git status --short` completely clean.
@@ -106,8 +107,8 @@ On Windows PowerShell, use [`tools/stage-usb.ps1`](../../tools/stage-usb.ps1), w
 
 ```powershell
 # Ensure out/ contains launch-kernel.sh, app.ini, kexec_ram.ko, zImage-sp16-dtb, and sp16-fb-postcode
-.\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out -DryRun
-.\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out
+.\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out -BootmenuAppDir .\bootmenu-app -CleanTarget -DryRun
+.\tools\stage-usb.ps1 -DriveLetter E -SourceDir .\out -BootmenuAppDir .\bootmenu-app -CleanTarget
 ```
 
 Confirm the removable stick (`BOOTMENU_STICK`, mounted on unit at `/media/usb1/sda1`) contains under `apps/live-kernel/`:
@@ -142,15 +143,15 @@ SP16_CMDLINE="sp16_ip=${SP16_IP}/24" \
 sh /media/usb1/sda1/apps/live-kernel/launch-kernel.sh
 ```
 
-1. **Launcher Quiesce (`launch-kernel.sh`):** Validates `BOOTMENU_UNIT=sp16` + `SHA256SUMS.txt`, stages into `64 MiB` `tmpfs` (`/dev/kexec-stage`), queries `fb0` `smem_start` + pan reset, detaches `$LOG_RUN` to `/dev/console`, stops `EP085_Main_R` strictly with `SIGTERM` (plus `bootmenu`/`dropbear`/`Xfbdev`/`udevd`), asserts `TX[102]=1` HardMute, runs `sync` + `mount -o remount,ro` on `/mnt/emmc` and `/media/usb1/sda1`, offlines `cpu1..cpu3`, and executes `insmod kexec_ram.ko`.
-2. **Ring-0 Trampoline (`kexec_ram.ko` + `stub/`):** Flushes L1 caches, executes `PL310` `outer_flush_all()` + `outer_disable()`, disables MMU in 1:1 stub, and branches to `0x12000000` (`r0=0`, `r1=0xFFFFFFFF`, `r2=0` for appended DTB).
+1. **Launcher Quiesce (`launch-kernel.sh`):** Validates `BOOTMENU_UNIT=sp16` + `SHA256SUMS.txt`, stages into `128 MiB` `tmpfs` (`/dev/kexec-stage`), queries `fb0` `smem_start` + pan reset, forwards stock `eth0/address` via `fec.macaddr=`, detaches `$LOG_RUN` to `/dev/console` (closing FDs `>= 3`), skips blocking raw `-c` writes to `/dev/subucom_spi0.1`, sets `trap '' TERM HUP`, touches `/tmp/bootmenu/{flush.stop,runner.done}`, stops `EP085_Main_R` (`SIGTERM` only) + `bootmenu`/`run.sh`/`launcher.sh`/`httpd`/`nc`/`udhcpc`/`dropbear`/`Xfbdev`/`udevd`, brings stock `eth0` down, runs `sync` + `mount -o remount,ro` on `/mnt/emmc` and `/media/usb1/sda1`, offlines `cpu1..cpu3`, and executes `insmod kexec_ram.ko` with `atags_addr=0`.
+2. **Ring-0 Trampoline (`kexec_ram.ko` + `stub/`):** Runs CCGR-guarded MMIO quiesce (`FEC0`, `USBH1`/`USB_OTG`, `SDMA`, `GPC`, `GPT1`, `GICD`/`GICC`, `SRC`/`SCU`, `CCM_CLPCR=0x79`), `setup_mm_for_reboot(0)` -> `v7_flush_kern_cache_all()` -> `outer_flush_all()` -> `outer_disable()` -> `PL310 INTR_CLEAR`, enters 1:1 stub (`DCCISW`, `SCTLR.M|C|I=0`, `ACTLR`, `SCU_CTRL=0`, Band 1 Cyan), and branches to `0x12000000` (`r0=0`, `r1=0xFFFFFFFF`, `r2=dtb_dst` or `0`).
 3. **Observable `/dev/fb0` Postcode Progression (`800x480` `RGB565`):**
 
 | Step | Band | Row Range (`y`) | Colour (`RGB565`) | Meaning |
 | :---: | :---: | :---: | :--- | :--- |
 | `1` | **`0`** | `0 .. 79` | Amber (`0xFC00`) | `kexec_ram.ko` pre-jump quiesce completed (`sp16_fb_paddr=0x...` handed off). |
-| `2` | **`1..3`** | `80 .. 319` | Cyan (`0x07FF`) -> Blue (`0x001F`) -> Magenta (`0xF81F`) | `6.12.120` decompressor, `stext` MMU bring-up, and `imx6q-toraiz-sp16.dtb` parse. |
-| `3` | **`4`** | `320 .. 399` | Yellow (`0xFFE0`) | Embedded Stage 3 `/init` (`initramfs/stage3_init.c`) executing in RAM. |
+| `2` | **`1`** | `80 .. 159` | Cyan (`0x07FF`) | `stub/kexec_trampoline.S` `1:1` MMU-off relocation completed prior to `6.12` jump. |
+| `3` | **`4`** | `320 .. 399` | Yellow (`0xFFE0`) | Embedded Stage 3 `/init` (`initramfs/stage3_init.c` + `SP16_ZERO_FLASH_OK`) executing in RAM. |
 | `4` | **`5`** | `400 .. 479` | **Green (`0x07E0`)** | `eth0` (`LAN8720A-CP`) configured and key-only Dropbear SSH listening (`WF-05` ready in `<= 15 s`). |
 
 ---
@@ -167,7 +168,7 @@ Per [`ADR-002`](../00-inception/ADR-002-mainline-6-12-lts-and-zero-uart-diagnost
 | **MAC-to-PHY Mode** | `phy-mode = "rmii"` (`FEC0`) | `phy-mode = "rgmii"` / `rgmii-id` |
 | **MDIO Address** | `PHYAD = 1` (`reg = <1>`) | `PHYAD = 0` or `4` |
 | **Reference Clock** | `50 MHz` RMII reference clock (`ENET_REF_CLK`) | `125 MHz` RGMII GTX clock |
-| **Reset & IRQ GPIOs** | `GPIO2_IO14` (`ENET_xRST`), `GPIO2_IO13` (`ENET_ETHER_INT`), `IRQ 150` | Sabre-SD `GPIO1_IO25` / `RGMII` pinmux |
+| **Reset & IRQ GPIOs** | `GPIO2_IO14` (`ENET_xRST` via `ethphy1` `reset-gpios`, `10000`/`1000 us`), `PHY_POLL` (preserving `GPIO2_IO13` pinmux) | Sabre-SD `GPIO1_IO25` / `RGMII` pinmux |
 
 ### 4.2 Key-Only SSH Login & Live Verification (`<= 15 s`)
 
@@ -185,7 +186,7 @@ Execute the mandatory Stage 3 acceptance checks inside the SSH session:
 uname -r
 # Expected: 6.12.120-sp16
 cat /sys/devices/system/cpu/online
-# Expected: 0-3
+# Expected: 0-3 (if secondary CPU wakeup needs diagnosis, boot with maxcpus=1 in SP16_CMDLINE)
 nproc
 # Expected: 4
 
@@ -202,7 +203,8 @@ ethtool eth0 || cat /sys/class/net/eth0/speed /sys/class/net/eth0/duplex
 cat /proc/mounts
 grep -E '/dev/(mtd|ubi|mmcblk0)' /proc/mounts || echo "ZERO-FLASH_MOUNTS_OK"
 
-# 5. Verify pstore / ramoops (0x4FF00000..0x4FFFFFFF, 1 MiB) mount & retention
+# 5. Verify pstore / ramoops (0x4FF00000..0x4FFFFFFF, 1 MiB) mount
+# Note: Pioneer U-Boot relocates over 0x4FF00000 on warm WDOG1 reset; post-reset capture requires an untouched window (e.g. 0x4F000000..0x4FEFFFFF)
 mount | grep pstore
 ls -la /sys/fs/pstore
 ```

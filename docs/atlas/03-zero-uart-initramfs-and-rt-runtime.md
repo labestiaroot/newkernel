@@ -4,7 +4,7 @@ title: "Zero-UART Diagnostics (fb_postcode / ramoops), Initramfs PID 1 & RT Audi
 domain: runtime-bringup
 topic: zero-uart-diagnostics-initramfs-rt
 status: active
-verified_commit: 0f2e6a9320ad7117d32c5ca95f37c46b96463e35
+verified_commit: e229c32b2ff8714ede894dd43b6c7277682564ad
 code_anchors:
   - initramfs/init
   - initramfs/build-initramfs.sh
@@ -48,9 +48,9 @@ code_anchors:
 
 # 03 — Zero-UART Diagnostics (`fb_postcode` / `ramoops`), Initramfs PID 1 & RT Audio/DSP Tuning
 
-> **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`)  
+> **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`) · **Wave 7 HIL Report:** [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md)  
 > **Governing Contracts:** [`ADR-002`](../00-inception/ADR-002-mainline-6-12-lts-and-zero-uart-diagnostics.md) · [`STAGE2-ZERO-UART-RUNBOOK.md`](../01-bringup/STAGE2-ZERO-UART-RUNBOOK.md) · [`STAGE4-5-PERIPHERALS-RT-RUNBOOK.md`](../01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md)  
-> **HIL Readiness:** **`HF-03` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b` (`PA-06`, `PA-07`, `PA-08`, `PA-13`, `P1-03`, `P1-06`, `NEW-3b` RESOLVED). Wave 8 Triple-SSI ASoC / ak4452 / DTS GPIOs (`PA-03a`, `PA-10`, `PA-18`) and `sp16-dsf-probe` RESOLVED. Retained open roadmap gaps: physical SP-16 HIL bring-up, `sp16-hal` linux612 backend (Wave 9), future Go-Public clean mirror (`P0-01`).
+> **HIL Readiness:** **`HF-03` + Wave 8 + Wave 7A/7B Real-Silicon `/init` Bring-Up VERIFIED (`[OBSERVED-HW-LIVE]`)** at `e229c32b2ff8714ede894dd43b6c7277682564ad`. Physical SP-16 LCD confirmed `Run /init as init process` -> `SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up` (and Tux + Band `4` Yellow + Band `5` Green). `41a3187` added `6 s` carrier wait + `SP16_NET_CARRIER` and fixed the `FEC_OPEN_1` `cpuidle` freeze; live `ssh root@${SP16_IP}` + Triple-SSI audio + `cyclictest` await the next single HIL boot (`[PENDING-HIL-VERIFICATION]`). Retained gaps: `sp16-hal` `linux612` backend (Wave 9), `P0-01` Go-Public clean mirror.
 
 ---
 
@@ -62,19 +62,20 @@ Production SP-16 hardware exposes no UART header. Bring-up observability relies 
 
 | Enum (`sp16_fb_band`) | Color (RGB565) | Byte Offset (`128,000 B` band) | Pipeline Emitter | Runtime Status |
 | :--- | :--- | :---: | :--- | :--- |
-| `SP16_FB_BAND_0` (`0`) | Amber (`0xFC00`) | `0x00000` | `kexec_ram.ko` / `stub` | `[OBSERVED-CODE-VERIFIED]` Implemented (subject to `PA-15` order fix) |
-| `SP16_FB_BAND_1` (`1`) | Cyan (`0x07FF`) | `0x1F400` | Early `6.12` arch boot | `[ADJUDICATED-GAP]` Unimplemented (`kernel/patches/series` empty, `PA-03b`) |
-| `SP16_FB_BAND_2` (`2`) | Blue (`0x001F`) | `0x3E800` | `6.12` IRQ / clock init | `[ADJUDICATED-GAP]` Unimplemented (`PA-03b`) |
-| `SP16_FB_BAND_3` (`3`) | Magenta (`0xF81F`) | `0x5DC00` | `6.12` driver / `fb0` probe | `[ADJUDICATED-GAP]` Unimplemented (`PA-03b`) |
-| `SP16_FB_BAND_4` (`4`) | Yellow (`0xFFE0`) | `0x7D000` | `stage3_init` & `/etc/sp16-init.sh` | `[OBSERVED-CODE-VERIFIED]` Painted after `fb0` probe |
-| `SP16_FB_BAND_5` (`5`) | Green (`0x07E0`) | `0x9C400` | `initramfs/init` after Dropbear | `[OBSERVED-CODE-VERIFIED]` Gated on Dropbear & keys (`PA-06`, `PA-07`) |
+| `SP16_FB_BAND_0` (`0`) | Amber (`0xFC00`) | `0x00000` | `kexec_ram.ko` | `[OBSERVED-HW-LIVE]` Painted pre-jump (`sp16_fb0_prepare_and_band0`) |
+| `SP16_FB_BAND_1` (`1`) | Cyan (`0x07FF`) | `0x1F400` | `stub/kexec_trampoline.S` (`cdb979e`) | `[OBSERVED-HW-LIVE]` Painted in 1:1 MMU-off stub (`fb_smem_start + 0x1F400`) |
+| `SP16_FB_BAND_2` (`2`) | Blue (`0x001F`) | `0x3E800` | Early `6.12` arch boot | `[ADJUDICATED-GAP]` Unimplemented in kernel `patches/series` |
+| `SP16_FB_BAND_3` (`3`) | Magenta (`0xF81F`) | `0x5DC00` | `6.12` driver / `fb0` probe | `[ADJUDICATED-GAP]` Unimplemented in kernel `patches/series` |
+| `SP16_FB_BAND_4` (`4`) | Yellow (`0xFFE0`) | `0x7D000` | `stage3_init` & `initramfs/init` | `[OBSERVED-HW-LIVE]` Painted on real SP-16 LCD (`SP16_ZERO_FLASH_OK`) |
+| `SP16_FB_BAND_5` (`5`) | Green (`0x07E0`) | `0x9C400` | `initramfs/init` after Dropbear | `[OBSERVED-HW-LIVE]` Observed on earlier probe LCD; `41a3187` Dropbear SSH awaits next HIL boot (`[PENDING-HIL-VERIFICATION]`) |
 | `SP16_FB_BAND_ERR` (`6`) | Red (`0xF800`) | `0x9C400` | Fatal preflight / mount / init error | `[OBSERVED-CODE-VERIFIED]` Bounds-checked in `sp16_fb_paint_band` |
 
 ### 1.2 Diagnostic Path Safety & `ramoops` Gaps (`PA-08`, `PA-11`, `P1-03`) `[ADJUDICATED-GAP]`
 
 - **Path Blacklist & Symlink Gaps (`PA-08` / `P1-02`) `[RESOLVED HF-03]`:** `sp16-fb-postcode.c#is_forbidden_target` and `sp16_ramoops.c#sp16_ramoops_is_forbidden_path` now block `gpiodrv` (`H-05`), `watchdog` (`INV-MS-WDG`), and `/sys/class/backlight/backlight*` (`INV-MS-BL`) plus existing targets; `O_NOFOLLOW` + `fstat()` `S_ISREG` enforced.
 - **`uint64_t` Window Wraparound (`P1-03`) `[RESOLVED HF-03]`:** `sp16-ramoops-probe.c#check_dev_mem_window` now rejects `offset >= 0x50000000ULL` (`CWE-190`); non-JSON `--read` output escapes control characters (`CWE-117`).
-- **Pre-Jump Offset `0` Collision (`PA-11`) `[RESOLVED HF-01]`:** `sp16_write_ramoops_marker` now writes the `SP16` marker at the tail `0x4FFFF000`, avoiding the `ramoops` `record` zone `0`.
+- **Pre-Jump Offset `0` Collision & Warm-Reset Note (`PA-11`):** `sp16_write_ramoops_marker` writes the `SP16` marker at tail `0x4FFFF000` (and is non-fatal on `ioremap` `NULL` per `41a3187`). `[OBSERVED-HW-LIVE]` Pioneer `U-Boot 2009.08` relocates over `0x4FF00000` during warm `WDOG1` reset; evaluate `0x4F000000..0x4FEFFFFF` if cross-reset `pstore` retention is needed later.
+- **Zero-UART `0x18000000` Virtual-UART Cache Rule:** Direct physical writes to `sp16_fb_paddr=0x18000000` require non-cacheable/`writecombine` mapping or explicit ARMv7 **L1 (`DCCMVAC`) + `dsb()` + PL310 L2 (`L2X0_CLEAN_LINE_PA`)** cache flushes so early freeze diagnostics stay visible on the LCD.
 
 ---
 
@@ -92,7 +93,7 @@ Production SP-16 hardware exposes no UART header. Bring-up observability relies 
 | **`PA-06`** | `P1` | `stage3_init.c`; `build-initramfs.sh` | `[RESOLVED HF-03]` Creates `/dev/pts` + mounts `devpts`; provisions BusyBox `mount`/`poweroff`/`ls`/`dmesg`/`scp` applets and `/etc/dropbear/authorized_keys`; no silent skip of `/etc/sp16-init.sh`. |
 | **`NEW-3b`** | `P2` | `kernel/build.sh`; `initramfs/build-initramfs.sh` | `[RESOLVED HF-03/HF-04]` `kernel/build.sh` forwards `SP16_ARM_BUSYBOX`/`SP16_ARM_DROPBEAR`/`SP16_ARM_KEYS` + out-of-tree `WORK_DIR`. |
 | **`P1-06`** | `P1` | `stage3_init.c`; `initramfs/init` | `[RESOLVED HF-03]` Fail-closed `/proc/mounts` read; `ubi0:` prefixless match + `mmcblk1+`; paints Band `ERR` and halts on violation. |
-| **`PA-07`** | `P1` | `initramfs/init` | `[RESOLVED HF-03]` Strict IPv4 `NET_CIDR` validation; bounded `eth0`/carrier wait; Dropbear `-s -g -j -k` with pinned host key. |
+| **`PA-07`** | `P1` | `initramfs/init` | `[RESOLVED HF-03 + 41a3187]` Strict IPv4 `NET_CIDR` validation; `6 s` bounded `eth0`/carrier wait + `SP16_NET_CARRIER: eth0 <0|1|unknown>` telemetry (`41a3187`); Dropbear `-s -g -j -k` (`-R` fallback if host key absent). |
 
 ---
 
