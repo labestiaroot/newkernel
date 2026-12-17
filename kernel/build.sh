@@ -137,26 +137,29 @@ if [ ! -f "$EXTRACT_STAMP" ]; then
   : > "$EXTRACT_STAMP"
 fi
 
-while IFS= read -r line || [ -n "$line" ]; do
-  case "$line" in
-    ''|'#'*)
-      continue
-      ;;
-  esac
-  patch_name=$(printf '%s\n' "$line" | awk '{print $1}')
-  patch_path="$SCRIPT_DIR/patches/$patch_name"
-  if [ ! -f "$patch_path" ]; then
-    echo "error: listed kernel patch missing: $patch_path" >&2
-    exit 1
-  fi
-  if patch -d "$KSRC_DIR" -p1 -N --dry-run < "$patch_path" >/dev/null 2>&1; then
+# The stamp matches only on a tree that already carries exactly this patch
+# set; any other tree was extracted fresh above, so patches apply forward.
+if [ "$(cat "$PATCH_STAMP" 2>/dev/null)" != "$PATCHES_HASH" ]; then
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      ''|'#'*)
+        continue
+        ;;
+    esac
+    patch_name=$(printf '%s\n' "$line" | awk '{print $1}')
+    patch_path="$SCRIPT_DIR/patches/$patch_name"
+    if [ ! -f "$patch_path" ]; then
+      echo "error: listed kernel patch missing: $patch_path" >&2
+      exit 1
+    fi
+    if ! patch -d "$KSRC_DIR" -p1 -N --dry-run < "$patch_path" >/dev/null 2>&1; then
+      echo "error: failed to apply kernel patch: $patch_path" >&2
+      exit 1
+    fi
     patch -d "$KSRC_DIR" -p1 -N --batch < "$patch_path"
-  elif ! patch -d "$KSRC_DIR" -p1 -R --dry-run < "$patch_path" >/dev/null 2>&1; then
-    echo "error: failed to apply kernel patch: $patch_path" >&2
-    exit 1
-  fi
-done < "$PATCH_SERIES"
-printf '%s\n' "$PATCHES_HASH" > "$PATCH_STAMP"
+  done < "$PATCH_SERIES"
+  printf '%s\n' "$PATCHES_HASH" > "$PATCH_STAMP"
+fi
 
 DTS_TARGET_DIR="$KSRC_DIR/arch/arm/boot/dts/nxp/imx"
 if [ ! -d "$DTS_TARGET_DIR" ]; then
