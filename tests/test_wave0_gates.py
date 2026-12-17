@@ -929,22 +929,18 @@ class TestStageUsbGuard(unittest.TestCase):
             drive_root = sandbox / "drive"
             drive_root.mkdir()
 
-            src_win = _to_ps_path(src_dir, True)
-            drive_root_win = _to_ps_path(drive_root, True)
+            src_ps = _to_ps_path(src_dir, is_windows_ps)
+            drive_root_ps = _to_ps_path(drive_root, is_windows_ps)
+            stage_ps = _to_ps_path(self.STAGE_USB_PS1, is_windows_ps)
 
             drive_letter = "Q"
-            subst_proc = subprocess.run(
-                ["cmd.exe", "/c", "subst", f"{drive_letter}:", drive_root_win],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            if subst_proc.returncode != 0:
+            use_subst = os.name == "nt" or is_windows_ps
+
+            if use_subst:
                 subst_proc = subprocess.run(
-                    [r"C:\Windows\System32\subst.exe", f"{drive_letter}:", drive_root_win],
+                    (["cmd.exe", "/c", "subst", f"{drive_letter}:", drive_root_ps]
+                     if os.name == "nt"
+                     else ["/mnt/c/Windows/System32/cmd.exe", "/c", "subst", f"{drive_letter}:", drive_root_ps]),
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
@@ -952,58 +948,134 @@ class TestStageUsbGuard(unittest.TestCase):
                     errors="replace",
                     check=False,
                 )
-            self.assertEqual(subst_proc.returncode, 0, msg=subst_proc.stdout + subst_proc.stderr)
+                if subst_proc.returncode != 0:
+                    subst_exe = "subst.exe" if os.name == "nt" else "/mnt/c/Windows/System32/subst.exe"
+                    subst_proc = subprocess.run(
+                        [subst_exe, f"{drive_letter}:", drive_root_ps],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                self.assertEqual(subst_proc.returncode, 0, msg=subst_proc.stdout + subst_proc.stderr)
 
             try:
-                runner_ps1 = sandbox / "run_stage_usb_real.ps1"
-                runner_ps1.write_text(
-                    textwrap.dedent(
-                        """
-                        param(
-                            [string]$ScriptPath,
-                            [string]$SourceDirArg
-                        )
-                        $ErrorActionPreference = 'Stop'
-                        function Get-CimInstance {
-                            param([string]$ClassName, [string]$Filter)
-                            [PSCustomObject]@{ DriveType = 2; FileSystem = 'FAT32' }
-                        }
-                        function Get-Partition {
-                            param([string]$DriveLetter)
-                            [PSCustomObject]@{ DriveLetter = $DriveLetter }
-                        }
-                        function Get-Disk {
-                            param([Parameter(ValueFromPipeline=$true)]$InputObject)
-                            process { [PSCustomObject]@{ BusType = 'USB' } }
-                        }
-                        & $ScriptPath -DriveLetter '""" + drive_letter + """' -SourceDir $SourceDirArg
-                        """
-                    ),
-                    encoding="utf-8",
-                )
+                if use_subst:
+                    runner_ps1 = sandbox / "run_stage_usb_sha.ps1"
+                    runner_ps1.write_text(
+                        textwrap.dedent(
+                            """
+                            param(
+                                [string]$ScriptPath,
+                                [string]$SourceDirArg
+                            )
+                            $ErrorActionPreference = 'Stop'
+                            function Get-CimInstance {
+                                param([string]$ClassName, [string]$Filter)
+                                [PSCustomObject]@{ DriveType = 2; FileSystem = 'FAT32' }
+                            }
+                            function Get-Partition {
+                                param([string]$DriveLetter)
+                                [PSCustomObject]@{ DriveLetter = $DriveLetter }
+                            }
+                            function Get-Disk {
+                                param([Parameter(ValueFromPipeline=$true)]$InputObject)
+                                process { [PSCustomObject]@{ BusType = 'USB' } }
+                            }
+                            & $ScriptPath -DriveLetter '""" + drive_letter + """' -SourceDir $SourceDirArg
+                            """
+                        ),
+                        encoding="utf-8",
+                    )
+                    cmd = [ps_exe, "-NoProfile"]
+                    if is_windows_ps:
+                        cmd.extend(["-ExecutionPolicy", "Bypass"])
+                    cmd.extend(
+                        [
+                            "-File",
+                            _to_ps_path(runner_ps1, is_windows_ps),
+                            "-ScriptPath",
+                            stage_ps,
+                            "-SourceDirArg",
+                            src_ps,
+                        ]
+                    )
+                    proc = subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                else:
+                    runner_ps1 = sandbox / "run_stage_usb_sha.ps1"
+                    runner_ps1.write_text(
+                        textwrap.dedent(
+                            """
+                            param(
+                                [string]$ScriptPath,
+                                [string]$SourceDirArg,
+                                [string]$DriveRoot
+                            )
+                            $ErrorActionPreference = 'Stop'
+                            function Get-CimInstance {
+                                param([string]$ClassName, [string]$Filter)
+                                [PSCustomObject]@{ DriveType = 2; FileSystem = 'FAT32' }
+                            }
+                            function Get-Partition {
+                                param([string]$DriveLetter)
+                                [PSCustomObject]@{ DriveLetter = $DriveLetter }
+                            }
+                            function Get-Disk {
+                                param([Parameter(ValueFromPipeline=$true)]$InputObject)
+                                process { [PSCustomObject]@{ BusType = 'USB' } }
+                            }
+                            $driveName = '""" + drive_letter + """'
+                            $createdMockDrive = $false
+                            if (-not (Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue)) {
+                                $null = New-PSDrive -Name $driveName -PSProvider FileSystem -Root $DriveRoot -Scope Script
+                                $createdMockDrive = $true
+                            }
+                            try {
+                                & $ScriptPath -DriveLetter '""" + drive_letter + """' -SourceDir $SourceDirArg
+                            } finally {
+                                if ($createdMockDrive) {
+                                    Remove-PSDrive -Name $driveName -Force -ErrorAction SilentlyContinue
+                                }
+                            }
+                            """
+                        ),
+                        encoding="utf-8",
+                    )
+                    cmd = [ps_exe, "-NoProfile"]
+                    if is_windows_ps:
+                        cmd.extend(["-ExecutionPolicy", "Bypass"])
+                    cmd.extend(
+                        [
+                            "-File",
+                            _to_ps_path(runner_ps1, is_windows_ps),
+                            "-ScriptPath",
+                            stage_ps,
+                            "-SourceDirArg",
+                            src_ps,
+                            "-DriveRoot",
+                            drive_root_ps,
+                        ]
+                    )
+                    proc = subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
 
-                cmd = [ps_exe, "-NoProfile"]
-                if is_windows_ps:
-                    cmd.extend(["-ExecutionPolicy", "Bypass"])
-                cmd.extend(
-                    [
-                        "-File",
-                        _to_ps_path(runner_ps1, is_windows_ps),
-                        "-ScriptPath",
-                        _to_ps_path(self.STAGE_USB_PS1, is_windows_ps),
-                        "-SourceDirArg",
-                        src_win,
-                    ]
-                )
-                proc = subprocess.run(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
                 self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
 
                 target_dir = drive_root / "apps" / "live-kernel"
@@ -1043,17 +1115,18 @@ class TestStageUsbGuard(unittest.TestCase):
                             break
                     self.assertTrue(found, f"missing manifest entry for {rel}")
             finally:
-                subprocess.run(
-                    ["cmd.exe", "/c", "subst", f"{drive_letter}:", "/D"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                )
-
-
+                if use_subst:
+                    subprocess.run(
+                        (["cmd.exe", "/c", "subst", f"{drive_letter}:", "/D"]
+                         if os.name == "nt"
+                         else ["/mnt/c/Windows/System32/cmd.exe", "/c", "subst", f"{drive_letter}:", "/D"]),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
 class TestWave0ExitGateIntegrity(unittest.TestCase):
     """Wave 0 inception doc completeness, placeholder scan, and AGENTS.md size budgets."""
 

@@ -687,7 +687,7 @@ class TestWave3FbPostcodeCompiledC(unittest.TestCase):
             before_sha = hashlib.sha256(fb_file.read_bytes()).hexdigest()
             link_path = sandbox / "fb_link.bin"
             ln_proc = POSIX.run(
-                ["ln", "-s", POSIX.to_posix(fb_file), POSIX.to_posix(link_path)],
+                ["ln", "-s", "real_fb.bin", "fb_link.bin"],
                 cwd=sandbox,
             )
             self.assertEqual(ln_proc.returncode, 0, msg=ln_proc.stdout + ln_proc.stderr)
@@ -695,7 +695,7 @@ class TestWave3FbPostcodeCompiledC(unittest.TestCase):
                 [
                     POSIX.to_posix(cli_bin),
                     "--file",
-                    POSIX.to_posix(link_path),
+                    "fb_link.bin",
                     "--band",
                     "0",
                 ],
@@ -927,7 +927,7 @@ class TestWave3RamoopsCompiledC(unittest.TestCase):
 
             link_path = sandbox / "ramoops_link.bin"
             ln_proc = POSIX.run(
-                ["ln", "-s", POSIX.to_posix(rec_file), POSIX.to_posix(link_path)],
+                ["ln", "-s", "ramoops.bin", "ramoops_link.bin"],
                 cwd=sandbox,
             )
             self.assertEqual(ln_proc.returncode, 0, msg=ln_proc.stdout + ln_proc.stderr)
@@ -936,7 +936,7 @@ class TestWave3RamoopsCompiledC(unittest.TestCase):
                     POSIX.to_posix(probe_bin),
                     "--read",
                     "--file",
-                    POSIX.to_posix(link_path),
+                    "ramoops_link.bin",
                 ],
                 cwd=sandbox,
             )
