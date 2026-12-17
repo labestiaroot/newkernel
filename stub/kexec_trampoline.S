@@ -113,13 +113,16 @@ sp16_kexec_trampoline_start:
 	bne	.Lchunk_loop
 
 .Lchunks_done:
-	@ 6. Optional Band-0 Amber (0xFC00 RGB565, 800x80) if fb_smem_start != 0
+	@ 6. Optional Band-1 Cyan (0x07FF RGB565, y=80..159, +0x1F400) if fb_smem_start != 0
 	ldr	r4, [r8, #TRAMP_OFF_FB_SMEM]
 	cmp	r4, #0
 	beq	.Lfb_done
-	movw	r5, #(SP16_FB0_BAND0_AMBER_WORD & 0xFFFF)
-	movt	r5, #((SP16_FB0_BAND0_AMBER_WORD >> 16) & 0xFFFF)
-	movw	r6, #SP16_FB0_BAND0_WORDS
+	movw	r5, #(SP16_FB0_BAND1_OFFSET_BYTES & 0xFFFF)
+	movt	r5, #((SP16_FB0_BAND1_OFFSET_BYTES >> 16) & 0xFFFF)
+	add	r4, r4, r5
+	movw	r5, #(SP16_FB0_BAND1_CYAN_WORD & 0xFFFF)
+	movt	r5, #((SP16_FB0_BAND1_CYAN_WORD >> 16) & 0xFFFF)
+	movw	r6, #SP16_FB0_BAND1_WORDS
 
 .Lfb_loop:
 	str	r5, [r4], #4

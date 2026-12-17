@@ -880,12 +880,12 @@ SP16_TESTABLE void sp16_kexec_ring0_quiesce_and_jump(
 	sp16_gic_dist_mask_all();
 #endif
 	setup_mm_fn(0);
-	if (g_proc_fin_fn != NULL) {
-		g_proc_fin_fn();
-	}
 	flush_fn();
 	outer_flush_all();
 	outer_disable();
+	if (g_proc_fin_fn != NULL) {
+		g_proc_fin_fn();
+	}
 	dsb();
 	isb();
 
