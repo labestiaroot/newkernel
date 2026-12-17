@@ -193,7 +193,8 @@ if ($PSCmdlet.ShouldProcess($targetDir, "Stage $($files.Count) file(s) to remova
 
     $manifestContent = ($sumLines -join "`n") + "`n"
     $manifestTmp = "$manifestPath.tmp"
-    [System.IO.File]::WriteAllText($manifestTmp, $manifestContent, [System.Text.UTF8Encoding]::new($false))
+    $manifestTmpFs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($manifestTmp)
+    [System.IO.File]::WriteAllText($manifestTmpFs, $manifestContent, [System.Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $manifestTmp -Destination $manifestPath -Force
     Write-Output "Staged $($files.Count) file(s) to $targetDir and wrote $manifestPath"
 }
