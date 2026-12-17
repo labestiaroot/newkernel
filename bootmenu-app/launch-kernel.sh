@@ -45,6 +45,13 @@ STAGE_DIR=${SP16_STAGE_DIR:-/dev/kexec-stage}
 EMMC_DIR=${SP16_EMMC_DIR:-/mnt/emmc}
 PROC_ROOT=${SP16_PROC_ROOT:-/proc}
 SYS_CPU_ROOT=${SP16_SYS_CPU_ROOT:-/sys/devices/system/cpu}
+BOOTMENU_TMP_DIR=${SP16_BOOTMENU_TMP_DIR:-/tmp/bootmenu}
+SYS_NET_ROOT=${SP16_SYS_NET_ROOT:-}
+if [ -z "$SYS_NET_ROOT" ]; then
+    if [ "$PROC_ROOT" = "/proc" ] && [ "$SYS_CPU_ROOT" = "/sys/devices/system/cpu" ]; then
+        SYS_NET_ROOT="/sys/class/net"
+    fi
+fi
 CONSOLE_DEV=${SP16_CONSOLE_DEV:-/dev/console}
 SUBUCOM_DEV=${SP16_SUBUCOM_DEV:-/dev/subucom_spi0.1}
 MUTE_TOOL=${SP16_MUTE_TOOL:-}
@@ -58,6 +65,8 @@ SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
 [ "$BOOTMENU_STICK" != "/" ] && BOOTMENU_STICK=${BOOTMENU_STICK%/}
 [ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
 [ "$SYS_CPU_ROOT" != "/" ] && SYS_CPU_ROOT=${SYS_CPU_ROOT%/}
+[ "$BOOTMENU_TMP_DIR" != "/" ] && BOOTMENU_TMP_DIR=${BOOTMENU_TMP_DIR%/}
+[ -n "$SYS_NET_ROOT" ] && [ "$SYS_NET_ROOT" != "/" ] && SYS_NET_ROOT=${SYS_NET_ROOT%/}
 
 WDT_TIMEOUT_SEC=${SP16_WDT_TIMEOUT_SEC-0}
 RAMOOPS_PROBE=${SP16_RAMOOPS_PROBE-0}
@@ -69,6 +78,7 @@ emit_tx102_mute_frame() {
     z10='\000\000\000\000\000\000\000\000\000\000'
     z50="${z10}${z10}${z10}${z10}${z10}"
     z100="${z50}${z50}"
+    # shellcheck disable=SC2059
     printf "\\002${z100}\\000\\001\\000\\000\\000\\000\\000\\000\\000\\004\\000\\000\\000\\000\\000\\000\\000\\000\\252\\000\\000\\000\\000\\036\\242\\000\\000"
 }
 
@@ -221,6 +231,7 @@ has_traversal() {
 }
 
 is_forbidden_device_path() {
+    # shellcheck disable=SC2026
     case "$1" in
         *subucom_spi0.0*|*mtd*|*ubi*|*mmcblk0*|*watch''dog*|*gpiodrv*|*ttymxc1*|*/sys/class/back''light/back''light*)
             return 0
@@ -283,7 +294,7 @@ case "$RAMOOPS_PROBE" in
         ;;
 esac
 
-for guard_path in "$APP_DIR" "$STAGE_DIR" "$FB_TOOL" "$CONSOLE_DEV" "$EMMC_DIR" "$BOOTMENU_STICK" "$SUBUCOM_DEV" "$PROC_ROOT" "$SYS_CPU_ROOT"; do
+for guard_path in "$APP_DIR" "$STAGE_DIR" "$FB_TOOL" "$CONSOLE_DEV" "$EMMC_DIR" "$BOOTMENU_STICK" "$SUBUCOM_DEV" "$PROC_ROOT" "$SYS_CPU_ROOT" "$BOOTMENU_TMP_DIR" "$SYS_NET_ROOT"; do
     [ -n "$guard_path" ] || continue
     if has_traversal "$guard_path" || is_forbidden_device_path "$guard_path"; then
         echo "launch-kernel: forbidden or traversal path rejected: $guard_path" >&2
@@ -412,6 +423,40 @@ if [ ! -L "$FB_TOOL" ] && [ -x "$FB_TOOL" ]; then
     fi
 fi
 
+# Optionally forward stock eth0 MAC at runtime via fec.macaddr= if not already set
+if [ -n "$SYS_NET_ROOT" ]; then
+    eth0_addr_file="$SYS_NET_ROOT/eth0/address"
+    if [ ! -L "$eth0_addr_file" ] && [ -f "$eth0_addr_file" ] && [ -r "$eth0_addr_file" ]; then
+        eth0_mac=$(awk 'NR == 1 { gsub(/[ \t\r\n]/, ""); print tolower($0) }' "$eth0_addr_file" 2>/dev/null || true)
+        case "$eth0_mac" in
+            [0-9a-f][02468ace]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f])
+                case "$eth0_mac" in
+                    00:00:00:00:00:00)
+                        eth0_mac=""
+                        ;;
+                esac
+                ;;
+            *)
+                eth0_mac=""
+                ;;
+        esac
+        if [ -n "$eth0_mac" ]; then
+            fec_mac_arg="fec.macaddr=0x$(printf '%s' "$eth0_mac" | sed 's/:/,0x/g')"
+            case " $CMDLINE " in
+                *" fec.macaddr="*)
+                    ;;
+                *)
+                    if [ -n "$CMDLINE" ]; then
+                        CMDLINE="$CMDLINE $fec_mac_arg"
+                    else
+                        CMDLINE="nohz_full=3 rcu_nocbs=3 $fec_mac_arg"
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+fi
+
 # 6. Detach LOG_RUN FDs and close all inherited FDs >= 3 (proc/self/fd + 3..9 fallback)
 echo "launch-kernel: staged payloads in $STAGE_DIR; detaching log to $CONSOLE_DEV"
 sync
@@ -460,6 +505,11 @@ fi
 # Ignore TERM/HUP from parent bootmenu/run.sh exit traps during daemon teardown
 trap '' TERM HUP
 
+# Signal bootmenu 1.3.0 background log flusher & USB hot-unplug watcher to stop cleanly
+if [ -d "$BOOTMENU_TMP_DIR" ] && [ ! -L "$BOOTMENU_TMP_DIR" ]; then
+    touch "$BOOTMENU_TMP_DIR/flush.stop" "$BOOTMENU_TMP_DIR/runner.done" 2>/dev/null || true
+fi
+
 # 7b. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump;
 #     also stop bootmenu 1.3.0 background daemons so bootmenu.log on USB is closed)
 for proc in EP085_Main_R bootmenu run.sh launcher.sh httpd nc udhcpc dropbear Xfbdev udevd syslogd klogd; do
@@ -469,6 +519,11 @@ sleep 1
 for proc in bootmenu run.sh dropbear Xfbdev udevd; do
     killall -KILL "$proc" 2>/dev/null || true
 done
+
+# 7c. Quiesce stock eth0 before kexec handoff
+if [ -n "$SYS_NET_ROOT" ] && [ -d "$SYS_NET_ROOT/eth0" ]; then
+    ifconfig eth0 down 2>/dev/null || ip link set eth0 down 2>/dev/null || true
+fi
 
 # 8. Sync & remount storage read-only BEFORE insmod (fail-closed if mounts unreadable)
 sync
@@ -507,7 +562,7 @@ for cpu_num in 1 2 3; do
     fi
 done
 
-set -- "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME"
+set -- "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME" "atags_addr=0"
 if [ -n "$CMDLINE" ]; then
     case "$CMDLINE" in
         *" "*|*"	"*)

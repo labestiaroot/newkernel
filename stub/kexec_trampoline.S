@@ -79,6 +79,22 @@ sp16_kexec_trampoline_start:
 	dsb
 	isb
 
+	@ 4b. Sanitize Cortex-A9 ACTLR (clear SMP/FW/prefetch bits 0x4F)
+	mrc	p15, 0, r4, c1, c0, 1
+	bic	r4, r4, #0x4F
+	mcr	p15, 0, r4, c1, c0, 1
+	dsb
+	isb
+
+	@ 4c. Disable SCU (SCU_CTRL bit 0 at physical 0x00A00000) with MMU/caches off
+	movw	r4, #0x0000
+	movt	r4, #0x00A0
+	ldr	r5, [r4]
+	bic	r5, r5, #1
+	str	r5, [r4]
+	dsb
+	isb
+
 	@ 5. Verify magic ("SP16") before copying staged image chunks
 	ldr	r4, [r8, #TRAMP_OFF_MAGIC]
 	movw	r5, #(SP16_KEXEC_TRAMPOLINE_MAGIC & 0xFFFF)

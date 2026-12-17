@@ -46,11 +46,77 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 #define SP16_MACH_TYPE_MX6Q_SABRESD 0x0F8CU
 #define SP16_MAX_HOLD_PAGES         16384U
 #define SP16_ATAGS_MIN_ADDR         0x10000100UL
+#define SP16_STOCK_PAGE_OFFSET      0x80000000UL
+#define SP16_STOCK_PHYS_OFFSET      0x10000000UL
+#define SP16_ZIMAGE_BSS_PAD_BYTES   0x00400000U
+
+#define SP16_FEC0_PHYS              0x02188000UL
+#define SP16_FEC_EIMR               0x008U
+#define SP16_FEC_ECR                0x024U
+#define SP16_FEC_ECR_RESET          1U
+
+#define SP16_USB_PHYS               0x02184000UL
+#define SP16_USB_OTG_OFF            0x000U
+#define SP16_USBH1_OFF              0x200U
+#define SP16_USB_USBCMD             0x140U
+#define SP16_USB_USBSTS             0x144U
+#define SP16_USB_USBINTR            0x148U
+#define SP16_USB_USBCMD_STOP_MASK   0x31U
+#define SP16_USB_USBSTS_HCH         (1U << 12)
+
+#define SP16_SDMA_PHYS              0x020EC000UL
+#define SP16_SDMA_RESET             0x024U
+
+#define SP16_GPC_PHYS               0x020DC000UL
+#define SP16_GPC_IMR1               0x008U
+#define SP16_GPC_IMR2               0x00CU
+#define SP16_GPC_IMR3               0x010U
+#define SP16_GPC_IMR4               0x014U
+
+#define SP16_GPT1_PHYS              0x02098000UL
+#define SP16_GPT_CR                 0x00U
+#define SP16_GPT_TSTAT              0x08U
+#define SP16_GPT_IR                 0x0CU
+#define SP16_GPT_TSTAT_CLEAR_ALL    0x3FU
+
+#define SP16_SCU_PHYS               0x00A00000UL
+#define SP16_SCU_CPU_STATUS         0x008U
+#define SP16_SCU_INVALIDATE         0x00CU
+#define SP16_GICC_OFF               0x100U
+#define SP16_GICC_CTLR              0x000U
+#define SP16_GICC_PMR               0x004U
+#define SP16_GICC_IAR               0x00CU
+#define SP16_GICC_EOIR              0x010U
+#define SP16_GICC_SPURIOUS_IRQ      1023U
 
 #define SP16_GIC_DIST_PHYS          0x00A01000UL
 #define SP16_GIC_DIST_CTRL          0x000U
 #define SP16_GIC_DIST_CTR           0x004U
 #define SP16_GIC_DIST_ENABLE_CLEAR  0x180U
+#define SP16_GIC_DIST_PENDING_CLEAR 0x280U
+#define SP16_GIC_DIST_ACTIVE_CLEAR  0x380U
+#define SP16_GIC_DIST_CPENDSGIR     0xF10U
+
+#define SP16_PL310_PHYS             0x00A02000UL
+#define SP16_PL310_INTR_CLEAR       0x220U
+#define SP16_PL310_INTR_CLEAR_ALL   0x1FFU
+
+#define SP16_SRC_PHYS               0x020D8000UL
+#define SP16_SRC_SCR                0x000U
+#define SP16_SRC_SCR_CORE1_3_ENABLE (0x7U << 22)
+#define SP16_SRC_GPR3               0x028U
+#define SP16_SRC_GPR_CLEAR_COUNT    6U
+
+#define SP16_CCM_PHYS               0x020C4000UL
+#define SP16_CCM_CLPCR              0x054U
+#define SP16_CCM_CLPCR_SAFE_RUN     0x00000079U
+#define SP16_CCM_CCGR1              0x06CU
+#define SP16_CCM_CCGR1_ENET_MASK    (0x3U << 10)
+#define SP16_CCM_CCGR1_GPT_MASK     (0x3U << 20)
+#define SP16_CCM_CCGR5              0x07CU
+#define SP16_CCM_CCGR5_SDMA_MASK    (0x3U << 6)
+#define SP16_CCM_CCGR6              0x080U
+#define SP16_CCM_CCGR6_USBOH3_MASK  (0x3U << 0)
 
 #define SP16_RAMOOPS_MARKER_OFFSET  0x000FF000U
 #define SP16_RAMOOPS_MARKER_PHYS    (SP16_RAMOOPS_START + SP16_RAMOOPS_MARKER_OFFSET)
@@ -162,9 +228,21 @@ struct sp16_kexec_state {
 };
 
 static struct sp16_kexec_state g_state;
-static sp16_flush_cache_fn_t g_proc_fin_fn = NULL;
 #ifndef SP16_HOST_TEST
-static void __iomem *g_gic_dist_base = NULL;
+struct sp16_quiesce_mmio {
+	void __iomem *fec0;
+	void __iomem *usb;
+	void __iomem *sdma;
+	void __iomem *gpc;
+	void __iomem *gpt1;
+	void __iomem *scu;
+	void __iomem *gicd;
+	void __iomem *pl310;
+	void __iomem *src;
+	void __iomem *ccm;
+};
+
+static struct sp16_quiesce_mmio g_mmio;
 #endif
 
 static uint32_t sp16_le32(const uint8_t *p)
@@ -215,7 +293,9 @@ static inline void sp16_free_order_va(void *va, unsigned int order)
 
 static inline uint32_t sp16_va_to_phys(void *va)
 {
-	return (uint32_t)virt_to_phys(va);
+	/* Stock 3.0.101 uses VMSPLIT_2G (PAGE_OFFSET=0x80000000, PHYS_OFFSET=0x10000000). */
+	return (uint32_t)(((unsigned long)(va) - SP16_STOCK_PAGE_OFFSET) +
+			  SP16_STOCK_PHYS_OFFSET);
 }
 #endif
 
@@ -720,8 +800,10 @@ static int sp16_write_ramoops_marker(uint32_t fb_paddr, uint32_t wdt_armed_sec)
 
 	base = ioremap(SP16_RAMOOPS_MARKER_PHYS, PAGE_SIZE);
 	if (base == NULL) {
-		printk(KERN_ERR "kexec_ram: ioremap ramoops marker region failed\n");
-		return -ENOMEM;
+		printk(KERN_WARNING
+		       "kexec_ram: ioremap ramoops marker 0x%08x returned NULL; continuing handoff\n",
+		       (unsigned int)SP16_RAMOOPS_MARKER_PHYS);
+		return 0;
 	}
 
 	memset(hdr, 0, sizeof(hdr));
@@ -843,28 +925,211 @@ static size_t sp16_append_chunks_bounded(struct sp16_kexec_chunk *chunks,
 }
 
 #ifndef SP16_HOST_TEST
-static void sp16_gic_dist_mask_all(void)
+static inline uint32_t sp16_mmio_rd32(void __iomem *base, uint32_t off)
+{
+	return readl((const volatile void __iomem *)((const u8 __iomem *)base + off));
+}
+
+static inline void sp16_mmio_wr32(uint32_t val, void __iomem *base, uint32_t off)
+{
+	writel(val, (volatile void __iomem *)((u8 __iomem *)base + off));
+}
+
+static void sp16_map_one_mmio(void __iomem **slot, unsigned long phys, const char *name)
+{
+	if (*slot != NULL) {
+		return;
+	}
+	*slot = ioremap(phys, PAGE_SIZE);
+	if (*slot == NULL) {
+		printk(KERN_WARNING
+		       "kexec_ram: ioremap %s (0x%08lx) failed; continuing quiesce\n",
+		       name, phys);
+	}
+}
+
+static void sp16_map_quiesce_mmio(void)
+{
+	sp16_map_one_mmio(&g_mmio.ccm,   SP16_CCM_PHYS,      "CCM");
+	sp16_map_one_mmio(&g_mmio.fec0,  SP16_FEC0_PHYS,     "FEC0");
+	sp16_map_one_mmio(&g_mmio.usb,   SP16_USB_PHYS,      "USB");
+	sp16_map_one_mmio(&g_mmio.sdma,  SP16_SDMA_PHYS,     "SDMA");
+	sp16_map_one_mmio(&g_mmio.gpc,   SP16_GPC_PHYS,      "GPC");
+	sp16_map_one_mmio(&g_mmio.gpt1,  SP16_GPT1_PHYS,     "GPT1");
+	sp16_map_one_mmio(&g_mmio.scu,   SP16_SCU_PHYS,      "SCU/GICC");
+	sp16_map_one_mmio(&g_mmio.gicd,  SP16_GIC_DIST_PHYS, "GICD");
+	sp16_map_one_mmio(&g_mmio.pl310, SP16_PL310_PHYS,    "PL310");
+	sp16_map_one_mmio(&g_mmio.src,   SP16_SRC_PHYS,      "SRC");
+}
+
+static void sp16_unmap_one_mmio(void __iomem **slot)
+{
+	if (*slot != NULL) {
+		iounmap(*slot);
+		*slot = NULL;
+	}
+}
+
+static void sp16_unmap_quiesce_mmio(void)
+{
+	sp16_unmap_one_mmio(&g_mmio.src);
+	sp16_unmap_one_mmio(&g_mmio.pl310);
+	sp16_unmap_one_mmio(&g_mmio.gicd);
+	sp16_unmap_one_mmio(&g_mmio.scu);
+	sp16_unmap_one_mmio(&g_mmio.gpt1);
+	sp16_unmap_one_mmio(&g_mmio.gpc);
+	sp16_unmap_one_mmio(&g_mmio.sdma);
+	sp16_unmap_one_mmio(&g_mmio.usb);
+	sp16_unmap_one_mmio(&g_mmio.fec0);
+	sp16_unmap_one_mmio(&g_mmio.ccm);
+}
+
+static int sp16_ccm_clk_active(uint32_t ccgr_off, uint32_t mask)
+{
+	if (g_mmio.ccm == NULL) {
+		return 1;
+	}
+	return (sp16_mmio_rd32(g_mmio.ccm, ccgr_off) & mask) != 0U;
+}
+
+static void sp16_quiesce_usb_ctrl(void __iomem *usb_base, uint32_t ctrl_off)
+{
+	uint32_t val;
+	uint32_t i;
+
+	sp16_mmio_wr32(0U, usb_base, ctrl_off + SP16_USB_USBINTR);
+	val = sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_USBCMD);
+	val &= ~SP16_USB_USBCMD_STOP_MASK;
+	sp16_mmio_wr32(val, usb_base, ctrl_off + SP16_USB_USBCMD);
+	for (i = 0U; i < 10000U; i++) {
+		if ((sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_USBSTS) &
+		     SP16_USB_USBSTS_HCH) != 0U) {
+			break;
+		}
+		cpu_relax();
+	}
+}
+
+static void sp16_quiesce_silicon_pre_mm(void)
 {
 	uint32_t ctr;
 	uint32_t regs;
+	uint32_t val;
+	uint32_t iar;
 	uint32_t i;
 
-	if (g_gic_dist_base == NULL) {
-		return;
+	/* 1. Halt FEC0 DMA & IRQs (only if ENET AIPS clock gate is enabled) */
+	if (g_mmio.fec0 != NULL &&
+	    sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_ENET_MASK)) {
+		sp16_mmio_wr32(0U, g_mmio.fec0, SP16_FEC_EIMR);
+		sp16_mmio_wr32(SP16_FEC_ECR_RESET, g_mmio.fec0, SP16_FEC_ECR);
+		for (i = 0U; i < 1000U; i++) {
+			if ((sp16_mmio_rd32(g_mmio.fec0, SP16_FEC_ECR) &
+			     SP16_FEC_ECR_RESET) == 0U) {
+				break;
+			}
+			cpu_relax();
+		}
+		sp16_mmio_wr32(0U, g_mmio.fec0, SP16_FEC_ECR);
 	}
-	writel(0U,
-	       (volatile void __iomem *)((u8 __iomem *)g_gic_dist_base + SP16_GIC_DIST_CTRL));
-	ctr = readl((const volatile void __iomem *)((const u8 __iomem *)g_gic_dist_base + SP16_GIC_DIST_CTR));
-	regs = (ctr & 0x1FU) + 1U;
-	if (regs > 32U) {
-		regs = 32U;
+
+	/* 2. Halt USBH1 & USB_OTG DMA/schedules (only if USBOH3 clock gate is enabled) */
+	if (g_mmio.usb != NULL &&
+	    sp16_ccm_clk_active(SP16_CCM_CCGR6, SP16_CCM_CCGR6_USBOH3_MASK)) {
+		sp16_quiesce_usb_ctrl(g_mmio.usb, SP16_USBH1_OFF);
+		sp16_quiesce_usb_ctrl(g_mmio.usb, SP16_USB_OTG_OFF);
 	}
-	for (i = 0U; i < regs; i++) {
-		writel(0xFFFFFFFFU,
-		       (volatile void __iomem *)((u8 __iomem *)g_gic_dist_base +
-						 SP16_GIC_DIST_ENABLE_CLEAR + (i * 4U)));
+
+	/* 3. Halt SDMA engine (only if SDMA clock gate is enabled) */
+	if (g_mmio.sdma != NULL &&
+	    sp16_ccm_clk_active(SP16_CCM_CCGR5, SP16_CCM_CCGR5_SDMA_MASK)) {
+		sp16_mmio_wr32(1U, g_mmio.sdma, SP16_SDMA_RESET);
+		for (i = 0U; i < 1000U; i++) {
+			if ((sp16_mmio_rd32(g_mmio.sdma, SP16_SDMA_RESET) & 1U) == 0U) {
+				break;
+			}
+			cpu_relax();
+		}
 	}
+
+	/* 4. Mask GPC wakeup/interrupt mask registers IMR1..IMR4 */
+	if (g_mmio.gpc != NULL) {
+		sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gpc, SP16_GPC_IMR1);
+		sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gpc, SP16_GPC_IMR2);
+		sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gpc, SP16_GPC_IMR3);
+		sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gpc, SP16_GPC_IMR4);
+	}
+
+	/* 5. Stop & clear GPT1 (only if GPT IPG clock gate is enabled) */
+	if (g_mmio.gpt1 != NULL &&
+	    sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_GPT_MASK)) {
+		sp16_mmio_wr32(0U, g_mmio.gpt1, SP16_GPT_IR);
+		sp16_mmio_wr32(SP16_GPT_TSTAT_CLEAR_ALL, g_mmio.gpt1, SP16_GPT_TSTAT);
+		sp16_mmio_wr32(0U, g_mmio.gpt1, SP16_GPT_CR);
+	}
+
+	/* 6. Complete GICD & GICC disable, pending/active clear, and IAR->EOIR drain */
+	if (g_mmio.gicd != NULL) {
+		sp16_mmio_wr32(0U, g_mmio.gicd, SP16_GIC_DIST_CTRL);
+		ctr = sp16_mmio_rd32(g_mmio.gicd, SP16_GIC_DIST_CTR);
+		regs = (ctr & 0x1FU) + 1U;
+		if (regs > 32U) {
+			regs = 32U;
+		}
+		for (i = 0U; i < regs; i++) {
+			sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gicd,
+				       SP16_GIC_DIST_ENABLE_CLEAR + (i * 4U));
+			sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gicd,
+				       SP16_GIC_DIST_PENDING_CLEAR + (i * 4U));
+			sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gicd,
+				       SP16_GIC_DIST_ACTIVE_CLEAR + (i * 4U));
+		}
+		for (i = 0U; i < 4U; i++) {
+			sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gicd,
+				       SP16_GIC_DIST_CPENDSGIR + (i * 4U));
+		}
+	}
+	if (g_mmio.scu != NULL) {
+		for (i = 0U; i < 1024U; i++) {
+			iar = sp16_mmio_rd32(g_mmio.scu, SP16_GICC_OFF + SP16_GICC_IAR);
+			if ((iar & 0x3FFU) == SP16_GICC_SPURIOUS_IRQ) {
+				break;
+			}
+			sp16_mmio_wr32(iar, g_mmio.scu, SP16_GICC_OFF + SP16_GICC_EOIR);
+		}
+		sp16_mmio_wr32(0xF0U, g_mmio.scu, SP16_GICC_OFF + SP16_GICC_PMR);
+		sp16_mmio_wr32(0U, g_mmio.scu, SP16_GICC_OFF + SP16_GICC_CTLR);
+	}
+
+	/* 7. Cold-boot SMP reset: disable secondary cores in SRC & clear GPR3..8 + SCU tags */
+	if (g_mmio.src != NULL) {
+		val = sp16_mmio_rd32(g_mmio.src, SP16_SRC_SCR);
+		val &= ~SP16_SRC_SCR_CORE1_3_ENABLE;
+		sp16_mmio_wr32(val, g_mmio.src, SP16_SRC_SCR);
+		for (i = 0U; i < SP16_SRC_GPR_CLEAR_COUNT; i++) {
+			sp16_mmio_wr32(0U, g_mmio.src, SP16_SRC_GPR3 + (i * 4U));
+		}
+	}
+	if (g_mmio.scu != NULL) {
+		sp16_mmio_wr32(0U, g_mmio.scu, SP16_SCU_CPU_STATUS);
+		sp16_mmio_wr32(0xFFFFU, g_mmio.scu, SP16_SCU_INVALIDATE);
+	}
+
+	/* 8. Reset CCM_CLPCR to safe RUN state so dirty 3.0.101 LPM bits do not break WFI */
+	if (g_mmio.ccm != NULL) {
+		sp16_mmio_wr32(SP16_CCM_CLPCR_SAFE_RUN, g_mmio.ccm, SP16_CCM_CLPCR);
+	}
+
 	wmb();
+}
+
+static void sp16_pl310_clear_intr(void)
+{
+	if (g_mmio.pl310 != NULL) {
+		sp16_mmio_wr32(SP16_PL310_INTR_CLEAR_ALL,
+			       g_mmio.pl310, SP16_PL310_INTR_CLEAR);
+		wmb();
+	}
 }
 #endif
 
@@ -877,15 +1142,15 @@ SP16_TESTABLE void sp16_kexec_ring0_quiesce_and_jump(
 	local_irq_disable();
 	local_fiq_disable();
 #ifndef SP16_HOST_TEST
-	sp16_gic_dist_mask_all();
+	sp16_quiesce_silicon_pre_mm();
 #endif
 	setup_mm_fn(0);
 	flush_fn();
 	outer_flush_all();
 	outer_disable();
-	if (g_proc_fin_fn != NULL) {
-		g_proc_fin_fn();
-	}
+#ifndef SP16_HOST_TEST
+	sp16_pl310_clear_intr();
+#endif
 	dsb();
 	isb();
 
@@ -1055,6 +1320,10 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		if (dtb_cap > (size_t)SP16_DTB_MAX_SIZE) {
 			dtb_cap = (size_t)SP16_DTB_MAX_SIZE;
 		}
+		if ((0xFFFFFFFFU - total_dst_bytes) < SP16_ZIMAGE_BSS_PAD_BYTES) {
+			return -EINVAL;
+		}
+		total_dst_bytes += SP16_ZIMAGE_BSS_PAD_BYTES;
 		if ((0xFFFFFFFFU - total_dst_bytes) < (uint32_t)dtb_cap) {
 			return -EINVAL;
 		}
@@ -1222,8 +1491,8 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		args->r1_val = 0xFFFFFFFFU;
 		args->r2_val = dtb_dst;
 	} else {
-		args->r1_val = atags_addr ? SP16_MACH_TYPE_MX6Q_SABRESD : 0xFFFFFFFFU;
-		args->r2_val = atags_addr ? (uint32_t)atags_addr : 0U;
+		args->r1_val = 0xFFFFFFFFU;
+		args->r2_val = 0U;
 	}
 	args->chunk_count = (uint32_t)chunk_count;
 	args->chunks_phys = chunks_phys;
@@ -1256,14 +1525,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	}
 
 #ifndef SP16_HOST_TEST
-	if (g_gic_dist_base == NULL) {
-		g_gic_dist_base = ioremap(SP16_GIC_DIST_PHYS, PAGE_SIZE);
-		if (g_gic_dist_base == NULL) {
-			printk(KERN_WARNING
-			       "kexec_ram: ioremap GIC dist 0x%08lx failed; continuing with local IRQ/FIQ mask\n",
-			       SP16_GIC_DIST_PHYS);
-		}
-	}
+	sp16_map_quiesce_mmio();
 #endif
 
 	g_state.booting = 1;
@@ -1909,7 +2171,6 @@ SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 	if (rc != 0) {
 		return rc;
 	}
-	g_proc_fin_fn = (sp16_flush_cache_fn_t)kallsyms_lookup_name("cpu_v7_proc_fin");
 	if (cmdline != NULL && cmdline[0] != '\0') {
 		rc = sp16_kexec_validate_cmdline(cmdline, strlen(cmdline),
 						 g_state.cmdline,
@@ -1972,10 +2233,7 @@ SP16_TESTABLE void __exit sp16_kexec_ram_exit(void)
 	sp16_payload_free(&g_state.dtb);
 	sp16_payload_free(&g_state.image);
 #ifndef SP16_HOST_TEST
-	if (g_gic_dist_base != NULL) {
-		iounmap(g_gic_dist_base);
-		g_gic_dist_base = NULL;
-	}
+	sp16_unmap_quiesce_mmio();
 #endif
 	mutex_unlock(&g_state.lock);
 	printk(KERN_INFO "kexec_ram: unloaded cleanly\n");
