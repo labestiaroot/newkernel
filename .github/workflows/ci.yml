@@ -202,7 +202,7 @@ jobs:
           WORK_DIR: work
           CACHE_DIR: work/cache
         run: |
-          sh stock-kbuild/build-symvers.sh
+          OUT_DIR="${PWD}/out" sh stock-kbuild/build-symvers.sh
           modinfo out/hello_probe.ko
           python3 stock-kbuild/extract_symvers.py --check-abi out/hello_probe.ko --symvers stock-kbuild/Module.symvers
       - name: Upload Stage 0 hello_probe.ko artifact
@@ -295,7 +295,7 @@ jobs:
       - name: Build Mainline 6.12 LTS kernel, appended DTB, and initramfs
         run: |
           ccache -z
-          WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" sh kernel/build.sh
+          WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
           [ -s out/zImage-sp16-dtb ]
           [ -s out/imx6q-toraiz-sp16.dtb ]
           zimage_size=$(wc -c < out/zImage-sp16-dtb)

@@ -68,15 +68,15 @@ jobs:
 
       - name: Build stock 3.0.101 modules, kexec_ram.ko, and Mainline 6.12 LTS kernel
         run: |
-          WORK_DIR=work CACHE_DIR=work/cache sh stock-kbuild/build-symvers.sh
+          WORK_DIR=work CACHE_DIR=work/cache OUT_DIR="${PWD}/out" sh stock-kbuild/build-symvers.sh
           modinfo out/hello_probe.ko
           python3 stock-kbuild/extract_symvers.py --check-abi out/hello_probe.ko --symvers stock-kbuild/Module.symvers
 
-          WORK_DIR=work CACHE_DIR=work/cache OUT_DIR=out CROSS_COMPILE=arm-linux-gnueabi- sh loader/build-loader.sh
+          WORK_DIR=work CACHE_DIR=work/cache OUT_DIR="${PWD}/out" CROSS_COMPILE=arm-linux-gnueabi- sh loader/build-loader.sh
           modinfo out/kexec_ram.ko
           python3 stock-kbuild/extract_symvers.py --check-abi out/kexec_ram.ko --symvers stock-kbuild/Module.symvers
 
-          WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" sh kernel/build.sh
+          WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
           [ -s out/zImage-sp16-dtb ]
           [ -s out/imx6q-toraiz-sp16.dtb ]
           zimage_size=$(wc -c < out/zImage-sp16-dtb)

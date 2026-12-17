@@ -22,8 +22,8 @@ Mandatory rules for all AI agents and subagents operating inside `projects/newke
 - Never leave unresolved placeholder markers or stub tags in any file.
 
 ## 5. Build & Worktree Location (WSL2 / `D:\` Only)
-- **Archived Kernel Work Tree:** `work/` lives at `/mnt/d/sp16-work/newkernel-work` (`D:\sp16-work\newkernel-work`), NOT inside `projects/newkernel/work` on `C:\`.
-- **Out-of-Tree Builds Only:** All Linux kernel, initramfs, and loader builds MUST execute inside WSL2 under `$HOME/builds/newkernel` or `/mnt/d/sp16-work/newkernel-work` with `ulimit -c 0`. Never create `work/` or build trees on `C:\`.
+- **Native Linux ext4 Only:** Active WSL2 builds MUST run on native Linux ext4 (`$HOME/builds/newkernel`, physically backed by `D:\WSL`, `ulimit -c 0`), NEVER on `/mnt/d/...` 9p mounts (reserve `/mnt/d/sp16-work/` for cold tarballs/archives only) and NEVER on `C:\` (`projects/newkernel/work`).
+- **Local vs. CI Verification Split:** Always run the complete fast local suite (`sh tests/run-all.sh` / `unittest`), `cpp+dtc` on `imx6q-toraiz-sp16.dts`, `stub/`, `loader/build-loader.sh` + `extract_symvers.py --check-abi`, `sp16_safety_preflight`, and `docs-truth-auditor` locally; delegate heavy full `kernel/build.sh` (`zImage-sp16-dtb`) compilation to GitHub Actions CI (`ci.yml` `kernel-6-12` + `artifact-verify` + `qemu-smoke`).
 
 ## 6. Studio v0.5.2 Orchestration, OpenCode-First & Architecture Atlas
 - **Architecture Atlas (`Code-First`):** Consult [`docs/atlas/INDEX.md`](./docs/atlas/INDEX.md) (`newkernel-atlas-index.json`) before editing; keep `code-atlas-indexer.js` and `docs-truth-auditor.js` aligned with [`craftsman.config.json`](./craftsman.config.json) (`v0.5.2`, `parentWorkspaceId: "toraiz-sp16"`).
