@@ -8,10 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- Code-First Architecture Atlas (`docs/atlas/INDEX.md`, `docs/atlas/01..04.md`, and `docs/atlas/newkernel-atlas-index.json`) anchored to commit `1b32ff5c92ff3360a607e303629e3fab96bdaa6a`, documenting the full boot handoff, Linux `6.12.120` DTS/`sp16-hal` silicon map, Zero-UART/RT runtime, QA/CI/Go-Public blockers (`HF-01..HF-04`), and updated `docs/FILE-MAP.md` and `knowledge-vault/_index.md` references.
+- Code-First Architecture Atlas (`docs/atlas/INDEX.md`, `docs/atlas/01..04.md`, and `docs/atlas/newkernel-atlas-index.json`) anchored to commit `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b`, documenting the full boot handoff, Linux `6.12.120` DTS/`sp16-hal` silicon map, Zero-UART/RT runtime, QA/CI/Go-Public blockers (`HF-01..HF-04`), and updated `docs/FILE-MAP.md` and `knowledge-vault/_index.md` references.
 
 ### Changed
 - Upgraded studio governance to `agentic-orchestrator v0.5.2` across `craftsman.config.json`, `AGENTS.md`, `.agents/rules/`, and normalized doc frontmatter statuses (`docs/FILE-MAP.md`, `knowledge-vault/_index.md`).
+- Aligned internal 8 GB eMMC (`&usdhc3`, `mmc0` alias) to `status = okay` for internal user sample/project storage with ineffective `read-only;` removed, while `&gpmi` stays disabled and `!CONFIG_MTD` (ZERO-FLASH firmware protection) (`HF-02`).
+- Upgraded CI to Studio-Grade: concurrency, fast-fail `needs: [lint, cleanroom]`, cached 3.0.101 headers, relocatable 6.12 ccache, gcc+clang ASan/UBSan sanitizers matrix, artifact-verify running `tests/run-all.sh` on live `out/*`, 2-boot `qemu-smoke`, plus `ci-images.yml` GHCR native docker build and `nightly-hardening.yml` (`HF-04`).
+
+### Fixed
+- `HF-01`: FDT v17 validation + `sp16_fdt_patch_chosen()` (`/chosen` bootargs + initrd), `setup_mm_for_reboot(0)` -> final L1/PL310/cpu_v7_proc_fin + GIC mask + ARMv7 `DCCISW` in `stub/kexec_trampoline.S` (328 B, 0 relocs), `ramoops` tail `0x4FFFF000`, and fail-closed `launch-kernel.sh` (SHA256SUMS.txt, bootmenu stop, FDs >=3, TX[102]=1 Trap C, multi-token cmdline, 128m tmpfs, watchdog abort) (`PA-01`, `PA-02`, `PA-11`, `PB-02`, `PB-03`, `PB-10`, `NEW-3a`).
+- `HF-02`: Backlight renamed `pwm_backlight: pwm-backlight` (`INV-MS-BL`) + `panel_cwx4352` (`panel-lvds`, `jeida-18`) + `CONFIG_DRM_PANEL_LVDS=y`; `&reg_vdd3p0` bound to `vgen6_reg`; honest vanilla 6.12.120 RT baseline (`PREEMPT` + `IRQ_FORCED_THREADING` + `nohz_full=3 rcu_nocbs=3`, `preemptRt=false`) (`PA-03`, `PA-04`, `PA-05`, `PA-09`, `NEW-1`, `NEW-2`).
+- `HF-03`: `gpiodrv`/`watchdog`/`backlight*` blacklists + `O_NOFOLLOW` + `fstat()` in `sp16-fb-postcode` and `sp16-ramoops-probe`; CWE-190 `uint64_t` wraparound fix + control-char escaping; fail-closed `/proc/mounts` + `ubi0:` match + `/dev/pts` devpts + strict IPv4 `NET_CIDR` + bounded `eth0`/carrier wait + Dropbear `-s -g -j -k`; HAL-04 Core 1 (`0x2`) ssi/sdma IRQ affinity keeping Core 3 0-IRQ DSP (`PA-06`, `PA-07`, `PA-08`, `PA-13`, `P1-03`, `P1-06`, `NEW-3b`).
+- `HF-04`: Studio-Grade CI, `stage-usb.ps1` excludes SHA256SUMS.txt + `-Force` + dest reparse + hash parity, armhf Dockerfile, structured YAML tests replacing `PB-05` static string test (`PB-01`, `PB-04`, `PB-05`, `PB-06`, `PB-07`, `PB-09`, `PB-11`, `PB-12`).
 
 ## [1.0.0] - 2026-12-06
 

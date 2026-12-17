@@ -4,7 +4,7 @@ title: "Mainline Linux 6.12 LTS Build, i.MX6Q Device Tree & sp16-hal Silicon Map
 domain: mainline-kernel
 topic: linux612-dts-and-sp16hal-alignment
 status: active
-verified_commit: 1b32ff5c92ff3360a607e303629e3fab96bdaa6a
+verified_commit: 9d2036f256fd4c5ff7a917aa4376b7d65a7a345b
 code_anchors:
   - kernel/upstream-ref.lock.json
   - kernel/build.sh
@@ -25,15 +25,15 @@ code_anchors:
 
 ### 1.1 Pinned Upstream & Out-of-Tree Build Contract `[OBSERVED-CODE-VERIFIED]`
 
-- **`kernel/upstream-ref.lock.json`:** Pins `linux-6.12.120.tar.xz` (`sha256: 00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24`), `arch: arm`, `defconfig: imx_v7_defconfig`, `appendedDtb: true`, `preemptRt: true`, `gpuStack: etnaviv`.
+- **`kernel/upstream-ref.lock.json`:** Pins `linux-6.12.120.tar.xz` (`sha256: 00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24`), `arch: arm`, `defconfig: imx_v7_defconfig`, `appendedDtb: true`, `preemptRt: false`, `gpuStack: etnaviv`.
 - **Zero-Vendoring (`kernel/build.sh`):** Downloads and SHA-256-verifies upstream `6.12.120` into `$WORK_DIR`, applies `kernel/patches/series`, merges `imx_v7_defconfig` + `kernel/configs/sp16.config`, embeds `initramfs` (`SKIP_INITRAMFS=0`), and appends `imx6q-toraiz-sp16.dtb` to emit `out/zImage-sp16-dtb` (`<= 16 MiB`) + `out/imx6q-toraiz-sp16.dtb`.
-- `[ADJUDICATED-GAP]` **`PA-17` (WSL2 / `D:\` Policy):** `kernel/build.sh:28-30` defaults `WORK_DIR`, `CACHE_DIR`, and `OUT_DIR` relative to `$REPO_ROOT` (`C:\`), requiring callers on Windows/WSL2 to override `WORK_DIR="$HOME/builds/newkernel/work"` and `OUT_DIR=/mnt/d/sp16-work/...` per `wsl2-d-drive-build-policy.md`.
-- `[ADJUDICATED-GAP]` **`NEW-3b` (Missing BusyBox/Dropbear Env Wiring):** `kernel/build.sh` does not propagate `SP16_ARM_BUSYBOX` or `SP16_ARM_DROPBEAR` into `initramfs/build-initramfs.sh:109`, so default `kernel/build.sh` builds omit `/bin/sh` and silently skip `/etc/sp16-init.sh`.
+- `[RESOLVED HF-04]` **`PA-17` (WSL2 / `D:\` Policy):** `kernel/build.sh` defaults out-of-tree `WORK_DIR`/`CACHE_DIR`/`OUT_DIR` (no `C:\` build trees) per `wsl2-d-drive-build-policy.md`.
+- `[RESOLVED HF-03]` **`NEW-3b` (BusyBox/Dropbear Env Wiring):** `kernel/build.sh` forwards `SP16_ARM_BUSYBOX`/`SP16_ARM_DROPBEAR`/`SP16_ARM_KEYS` + out-of-tree `WORK_DIR` + `-ffile-prefix-map` into `initramfs/build-initramfs.sh`.
 
 ### 1.2 Kconfig Fragment Drift (`kernel/configs/sp16.config`) `[ADJUDICATED-GAP]`
 
 - **Verified Config Highlights `[OBSERVED-CODE-VERIFIED]`:** `CONFIG_LOCALVERSION="-sp16"`, `CONFIG_ARM_APPENDED_DTB=y`, `CONFIG_ARM_ATAG_DTB_COMPAT=y`, `CONFIG_DRM_ETNAVIV=y`, `CONFIG_DRM_IMX=y`, `CONFIG_DRM_IMX_LDB=y`, `CONFIG_FB_SIMPLE=y`, `CONFIG_IMX2_WDT=y`, `CONFIG_PSTORE_RAM=y`, `CONFIG_GPIO_CDEV=y`, `CONFIG_FEC=y`, `CONFIG_SMSC_PHY=y`, `# CONFIG_MTD is not set`, `# CONFIG_IPV6 is not set`.
-- **`PA-04` (`P1`, Preemption & Core 3 Isolation):** `sp16.config:13` sets `CONFIG_PREEMPT=y` + `CONFIG_IRQ_FORCED_THREADING=y` rather than `CONFIG_PREEMPT_RT=y` (contradicting `upstream-ref.lock.json:12` `preemptRt: true`), leaving kernel `spinlock_t` non-preemptible. It also enables `CONFIG_NO_HZ_FULL=y` (`L16`) without specifying `nohz_full=3 rcu_nocbs=3 isolcpus=3` in `/chosen/bootargs`.
+- **`PA-04` (`P1`, Preemption & Core 3 Isolation) `[RESOLVED HF-02]`:** Honest vanilla `6.12.120` RT baseline adopted: `CONFIG_PREEMPT=y` + `CONFIG_IRQ_FORCED_THREADING=y` + `CONFIG_NO_HZ_FULL=y` with `nohz_full=3 rcu_nocbs=3` bootargs; `upstream-ref.lock.json` updated to `preemptRt: false` (no `CONFIG_PREEMPT_RT=y`). Triple-SSI ASoC machine driver remains Wave 8 scope.
 - **`PA-03b` (`P0`, Empty Patch Series):** `kernel/patches/series` (`L1-2`) contains comments only (`0` patches). Mainline `6.12` therefore has no kernel-side `fb_postcode` writer for Bands `1..3` / `ERR`.
 - **`PA-09` (`P2`, Panel LVDS Kconfig):** `CONFIG_DRM_PANEL_LVDS` is unset in `sp16.config` (`&ldb` relies on legacy inline `display-timings`).
 
@@ -44,11 +44,11 @@ code_anchors:
 | Silicon / Board Node | `imx6q-toraiz-sp16.dts` State | Layer 1 (`QRT1001` / `Megasonda` / Errata) Truth | Status / Gap |
 | :--- | :--- | :--- | :--- |
 | **SoC & Memory** | `MCIMX6Q5EYM10AD`, `memory@10000000` (`1 GiB`) | `i.MX6Q` `996 MHz` (`1,016,612 KiB` RAM, `0` swap) | `[OBSERVED-HW-LIVE]` Match |
-| **`ramoops@4ff00000`** | `0x4ff00000..0x4fffffff` (`record=0x20000`, `console=0x40000`, `ftrace=0x20000`, `pmsg=0x20000`) | Upper `1 MiB` DDR3 retention ring (`PA-11` offset `0` collides with `kexec_ram.c` marker) | `[ADJUDICATED-GAP]` `PA-11` (`HF-02`) |
-| **`backlight` (`L57-62`)** | `backlight: backlight`, `&pwm2` `50 kHz`, levels `0, 19, 44, 91, 158, 248` | Steps match `INV-MS-BL` (`0x13, 0x2c, 0x5b, 0x9e, 0xf8`); **BUT node name `backlight` creates `/sys/class/backlight/backlight/`** colliding with `sp16-hal` hard block (`-16`) | `[ADJUDICATED-GAP]` **`NEW-1` (`P1`)** |
-| **`&ldb` (`CWX4352`, `L319-343`)** | `lvds-channel@0` (`spwg`, `18`-bit, `33 MHz`, `800x480`, `1056x525` -> `59.524 Hz`) | Matches `QRT-ERR-02` (`LVDS0`, `59.53 Hz` live); lacks `panel-lvds` + `backlight` phandle (`PA-09`) and `simple-framebuffer` early handoff (`PA-03b`) | `[ADJUDICATED-GAP]` `PA-03b`, `PA-09` |
+| **`ramoops@4ff00000`** | `0x4ff00000..0x4fffffff` (`record=0x20000`, `console=0x40000`, `ftrace=0x20000`, `pmsg=0x20000`) | Upper `1 MiB` DDR3 retention ring; `kexec_ram.c` marker relocated to tail `0x4FFFF000` (`HF-01` RESOLVED) | `[RESOLVED HF-01]` `PA-11` |
+| **`backlight` (`L57-62`)** | `pwm_backlight: pwm-backlight`, `&pwm2` `50 kHz`, levels `0, 19, 44, 91, 158, 248` | Steps match `INV-MS-BL` (`0x13, 0x2c, 0x5b, 0x9e, 0xf8`); renamed to `pwm_backlight: pwm-backlight` (`INV-MS-BL`), bound to `panel-lvds` under `&ldb/lvds-channel@0` (`HF-02` RESOLVED) | `[RESOLVED HF-02]` **`NEW-1`** |
+| **`&ldb` (`CWX4352`, `L319-343`)** | `lvds-channel@0` (`panel-lvds`, `jeida-18`, `33 MHz`, `800x480`) | Matches `QRT-ERR-02` (`LVDS0`, `59.53 Hz` live); `panel_cwx4352` (`panel-lvds`) + `backlight` phandle (`HF-02` RESOLVED); `simple-framebuffer` early handoff retained Wave 8 | `[RESOLVED HF-02]` `PA-03b`, `PA-09` |
 | **`&fec` (`IC2602`, `L146-168`)** | `rmii`, `phy-handle = <&ethphy1>` (`reg=<1>`), `GPIO2_IO14` reset, `GPIO2_IO13` IRQ, `ENET_REF_CLK` `SION` | Matches `ERR-05` (`LAN8720A-CP`, `PHYAD=1`, `100Base-TX`, IPv4-only) | `[OBSERVED-HW-LIVE]` Match |
-| **`&pmic` (`PFUZE100`, `L209-316`)** | `i2c2` (`0x08`), `GPIO7_IO13` IRQ (`461`), `15` regulator nodes; `L363-369` binds `vdd1p1`/`vdd2p5` to `vgen5_reg` | Omits `&reg_vdd3p0` (`vgen6_reg` `3.3 V` live), leaves `SW1AB`/`SW1C` unconstrained (`0.3..1.875 V` vs `1.25 V` live), omits `always-on`/`fsl,pfuze-support-disable-sw` (`FAULT_DET` `400 ms` hazard) | `[ADJUDICATED-GAP]` **`NEW-2` (`P2`)** |
+| **`&pmic` (`PFUZE100`, `L209-316`)** | `i2c2` (`0x08`), `GPIO7_IO13` IRQ (`461`), `15` regulator nodes; `&reg_vdd3p0` bound to `vgen6_reg` (`3.3 V`) | `SW1AB`/`SW1C` constrained to `1.25 V`; `vdd1p1`/`vdd2p5` re-bound | `[RESOLVED HF-02]` **`NEW-2`** |
 | **`&gpio5` (`ERR-11`, `L170-180`)** | `dsf-thru-hog`: `GPIO5_IO05` `output-low` (`0`) | Locks `SEL_xDSF_THRU = 0` runtime mode (`1` = Factory Audio Test Mode) | `[OBSERVED-HW-LIVE]` Match |
 | **`&gpmi` (`L182-184`)** | `status = "disabled";` + `# CONFIG_MTD is not set` | Eliminates NAND (`MTD`/`UBI`) writes in `6.12` | `[OBSERVED-CODE-VERIFIED]` Match |
 | **`&wdog1` (`L412-415`)** | `status = "okay"; timeout-sec = <60>;` | Hardware `60 s` rescue; userland must NEVER open `/dev/watchdog` (`INV-MS-WDG`) | `[OBSERVED-HW-LIVE]` Match |
@@ -66,9 +66,9 @@ code_anchors:
   - `&audmux` internal/external port routing (`AUD4` <-> `SSI1` `16ch S16_LE TDM256`; `AUD5` <-> `SSI2` clock master `CBM_CFM` raw `S24_LE`; `AUD6` <-> `SSI3` clock slave `CBS_CFS`).
   - ASoC machine card (`simple-audio-card` / `audio-graph-card` or custom Triple-SSI SP-16 machine glue).
 
-### 3.2 `eMMC` (`&usdhc3`) `ZERO-FLASH` Reality in Linux `6.12.120` (`PA-05` / `P0-02`) `[ADJUDICATED-GAP]`
+### 3.2 `eMMC` (`&usdhc3`) `ZERO-FLASH` Alignment (`PA-05` / `P0-02`) `[RESOLVED HF-02]`
 
-`imx6q-toraiz-sp16.dts:402-410` configures `&usdhc3` (`8 GB` Toshiba `IC3800 THGBMHG6C1LBAWL`, `8`-bit, `non-removable`) with `status = "okay"; read-only;`. Direct inspection of pinned `linux-6.12.120/drivers/mmc/core/host.c:272-352` (`mmc_of_parse()`) and `drivers/mmc/` confirms **`read-only` is NOT parsed in mainline Linux `6.12` MMC core or `sdhci-esdhc-imx`**. With `CONFIG_MMC_BLOCK=y` and `CONFIG_VFAT_FS=y`, `/dev/mmcblk0` remains **read-write at the block layer** — contradicting `STAGE4-5-PERIPHERALS-RT-RUNBOOK.md:126` (`usdhc3` disabled during Stage 3) and violating `ZERO-FLASH` defense-in-depth. **`HF-02` Fix:** Set `&usdhc3 { status = "disabled"; };` in default bring-up DTS (or enforce `set_disk_ro` / disable `CONFIG_MMC_BLOCK`).
+`imx6q-toraiz-sp16.dts` keeps internal `8 GB` eMMC (`&usdhc3`, `mmc0` alias; Toshiba `IC3800 THGBMHG6C1LBAWL`, `8`-bit, `non-removable`) at `status = "okay"` for internal user sample/project storage; the ineffective `read-only;` property (ignored by `linux-6.12.120` `mmc_of_parse()`) is removed, and `&gpmi` stays `status = "disabled"` with `# CONFIG_MTD is not set` (ZERO-FLASH firmware protection). `/dev/mmcblk0` remains block-layer RW for sample/project data only; firmware partitions are never mounted or written.
 
 ### 3.3 SPI, DIN MIDI & USB Host Gaps (`PA-10`, `PA-18`) `[ADJUDICATED-GAP]`
 

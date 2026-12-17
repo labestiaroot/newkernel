@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "license": "GPL-2.0-only",
   "cleanRoomPolicy": "INV-FW-03",
-  "verifiedCommit": "1b32ff5c92ff3360a607e303629e3fab96bdaa6a",
+  "verifiedCommit": "9d2036f256fd4c5ff7a917aa4376b7d65a7a345b",
   "codeAtlasSummary": {
     "indexedFiles": 26,
     "indexedSymbols": 281,
@@ -123,112 +123,29 @@
   },
   "knownGaps": [
     {
-      "id": "PA-01",
-      "severity": "P0",
-      "hotfix": "HF-01",
-      "summary": "kexec_ram.c never injects cmdline (sp16_fb_paddr=) or initrd into DTB /chosen or ATAGS"
-    },
-    {
-      "id": "PA-02",
-      "severity": "P0",
-      "hotfix": "HF-01",
-      "summary": "kexec_ram.c disables PL310 before setup_mm_for_reboot(0), omits DMA/GIC quiesce, and stub omits L1 D-cache clean before SCTLR.C=0"
-    },
-    {
-      "id": "PA-03",
-      "severity": "P0",
-      "hotfix": "HF-02",
-      "summary": "DTS omits ak4452@12/@13, AUDMUX routing, anaclk1/CLK_CONT, ASoC card, simple-framebuffer, and kernel/patches/series is empty"
-    },
-    {
-      "id": "PA-04",
-      "severity": "P1",
-      "hotfix": "HF-02",
-      "summary": "sp16.config enables CONFIG_PREEMPT=y instead of CONFIG_PREEMPT_RT=y and lacks nohz_full=/rcu_nocbs= bootargs"
-    },
-    {
-      "id": "PA-05",
-      "severity": "P1",
-      "hotfix": "HF-02",
-      "summary": "usdhc3 DTS read-only; property is ignored by Linux 6.12 mmc_of_parse(), leaving internal eMMC RW at block layer"
-    },
-    {
-      "id": "PA-06",
-      "severity": "P1",
-      "hotfix": "HF-03",
-      "summary": "Missing /dev/pts devpts mount, BusyBox mount/poweroff applets, authorized_keys provisioning, and silent /bin/sh skip"
-    },
-    {
-      "id": "PA-07",
-      "severity": "P1",
-      "hotfix": "HF-03",
-      "summary": "initramfs/init configures eth0 and emits SP16_NET_UP without polling carrier link-up or pinning Dropbear host keys"
-    },
-    {
-      "id": "PA-08",
-      "severity": "P1",
-      "hotfix": "HF-03",
-      "summary": "CLI/loader blacklists omit gpiodrv (H-05), watchdog (INV-MS-WDG), and backlight* (INV-MS-BL); CLIs lack O_NOFOLLOW/S_ISREG"
-    },
-    {
-      "id": "PA-13",
+      "id": "WAVE8-TRIPLE-SSI",
       "severity": "P2",
-      "hotfix": "HF-03",
-      "summary": "sp16_rt_guard.c routes ssi IRQs to Core 3 (violating HAL-04 0-IRQ DSP rule) and sp16-rt-tune only dry-runs"
+      "hotfix": "Wave 8",
+      "summary": "Triple-SSI ASoC machine driver & ak4452 codec support (ak4452@12/@13, AUDMUX routing, anaclk1/CLK_CONT, ASoC card) remains unimplemented"
     },
     {
-      "id": "PB-01",
-      "severity": "P0",
-      "hotfix": "HF-04",
-      "summary": "test_wave0_gates.py:305 fails live asserting version 0.4.1 against craftsman.config.json 0.5.0"
-    },
-    {
-      "id": "PB-02",
+      "id": "HIL-BRINGUP",
       "severity": "P1",
-      "hotfix": "HF-01",
-      "summary": "launch-kernel.sh omits bootmenu from killall and omits TX[102]=1 HardMute (Trap C)"
-    },
-    {
-      "id": "PB-03",
-      "severity": "P1",
-      "hotfix": "HF-01",
-      "summary": "launch-kernel.sh passes unquoted multi-word cmdline=$CMDLINE to BusyBox insmod"
-    },
-    {
-      "id": "PB-04",
-      "severity": "P1",
-      "hotfix": "HF-04",
-      "summary": "release.yml skips provenance attestation on private repos and omits SBOM/SHA256SUMS attestation and qemu-smoke/link gates"
-    },
-    {
-      "id": "PB-05",
-      "severity": "P1",
-      "hotfix": "HF-04",
-      "summary": "test_wave6_release_and_security.py:87-120 uses static string assertions violating forbidStaticStringTests"
-    },
-    {
-      "id": "NEW-1",
-      "severity": "P1",
-      "hotfix": "HF-02",
-      "summary": "DTS backlight: backlight node creates /sys/class/backlight/backlight/ colliding with sp16-hal INV-MS-BL; sp16-hal lacks Linux 6.12 backend"
-    },
-    {
-      "id": "NEW-2",
-      "severity": "P2",
-      "hotfix": "HF-02",
-      "summary": "PFUZE100 DTS binds vdd1p1/vdd2p5 to vgen5_reg, omits reg_vdd3p0 (vgen6_reg), and leaves SW1AB/SW1C unconstrained"
-    },
-    {
-      "id": "NEW-3",
-      "severity": "P2",
-      "hotfix": "HF-01",
-      "summary": "launch-kernel.sh discards sp16_fb_paddr= output and kernel/build.sh omits SP16_ARM_BUSYBOX/DROPBEAR wiring"
+      "hotfix": "HIL",
+      "summary": "Physical SP-16 HIL bring-up validation pending"
     },
     {
       "id": "P0-01",
       "severity": "P0",
       "hotfix": "HF-04",
-      "summary": "GitHub origin refs/pull/1/head keeps commit 9e76650f9301 (85 host-user-path leaks) reachable, blocking Go-Public"
+      "summary": "GitHub origin refs/pull/1/head keeps commit 9e76650f9301 (85 host-user-path leaks) reachable, blocking Go-Public; future clean mirror required"
     }
-  ]
+  ],
+  "resolvedHotfixes": {
+    "verifiedCommit": "9d2036f256fd4c5ff7a917aa4376b7d65a7a345b",
+    "HF-01": "RESOLVED (PA-01, PA-02, PA-11, PA-12, PA-14, PA-15, PB-02, PB-03, PB-10, NEW-3a)",
+    "HF-02": "RESOLVED (PA-03, PA-04, PA-05, PA-09, PA-10, PA-18, NEW-1, NEW-2)",
+    "HF-03": "RESOLVED (PA-06, PA-07, PA-08, PA-13, P1-03, P1-06, NEW-3b)",
+    "HF-04": "RESOLVED (PA-16, PA-17, PB-01, PB-04, PB-05, PB-06, PB-07, PB-08, PB-09, PB-11, PB-12, PB-13, P0-01 partial)"
+  }
 }

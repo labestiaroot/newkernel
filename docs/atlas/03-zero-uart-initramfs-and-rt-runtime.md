@@ -4,7 +4,7 @@ title: "Zero-UART Diagnostics (fb_postcode / ramoops), Initramfs PID 1 & RT Audi
 domain: runtime-bringup
 topic: zero-uart-diagnostics-initramfs-rt
 status: active
-verified_commit: 1b32ff5c92ff3360a607e303629e3fab96bdaa6a
+verified_commit: 9d2036f256fd4c5ff7a917aa4376b7d65a7a345b
 code_anchors:
   - initramfs/init
   - initramfs/build-initramfs.sh
@@ -43,7 +43,7 @@ code_anchors:
 
 > **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`)  
 > **Governing Contracts:** [`ADR-002`](../00-inception/ADR-002-mainline-6-12-lts-and-zero-uart-diagnostics.md) · [`STAGE2-ZERO-UART-RUNBOOK.md`](../01-bringup/STAGE2-ZERO-UART-RUNBOOK.md) · [`STAGE4-5-PERIPHERALS-RT-RUNBOOK.md`](../01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md)  
-> **HIL Readiness:** **NO-GO** until `HF-03` closes `PA-06`, `PA-07`, `PA-08`, `PA-13`, `P1-03`, `P1-06`, and `NEW-3b`.
+> **HIL Readiness:** **`HF-03` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b` (`PA-06`, `PA-07`, `PA-08`, `PA-13`, `P1-03`, `P1-06`, `NEW-3b` RESOLVED). Retained open roadmap gaps: Wave 8 Triple-SSI ASoC, physical SP-16 HIL bring-up, future Go-Public clean mirror (`P0-01`).
 
 ---
 
@@ -65,9 +65,9 @@ Production SP-16 hardware exposes no UART header. Bring-up observability relies 
 
 ### 1.2 Diagnostic Path Safety & `ramoops` Gaps (`PA-08`, `PA-11`, `P1-03`) `[ADJUDICATED-GAP]`
 
-- **Path Blacklist & Symlink Gaps (`PA-08` / `P1-02`):** `sp16-fb-postcode.c#is_forbidden_target` and `sp16_ramoops.c#sp16_ramoops_is_forbidden_path` block `mtd`, `ubi`, `mmcblk0`, `subucom_spi0.0`, and `ttymxc1`, **but omit `gpiodrv` (`H-05`), `watchdog` (`INV-MS-WDG`), and `/sys/class/backlight/backlight*` (`INV-MS-BL`)**. Neither `sp16-fb-postcode.c#run_paint_fb` / `run_paint_file` nor `sp16-ramoops-probe.c` passes `O_NOFOLLOW` or checks `S_ISREG(st.st_mode)` via `fstat()`.
-- **`uint64_t` Window Wraparound (`P1-03`):** `sp16-ramoops-probe.c#check_dev_mem_window` checks `offset < 0x4FF00000ULL`, `len > (0x50000000ULL - offset)`, and `end > 0x50000000ULL`, **omitting `if (offset >= 0x50000000ULL) return -EINVAL;`**. A 64-bit input such as `0xFFFFFFFFFFFFFFF0ULL` with `len = 32` underflows `0x50000000ULL - offset` and wraps `end` to `0x10`, bypassing the window check (`CWE-190`). Non-JSON `--read` output also prints raw `payload=%s` without control-character escaping (`CWE-117`).
-- **Pre-Jump Offset `0` Collision (`PA-11`):** `sp16_ramoops_record_hdr` (`32 B`, `SP16` magic `0x53503136U`, IEEE CRC-32 `sp16_ramoops_crc32`) collides with Linux `6.12` `ramoops` `record-size = <0x20000>` slot `0` at `0x4FF00000`.
+- **Path Blacklist & Symlink Gaps (`PA-08` / `P1-02`) `[RESOLVED HF-03]`:** `sp16-fb-postcode.c#is_forbidden_target` and `sp16_ramoops.c#sp16_ramoops_is_forbidden_path` now block `gpiodrv` (`H-05`), `watchdog` (`INV-MS-WDG`), and `/sys/class/backlight/backlight*` (`INV-MS-BL`) plus existing targets; `O_NOFOLLOW` + `fstat()` `S_ISREG` enforced.
+- **`uint64_t` Window Wraparound (`P1-03`) `[RESOLVED HF-03]`:** `sp16-ramoops-probe.c#check_dev_mem_window` now rejects `offset >= 0x50000000ULL` (`CWE-190`); non-JSON `--read` output escapes control characters (`CWE-117`).
+- **Pre-Jump Offset `0` Collision (`PA-11`) `[RESOLVED HF-01]`:** `sp16_write_ramoops_marker` now writes the `SP16` marker at the tail `0x4FFFF000`, avoiding the `ramoops` `record` zone `0`.
 
 ---
 
@@ -82,10 +82,10 @@ Production SP-16 hardware exposes no UART header. Bring-up observability relies 
 
 | Finding | Sev | Exact Location | Adjudicated Defect & `HF-03` Fix |
 | :--- | :---: | :--- | :--- |
-| **`PA-06`** | `P1` | `stage3_init.c:264-277,416`; `build-initramfs.sh:109-128` | Never creates `/dev/pts` or mounts `devpts` (Dropbear PTY fails); omits BusyBox `mount`, `poweroff`, `ls`, `dmesg`, `scp` applets; never provisions `/etc/dropbear/authorized_keys`; `stage3_init.c:416` silently skips `/etc/sp16-init.sh` if `/bin/sh` is missing instead of signaling Band `ERR`. |
-| **`NEW-3b`** | `P2` | `kernel/build.sh`; `initramfs/build-initramfs.sh:109` | `kernel/build.sh` fails to pass `SP16_ARM_BUSYBOX` / `SP16_ARM_DROPBEAR` into `build-initramfs.sh`, yielding default builds with no `/bin/sh`. |
-| **`P1-06`** | `P1` | `stage3_init.c:39-63,383-391,425-432`; `initramfs/init:29-54` | Sets `zero_flash_bad = 0` (`SP16_ZERO_FLASH_OK`) when `/proc/mounts` is unreadable/truncated (fail-open); `is_flash_dev_node` requires `/dev/` prefix, missing `ubi0:data` (`ubifs`) and `mmcblk1+`; sleeps forever on violation instead of painting Band `ERR` and halting. |
-| **`PA-07`** | `P1` | `initramfs/init:97-124` | `NET_CIDR` check `[!0-9./]` accepts malformed IPv4/CIDR strings (`ip addr add ... \|\| true`), emits `SP16_NET_UP` (`169.254.16.16/16` fallback or `${SP16_IP}`) without polling `/sys/class/net/eth0/carrier`, and launches `dropbear -s -g -R` with ephemeral `-R` host keys (no pinned host key / fingerprint display, no `-j -k` forwarding lock, silent `\|\| true` on key `cp`/`chmod`). |
+| **`PA-06`** | `P1` | `stage3_init.c`; `build-initramfs.sh` | `[RESOLVED HF-03]` Creates `/dev/pts` + mounts `devpts`; provisions BusyBox `mount`/`poweroff`/`ls`/`dmesg`/`scp` applets and `/etc/dropbear/authorized_keys`; no silent skip of `/etc/sp16-init.sh`. |
+| **`NEW-3b`** | `P2` | `kernel/build.sh`; `initramfs/build-initramfs.sh` | `[RESOLVED HF-03/HF-04]` `kernel/build.sh` forwards `SP16_ARM_BUSYBOX`/`SP16_ARM_DROPBEAR`/`SP16_ARM_KEYS` + out-of-tree `WORK_DIR`. |
+| **`P1-06`** | `P1` | `stage3_init.c`; `initramfs/init` | `[RESOLVED HF-03]` Fail-closed `/proc/mounts` read; `ubi0:` prefixless match + `mmcblk1+`; paints Band `ERR` and halts on violation. |
+| **`PA-07`** | `P1` | `initramfs/init` | `[RESOLVED HF-03]` Strict IPv4 `NET_CIDR` validation; bounded `eth0`/carrier wait; Dropbear `-s -g -j -k` with pinned host key. |
 
 ---
 
@@ -101,6 +101,6 @@ Production SP-16 hardware exposes no UART header. Bring-up observability relies 
 
 ### 3.2 `HAL-04` Core 3 IRQ Violation & CLI Scope Gaps (`PA-13`) `[ADJUDICATED-GAP]`
 
-1. **Core 3 IRQ Affinity Violation (`sp16_rt_guard.c:77-101`):** `sp16_irq_affinity_mask_for_name` currently matches `ssi`, `audmux`, `audio`, `ak4458` against `core3_names[]` and returns `SP16_IRQ_MASK_CORE3` (`0x8`), which `tests/test_wave5_peripherals.py:455` also asserts. This directly contradicts `sp16-hal` `HAL-04`: **Core 3 MUST remain `0-IRQ` for ForkJoin DSP worker threads; Core 1 (`0x2`) handles SDMA audio DMA; Core 2 (`0x4`) handles `ecspi`/`uart2`/`ehci`; Core 0 (`0x1`) handles general/FEC/IPU/DRM.**
+1. **Core 3 IRQ Affinity (`sp16_rt_guard.c`) `[RESOLVED HF-03]`:** `sp16_irq_affinity_mask_for_name` now routes `ssi`/`sdma` IRQs to Core 1 (`0x2`), keeping Core 3 (`0x8`) 0-IRQ for ForkJoin DSP worker threads (Core 2 `0x4` handles `ecspi`/`uart2`/`ehci`; Core 0 `0x1` handles general/FEC/IPU/DRM).
 2. **Transient Self-Process `FPSCR` & Dry-Run Only (`sp16-rt-tune.c:292-299`):** `sp16-rt-tune` is not invoked from `stage3_init.c` or `initramfs/init`, `--verify-fpscr` reads/writes `FPSCR` only in its own exiting CLI process (`FPSCR` is per-thread), and `run_dry_run_interrupts` only prints recommendations without writing `/proc/irq/<n>/smp_affinity`.
 3. **`HF-03` Required Remediation:** Update `sp16_irq_affinity_mask_for_name` (and `test_wave5_peripherals.py:455`) to route audio/SDMA IRQs to Core 1 (`0x2`) and leave Core 3 IRQ-free; add `--apply-irqs` mode in `sp16-rt-tune` and wire per-thread `sp16_fpscr_enable_current_thread()` directly into RT audio threads via `sp16-hal`.

@@ -4,7 +4,7 @@ title: "TORAIZ SP-16 NewKernel Architecture Atlas — Master Navigation & Teleme
 domain: architecture
 topic: atlas-index
 status: active
-verified_commit: 1b32ff5c92ff3360a607e303629e3fab96bdaa6a
+verified_commit: 9d2036f256fd4c5ff7a917aa4376b7d65a7a345b
 code_anchors:
   - craftsman.config.json
   - bootmenu-app/app.ini
@@ -19,11 +19,11 @@ code_anchors:
 
 # TORAIZ SP-16 `newkernel` Architecture Atlas (`v1.0.0`)
 
-> **Repository Baseline:** `labestiaroot/newkernel` (`main` @ `1b32ff5c92ff3360a607e303629e3fab96bdaa6a`, tag `v1.0.0`, `GPL-2.0-only`, `INV-FW-03` Clean-Room)  
+> **Repository Baseline:** `labestiaroot/newkernel` (`main` @ `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b`, tag `v1.0.0`, `GPL-2.0-only`, `INV-FW-03` Clean-Room)  
 > **Target Silicon:** Pioneer DJ TORAIZ SP-16 (`DWX3864 MAIN ASSY`, NXP `MCIMX6Q5EYM10AD` i.MX6Quad, `1 GiB` DDR3 `0x10000000..0x4FFFFFFF`)  
 > **Stock Firmware Baseline:** `Linux 3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7` (`VMSPLIT_2G`, `PL310` L2, `galcore`, `bootmenu 1.3.0`)  
 > **Mainline Target:** `Linux 6.12.120` LTS (`ARMv7`, `imx_v7_defconfig` + `sp16.config`, `etnaviv` DRM/KMS, embedded `initramfs`)  
-> **Adjudication Status:** Host/QEMU/CI `v1.0.0` baseline verified; **Physical SP-16 HIL = NO-GO** and **Existing `origin` Go-Public = NO-GO (`PRIVATE` retained)** pending `HF-01..HF-04` remediation.
+> **Adjudication Status:** Host/QEMU/CI `v1.0.0` baseline verified; **`HF-01..HF-04` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b`; retained open roadmap gaps: Wave 8 Triple-SSI ASoC machine driver & `ak4452` codec support, physical SP-16 HIL bring-up validation, and future Go-Public clean mirror (`P0-01` `refs/pull/1/head`, `PRIVATE` retained). **Physical SP-16 HIL = NO-GO** and **Existing `origin` Go-Public = NO-GO (`PRIVATE` retained)** until HIL bring-up and clean mirror land.
 
 ---
 
@@ -47,11 +47,11 @@ flowchart TD
 | Layer / Stage | Implementation Status `[OBSERVED-CODE-VERIFIED]` | Hardware / Runtime Truth `[OBSERVED-HW-LIVE]` / `[ADJUDICATED-GAP]` |
 | :--- | :--- | :--- |
 | **Stock Kbuild & ABI (`stock-kbuild/`)** | `Module.symvers` (`5,099` CRCs), `15/15` stock `.ko` parity, `hello_probe.ko` exact `vermagic` | `[OBSERVED-CODE-VERIFIED]` ABI parity certified; `build-symvers.sh` defaults `WORK_DIR` inside `C:\` unless overridden (`PA-17`). |
-| **`bootmenu` Launcher (`bootmenu-app/`)** | `BOOTMENU_UNIT=sp16` gate, `SIGKILL`-safe `EP085_Main_R` `SIGTERM`, RO remount, `cpu1..3` offline | `[ADJUDICATED-GAP]` Fails open if `SHA256SUMS.txt` missing (`PB-10`), omits `bootmenu` kill & `TX[102]=1` `Trap C` (`PB-02`), discards `sp16_fb_paddr` (`NEW-3`), multi-word `"cmdline=$CMDLINE"` breaks BusyBox `insmod` (`PB-03`). |
-| **Ring-0 Loader & Stub (`loader/`, `stub/`)** | Stackless `<= 4 KiB` ARMv7 trampoline (`0x53503136`), DDR3 collision relocation, `WDOG1` arming | `[ADJUDICATED-GAP]` Never injects `cmdline`/`initrd` into DTB `/chosen` or ATAGS (`PA-01`); calls `outer_disable()` before `setup_mm_for_reboot(0)` with no bus-master DMA/GIC quiesce or L1 D-cache clean (`PA-02`). |
-| **Mainline Kernel & DTS (`kernel/`)** | `linux-6.12.120` SHA-256 lock, `QRT-ERR-01/02`, `ERR-05/11`, `anaclk1`, `PFUZE100` `i2c2` | `[ADJUDICATED-GAP]` Empty `kernel/patches/series` & missing `simple-framebuffer` (`PA-03b`), missing Triple-SSI `ak4452`/ASoC/`AUDMUX` (`PA-03a`), `usdhc3` `read-only;` ignored by 6.12 (`PA-05`), `CONFIG_PREEMPT=y` not `PREEMPT_RT` (`PA-04`), `backlight` collision with `INV-MS-BL` (`NEW-1`). |
-| **Initramfs & RT Runtime (`initramfs/`)** | `stage3_init` console reopen, `fb_postcode` (`800x480`), `ramoops` CRC32, `sp16_rt_guard` | `[ADJUDICATED-GAP]` Missing `/dev/pts` `devpts`, `mount`/`poweroff` BusyBox applets & `SP16_ARM_BUSYBOX` wiring (`PA-06`, `NEW-3b`), no `eth0` carrier wait (`PA-07`), `ssi` IRQ routed to Core 3 violating `HAL-04` (`PA-13`), missing `gpiodrv`/`watchdog`/`backlight*` CLI bans (`PA-08`). |
-| **QA, Clean-Room & CI/CD (`tests/`, `tools/`, `.github/`)** | `20/20` GHA SHA-pinned, `2/2` Docker digests, `check-cleanroom.py` `exit 0` on `HEAD` & `out/` | `[ADJUDICATED-GAP]` `test_wave0_gates.py:305` fails live (`0.5.0 != 0.4.1`, `PB-01`), `origin` `refs/pull/1/head` leaks `85` host paths (`P0-01`), `docs-truth-auditor` fails on `8` legacy docs (`PB-07`), `test_wave6` static string test (`PB-05`). |
+| **`bootmenu` Launcher (`bootmenu-app/`)** | `BOOTMENU_UNIT=sp16` gate, `SIGKILL`-safe `EP085_Main_R` `SIGTERM`, RO remount, `cpu1..3` offline | `[RESOLVED HF-01]` Fail-closed `SHA256SUMS.txt` + `bootmenu` kill + `TX[102]=1` `Trap C` + FDs `>=3` + multi-token `cmdline` + `128m` tmpfs + watchdog abort; `sp16_fb_paddr` forwarded (`PB-02`, `PB-03`, `PB-10`, `NEW-3a` RESOLVED). |
+| **Ring-0 Loader & Stub (`loader/`, `stub/`)** | Stackless `<= 4 KiB` ARMv7 trampoline (`0x53503136`), DDR3 collision relocation, `WDOG1` arming | `[RESOLVED HF-01]` FDT v17 validation + `sp16_fdt_patch_chosen()` (`/chosen` bootargs + initrd); `setup_mm_for_reboot(0)` -> final `cpu_v7_proc_fin` + PL310 + L1 D-cache clean (`DCCISW`) + GIC mask in `stub/kexec_trampoline.S` (`328 B`, `0` relocs); `ramoops` tail `0x4FFFF000` (`PA-01`, `PA-02`, `PA-11` RESOLVED). |
+| **Mainline Kernel & DTS (`kernel/`)** | `linux-6.12.120` SHA-256 lock, `QRT-ERR-01/02`, `ERR-05/11`, `anaclk1`, `PFUZE100` `i2c2` | `[RESOLVED HF-02]` Internal 8 GB eMMC (`&usdhc3`, `mmc0` alias) intentionally `status = okay` (dead read-only; removed) for internal user sample/project storage while `&gpmi` disabled + `!CONFIG_MTD` (ZERO-FLASH); backlight renamed `pwm_backlight: pwm-backlight` (`INV-MS-BL`) + `panel_cwx4352` (`panel-lvds`, `jeida-18`) + `CONFIG_DRM_PANEL_LVDS=y`; `&reg_vdd3p0` bound to `vgen6_reg`; honest vanilla `6.12.120` RT baseline (`PREEMPT` + `IRQ_FORCED_THREADING` + `nohz_full=3 rcu_nocbs=3`, `preemptRt=false` in `upstream-ref.lock.json`) (`PA-03b`, `PA-04`, `PA-05`, `PA-09`, `NEW-1`, `NEW-2` RESOLVED; Wave 8 Triple-SSI ASoC retained). |
+| **Initramfs & RT Runtime (`initramfs/`)** | `stage3_init` console reopen, `fb_postcode` (`800x480`), `ramoops` CRC32, `sp16_rt_guard` | `[RESOLVED HF-03]` `gpiodrv`/`watchdog`/`backlight*` blacklists + `O_NOFOLLOW` + `fstat()` in `sp16-fb-postcode` & `sp16-ramoops-probe`; `CWE-190` `uint64_t` wraparound fix + control-char escaping; fail-closed `/proc/mounts` + `ubi0:` match + `/dev/pts` `devpts` + strict IPv4 `NET_CIDR` + bounded `eth0`/carrier wait + Dropbear `-s -g -j -k`; HAL-04 Core 1 (`0x2`) `ssi`/`sdma` IRQ affinity keeping Core 3 0-IRQ DSP (`PA-06`, `PA-07`, `PA-08`, `PA-13`, `P1-03`, `P1-06`, `NEW-3b` RESOLVED). |
+| **QA, Clean-Room & CI/CD (`tests/`, `tools/`, `.github/`)** | `20/20` GHA SHA-pinned, `2/2` Docker digests, `check-cleanroom.py` `exit 0` on `HEAD` & `out/` | `[RESOLVED HF-04]` Studio-Grade CI (`.github/workflows/ci.yml`: concurrency, fast-fail `needs: [lint, cleanroom]`, cached `3.0.101` headers, relocatable `6.12` ccache, gcc+clang ASan/UBSan sanitizers matrix, artifact-verify running `tests/run-all.sh` on live `out/*`, 2-boot `qemu-smoke`); `ci-images.yml` GHCR native docker build; `nightly-hardening.yml`; `stage-usb.ps1` excludes `SHA256SUMS.txt` + `-Force` + dest reparse + hash parity; armhf Dockerfile; structured YAML tests replacing `PB-05` static string test; `PB-01`/`PB-04`/`PB-05`/`PB-06`/`PB-07`/`PB-09`/`PB-11`/`PB-12` RESOLVED. Retained: `P0-01` Go-Public clean mirror. |
 
 ---
 
@@ -69,7 +69,7 @@ flowchart TD
 
 ### 2.2 Epistemic Tagging Legend
 
-- `[OBSERVED-CODE-VERIFIED]`: Directly confirmed in `projects/newkernel` source, `code-atlas.json` (`26` files, `281` symbols), `linux-6.12.120` kernel source, or live tool execution at commit `1b32ff5c92ff3360a607e303629e3fab96bdaa6a`.
+- `[OBSERVED-CODE-VERIFIED]`: Directly confirmed in `projects/newkernel` source, `code-atlas.json` (`26` files, `281` symbols), `linux-6.12.120` kernel source, or live tool execution at commit `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b`.
 - `[OBSERVED-HW-LIVE]`: Grounded in `sp16-atlas` Layer 1 live hardware telemetry (`Megasonda` `45/46`, `--dsi-probe v2`, live `fb0`/`AK4458`/`PFUZE100` measurements).
 - `[OBSERVED-SCHEMATIC]`: Grounded in `QRT1001` schematic & BOM truth (`14` PCBs, `97` BOM entries, `20` `CN*` connectors).
 - `[ADJUDICATED-GAP]`: Verified defect, omission, or drift adjudicated across Tier S Architecture/Security reviews and Pass 2A/2B audits, mapped to `HF-01..HF-04`.

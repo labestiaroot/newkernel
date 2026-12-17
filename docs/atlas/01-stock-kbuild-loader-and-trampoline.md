@@ -4,7 +4,7 @@ title: "Stock 3.0.101 Kbuild ABI, kexec_ram Loader, ARMv7 Trampoline & Bootmenu 
 domain: boot-handoff
 topic: stock-kbuild-loader-trampoline
 status: active
-verified_commit: 1b32ff5c92ff3360a607e303629e3fab96bdaa6a
+verified_commit: 9d2036f256fd4c5ff7a917aa4376b7d65a7a345b
 code_anchors:
   - stock-kbuild/upstream-ref.lock.json
   - stock-kbuild/build-symvers.sh
@@ -49,7 +49,7 @@ code_anchors:
 
 > **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`)  
 > **Contract Reference:** [`LOADER-ABI-CONTRACT.md`](../00-inception/LOADER-ABI-CONTRACT.md) · [`ADR-001`](../00-inception/ADR-001-strategy-a-zero-flash-ram-kexec.md)  
-> **HIL Readiness:** **NO-GO** until `HF-01` resolves `PA-01`, `PA-02`, `PB-02`, `PB-03`, `PB-10`, and `NEW-3a`.
+> **HIL Readiness:** **`HF-01` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b` (`PA-01`, `PA-02`, `PB-02`, `PB-03`, `PB-10`, `NEW-3a` RESOLVED). Retained open roadmap gaps: Wave 8 Triple-SSI ASoC, physical SP-16 HIL bring-up, future Go-Public clean mirror (`P0-01`).
 
 ---
 
