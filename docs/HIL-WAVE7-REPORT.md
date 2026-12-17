@@ -133,3 +133,9 @@ Because production SP-16 PCBs have no exposed UART header, early kernel and `/in
 | **Changelog Gate** | `python3 tools/changelog.py --check "$(cat VERSION)"` | `exit 0` (`VERSION = 1.0.0`) |
 | **Full Automated Test Suite** | `sh tests/run-all.sh` | **`97/97 OK`** (`0` skipped, `0` failures) |
 | **QEMU 4-Core SMP Smoke** | `sh tests/qemu-smoke.sh` | `PASS` (`2.09 s`, `SP16_CPUS_ONLINE: 0-3` .. `SP16_QEMU_SMOKE_PASS`) |
+
+### 6.1 QEMU / Collaborator Reproduction Note (`-kernel` + `-dtb` contract)
+
+- `kernel/configs/sp16.config` intentionally keeps `# CONFIG_ARM_ATAG_DTB_COMPAT is not set`, so Linux `6.12` ignores QEMU `-append` delivered via ATAGs. Passing `-kernel zImage-sp16-dtb -append ...` without `-dtb` can therefore miss `sp16_qemu_smoke=1` and time out.
+- `tests/qemu-smoke.sh --image zImage-sp16-dtb` handles this automatically: it inspects the ARM zImage header (`0x016F2818`, `_start`/`_edata`) and appended FDT (`0xD00DFEED`), splits into a raw `zImage` + `sp16.dtb` in a temporary directory, and runs `qemu-system-arm -M sabrelite ... -kernel <zImage> -dtb <sp16.dtb> -append ...` (passes in ~2 s).
+- Manual QEMU rule: always pass an unappended `zImage` plus `-dtb imx6q-toraiz-sp16.dtb`; do **not** pass appended `zImage-sp16-dtb` alone with `-append`.

@@ -100,7 +100,7 @@ Stock SP-16 firmware runs `Linux 3.0.101-2790-gc248ed7 SMP preempt mod_unload mo
 
 | Endpoint | Mode | Contract (`kexec_validate.c` & `kexec_ram.c`) |
 | :--- | :---: | :--- |
-| `/proc/kexec_ram/image` | `0200` | `64 B..32 MiB`, ARM `zImage` magic `0x016F2818` at `0x24`, optional appended FDT (`0xD00DFEED`) |
+| `/proc/kexec_ram/image` | `0200` | `64 B..32 MiB`, appended `zImage-sp16-dtb` (or raw ARM `zImage`) with magic `0x016F2818` at `0x24`; optional appended FDT (`0xD00DFEED`) |
 | `/proc/kexec_ram/dtb` | `0200` | `40 B..2 MiB`, big-endian FDT magic `0xD00DFEED`, exact `totalsize == len` |
 | `/proc/kexec_ram/initrd` | `0200` | `0..32 MiB` standalone initramfs buffer |
 | `/proc/kexec_ram/cmdline` | `0200` | `<= 1023 B` NUL-terminated ASCII (`SP16_CMDLINE_MAX_LEN`) |

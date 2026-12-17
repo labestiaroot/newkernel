@@ -78,6 +78,13 @@ code_anchors:
 - **`PB-04` (`P1`) `[RESOLVED HF-04]`:** Release attestation gated on public repos; SBOM/SHA256SUMS included; qemu-smoke and link checks run before draft release.
 - **`PB-11` (`P2`) `[RESOLVED HF-04]`:** Studio-Grade CI with concurrency, fast-fail, cached headers/ccache, gcc+clang ASan/UBSan matrix, artifact-verify, 2-boot qemu-smoke; `ci-images.yml` GHCR native docker build; `nightly-hardening.yml`; armhf Dockerfile; `-ffile-prefix-map`.
 
+### 3.3 QEMU Smoke `zImage`/DTB Split Contract (`CONFIG_ARM_ATAG_DTB_COMPAT=n`) `[OBSERVED-CODE-VERIFIED]`
+
+- **Root cause (production config intentional):** `kernel/configs/sp16.config` intentionally disables `CONFIG_ARM_ATAG_DTB_COMPAT` (`# CONFIG_ARM_ATAG_DTB_COMPAT is not set`) so stale Pioneer U-Boot ATAGs cannot clobber `/chosen/bootargs` on physical SP-16 hardware.
+- **QEMU delivery mismatch:** When QEMU is given `-kernel zImage-sp16-dtb -append ...` without `-dtb`, QEMU delivers `-append` via ATAGs. Linux `6.12` (with `CONFIG_ARM_ATAG_DTB_COMPAT=n`) ignores those ATAGs, so the kernel never sees `sp16_qemu_smoke=1` and the smoke run times out (for example, waiting on `imx-drm` fbdev) instead of exiting cleanly.
+- **Implemented contract (`tests/qemu-smoke.sh`, empirically verified: `qemu-smoke PASS` in ~2 s):** `tests/qemu-smoke.sh` inspects the ARM zImage header (`0x016F2818`, `_start`/`_edata`) and the appended FDT magic (`0xD00DFEED`), splits `zImage-sp16-dtb` in a temporary directory into a raw `zImage` + `sp16.dtb` (or accepts an explicit `--dtb <path>`), then launches `qemu-system-arm -M sabrelite -m 1024 -smp 4 -kernel <zImage> -dtb <sp16.dtb> -append ...`. This lets QEMU patch `/chosen/bootargs` directly in RAM while preserving `CONFIG_ARM_ATAG_DTB_COMPAT=n` in the production binary.
+- **Manual invocation rule:** Do **not** pass an appended `zImage-sp16-dtb` alone to QEMU with `-append`. Use an unappended `zImage` plus `-dtb imx6q-toraiz-sp16.dtb` (or let `tests/qemu-smoke.sh --image zImage-sp16-dtb` perform the split automatically).
+
 ---
 
 ## 4. Forensic Wave `0..8` Test Architecture (`97/97 OK` at `e229c32`) & `sp16_safety_preflight`
