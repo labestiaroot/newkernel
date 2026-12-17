@@ -112,6 +112,24 @@ fi
 KSRC_BASE="$WORK_DIR/src"
 KSRC_DIR="$KSRC_BASE/linux-$KVER"
 EXTRACT_STAMP="$KSRC_DIR/.extracted.ok"
+PATCH_STAMP="$KSRC_DIR/.sp16-patches.ok"
+
+# Hash of the series file and every listed patch. A cached source tree that
+# was patched with a different set is extracted again: patches stacked on
+# the same file (0001 and 0003 both change ak4458.c) defeat the per-patch
+# forward/reverse dry run below.
+PATCHES_HASH=$(
+  cd "$SCRIPT_DIR/patches"
+  { cat series
+    grep -v -e '^#' -e '^[[:space:]]*$' series | awk '{print $1}' | while IFS= read -r p; do
+      if [ -f "$p" ]; then cat "$p"; fi
+    done
+  } | sha256sum | awk '{print $1}'
+)
+if [ -f "$EXTRACT_STAMP" ] && [ "$(cat "$PATCH_STAMP" 2>/dev/null)" != "$PATCHES_HASH" ]; then
+  echo "kernel patch set changed: extracting a fresh source tree"
+  rm -rf "$KSRC_DIR"
+fi
 
 if [ ! -f "$EXTRACT_STAMP" ]; then
   mkdir -p "$KSRC_BASE"
@@ -119,7 +137,6 @@ if [ ! -f "$EXTRACT_STAMP" ]; then
   : > "$EXTRACT_STAMP"
 fi
 
-PATCH_STAMP="$KSRC_DIR/.sp16-patches.ok"
 while IFS= read -r line || [ -n "$line" ]; do
   case "$line" in
     ''|'#'*)
@@ -139,7 +156,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     exit 1
   fi
 done < "$PATCH_SERIES"
-: > "$PATCH_STAMP"
+printf '%s\n' "$PATCHES_HASH" > "$PATCH_STAMP"
 
 DTS_TARGET_DIR="$KSRC_DIR/arch/arm/boot/dts/nxp/imx"
 if [ ! -d "$DTS_TARGET_DIR" ]; then
