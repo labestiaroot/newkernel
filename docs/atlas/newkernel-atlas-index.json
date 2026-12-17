@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "license": "GPL-2.0-only",
   "cleanRoomPolicy": "INV-FW-03",
-  "verifiedCommit": "9d2036f256fd4c5ff7a917aa4376b7d65a7a345b",
+  "verifiedCommit": "0f2e6a9320ad7117d32c5ca95f37c46b96463e35",
   "codeAtlasSummary": {
     "indexedFiles": 26,
     "indexedSymbols": 281,
@@ -123,16 +123,16 @@
   },
   "knownGaps": [
     {
-      "id": "WAVE8-TRIPLE-SSI",
-      "severity": "P2",
-      "hotfix": "Wave 8",
-      "summary": "Triple-SSI ASoC machine driver & ak4452 codec support (ak4452@12/@13, AUDMUX routing, anaclk1/CLK_CONT, ASoC card) remains unimplemented"
-    },
-    {
       "id": "HIL-BRINGUP",
       "severity": "P1",
       "hotfix": "HIL",
-      "summary": "Physical SP-16 HIL bring-up validation pending"
+      "summary": "Physical SP-16 HIL bring-up validation pending (Wave 7)"
+    },
+    {
+      "id": "SP16HAL-LINUX612",
+      "severity": "P2",
+      "hotfix": "Wave 9",
+      "summary": "sp16-hal linux612 backend (libgpiod v2, spidev, etnaviv GBM, 0x1000|code DAC7811) pending"
     },
     {
       "id": "P0-01",
@@ -142,10 +142,11 @@
     }
   ],
   "resolvedHotfixes": {
-    "verifiedCommit": "9d2036f256fd4c5ff7a917aa4376b7d65a7a345b",
+    "verifiedCommit": "0f2e6a9320ad7117d32c5ca95f37c46b96463e35",
     "HF-01": "RESOLVED (PA-01, PA-02, PA-11, PA-12, PA-14, PA-15, PB-02, PB-03, PB-10, NEW-3a)",
     "HF-02": "RESOLVED (PA-03, PA-04, PA-05, PA-09, PA-10, PA-18, NEW-1, NEW-2)",
     "HF-03": "RESOLVED (PA-06, PA-07, PA-08, PA-13, P1-03, P1-06, NEW-3b)",
-    "HF-04": "RESOLVED (PA-16, PA-17, PB-01, PB-04, PB-05, PB-06, PB-07, PB-08, PB-09, PB-11, PB-12, PB-13, P0-01 partial)"
+    "HF-04": "RESOLVED (PA-16, PA-17, PB-01, PB-04, PB-05, PB-06, PB-07, PB-08, PB-09, PB-11, PB-12, PB-13, P0-01 partial)",
+    "Wave8": "RESOLVED (PA-03a, PA-10, PA-18, sp16-dsf-probe, Triple-SSI ASoC, ak4452 codec, DTS GPIOs)"
   }
 }

@@ -4,7 +4,7 @@ title: "Zero-UART Diagnostics (fb_postcode / ramoops), Initramfs PID 1 & RT Audi
 domain: runtime-bringup
 topic: zero-uart-diagnostics-initramfs-rt
 status: active
-verified_commit: 9d2036f256fd4c5ff7a917aa4376b7d65a7a345b
+verified_commit: 0f2e6a9320ad7117d32c5ca95f37c46b96463e35
 code_anchors:
   - initramfs/init
   - initramfs/build-initramfs.sh
@@ -33,8 +33,15 @@ code_anchors:
   - initramfs/rt_audio/sp16_rt_guard.c#sp16_rt_check_cyclictest_p99
   - initramfs/rt_audio/sp16_rt_guard.c#sp16_panel_clamp_rgb_frame
   - initramfs/rt_audio/sp16_rt_guard.c#sp16_dac7811_encode_word
+  - initramfs/rt_audio/sp16_rt_guard.c#sp16_dac7811_clamp_code
+  - initramfs/rt_audio/sp16_rt_guard.c#sp16_dac7811_encode_clamped_word
+  - initramfs/rt_audio/sp16_rt_guard.c#sp16_dac7811_validate_slew_ms
+  - initramfs/rt_audio/sp16_rt_guard.c#sp16_dsf_validate_relay_gpio_state
+  - initramfs/rt_audio/sp16_rt_guard.c#sp16_dsf_is_forbidden_device_path
+  - initramfs/rt_audio/sp16_rt_guard.c#sp16_dsf_apply_phase_negate
   - initramfs/rt_audio/sp16_rt_guard.c#sp16_ssi_validate_teardown_order
   - initramfs/rt_audio/sp16_rt_guard.c#sp16_modules_has_galcore
+  - initramfs/rt_audio/sp16-dsf-probe.c#main
   - initramfs/rt_audio/sp16-rt-tune.c#run_dry_run_interrupts
   - initramfs/rt_audio/sp16-rt-tune.c#run_check_no_galcore
 ---
@@ -43,7 +50,7 @@ code_anchors:
 
 > **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`)  
 > **Governing Contracts:** [`ADR-002`](../00-inception/ADR-002-mainline-6-12-lts-and-zero-uart-diagnostics.md) · [`STAGE2-ZERO-UART-RUNBOOK.md`](../01-bringup/STAGE2-ZERO-UART-RUNBOOK.md) · [`STAGE4-5-PERIPHERALS-RT-RUNBOOK.md`](../01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md)  
-> **HIL Readiness:** **`HF-03` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b` (`PA-06`, `PA-07`, `PA-08`, `PA-13`, `P1-03`, `P1-06`, `NEW-3b` RESOLVED). Retained open roadmap gaps: Wave 8 Triple-SSI ASoC, physical SP-16 HIL bring-up, future Go-Public clean mirror (`P0-01`).
+> **HIL Readiness:** **`HF-03` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b` (`PA-06`, `PA-07`, `PA-08`, `PA-13`, `P1-03`, `P1-06`, `NEW-3b` RESOLVED). Wave 8 Triple-SSI ASoC / ak4452 / DTS GPIOs (`PA-03a`, `PA-10`, `PA-18`) and `sp16-dsf-probe` RESOLVED. Retained open roadmap gaps: physical SP-16 HIL bring-up, `sp16-hal` linux612 backend (Wave 9), future Go-Public clean mirror (`P0-01`).
 
 ---
 
@@ -96,10 +103,20 @@ Production SP-16 hardware exposes no UART header. Bring-up observability relies 
 - **VFPv3 Denormal Elimination:** `sp16_fpscr_apply_fz_dn` sets `SP16_FPSCR_FZ | SP16_FPSCR_DN` (`0x03000000`, matching `FPSCR 0x63000010` requirement in `sp16-hal`).
 - **Front-Panel RGB LED Clamp (`SPI-LED-CLAMP`):** `sp16_panel_clamp_rgb_frame` clamps `128 B` TX bytes `TX[1..96]` to `<= 74` (`0x4A`) and `TX[110]` dimmer to `[1..4]`.
 - **Prophet-6 `DAC7811` Framing (`DAC7811-CLAMP`):** `sp16_dac7811_encode_word` clamps 12-bit codes to `[4..3276]` (`SP16_DAC7811_MIN..MAX`) and sets command nibble `0x1000 | clamped` (`SP16_DAC7811_CMD_WRITE`) for `6.12` `spidev` (`ecspi5`).
+- **Wave 8 Prophet-6 `DAC7811` Helpers (`sp16_rt_guard.{h,c}`):** `sp16_dac7811_clamp_code` clamps raw codes to `[4..3276]` (`SP16_DAC7811_MIN_CODE..MAX_CODE`); `sp16_dac7811_encode_clamped_word` emits `0x1000 | clamped` (`SP16_DAC7811_CMD_WRITE_LOAD`); `sp16_dac7811_validate_slew_ms` enforces `>= 50 ms` slew (`SP16_DAC7811_SLEW_MIN_MS`); `sp16_dsf_validate_relay_gpio_state` enforces `ERR-11` (pin `133 = 0` unless factory-test unlocked); `sp16_dsf_is_forbidden_device_path` blacklist (`mtd`/`ubi`/`mmcblk0`/`subucom_spi0.0`/`ttymxc1`/`gpiodrv`/`watchdog`/`backlight*`); `sp16_dsf_apply_phase_negate` applies `180°` phase inversion (`-sample`, with `INT32_MIN` saturation).
 - **Triple-SSI Slave-First Teardown (`RED-09`):** `sp16_ssi_validate_teardown_order` enforces exact `pcmC1D1c -> pcmC1D1p -> pcmC1D0c -> pcmC1D0p -> pcmC0D0p` ordering.
 - **GPU & Latency Guards (`ERR-12`):** `sp16_modules_has_galcore` rejects `galcore` in `/proc/modules`; `sp16_rt_check_cyclictest_p99` enforces `p99 < 150 us`.
 
-### 3.2 `HAL-04` Core 3 IRQ Violation & CLI Scope Gaps (`PA-13`) `[ADJUDICATED-GAP]`
+### 3.2 Wave 8 `sp16-dsf-probe` CLI (`initramfs/rt_audio/sp16-dsf-probe.c`) `[OBSERVED-CODE-VERIFIED]`
+
+- **Install Path:** `initramfs/build-initramfs.sh` compiles `sp16_rt_guard.c` + `sp16-dsf-probe.c` (`-static -std=c99 -Wall -Wextra -Werror`) and installs the binary at `/usr/bin/sp16-dsf-probe`.
+- **Modes:**
+  - `--encode-code <N>`: prints `code=<clamped> word=0xXXXX` using `sp16_dac7811_clamp_code` + `sp16_dac7811_encode_clamped_word`.
+  - `--write-sim <path> --code <N> [--slew-ms <M>]`: validates slew `>= 50 ms`, forbidden device path blacklist, opens with `O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, `fstat()` requires regular file or char device, writes 2-byte little-endian payload, `fsync()` on regular files; prints `WRITE_SIM_OK`.
+  - `--check-relay <0|1> [--allow-factory-test]`: enforces `ERR-11` (pin `133 = 0` unless factory-test unlocked).
+  - `--check-teardown <dev1,..,dev5>`: enforces `RED-09` slave-first order `pcmC1D1c -> pcmC1D1p -> pcmC1D0c -> pcmC1D0p -> pcmC0D0p`.
+
+### 3.3 `HAL-04` Core 3 IRQ Violation & CLI Scope Gaps (`PA-13`) `[ADJUDICATED-GAP]`
 
 1. **Core 3 IRQ Affinity (`sp16_rt_guard.c`) `[RESOLVED HF-03]`:** `sp16_irq_affinity_mask_for_name` now routes `ssi`/`sdma` IRQs to Core 1 (`0x2`), keeping Core 3 (`0x8`) 0-IRQ for ForkJoin DSP worker threads (Core 2 `0x4` handles `ecspi`/`uart2`/`ehci`; Core 0 `0x1` handles general/FEC/IPU/DRM).
 2. **Transient Self-Process `FPSCR` & Dry-Run Only (`sp16-rt-tune.c:292-299`):** `sp16-rt-tune` is not invoked from `stage3_init.c` or `initramfs/init`, `--verify-fpscr` reads/writes `FPSCR` only in its own exiting CLI process (`FPSCR` is per-thread), and `run_dry_run_interrupts` only prints recommendations without writing `/proc/irq/<n>/smp_affinity`.
