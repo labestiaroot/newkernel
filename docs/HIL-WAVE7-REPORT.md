@@ -13,13 +13,14 @@ verified_commits:
   - "cdb979e"
   - "41a3187"
   - "e229c32"
+  - "181317d"
 clean_room_policy: "INV-FW-03"
 ---
 
 # Wave 7A/7B Physical SP-16 HIL Report & Collaborator Handoff (`Tristantinus` & `hdslave`)
 
 > **Target Hardware:** Pioneer DJ TORAIZ SP-16 (`DWX3864 MAIN ASSY`, NXP `MCIMX6Q5EYM10AD` i.MX6Quad Silicon Rev 1.5 / TO1.5, `1 GiB` DDR3 `0x10000000..0x4FFFFFFF`)  
-> **Code Baseline:** `41a3187` (Wave 7B silicon fixes) + `e229c32` (Wave 7B forensic test certification, **`97/97 OK`**)  
+> **Code Baseline:** PR #11 merged to `main` at `181317d` (Wave 7A/7B silicon fixes `41a3187` + forensic certification `e229c32`, **`97/97` host tests OK**, **`10/10` CI checks green** including Wave 4 QEMU auto-split smoke and full `out/` artifact certification).  
 > **Boot Guarantee:** Strategy A Zero-Flash Volatile DRAM `kexec` (`0` writes to `/dev/mtd*`, `/dev/ubi*`, `/dev/subucom_spi0.0`, or `/dev/ttymxc1`). Unplug the USB stick and power-cycle to return straight to unmodified stock firmware.  
 > **Clean-Room Policy (`INV-FW-03`):** Zero RFC 1918 LAN IPs (use `${SP16_IP}` or `169.254.16.16/16`), zero host paths (use `${WORKSPACE_ROOT}` / `$HOME/builds/...`), zero real MACs (`XX:XX:XX:XX:XX:XX`), zero SSH keys, and zero `dm-crypt` key material.
 
@@ -38,30 +39,47 @@ flowchart LR
     INIT -.->|"Next Single HIL Boot (41a3187)"| SSH["Verify SSH + 4-Core SMP + Triple-SSI Audio"]
 ```
 
-### What Works Today vs. What Awaits the Next Single HIL Boot
+### What Works Today vs. What Awaits the Next HIL Boot
 
 | Scope / Milestone | Status | Grounding Tag | Details |
 | :--- | :--- | :---: | :--- |
 | **Stock `3.0.101` `bootmenu 1.3.0` Handoff** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | `launch-kernel.sh` detaches `$LOG_RUN` to `/dev/console`, stops `bootmenu` (`flush.stop`/`runner.done`), quiesces `eth0`, remounts `/mnt/emmc` and USB stick `ro`, offlines `cpu1..3`, and loads `kexec_ram.ko`. |
 | **Ring-0 Quiesce & 1:1 MMU-Off Trampoline** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | `kexec_ram.c` + `stub/kexec_trampoline.S` cleanly hand off from stock `3.0.101` (`VMSPLIT_2G`) into `6.12.120-sp16` without `PL310`/DMA/GIC/ATAG hangs. |
-| **Mainline `6.12.120-sp16` Kernel & Core Silicon** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | Boots on `i.MX6Q` rev `1.5`, `PFUZE100` LDO-bypass (`1.25 V`), `8 GB` eMMC, `CAAM`, `SNVS RTC`, `USBH1`, `I2C1/2`, `Triple-SSI`, `LAN8720A-CP` PHY probe, `CWX4352` LVDS `800x480`, and `ramoops`. |
-| **Userspace `/init` & Virtual-UART Bring-Up** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | Reached `Run /init as init process` -> `SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up` on live `800x480` LCD, plus Tux + Band 4 Yellow + Band 5 Green on earlier probe run. |
-| **`CPU_IDLE=n` + `ethphy1` Reset + `imx2_wdt` Ping** | **Implemented & QEMU/Host Certified (`97/97 OK`)** | `[OBSERVED-CODE-VERIFIED]` / `[PENDING-HIL-VERIFICATION]` | Root-caused the `FEC_OPEN_1: clk_enable` hard freeze via `vmlinux` disassembly; fixed in `41a3187` and certified in `e229c32` (`97/97 OK`, QEMU 4-core SMP boot in `2.09 s`). **Awaiting next single HIL boot** to certify live `ssh root@${SP16_IP}` + 4-core SMP. |
-| **Triple-SSI Audio (`AK4458`/`AK4452`/`AK5386`) & `cyclictest`** | **Host/DTS Certified (`97/97 OK`)** | `[PENDING-HIL-VERIFICATION]` | DTS/ASoC/IRQ-affinity/`sp16-dsf-probe` certified on host; awaits live ALSA loopback & `cyclictest p99 < 150 us` on Core 3 after SSH is open. |
+| **Mainline `6.12.120-sp16` Kernel & Core Silicon** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | Boots on `i.MX6Q` rev `1.5`, `PFUZE100` LDO-bypass (`1.25 V`), `8 GB` eMMC, `CAAM`, `SNVS RTC`, `USBH1`, `I2C1/2`, `LAN8720A-CP` PHY probe, `CWX4352` LVDS `800x480`, and `ramoops`. |
+| **Userspace `/init` & Virtual-UART Bring-Up** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | Reached `Run /init as init process` -> `SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up` on live `800x480` LCD, plus Tux + Band 4 Yellow + Band 5 Green. |
+| **4-Core SMP + `nohz_full=3 rcu_nocbs=3` RT Isolation** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | `/sys/devices/system/cpu/online = 0-3` (`nproc=4`) with `Err: 0` in `/proc/interrupts`; `twd` ticks during a 60 s soak were `CPU0=5235`, `CPU1=602`, `CPU2=368`, `CPU3=13` (Core 3 effectively isolated). |
+| **`WDOG1` Solved Live (`73.15 s` Soak)** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | `imx2_wdt` + `0002-watchdog-imx2-wdt-ping-when-running.patch` + `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` kept the unit alive past both 30 s and 60 s WDOG1 hardware windows (`uptime 73.15 s`, zero reset). |
+| **Network + Dropbear SSH Live (`4.47 s`)** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | `SMSC LAN8710/LAN8720` attached (`irq=POLL`), `FEC eth0 Link is Up - 100Mbps/Full - flow control off` (`324` IRQs in soak), MAC preserved via `fec.macaddr=<SCRUBBED_MAC>`, `CPU_IDLE=n` eliminated the `FEC_OPEN_1` freeze; Dropbear SSH responsive over `eth0` at `${SP16_IP}/24`. |
+| **Clean `imx-drm` / `CWX4352` / `pwm-backlight` (No Debug Hooks)** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | `imx-ipuv3` probed (IPU1+IPU2), `imx-drm` bound `imx-ipuv3-crtc.{2,3,6,7}` + `ldb`, `card0-LVDS-1` connected (`800x480`, `303` IPU IRQs), `fb0` `imx-drmdrmfb` (`100x30` console), `pwm-backlight` brightness `5/5` (non-linear table). |
+| **PFUZE100 PMIC + I2C0 Codecs + Storage/Peripherals** | **Verified on Physical SP-16** | `[OBSERVED-HW-LIVE]` | `PFUZE100` on I2C1 `0x08` (Full `2`, Metal `1`, FAB `0`, FIN `0`) in LDO-bypass `1.25 V` (`SW1AB/SW1C/vddarm/vddsoc=1.25V`, `vddpu` disabled, `SW2=3.3V`, `SW3A/B=1.5V`, `SW4=3.15V`, `SWBST=5.0V`, `VSNVS=3.0V`, `VREFDDR=0.75V`, `VGEN1/2=1.5V`, `VGEN3=2.5V`, `VGEN4=1.8V`, `VGEN5=3.0V`, `VGEN6=3.3V`). I2C0 codecs present (`0x10 AK4458VN`, `0x12 AK4452 #1`, `0x13 AK4452 #2`). eMMC `mmcblk0` (`008G30`, `7.28 GiB`, `p1`, `boot0/1`, `rpmb`) enumerated read-only/unmounted (ZERO-FLASH intact); `CAAM` Era 4, `SNVS` `rtc0`, `ramoops` `0x100000@0x4ff00000` (ecc: 0), `USBH1` EHCI, `SerialMIDI0` (`/dev/snd/midiC0D0`). |
+| **Stage 5B Audio/SPI DMA (`imx-sdma`) + `tempmon`** | **Root-Caused on Physical SP-16 (Not Yet Enabled)** | `[OBSERVED-HW-LIVE]` / `[PENDING-HIL-VERIFICATION]` | Live `dmesg` at `t=12.66s..12.72s` shows deferred probes: `fsl-ssi-dai` (`SSI1 0x02028000`, `SSI2 0x0202c000`, `SSI3 0x02030000`) `Failed to init PCM DMA` and `spi_imx` (`ECSPI1 0x02008000`, `ECSPI2 0x02010000`, `ECSPI3 0x02018000`) `can't get the TX DMA channel!` because `CONFIG_IMX_SDMA` / `sdma-imx6q.bin` are not yet enabled/bundled in initramfs. `anatop:tempmon` deferred with `imx_thermal: failed to register cpufreq cooling device` (expected while `CONFIG_ARM_IMX6Q_CPUFREQ` is disabled under fixed `996 MHz` / `1.25 V` LDO-bypass). |
+| **Triple-SSI Audio ALSA (`AK4458`/`AK4452`/`AK5386`) & `cyclictest`** | **Host/DTS Certified (`97/97 OK`)** | `[PENDING-HIL-VERIFICATION]` | DTS/ASoC/IRQ-affinity/`sp16-dsf-probe` certified on host; awaits Stage 5B `imx-sdma` enablement + live ALSA loopback & `cyclictest p99 < 150 us` on Core 3. |
 
 ---
 
 ## 2. Verified Live Physical Silicon Telemetry (`[OBSERVED-HW-LIVE]`)
 
-The following observations were captured directly from the physical TORAIZ SP-16 `800x480` LCD during Wave 7A/7B zero-UART HIL boots (using the L1+L2-flushed RGB565 Virtual-UART technique described in Section 5):
+Scrubbed live telemetry captured from physical TORAIZ SP-16 bring-up of the PR #11 production build (`181317d`, `10/10` CI checks green) booted RAM-only via `kexec_ram.ko` from `bootmenu`.
 
-- **SoC & L2 Cache:** `i.MX6Q silicon rev 1.5 (TO1.5)`, ARM `L2C-310` `16-way 1024 kB` (`CACHE_ID 0x410000c7`, `AUX_CTRL 0x76470001`).
-- **PMIC (`PFUZE100` on `i2c-1 @ 0x08`):** `Full layer: 2, Metal layer: 1, FAB: 0, FIN: 0`, operating in **LDO-bypass mode** with `SW1AB = 1.25 V`, `SW1C = 1.25 V`, and `vddpu = disabled`.
-- **Internal Storage (`uSDHC3`):** `8 GB` eMMC `mmcblk0: mmc0:0001 008G30 7.28 GiB` exposing `p1`, `boot0`, `boot1`, and `rpmb` (`gpmi` NAND remains disabled and `!CONFIG_MTD` per `ZERO-FLASH`).
-- **Security, Clocks & Buses:** `CAAM Era 4` (`RNG4 SH0/SH1`, `2 job rings`), `SNVS RTC` (`rtc0`), `USBH1 EHCI` (`ci_hdrc.0`), `I2C1` / `I2C2`, and `Triple-SSI` (`2028000.ssi`, `202c000.ssi`, `2030000.ssi`).
-- **Ethernet (`IC2602 LAN8720A-CP`):** Detected as `SMSC LAN8710/LAN8720` at `PHYAD=1` (`of_mdiobus_register err=0`, `eth0: registered PHC device 0`).
-- **Display & Reserved Memory:** `ramoops` reserved memory registered; `imx-drm` + `panel-lvds` (`CWX4352` `800x480` RGB565) + `pwm-backlight` rendered Tux, Band `4` Yellow (`SP16_ZERO_FLASH_OK`), and Band `5` Green (`SP16_SSH_READY`) on real LCD.
-- **Userspace Execution (`L1+L2` Virtual-UART Boot):** Reached `Run /init as init process` -> `SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up` directly on physical SP-16 hardware.
+| Subsystem | Live Evidence (`[OBSERVED-HW-LIVE]`) |
+| :--- | :--- |
+| **Kernel / cmdline** | `Linux (none) 6.12.120-sp16 #22 SMP PREEMPT armv7l GNU/Linux`; `sp16_ip=${SP16_IP}/24 nohz_full=3 rcu_nocbs=3 fec.macaddr=<SCRUBBED_MAC> sp16_fb_paddr=0x18000000`. |
+| **4-core SMP / RT isolation** | `/sys/devices/system/cpu/online = 0-3`; `Err: 0` in `/proc/interrupts`; `twd` ticks during 60 s soak: `CPU0=5235`, `CPU1=602`, `CPU2=368`, `CPU3=13` (`nohz_full=3 rcu_nocbs=3`). |
+| **WDOG1 soak** | `uptime 73.15 s` (passed 30 s and 60 s WDOG1 hardware windows, zero reset) via `0002-watchdog-imx2-wdt-ping-when-running.patch` + `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y`. |
+| **Network / SSH** | `SMSC LAN8710/LAN8720` (`irq=POLL`) attached; `FEC eth0 Link is Up - 100Mbps/Full - flow control off` (`324` IRQs in soak); MAC preserved via `fec.macaddr=`; `CPU_IDLE=n` eliminated `FEC_OPEN_1` freeze; Dropbear SSH live/responsive in `4.47 s` over `eth0`. |
+| **Display (clean, no debug hooks)** | `imx-ipuv3` IPUv3H probed (IPU1+IPU2); `imx-drm` bound `imx-ipuv3-crtc.{2,3,6,7}` + `ldb`; `card0-LVDS-1` connected `800x480` (`303` IPU IRQs); `fb0` `imx-drmdrmfb` (`100x30` console); `pwm-backlight` brightness `5/5` (non-linear table); bring-up in `2.07 s`. |
+| **PMIC (PFUZE100, I2C1 `0x08`)** | Full layer `2`, Metal layer `1`, FAB `0`, FIN `0`; LDO-bypass `1.25 V` active: `SW1AB=1.25V`, `SW1C=1.25V`, `vddarm=1.25V`, `vddsoc=1.25V`, `vddpu` disabled at `1.25V`, `SW2=3.3V`, `SW3A/B=1.5V`, `SW4=3.15V`, `SWBST=5.0V`, `VSNVS=3.0V`, `VREFDDR=0.75V`, `VGEN1/2=1.5V`, `VGEN3=2.5V`, `VGEN4=1.8V`, `VGEN5=3.0V`, `VGEN6=3.3V`. |
+| **Storage / ZERO-FLASH** | eMMC `mmcblk0` (`008G30`, `7.28 GiB`, `p1`, `boot0 8MiB`, `boot1 8MiB`, `rpmb 4MiB`) enumerated read-only/unmounted; only `rootfs/devtmpfs/tmpfs/proc/sys/pstore` mounted (ZERO-FLASH intact). |
+| **Security / buses / peripherals** | `CAAM` Era 4 (`RNG4 SH0/SH1`, `2` job rings, `prng-caam`), `SNVS` RTC `rtc0`, `ramoops` `0x100000@0x4ff00000` (`ecc: 0`), `USBH1` EHCI (`usb1`), `SerialMIDI0` (`/dev/snd/midiC0D0`), I2C0 codecs present (`0x10 AK4458VN`, `0x12 AK4452 #1`, `0x13 AK4452 #2`). |
+
+### 2.1 Stage 5B Deferred-Probe Root Cause (`[OBSERVED-HW-LIVE]`)
+
+Live `dmesg` at `t=12.66s..12.72s` (deferred-probe summary) exposed the remaining Stage 5B blockers:
+
+- **`imx-sdma` missing (root cause):** `fsl-ssi-dai` for all 3 SSIs (`SSI1 0x02028000`, `SSI2 0x0202c000`, `SSI3 0x02030000`) deferred with `Failed to init PCM DMA`; `spi_imx` for all 3 ECSPIs (`ECSPI1 0x02008000`, `ECSPI2 0x02010000`, `ECSPI3 0x02018000`) deferred with `can't get the TX DMA channel!`. Both depend on SDMA DMA channels not being available because `CONFIG_IMX_SDMA` is not enabled and `sdma-imx6q.bin` is not bundled in the initramfs.
+- **`anatop:tempmon` deferred (expected):** `imx_thermal: failed to register cpufreq cooling device` while `CONFIG_ARM_IMX6Q_CPUFREQ` is disabled (fixed `996 MHz` / `1.25 V` LDO-bypass policy).
+
+**Stage 5B fix scope (next PR, claimed):** enable `CONFIG_IMX_SDMA` in `kernel/configs/sp16.config`, bundle `sdma-imx6q.bin` in `initramfs/` (and wire staging in `kernel/build.sh`), then verify ALSA Triple-SSI cards (`AK4458VN`/`AK4452`), `/dev/spidev*` (M1/M2 uCOM, `AD7147`, `DAC7811`), Prophet-6 `sp16-dsf-probe`, and RT Core-3 `cyclictest` latency on physical silicon. See [`DEV-GROUP-ROADMAP.md`](./DEV-GROUP-ROADMAP.md).
 
 ---
 
@@ -85,24 +103,17 @@ Every single issue below was uncovered on live SP-16 silicon (or QEMU regression
 
 ---
 
-## 4. Open / Pending HIL Verification Checklist (`[PENDING-HIL-VERIFICATION]`)
+## 4. Open / Pending HIL Verification Checklist
 
-The following items are **ready on `41a3187` / `e229c32`** and await live on-device verification by **Tristantinus**, **hdslave**, or the next bench run:
+The following items remain for the next physical SP-16 HIL boot(s):
 
-1. **Live Interactive SSH (`ssh root@${SP16_IP}`):**
-   - Build clean production artifacts (`kexec_ram.ko` + `zImage-sp16-dtb` with your static `busybox`, `dropbear`, and `authorized_keys`), boot via `bootmenu 1.3.0`, observe Band `5` Green (`0x07E0`), and verify `ssh -i "${SP16_SSH_KEY}" -o IdentitiesOnly=yes "root@${SP16_IP}"` succeeds in `<= 15 s`.
-2. **Live 4-Core SMP Bring-Up (`/sys/devices/system/cpu/online`):**
-   - Confirm `cat /sys/devices/system/cpu/online` reports `0-3` (`nproc == 4`) on real silicon after `kexec_ram.ko` clears `SRC_SCR` + `SCU` + `ACTLR`.
-   - **Known Safe Fallback:** If secondary core wakeup on physical `i.MX6Q` requires `SCU_PM_NORMAL` synchronization from `headsmp.S`, pass `maxcpus=1` via `SP16_CMDLINE` in `launch-kernel.sh` as a zero-rebuild single-core fallback while diagnosing `SRC_GPR1..8`.
-3. **Live `imx-drm` / `CWX4352` 800x480 Display Without Virtual-UART Hooks:**
-   - Verify clean production `41a3187` `zImage-sp16-dtb` paints Tux + Bands `0..5` cleanly on the physical `CWX4352` panel with zero virtual-UART debug patches.
-4. **Post-Reset `ramoops` Window Note (`0x4FF00000` vs. `0x4F000000..0x4FEFFFFF`):**
-   - `[OBSERVED-HW-LIVE]` Stock Pioneer `U-Boot 2009.08` relocates over `0x4FF00000` during a warm `WDOG1` reset, overwriting `0x4FF00000..0x4FFFFFFF` before stock `3.0.101` boots.
-   - **Candidate Untouched Window:** If post-warm-reset `pstore`/`ramoops` survival across U-Boot is needed in a future wave, evaluate `0x4F000000..0x4FEFFFFF` (above stock `3.0.101` `MemTotal` and below U-Boot's relocation region).
-5. **Stage 5A `pd_pu` / `etnaviv` GPU Bring-Up Requirement:**
-   - Before re-enabling `power-domain@1` (`pd_pu`), `&gpu_3d`, `&gpu_2d`, `&gpu_vg`, or `&vpu` in Stage 5A, firmware/DT must initialize `VDD_PU` in **`LDO_FET_FULL_ON` (`0x1F`) bypass mode at `1.25 V`** fed from `PFUZE100` `SW1C` so GPC power-gating never browns out the `PU` domain.
-6. **Live Triple-SSI Audio, `sp16-dsf-probe`, `sp16-rt-tune` & `cyclictest`:**
-   - Once SSH is live, verify `AK4458VN` (`SSI1`), `AK4452`/`AK5386VT` (`SSI2`/`SSI3`), `sp16-dsf-probe` (`ERR-11` pin `133 = 0`, `RED-09` slave-first teardown), `sp16-rt-tune` (Core 1 `0x2` `ssi`/`sdma` affinity), and `cyclictest p99 < 150 us` on Core 3 (`nohz_full=3 rcu_nocbs=3`).
+1. **[OBSERVED-HW-LIVE] Live Interactive SSH (`ssh root@${SP16_IP}`):** Dropbear SSH was live and responsive over `eth0` in `4.47 s` on the PR #11 production build (see Section 2). **Follow-up:** re-confirm on any future image that bundles the intended `authorized_keys`/host key policy.
+2. **[OBSERVED-HW-LIVE] Live 4-Core SMP Bring-Up (`/sys/devices/system/cpu/online`):** Confirmed `0-3` (`nproc=4`) with `nohz_full=3 rcu_nocbs=3` and `CPU3=13` `twd` ticks during a 60 s soak (`Err: 0`).
+3. **[OBSERVED-HW-LIVE] Clean `imx-drm` / `CWX4352` 800x480 Display (No Debug Hooks):** Confirmed clean bring-up in `2.07 s` (`imx-ipuv3` IPU1+IPU2, `imx-drm` + `ldb`, `card0-LVDS-1` `800x480`, `fb0` `imx-drmdrmfb`, `pwm-backlight 5/5`).
+4. **Post-Reset `ramoops` Window Note (`0x4FF00000` vs. `0x4F000000..0x4FEFFFFF`) `[OBSERVED-HW-LIVE]`:** Stock Pioneer `U-Boot 2009.08` relocates over `0x4FF00000` during a warm `WDOG1` reset, overwriting `0x4FF00000..0x4FFFFFFF` before stock `3.0.101` boots. If post-warm-reset `pstore`/`ramoops` survival across U-Boot is needed in a future wave, evaluate `0x4F000000..0x4FEFFFFF` (above stock `3.0.101` `MemTotal`, below U-Boot relocation).
+5. **Stage 5A `pd_pu` / `etnaviv` GPU Bring-Up Requirement `[PENDING-HIL-VERIFICATION]`:** Before re-enabling `power-domain@1` (`pd_pu`), `&gpu_3d`, `&gpu_2d`, `&gpu_vg`, or `&vpu`, initialize `VDD_PU` in **`LDO_FET_FULL_ON` (`0x1F`) bypass mode at `1.25 V`** fed from `PFUZE100` `SW1C` so GPC power-gating never browns out the `PU` domain.
+6. **Stage 5B SDMA + ALSA/SPI Bring-Up `[PENDING-HIL-VERIFICATION]` (next claimed PR):** Enable `CONFIG_IMX_SDMA` and bundle `sdma-imx6q.bin` in `initramfs/` (wire via `kernel/build.sh`) to resolve deferred probes (`fsl-ssi-dai` `Failed to init PCM DMA` on SSI1..3; `spi_imx` `can't get the TX DMA channel!` on ECSPI1..3). Then verify ALSA Triple-SSI cards (`AK4458VN`/`AK4452`), `/dev/spidev*` (`M1`/`M2` uCOM, `AD7147`, `DAC7811`), Prophet-6 `sp16-dsf-probe` (`ERR-11` pin `133 = 0`, `RED-09` slave-first teardown), `sp16-rt-tune` (Core 1 `0x2` `ssi`/`sdma` affinity), and `cyclictest p99 < 150 us` on Core 3 (`nohz_full=3 rcu_nocbs=3`).
+7. **`tempmon` / Thermal Policy `[PENDING-HIL-VERIFICATION]`:** `anatop:tempmon` defers with `imx_thermal: failed to register cpufreq cooling device` while `CONFIG_ARM_IMX6Q_CPUFREQ` is disabled; define a safe cooling strategy compatible with fixed `996 MHz` / `1.25 V` LDO-bypass (no cpufreq OPP scaling).
 
 ---
 

@@ -10,7 +10,7 @@
 | **Target Kernel** | Mainline Linux `6.12.120` LTS (`ARMv7`, `PREEMPT` + IRQ threading, `CWX4352` `imx-drm`, `etnaviv` deferred to Stage 5A, zero `galcore` blobs) |
 | **Boot Mode** | Strategy A Zero-Flash Volatile DRAM `kexec` via `bootmenu 1.3.0` (`0` flash/NAND writes) |
 | **Version & License** | `v1.0.0` · `GPL-2.0-only` ([`LICENSE`](LICENSE)) |
-| **Verification Status** | Host/CI/QEMU **`97/97 OK`** (`e229c32`), QEMU 4-core SMP boot (`2.09 s`), **Physical SP-16 HIL Milestone (`41a3187`):** first-ever Mainline `6.12.120-sp16` kernel + `/init` (`SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up`, Tux + Bands `4/5` on real LCD); live SSH + 4-core SMP on `41a3187` awaiting next HIL boot ([`docs/HIL-WAVE7-REPORT.md`](docs/HIL-WAVE7-REPORT.md)) |
+| **Verification Status** | Host/CI/QEMU **`97/97 OK`** (`e229c32`), PR #11 **`10/10` CI green** (`181317d`). **Physical SP-16 HIL `[OBSERVED-HW-LIVE]`:** `6.12.120-sp16 #22` booted RAM-only via `kexec_ram.ko` (`nohz_full=3 rcu_nocbs=3`), 4-core SMP online (`0-3`, `CPU3=13` twd/60 s), WDOG1 soak `73.15 s`, Dropbear SSH live `4.47 s`, clean `imx-drm`/`CWX4352`/`pwm-backlight 5/5`, PFUZE100 1.25 V LDO-bypass rails, I2C0 codecs present, eMMC read-only (ZERO-FLASH intact). Stage 5B (`imx-sdma`/`sdma-imx6q.bin`) is the next claimed step. See [`docs/HIL-WAVE7-REPORT.md`](docs/HIL-WAVE7-REPORT.md) and [`docs/DEV-GROUP-ROADMAP.md`](docs/DEV-GROUP-ROADMAP.md). |
 
 ---
 
@@ -84,6 +84,7 @@ Production SP-16 PCBs have no exposed UART header. Every stage paints an `800x48
 | :--- | :--- |
 | [USAGE.md](USAGE.md) | End-to-end build, USB layout, SSH setup & safe staged bring-up (`Stage 0`–`Stage 3`) |
 | [docs/HIL-WAVE7-REPORT.md](docs/HIL-WAVE7-REPORT.md) | Wave 7A/7B real-hardware SP-16 HIL report, 11 silicon root causes (`41a3187`), & collaborator handoff |
+| [docs/DEV-GROUP-ROADMAP.md](docs/DEV-GROUP-ROADMAP.md) | Shareable English dev-group roadmap (done/proven, claimed Stage 5B scope, parallel zero-overlap workstreams, safety guardrails) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor workflow, clean-room `INV-FW-03`, SoD rules & local test gates |
 | [SECURITY.md](SECURITY.md) | Hardware safety guardrails, vulnerability disclosure & supply-chain policy |
 | [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog `1.1.0` release history (`0.0.1`–`1.0.0` + `[Unreleased]`) |
