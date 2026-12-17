@@ -1,0 +1,310 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] ASoC: fsl: add Pioneer DJ TORAIZ SP-16 machine driver
+
+Two cards named like the stock kernel, so applications keep using
+hw:ak4458audio,0 and hw:ak4452audio,{0,1}:
+
+  ak4458audio  0 MasterOut             SSI1 -> AK4458 (DSP_B, CPU 16x16
+                                       slots, codec TDM256 8x32), SSI
+                                       provides the clocks
+  ak4452audio  0 HeadphoneOut & Input  SSI2 -> AK4452 #0 + AK5386, I2S,
+                                       SSI2 provides the clocks
+               1 Send & Return         SSI3 -> AK4452 #1 + AK5386, I2S,
+                                       SSI3 is a clock consumer fed by
+                                       SSI2 through the AUDMUX
+
+simple-audio-card cannot do this: it takes one codec per link, and it
+cannot make both ends of a link clock consumers (the SSI3 link).
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+--- /dev/null
++++ b/sound/soc/fsl/imx-sp16.c
+@@ -0,0 +1,245 @@
++// SPDX-License-Identifier: GPL-2.0
++//
++// ASoC machine driver for the Pioneer DJ TORAIZ SP-16 (i.MX6Q).
++//
++// Two cards, named like the stock 3.0.101 kernel so applications keep using
++// hw:ak4458audio,0 and hw:ak4452audio,{0,1}:
++//
++//  "ak4458audio" (pioneer,toraiz-sp16-main-audio)
++//    0 MasterOut:            SSI1 -> AK4458, DSP_B, SSI provides BCLK/FS.
++//                            CPU 16 x 16-bit slots, codec TDM256 8 x 32-bit.
++//  "ak4452audio" (pioneer,toraiz-sp16-io-audio)
++//    0 HeadphoneOut & Input: SSI2 -> AK4452 #0 (TX) + AK5386 (RX), I2S,
++//                            SSI2 provides BCLK/FS (64 fs).
++//    1 Send & Return:        SSI3 -> AK4452 #1 (TX) + AK5386 (RX), I2S,
++//                            SSI3 is a clock CONSUMER: its BCLK/FS come from
++//                            SSI2 through the AUDMUX (as on stock). No link
++//                            end drives the clocks, which a generic card
++//                            cannot express, hence this driver.
++//
++// The AUDMUX routing itself comes from the audmux node in the device tree.
++
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <sound/soc.h>
++
++#define SP16_MAX_LINKS	2
++
++enum sp16_link_type {
++	SP16_LINK_TDM,		/* SSI provider, DSP_B, CPU 16x16 / codec 8x32 */
++	SP16_LINK_I2S,		/* SSI provider, I2S */
++	SP16_LINK_I2S_EXT,	/* SSI consumer, I2S, clocks from another SSI */
++};
++
++struct sp16_link_desc {
++	const char *stream_name;
++	enum sp16_link_type type;
++};
++
++struct sp16_card_desc {
++	unsigned int num_links;
++	struct sp16_link_desc links[SP16_MAX_LINKS];
++};
++
++static const struct sp16_card_desc sp16_main_card = {
++	.num_links = 1,
++	.links = {
++		{ "MasterOut", SP16_LINK_TDM },
++	},
++};
++
++static const struct sp16_card_desc sp16_io_card = {
++	.num_links = 2,
++	.links = {
++		{ "HeadphoneOut & Input", SP16_LINK_I2S },
++		{ "Send & Return", SP16_LINK_I2S_EXT },
++	},
++};
++
++static int sp16_tdm_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int ret;
++
++	/* SSI1: 16 slots x 16 bit = 256 bits per frame (BCLK 256 fs) */
++	ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0xffff, 0xffff, 16, 16);
++	if (ret)
++		return ret;
++
++	/* AK4458: the same frame read as TDM256, 8 slots x 32 bit (DIF=110) */
++	return snd_soc_dai_set_tdm_slot(codec_dai, 0xff, 0, 8, 32);
++}
++
++static int sp16_i2s_ext_init(struct snd_soc_pcm_runtime *rtd)
++{
++	const unsigned int fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF;
++	struct snd_soc_dai *dai;
++	int i, ret;
++
++	/*
++	 * dai_fmt is 0 for this link, so the core sets no format: both ends
++	 * are clock consumers. fsl_ssi reads BC_FC as "SSI is consumer".
++	 */
++	ret = snd_soc_dai_set_fmt(snd_soc_rtd_to_cpu(rtd, 0),
++				  fmt | SND_SOC_DAIFMT_BC_FC);
++	if (ret)
++		return ret;
++
++	for_each_rtd_codec_dais(rtd, i, dai) {
++		ret = snd_soc_dai_set_fmt(dai, fmt | SND_SOC_DAIFMT_CBC_CFC);
++		if (ret && ret != -ENOTSUPP)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* Fill a codec link component (of_node + DAI name) from a phandle list */
++static int sp16_get_codec(struct device_node *np, const char *prop, int index,
++			  struct snd_soc_dai_link_component *dlc)
++{
++	struct of_phandle_args args;
++	int ret;
++
++	ret = of_parse_phandle_with_fixed_args(np, prop, 0, index, &args);
++	if (ret)
++		return ret;
++
++	/* -EPROBE_DEFER until the codec component is registered */
++	ret = snd_soc_get_dlc(&args, dlc);
++	if (ret)
++		of_node_put(args.np);
++
++	return ret;
++}
++
++static int sp16_audio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	const struct sp16_card_desc *desc;
++	struct snd_soc_dai_link *links;
++	struct snd_soc_card *card;
++	int i, ret;
++
++	desc = of_device_get_match_data(dev);
++	if (!desc)
++		return -EINVAL;
++
++	card = devm_kzalloc(dev, sizeof(*card), GFP_KERNEL);
++	links = devm_kcalloc(dev, desc->num_links, sizeof(*links), GFP_KERNEL);
++	if (!card || !links)
++		return -ENOMEM;
++
++	for (i = 0; i < desc->num_links; i++) {
++		const struct sp16_link_desc *ld = &desc->links[i];
++		struct snd_soc_dai_link *link = &links[i];
++		struct snd_soc_dai_link_component *comp;
++		int ncodecs;
++
++		/* the ADC (AK5386) has no control port; it is optional */
++		ncodecs = of_count_phandle_with_args(np, "audio-adc", NULL) > i ?
++			  2 : 1;
++
++		/* comp[0] = CPU = platform (DMA), comp[1..] = codecs */
++		comp = devm_kcalloc(dev, 1 + ncodecs, sizeof(*comp), GFP_KERNEL);
++		if (!comp) {
++			ret = -ENOMEM;
++			goto put_nodes;
++		}
++
++		comp[0].of_node = of_parse_phandle(np, "ssi-controller", i);
++		ret = comp[0].of_node ? 0 : -EINVAL;
++		if (!ret)
++			ret = sp16_get_codec(np, "audio-codec", i, &comp[1]);
++		if (!ret && ncodecs > 1)
++			ret = sp16_get_codec(np, "audio-adc", i, &comp[2]);
++		if (ret) {
++			of_node_put(comp[0].of_node);
++			of_node_put(comp[1].of_node);
++			dev_err_probe(dev, ret, "link %d: ssi-controller/audio-codec/audio-adc\n", i);
++			goto put_nodes;
++		}
++
++		link->name = ld->stream_name;
++		link->stream_name = ld->stream_name;
++		link->cpus = &comp[0];
++		link->num_cpus = 1;
++		link->platforms = &comp[0];
++		link->num_platforms = 1;
++		link->codecs = &comp[1];
++		link->num_codecs = ncodecs;
++
++		switch (ld->type) {
++		case SP16_LINK_TDM:
++			/* codec view: the AK4458 is clock consumer */
++			link->dai_fmt = SND_SOC_DAIFMT_DSP_B |
++					SND_SOC_DAIFMT_NB_NF |
++					SND_SOC_DAIFMT_CBC_CFC;
++			link->init = sp16_tdm_init;
++			link->playback_only = 1;
++			break;
++		case SP16_LINK_I2S:
++			link->dai_fmt = SND_SOC_DAIFMT_I2S |
++					SND_SOC_DAIFMT_NB_NF |
++					SND_SOC_DAIFMT_CBC_CFC;
++			break;
++		case SP16_LINK_I2S_EXT:
++			link->dai_fmt = 0;
++			link->init = sp16_i2s_ext_init;
++			break;
++		}
++	}
++
++	card->dev = dev;
++	card->owner = THIS_MODULE;
++	card->dai_link = links;
++	card->num_links = desc->num_links;
++
++	ret = snd_soc_of_parse_card_name(card, "model");
++	if (ret)
++		goto put_nodes;
++
++	ret = devm_snd_soc_register_card(dev, card);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register card\n");
++		goto put_nodes;
++	}
++
++	return 0;
++
++put_nodes:
++	for (i = 0; i < desc->num_links; i++) {
++		int j;
++
++		if (!links[i].cpus)
++			continue;
++		of_node_put(links[i].cpus[0].of_node);
++		for (j = 0; j < links[i].num_codecs; j++)
++			of_node_put(links[i].codecs[j].of_node);
++	}
++	return ret;
++}
++
++static const struct of_device_id sp16_audio_dt_ids[] = {
++	{ .compatible = "pioneer,toraiz-sp16-main-audio", .data = &sp16_main_card },
++	{ .compatible = "pioneer,toraiz-sp16-io-audio", .data = &sp16_io_card },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, sp16_audio_dt_ids);
++
++static struct platform_driver sp16_audio_driver = {
++	.driver = {
++		.name = "imx-sp16-audio",
++		.pm = &snd_soc_pm_ops,
++		.of_match_table = sp16_audio_dt_ids,
++	},
++	.probe = sp16_audio_probe,
++};
++module_platform_driver(sp16_audio_driver);
++
++MODULE_DESCRIPTION("Pioneer DJ TORAIZ SP-16 ASoC machine driver");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:imx-sp16-audio");
+--- a/sound/soc/fsl/Kconfig
++++ b/sound/soc/fsl/Kconfig
+@@ -289,6 +289,19 @@
+ 	  Say Y if you want to add support for the ES8328 audio codec connected
+ 	  via SSI/I2S over either SPI or I2C.
+ 
++config SND_SOC_IMX_SP16
++	tristate "SoC Audio support for the Pioneer DJ TORAIZ SP-16"
++	depends on OF && I2C
++	select SND_SOC_AK4458
++	select SND_SOC_AK5386
++	select SND_SOC_IMX_PCM_DMA
++	select SND_SOC_IMX_AUDMUX
++	select SND_SOC_FSL_SSI
++	help
++	  Say Y to build the two audio cards of the Pioneer DJ TORAIZ SP-16
++	  (SSI1 + AK4458, SSI2/SSI3 + 2x AK4452 + 2x AK5386), set up like the
++	  stock kernel ("ak4458audio" and "ak4452audio").
++
+ config SND_SOC_IMX_SGTL5000
+ 	tristate "SoC Audio support for i.MX boards with sgtl5000"
+ 	depends on OF && I2C
+--- a/sound/soc/fsl/Makefile
++++ b/sound/soc/fsl/Makefile
+@@ -67,6 +67,7 @@
+ snd-soc-eukrea-tlv320-y := eukrea-tlv320.o
+ snd-soc-imx-es8328-y := imx-es8328.o
+ snd-soc-imx-sgtl5000-y := imx-sgtl5000.o
++snd-soc-imx-sp16-y := imx-sp16.o
+ snd-soc-imx-audmix-y := imx-audmix.o
+ snd-soc-imx-hdmi-y := imx-hdmi.o
+ snd-soc-imx-rpmsg-y := imx-rpmsg.o
+@@ -75,6 +76,7 @@
+ obj-$(CONFIG_SND_SOC_EUKREA_TLV320) += snd-soc-eukrea-tlv320.o
+ obj-$(CONFIG_SND_SOC_IMX_ES8328) += snd-soc-imx-es8328.o
+ obj-$(CONFIG_SND_SOC_IMX_SGTL5000) += snd-soc-imx-sgtl5000.o
++obj-$(CONFIG_SND_SOC_IMX_SP16) += snd-soc-imx-sp16.o
+ obj-$(CONFIG_SND_SOC_IMX_AUDMIX) += snd-soc-imx-audmix.o
+ obj-$(CONFIG_SND_SOC_IMX_HDMI) += snd-soc-imx-hdmi.o
+ obj-$(CONFIG_SND_SOC_IMX_RPMSG) += snd-soc-imx-rpmsg.o
+-- 
+2.43.0
