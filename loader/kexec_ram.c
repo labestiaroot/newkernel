@@ -25,6 +25,10 @@
 #include <linux/uaccess.h>
 #include <linux/fb.h>
 #include <linux/string.h>
+#ifndef SP16_HOST_TEST
+#include <linux/magic.h>
+#include <linux/mount.h>
+#endif
 #include <asm/page.h>
 #include <asm/io.h>
 #include <asm/cacheflush.h>
@@ -41,6 +45,15 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 
 #define SP16_MACH_TYPE_MX6Q_SABRESD 0x0F8CU
 #define SP16_MAX_HOLD_PAGES         16384U
+#define SP16_ATAGS_MIN_ADDR         0x10000100UL
+
+#define SP16_GIC_DIST_PHYS          0x00A01000UL
+#define SP16_GIC_DIST_CTRL          0x000U
+#define SP16_GIC_DIST_CTR           0x004U
+#define SP16_GIC_DIST_ENABLE_CLEAR  0x180U
+
+#define SP16_RAMOOPS_MARKER_OFFSET  0x000FF000U
+#define SP16_RAMOOPS_MARKER_PHYS    (SP16_RAMOOPS_START + SP16_RAMOOPS_MARKER_OFFSET)
 
 #define SP16_IMX2_WDT_PHYS          0x020BC000UL
 #define SP16_IMX2_WDT_WCR           0x00U
@@ -101,7 +114,7 @@ MODULE_PARM_DESC(wdt_timeout_sec, "Optional pre-jump WDOG1 MMIO timeout in secon
 static unsigned int ramoops_probe = 0U;
 #ifndef SP16_HOST_TEST
 module_param(ramoops_probe, uint, 0444);
-MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FF00000 (0|1)");
+MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FFFF000 (0|1)");
 #endif
 
 typedef void (*sp16_setup_mm_fn_t)(char mode);
@@ -126,6 +139,7 @@ struct sp16_staging_session {
 	struct sp16_payload_buf pending;
 	size_t max_bytes;
 	size_t expected_bytes;
+	int header_checked;
 	int committed;
 	int error;
 };
@@ -148,6 +162,10 @@ struct sp16_kexec_state {
 };
 
 static struct sp16_kexec_state g_state;
+static sp16_flush_cache_fn_t g_proc_fin_fn = NULL;
+#ifndef SP16_HOST_TEST
+static void __iomem *g_gic_dist_base = NULL;
+#endif
 
 static uint32_t sp16_le32(const uint8_t *p)
 {
@@ -294,7 +312,7 @@ static int sp16_payload_validate_zimage(const struct sp16_payload_buf *buf)
 		return -EINVAL;
 	}
 	header_size = z_end - z_start;
-	if ((size_t)header_size > buf->bytes) {
+	if (header_size == 0U || (size_t)header_size > buf->bytes) {
 		return -EINVAL;
 	}
 	if (buf->bytes > (size_t)header_size) {
@@ -308,18 +326,82 @@ static int sp16_payload_validate_zimage(const struct sp16_payload_buf *buf)
 			if (rc != 0) {
 				return rc;
 			}
-			if (sp16_be32(tail_hdr) == SP16_FDT_MAGIC) {
-				if (tail_len < SP16_DTB_MIN_SIZE) {
-					return -EINVAL;
-				}
-				fdt_totalsize = sp16_be32(tail_hdr + 4U);
-				if (fdt_totalsize < SP16_DTB_MIN_SIZE ||
-				    fdt_totalsize > SP16_DTB_MAX_SIZE ||
-				    (size_t)fdt_totalsize > tail_len) {
-					return -EINVAL;
-				}
+			if (sp16_be32(tail_hdr) != SP16_FDT_MAGIC) {
+				return -EINVAL;
+			}
+			if (tail_len < SP16_DTB_MIN_SIZE) {
+				return -EINVAL;
+			}
+			fdt_totalsize = sp16_be32(tail_hdr + 4U);
+			if (fdt_totalsize < SP16_DTB_MIN_SIZE ||
+			    fdt_totalsize > SP16_DTB_MAX_SIZE ||
+			    (size_t)fdt_totalsize > tail_len) {
+				return -EINVAL;
 			}
 		}
+	}
+	return 0;
+}
+
+static int sp16_payload_validate_dtb(const struct sp16_payload_buf *buf)
+{
+	uint8_t hdr[SP16_DTB_MIN_SIZE];
+	uint32_t totalsize;
+	uint32_t off_dt_struct;
+	uint32_t off_dt_strings;
+	uint32_t off_mem_rsvmap;
+	uint32_t version;
+	uint32_t last_comp_version;
+	uint32_t size_dt_strings;
+	uint32_t size_dt_struct;
+	int rc;
+
+	if (buf->bytes < SP16_DTB_MIN_SIZE || buf->bytes > SP16_DTB_MAX_SIZE) {
+		return -EINVAL;
+	}
+	rc = sp16_payload_read_bytes(buf, 0U, hdr, sizeof(hdr));
+	if (rc != 0) {
+		return rc;
+	}
+	if (sp16_be32(hdr) != SP16_FDT_MAGIC) {
+		return -EINVAL;
+	}
+	totalsize = sp16_be32(hdr + 4U);
+	if (totalsize != (uint32_t)buf->bytes) {
+		return -EINVAL;
+	}
+	off_dt_struct = sp16_be32(hdr + 8U);
+	off_dt_strings = sp16_be32(hdr + 12U);
+	off_mem_rsvmap = sp16_be32(hdr + 16U);
+	version = sp16_be32(hdr + 20U);
+	last_comp_version = sp16_be32(hdr + 24U);
+	size_dt_strings = sp16_be32(hdr + 32U);
+	size_dt_struct = sp16_be32(hdr + 36U);
+
+	if (version < 17U || last_comp_version > 17U ||
+	    last_comp_version > version) {
+		return -EINVAL;
+	}
+	if (off_mem_rsvmap < SP16_DTB_MIN_SIZE ||
+	    off_mem_rsvmap > totalsize ||
+	    (off_mem_rsvmap & 0x3U) != 0U) {
+		return -EINVAL;
+	}
+	if (off_dt_struct < SP16_DTB_MIN_SIZE ||
+	    off_dt_struct > totalsize ||
+	    (off_dt_struct & 0x3U) != 0U) {
+		return -EINVAL;
+	}
+	if (off_dt_strings < SP16_DTB_MIN_SIZE ||
+	    off_dt_strings > totalsize) {
+		return -EINVAL;
+	}
+	if (size_dt_struct > (totalsize - off_dt_struct) ||
+	    (size_dt_struct & 0x3U) != 0U) {
+		return -EINVAL;
+	}
+	if (size_dt_strings > (totalsize - off_dt_strings)) {
+		return -EINVAL;
 	}
 	return 0;
 }
@@ -357,6 +439,26 @@ static int sp16_phys_is_safe(uint32_t phys, uint32_t size,
 	return 1;
 }
 
+static int sp16_validate_atags_addr(unsigned long addr, uint32_t load_start,
+				    uint32_t total_bytes)
+{
+	if (addr == 0UL) {
+		return 0;
+	}
+	if ((addr & 0x3UL) != 0UL) {
+		return -EINVAL;
+	}
+	if (addr < SP16_ATAGS_MIN_ADDR ||
+	    addr > (unsigned long)SP16_DDR3_MAX_LOAD_ADDR) {
+		return -EINVAL;
+	}
+	if (total_bytes > 0U &&
+	    sp16_phys_overlaps((uint32_t)addr, 4U, load_start, total_bytes)) {
+		return -EINVAL;
+	}
+	return 0;
+}
+
 static void sp16_release_hold_list(struct list_head *hold, unsigned int order)
 {
 	struct page *pg;
@@ -376,12 +478,22 @@ static struct page *sp16_alloc_safe_order_pages(unsigned int order,
 	struct page *pg;
 	uint32_t size;
 	uint32_t phys;
-	unsigned int tries;
+	unsigned long step_pages;
+	unsigned long held_pages;
+
+	if (order >= MAX_ORDER) {
+		return NULL;
+	}
+	step_pages = 1UL << order;
+	if (step_pages > (unsigned long)SP16_MAX_HOLD_PAGES) {
+		return NULL;
+	}
 
 	INIT_LIST_HEAD(&hold);
 	size = (uint32_t)PAGE_SIZE << order;
+	held_pages = 0UL;
 
-	for (tries = 0U; tries < SP16_MAX_HOLD_PAGES; tries++) {
+	while (held_pages <= ((unsigned long)SP16_MAX_HOLD_PAGES - step_pages)) {
 		pg = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
 		if (pg == NULL) {
 			sp16_release_hold_list(&hold, order);
@@ -398,6 +510,7 @@ static struct page *sp16_alloc_safe_order_pages(unsigned int order,
 			return pg;
 		}
 		list_add(&pg->lru, &hold);
+		held_pages += step_pages;
 	}
 
 	sp16_release_hold_list(&hold, order);
@@ -458,6 +571,50 @@ static void sp16_put_le32(uint8_t *dst, uint32_t val)
 	dst[3] = (uint8_t)((val >> 24) & 0xFFU);
 }
 
+static int sp16_fb0_geometry_valid(const struct fb_info *info)
+{
+	return info->screen_base != NULL &&
+	       info->var.xres == SP16_FB0_WIDTH &&
+	       info->var.yres == SP16_FB0_HEIGHT &&
+	       info->var.bits_per_pixel == SP16_FB0_BPP &&
+	       info->fix.line_length == SP16_FB0_STRIDE &&
+	       info->fix.smem_len >= SP16_FB0_SMEM_MIN;
+}
+
+static void sp16_fb0_query_cmdline_paddr(char *cmdline_buf, size_t cap,
+					 uint32_t *out_fb_paddr)
+{
+	struct fb_info *info;
+	uint32_t fb_paddr;
+
+	*out_fb_paddr = 0U;
+	if (num_registered_fb <= 0) {
+		return;
+	}
+	info = registered_fb[0];
+	if (info == NULL) {
+		return;
+	}
+	if (!lock_fb_info(info)) {
+		return;
+	}
+	if (!sp16_fb0_geometry_valid(info)) {
+		unlock_fb_info(info);
+		return;
+	}
+
+	fb_paddr = (uint32_t)info->fix.smem_start;
+	*out_fb_paddr = fb_paddr;
+	if (fb_paddr != 0U) {
+		if (sp16_kexec_append_fb_paddr(cmdline_buf, cap, fb_paddr) != 0) {
+			printk(KERN_WARNING
+			       "kexec_ram: skipped sp16_fb_paddr cmdline append (fb=0x%08x)\n",
+			       fb_paddr);
+		}
+	}
+	unlock_fb_info(info);
+}
+
 static void sp16_fb0_prepare_and_band0(char *cmdline_buf, size_t cap,
 				       uint32_t *out_fb_paddr)
 {
@@ -479,6 +636,11 @@ static void sp16_fb0_prepare_and_band0(char *cmdline_buf, size_t cap,
 		return;
 	}
 
+	if (!sp16_fb0_geometry_valid(info)) {
+		unlock_fb_info(info);
+		return;
+	}
+
 	if (info->var.xoffset != 0U || info->var.yoffset != 0U) {
 		var = info->var;
 		var.xoffset = 0U;
@@ -496,18 +658,11 @@ static void sp16_fb0_prepare_and_band0(char *cmdline_buf, size_t cap,
 		}
 	}
 
-	if (info->screen_base != NULL &&
-	    info->var.xres == SP16_FB0_WIDTH &&
-	    info->var.yres == SP16_FB0_HEIGHT &&
-	    info->var.bits_per_pixel == SP16_FB0_BPP &&
-	    info->fix.line_length == SP16_FB0_STRIDE &&
-	    info->fix.smem_len >= SP16_FB0_SMEM_MIN) {
-		fb_px = (u16 __iomem *)info->screen_base;
-		for (i = 0U; i < SP16_FB0_BAND0_PIXELS; i++) {
-			writew((u16)SP16_FB0_BAND0_AMBER, fb_px + i);
-		}
-		wmb();
+	fb_px = (u16 __iomem *)info->screen_base;
+	for (i = 0U; i < SP16_FB0_BAND0_PIXELS; i++) {
+		writew((u16)SP16_FB0_BAND0_AMBER, fb_px + i);
 	}
+	wmb();
 
 	unlock_fb_info(info);
 }
@@ -519,7 +674,7 @@ static int sp16_write_ramoops_marker(uint32_t fb_paddr, uint32_t wdt_armed_sec)
 	uint32_t hdr_crc;
 	size_t i;
 
-	base = ioremap(SP16_RAMOOPS_START, PAGE_SIZE);
+	base = ioremap(SP16_RAMOOPS_MARKER_PHYS, PAGE_SIZE);
 	if (base == NULL) {
 		printk(KERN_ERR "kexec_ram: ioremap ramoops marker region failed\n");
 		return -ENOMEM;
@@ -599,10 +754,11 @@ static uint32_t sp16_query_fb0_smem_start(void)
 	return (uint32_t)smem;
 }
 
-static size_t sp16_append_chunks(struct sp16_kexec_chunk *chunks,
-				 size_t cur_count,
-				 const struct sp16_payload_buf *buf,
-				 uint32_t dst_base)
+static size_t sp16_append_chunks_bounded(struct sp16_kexec_chunk *chunks,
+					 size_t cur_count,
+					 const struct sp16_payload_buf *buf,
+					 uint32_t dst_base,
+					 size_t max_bytes)
 {
 	size_t i;
 	size_t rem;
@@ -612,7 +768,7 @@ static size_t sp16_append_chunks(struct sp16_kexec_chunk *chunks,
 	uint32_t words;
 	int prev_full_page;
 
-	rem = buf->bytes;
+	rem = (max_bytes < buf->bytes) ? max_bytes : buf->bytes;
 	dst = dst_base;
 	prev_full_page = 0;
 
@@ -642,6 +798,32 @@ static size_t sp16_append_chunks(struct sp16_kexec_chunk *chunks,
 	return cur_count;
 }
 
+#ifndef SP16_HOST_TEST
+static void sp16_gic_dist_mask_all(void)
+{
+	uint32_t ctr;
+	uint32_t regs;
+	uint32_t i;
+
+	if (g_gic_dist_base == NULL) {
+		return;
+	}
+	writel(0U,
+	       (volatile void __iomem *)((u8 __iomem *)g_gic_dist_base + SP16_GIC_DIST_CTRL));
+	ctr = readl((const volatile void __iomem *)((const u8 __iomem *)g_gic_dist_base + SP16_GIC_DIST_CTR));
+	regs = (ctr & 0x1FU) + 1U;
+	if (regs > 32U) {
+		regs = 32U;
+	}
+	for (i = 0U; i < regs; i++) {
+		writel(0xFFFFFFFFU,
+		       (volatile void __iomem *)((u8 __iomem *)g_gic_dist_base +
+						 SP16_GIC_DIST_ENABLE_CLEAR + (i * 4U)));
+	}
+	wmb();
+}
+#endif
+
 SP16_TESTABLE void sp16_kexec_ring0_quiesce_and_jump(
 	sp16_flush_cache_fn_t flush_fn,
 	sp16_setup_mm_fn_t setup_mm_fn,
@@ -650,10 +832,16 @@ SP16_TESTABLE void sp16_kexec_ring0_quiesce_and_jump(
 {
 	local_irq_disable();
 	local_fiq_disable();
+#ifndef SP16_HOST_TEST
+	sp16_gic_dist_mask_all();
+#endif
+	setup_mm_fn(0);
+	if (g_proc_fin_fn != NULL) {
+		g_proc_fin_fn();
+	}
 	flush_fn();
 	outer_flush_all();
 	outer_disable();
-	setup_mm_fn(0);
 	dsb();
 	isb();
 
@@ -668,12 +856,55 @@ SP16_TESTABLE void sp16_kexec_ring0_quiesce_and_jump(
 #endif
 }
 
+static int sp16_pack_buffer_pages(struct sp16_payload_buf *dst,
+				  const uint8_t *src, size_t len)
+{
+	size_t copied;
+	struct page *pg;
+	int rc;
+
+	rc = sp16_payload_init(dst, len);
+	if (rc != 0) {
+		return rc;
+	}
+	copied = 0U;
+	while (copied < len) {
+		size_t chunk;
+
+		rc = sp16_payload_append_page(dst, &pg);
+		if (rc != 0) {
+			sp16_payload_free(dst);
+			return rc;
+		}
+		chunk = len - copied;
+		if (chunk > PAGE_SIZE) {
+			chunk = PAGE_SIZE;
+		}
+		memcpy(page_address(pg), src + copied, chunk);
+		copied += chunk;
+	}
+	dst->bytes = len;
+	return 0;
+}
+
 SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 {
 	sp16_setup_mm_fn_t setup_mm_fn;
 	sp16_flush_cache_fn_t flush_fn;
 	sp16_trampoline_fn_t tramp_fn;
 	unsigned long tramp_size;
+	uint8_t zimage_hdr[SP16_ZIMAGE_MIN_SIZE];
+	uint32_t z_start;
+	uint32_t z_end;
+	uint32_t header_size;
+	size_t image_copy_bytes;
+	int have_dtb;
+	int dtb_from_appended;
+	size_t dtb_src_len;
+	size_t dtb_cap;
+	size_t patched_len;
+	uint8_t *dtb_work;
+	struct sp16_payload_buf patched_dtb;
 	uint32_t image_dst;
 	uint32_t image_aligned;
 	uint32_t dtb_dst;
@@ -705,21 +936,86 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return -EBUSY;
 	}
 
+	rc = sp16_payload_validate_zimage(&g_state.image);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = sp16_payload_read_bytes(&g_state.image, 0U, zimage_hdr,
+				     sizeof(zimage_hdr));
+	if (rc != 0) {
+		return rc;
+	}
+	z_start = sp16_le32(zimage_hdr + 0x28);
+	z_end = sp16_le32(zimage_hdr + 0x2C);
+	header_size = z_end - z_start;
+	image_copy_bytes = g_state.image.bytes;
+
+	have_dtb = 0;
+	dtb_from_appended = 0;
+	dtb_src_len = 0U;
+	dtb_cap = 0U;
+	memset(&patched_dtb, 0, sizeof(patched_dtb));
+
+	if (g_state.dtb.bytes > 0U) {
+		rc = sp16_payload_validate_dtb(&g_state.dtb);
+		if (rc != 0) {
+			return rc;
+		}
+		have_dtb = 1;
+		dtb_src_len = g_state.dtb.bytes;
+		if (g_state.image.bytes > (size_t)header_size &&
+		    (g_state.image.bytes - (size_t)header_size) >= SP16_DTB_MIN_SIZE) {
+			image_copy_bytes = (size_t)header_size;
+		}
+	} else if (g_state.image.bytes > (size_t)header_size) {
+		size_t tail_len;
+		uint8_t tail_hdr[8];
+
+		tail_len = g_state.image.bytes - (size_t)header_size;
+		if (tail_len >= SP16_DTB_MIN_SIZE) {
+			rc = sp16_payload_read_bytes(&g_state.image,
+						     (size_t)header_size,
+						     tail_hdr,
+						     sizeof(tail_hdr));
+			if (rc != 0) {
+				return rc;
+			}
+			if (sp16_be32(tail_hdr) == SP16_FDT_MAGIC) {
+				uint32_t fdt_totalsize;
+
+				fdt_totalsize = sp16_be32(tail_hdr + 4U);
+				if (fdt_totalsize < SP16_DTB_MIN_SIZE ||
+				    fdt_totalsize > SP16_DTB_MAX_SIZE ||
+				    (size_t)fdt_totalsize > tail_len) {
+					return -EINVAL;
+				}
+				have_dtb = 1;
+				dtb_from_appended = 1;
+				dtb_src_len = (size_t)fdt_totalsize;
+				image_copy_bytes = (size_t)header_size;
+			}
+		}
+	}
+
 	image_dst = (uint32_t)load_addr;
-	image_aligned = (uint32_t)PAGE_ALIGN(g_state.image.bytes);
+	image_aligned = (uint32_t)PAGE_ALIGN(image_copy_bytes);
 	dtb_dst = 0U;
 	initrd_dst = 0U;
 	total_dst_bytes = image_aligned;
 
-	if (g_state.dtb.bytes > 0U) {
-		uint32_t dtb_aligned;
-
-		dtb_aligned = (uint32_t)PAGE_ALIGN(g_state.dtb.bytes);
-		if ((0xFFFFFFFFU - total_dst_bytes) < dtb_aligned) {
+	if (have_dtb) {
+		if (dtb_src_len > (size_t)SP16_DTB_MAX_SIZE) {
+			return -EINVAL;
+		}
+		dtb_cap = (size_t)PAGE_ALIGN(dtb_src_len + 4096U);
+		if (dtb_cap > (size_t)SP16_DTB_MAX_SIZE) {
+			dtb_cap = (size_t)SP16_DTB_MAX_SIZE;
+		}
+		if ((0xFFFFFFFFU - total_dst_bytes) < (uint32_t)dtb_cap) {
 			return -EINVAL;
 		}
 		dtb_dst = image_dst + total_dst_bytes;
-		total_dst_bytes += dtb_aligned;
+		total_dst_bytes += (uint32_t)dtb_cap;
 	}
 	if (g_state.initrd.bytes > 0U) {
 		uint32_t initrd_aligned;
@@ -736,12 +1032,9 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	if (rc != 0) {
 		return rc;
 	}
-	if (atags_addr != 0UL) {
-		if ((atags_addr & 0x3UL) != 0UL ||
-		    (atags_addr >= SP16_RAMOOPS_START &&
-		     atags_addr <= SP16_RAMOOPS_END)) {
-			return -EINVAL;
-		}
+	rc = sp16_validate_atags_addr(atags_addr, image_dst, total_dst_bytes);
+	if (rc != 0) {
+		return rc;
 	}
 
 	setup_mm_fn = (sp16_setup_mm_fn_t)kallsyms_lookup_name("setup_mm_for_reboot");
@@ -757,40 +1050,88 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return -EINVAL;
 	}
 
+	sp16_fb0_query_cmdline_paddr(g_state.cmdline, sizeof(g_state.cmdline),
+				     &fb_smem_start);
+
+	if (have_dtb) {
+		dtb_work = vmalloc(dtb_cap);
+		if (dtb_work == NULL) {
+			return -ENOMEM;
+		}
+		if (dtb_from_appended) {
+			rc = sp16_payload_read_bytes(&g_state.image,
+						     (size_t)header_size,
+						     dtb_work, dtb_src_len);
+		} else {
+			rc = sp16_payload_read_bytes(&g_state.dtb, 0U,
+						     dtb_work, dtb_src_len);
+		}
+		if (rc != 0) {
+			vfree(dtb_work);
+			return rc;
+		}
+		patched_len = dtb_src_len;
+		rc = sp16_fdt_patch_chosen(
+			dtb_work, dtb_cap, &patched_len, g_state.cmdline,
+			initrd_dst,
+			(g_state.initrd.bytes > 0U)
+				? (initrd_dst + (uint32_t)g_state.initrd.bytes)
+				: 0U);
+		if (rc != 0) {
+			vfree(dtb_work);
+			return rc;
+		}
+		rc = sp16_pack_buffer_pages(&patched_dtb, dtb_work, patched_len);
+		vfree(dtb_work);
+		dtb_work = NULL;
+		if (rc != 0) {
+			return rc;
+		}
+	}
+
 	rc = sp16_relocate_payload_conflicts(&g_state.image,
 					     image_dst, total_dst_bytes);
 	if (rc != 0) {
+		sp16_payload_free(&patched_dtb);
 		return rc;
 	}
-	rc = sp16_relocate_payload_conflicts(&g_state.dtb,
-					     image_dst, total_dst_bytes);
-	if (rc != 0) {
-		return rc;
+	if (have_dtb) {
+		rc = sp16_relocate_payload_conflicts(&patched_dtb,
+						     image_dst, total_dst_bytes);
+		if (rc != 0) {
+			sp16_payload_free(&patched_dtb);
+			return rc;
+		}
 	}
 	rc = sp16_relocate_payload_conflicts(&g_state.initrd,
 					     image_dst, total_dst_bytes);
 	if (rc != 0) {
+		sp16_payload_free(&patched_dtb);
 		return rc;
 	}
 
 	max_chunks = g_state.image.num_pages +
-		     g_state.dtb.num_pages +
+		     (have_dtb ? patched_dtb.num_pages : 0U) +
 		     g_state.initrd.num_pages;
 	if (max_chunks == 0U) {
+		sp16_payload_free(&patched_dtb);
 		return -ENOENT;
 	}
 	chunks_order = get_order(max_chunks * sizeof(struct sp16_kexec_chunk));
 	if (chunks_order >= MAX_ORDER) {
+		sp16_payload_free(&patched_dtb);
 		return -ENOMEM;
 	}
 
 	tramp_page = sp16_alloc_safe_order_pages(0U, image_dst, total_dst_bytes);
 	if (tramp_page == NULL) {
+		sp16_payload_free(&patched_dtb);
 		return -ENOMEM;
 	}
 	args_page = sp16_alloc_safe_order_pages(0U, image_dst, total_dst_bytes);
 	if (args_page == NULL) {
 		__free_page(tramp_page);
+		sp16_payload_free(&patched_dtb);
 		return -ENOMEM;
 	}
 	chunks_page = sp16_alloc_safe_order_pages(chunks_order,
@@ -798,6 +1139,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	if (chunks_page == NULL) {
 		__free_page(args_page);
 		__free_page(tramp_page);
+		sp16_payload_free(&patched_dtb);
 		return -ENOMEM;
 	}
 
@@ -809,15 +1151,19 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	chunks_phys = (uint32_t)page_to_phys(chunks_page);
 
 	chunk_count = 0U;
-	chunk_count = sp16_append_chunks(chunks, chunk_count,
-					 &g_state.image, image_dst);
-	if (g_state.dtb.bytes > 0U) {
-		chunk_count = sp16_append_chunks(chunks, chunk_count,
-						 &g_state.dtb, dtb_dst);
+	chunk_count = sp16_append_chunks_bounded(chunks, chunk_count,
+						 &g_state.image, image_dst,
+						 image_copy_bytes);
+	if (have_dtb) {
+		chunk_count = sp16_append_chunks_bounded(chunks, chunk_count,
+							 &patched_dtb, dtb_dst,
+							 patched_dtb.bytes);
 	}
 	if (g_state.initrd.bytes > 0U) {
-		chunk_count = sp16_append_chunks(chunks, chunk_count,
-						 &g_state.initrd, initrd_dst);
+		chunk_count = sp16_append_chunks_bounded(chunks, chunk_count,
+							 &g_state.initrd,
+							 initrd_dst,
+							 g_state.initrd.bytes);
 	}
 
 	sp16_fb0_prepare_and_band0(g_state.cmdline, sizeof(g_state.cmdline),
@@ -828,8 +1174,13 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	args->magic = SP16_KEXEC_TRAMPOLINE_MAGIC;
 	args->entry_phys = image_dst;
 	args->r0_val = 0U;
-	args->r1_val = atags_addr ? SP16_MACH_TYPE_MX6Q_SABRESD : 0xFFFFFFFFU;
-	args->r2_val = atags_addr ? (uint32_t)atags_addr : dtb_dst;
+	if (have_dtb) {
+		args->r1_val = 0xFFFFFFFFU;
+		args->r2_val = dtb_dst;
+	} else {
+		args->r1_val = atags_addr ? SP16_MACH_TYPE_MX6Q_SABRESD : 0xFFFFFFFFU;
+		args->r2_val = atags_addr ? (uint32_t)atags_addr : 0U;
+	}
 	args->chunk_count = (uint32_t)chunk_count;
 	args->chunks_phys = chunks_phys;
 	args->fb_smem_start = fb_smem_start;
@@ -844,6 +1195,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			__free_pages(chunks_page, chunks_order);
 			__free_page(args_page);
 			__free_page(tramp_page);
+			sp16_payload_free(&patched_dtb);
 			return rc;
 		}
 	}
@@ -854,9 +1206,21 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			__free_pages(chunks_page, chunks_order);
 			__free_page(args_page);
 			__free_page(tramp_page);
+			sp16_payload_free(&patched_dtb);
 			return rc;
 		}
 	}
+
+#ifndef SP16_HOST_TEST
+	if (g_gic_dist_base == NULL) {
+		g_gic_dist_base = ioremap(SP16_GIC_DIST_PHYS, PAGE_SIZE);
+		if (g_gic_dist_base == NULL) {
+			printk(KERN_WARNING
+			       "kexec_ram: ioremap GIC dist 0x%08lx failed; continuing with local IRQ/FIQ mask\n",
+			       SP16_GIC_DIST_PHYS);
+		}
+	}
+#endif
 
 	g_state.booting = 1;
 	printk(KERN_INFO
@@ -867,6 +1231,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	tramp_fn = (sp16_trampoline_fn_t)(unsigned long)tramp_phys;
 	sp16_kexec_ring0_quiesce_and_jump(flush_fn, setup_mm_fn,
 					  tramp_fn, args_phys);
+	sp16_payload_free(&patched_dtb);
 	return 0;
 }
 
@@ -888,7 +1253,11 @@ static int sp16_load_l1_image(const char *path)
 		return rc;
 	}
 
+#ifndef SP16_HOST_TEST
+	filp = filp_open(path, O_RDONLY | O_NOFOLLOW, 0);
+#else
 	filp = filp_open(path, O_RDONLY, 0);
+#endif
 	if (IS_ERR(filp)) {
 		return (int)PTR_ERR(filp);
 	}
@@ -901,6 +1270,15 @@ static int sp16_load_l1_image(const char *path)
 		filp_close(filp, NULL);
 		return -EINVAL;
 	}
+#ifndef SP16_HOST_TEST
+	if (S_ISLNK(inode->i_mode) ||
+	    filp->f_path.mnt == NULL ||
+	    filp->f_path.mnt->mnt_sb == NULL ||
+	    filp->f_path.mnt->mnt_sb->s_magic != TMPFS_MAGIC) {
+		filp_close(filp, NULL);
+		return -EINVAL;
+	}
+#endif
 	file_size = i_size_read(inode);
 	if (file_size < (loff_t)SP16_ZIMAGE_MIN_SIZE ||
 	    file_size > (loff_t)SP16_ZIMAGE_MAX_SIZE) {
@@ -1047,8 +1425,8 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 	if (sess == NULL) {
 		return -EINVAL;
 	}
-	if (!mutex_trylock(&g_state.lock)) {
-		return -EBUSY;
+	if (mutex_lock_interruptible(&g_state.lock) != 0) {
+		return -ERESTARTSYS;
 	}
 	if (g_state.booting) {
 		mutex_unlock(&g_state.lock);
@@ -1118,16 +1496,16 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 		remaining -= chunk;
 	}
 
-	if (*ppos == 0) {
+	if (!sess->header_checked) {
 		const uint8_t *hdr;
 
-		hdr = (const uint8_t *)page_address(sess->pending.pages[0]);
-		if (sess->kind == SP16_PAYLOAD_IMAGE) {
+		if (sess->kind == SP16_PAYLOAD_IMAGE &&
+		    sess->pending.bytes >= SP16_ZIMAGE_MIN_SIZE) {
 			uint32_t z_start;
 			uint32_t z_end;
 
-			if (sess->pending.bytes < SP16_ZIMAGE_MIN_SIZE ||
-			    sp16_le32(hdr + 0x24) != SP16_ZIMAGE_MAGIC) {
+			hdr = (const uint8_t *)page_address(sess->pending.pages[0]);
+			if (sp16_le32(hdr + 0x24) != SP16_ZIMAGE_MAGIC) {
 				sess->error = -EINVAL;
 				sp16_payload_free(&sess->pending);
 				mutex_unlock(&g_state.lock);
@@ -1135,7 +1513,7 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 			}
 			z_start = sp16_le32(hdr + 0x28);
 			z_end = sp16_le32(hdr + 0x2C);
-			if (z_end < z_start ||
+			if (z_end <= z_start ||
 			    (size_t)(z_end - z_start) > SP16_ZIMAGE_MAX_SIZE) {
 				sess->error = -EINVAL;
 				sp16_payload_free(&sess->pending);
@@ -1143,11 +1521,13 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 				return -EINVAL;
 			}
 			sess->expected_bytes = (size_t)(z_end - z_start);
-		} else if (sess->kind == SP16_PAYLOAD_DTB) {
+			sess->header_checked = 1;
+		} else if (sess->kind == SP16_PAYLOAD_DTB &&
+			   sess->pending.bytes >= SP16_DTB_MIN_SIZE) {
 			uint32_t totalsize;
 
-			if (sess->pending.bytes < SP16_DTB_MIN_SIZE ||
-			    sp16_be32(hdr) != SP16_FDT_MAGIC) {
+			hdr = (const uint8_t *)page_address(sess->pending.pages[0]);
+			if (sp16_be32(hdr) != SP16_FDT_MAGIC) {
 				sess->error = -EINVAL;
 				sp16_payload_free(&sess->pending);
 				mutex_unlock(&g_state.lock);
@@ -1163,6 +1543,7 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 				return -EINVAL;
 			}
 			sess->expected_bytes = (size_t)totalsize;
+			sess->header_checked = 1;
 		}
 	}
 
@@ -1176,9 +1557,17 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 			return rc;
 		}
 	} else if (sess->kind == SP16_PAYLOAD_DTB &&
+		   sess->header_checked &&
 		   sess->pending.bytes == sess->expected_bytes) {
-		sp16_payload_replace(&g_state.dtb, &sess->pending);
-		sess->committed = 1;
+		if (sp16_payload_validate_dtb(&sess->pending) == 0) {
+			sp16_payload_replace(&g_state.dtb, &sess->pending);
+			sess->committed = 1;
+		} else {
+			sess->error = -EINVAL;
+			sp16_payload_free(&sess->pending);
+			mutex_unlock(&g_state.lock);
+			return -EINVAL;
+		}
 	}
 
 	*ppos += (loff_t)count;
@@ -1199,7 +1588,8 @@ static int sp16_proc_staging_release(struct inode *inode, struct file *file)
 	mutex_lock(&g_state.lock);
 	if (sess->error == 0 && !sess->committed && sess->pending.bytes > 0U) {
 		if (sess->kind == SP16_PAYLOAD_IMAGE) {
-			if (sess->pending.bytes >= SP16_ZIMAGE_MIN_SIZE &&
+			if (sess->header_checked &&
+			    sess->pending.bytes >= SP16_ZIMAGE_MIN_SIZE &&
 			    sess->pending.bytes >= sess->expected_bytes &&
 			    sp16_payload_validate_zimage(&sess->pending) == 0 &&
 			    sp16_kexec_validate_load_addr((uint32_t)load_addr,
@@ -1212,11 +1602,13 @@ static int sp16_proc_staging_release(struct inode *inode, struct file *file)
 				       (unsigned long)sess->expected_bytes);
 			}
 		} else if (sess->kind == SP16_PAYLOAD_DTB) {
-			if (sess->pending.bytes == sess->expected_bytes) {
+			if (sess->header_checked &&
+			    sess->pending.bytes == sess->expected_bytes &&
+			    sp16_payload_validate_dtb(&sess->pending) == 0) {
 				sp16_payload_replace(&g_state.dtb, &sess->pending);
 				sess->committed = 1;
 			} else {
-				printk(KERN_ERR "kexec_ram: rejected truncated DTB (%lu B != %lu B)\n",
+				printk(KERN_ERR "kexec_ram: rejected truncated or invalid DTB (%lu B != %lu B)\n",
 				       (unsigned long)sess->pending.bytes,
 				       (unsigned long)sess->expected_bytes);
 			}
@@ -1469,13 +1861,11 @@ SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 	if (rc != 0) {
 		return rc;
 	}
-	if (atags_addr != 0UL) {
-		if ((atags_addr & 0x3UL) != 0UL ||
-		    (atags_addr >= SP16_RAMOOPS_START &&
-		     atags_addr <= SP16_RAMOOPS_END)) {
-			return -EINVAL;
-		}
+	rc = sp16_validate_atags_addr(atags_addr, (uint32_t)load_addr, 0U);
+	if (rc != 0) {
+		return rc;
 	}
+	g_proc_fin_fn = (sp16_flush_cache_fn_t)kallsyms_lookup_name("cpu_v7_proc_fin");
 	if (cmdline != NULL && cmdline[0] != '\0') {
 		rc = sp16_kexec_validate_cmdline(cmdline, strlen(cmdline),
 						 g_state.cmdline,
@@ -1514,7 +1904,7 @@ SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 						&sp16_cmdline_fops, NULL);
 	g_state.proc_boot = proc_create_data("boot", 0200, g_state.proc_dir,
 					     &sp16_boot_fops, NULL);
-	g_state.proc_status = proc_create_data("status", 0444, g_state.proc_dir,
+	g_state.proc_status = proc_create_data("status", 0400, g_state.proc_dir,
 					       &sp16_status_fops, NULL);
 
 	if (g_state.proc_image == NULL || g_state.proc_dtb == NULL ||
@@ -1537,6 +1927,12 @@ SP16_TESTABLE void __exit sp16_kexec_ram_exit(void)
 	sp16_payload_free(&g_state.initrd);
 	sp16_payload_free(&g_state.dtb);
 	sp16_payload_free(&g_state.image);
+#ifndef SP16_HOST_TEST
+	if (g_gic_dist_base != NULL) {
+		iounmap(g_gic_dist_base);
+		g_gic_dist_base = NULL;
+	}
+#endif
 	mutex_unlock(&g_state.lock);
 	printk(KERN_INFO "kexec_ram: unloaded cleanly\n");
 }
