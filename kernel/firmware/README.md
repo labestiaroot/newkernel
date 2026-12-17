@@ -7,7 +7,7 @@ below from linux-firmware.git at the pinned commit into the build directory
 
 | File | Source | Licence |
 |---|---|---|
-| `imx/sdma/sdma-imx6q.bin` | linux-firmware.git (`git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git`), path `imx/sdma/sdma-imx6q.bin`, WHENCE version 3.3, last changed in upstream commit `d5960573d75820e2bcdec107126b446a39c8a3c5`; fetched at upstream HEAD `100fdccfa910d30b5cdf62a85e016687b45ca270` | NXP redistributable, unmodified binary, see [`LICENSE.sdma-firmware`](./LICENSE.sdma-firmware) (upstream `LICENSES/LICENSE.sdma-firmware`) |
+| `imx/sdma/sdma-imx6q.bin` | linux-firmware.git (`git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git`), path `imx/sdma/sdma-imx6q.bin`, WHENCE lists version 3.3, the file header says 3.6 and imx-sdma logs `loaded firmware 3.6`; last changed in upstream commit `d5960573d75820e2bcdec107126b446a39c8a3c5`; fetched at upstream HEAD `100fdccfa910d30b5cdf62a85e016687b45ca270` | NXP redistributable, unmodified binary, see [`LICENSE.sdma-firmware`](./LICENSE.sdma-firmware) (upstream `LICENSES/LICENSE.sdma-firmware`) |
 
 SHA-256 of `sdma-imx6q.bin`: `8295b3a4e1aa7b41cabca166da2357848fd172203893e94ecb84fe42143f495e` (2970 bytes).
 
