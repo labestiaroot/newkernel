@@ -1,0 +1,67 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 1/1] ASoC: ak4458: add asahi-kasei,ak4452 compatible
+
+Add device tree compatible and 2-channel DAI support for the Asahi Kasei
+AK4452 stereo DAC (IC6600 Audio I/O DAC at I2C1 0x12 and IC6000 Prophet-6
+DSF Send DAC at I2C1 0x13 on Pioneer DJ TORAIZ SP-16 DWX3864/DWX3865).
+
+The AK4452 is register-compatible with AK4458 DAC1 (channels 1-2) and
+supports S16_LE, S20_3LE, S24_LE, and S32_LE PCM formats (ERR-04).
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+ sound/soc/codecs/ak4458.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/sound/soc/codecs/ak4458.c b/sound/soc/codecs/ak4458.c
+index 111111111111..222222222222 100644
+--- a/sound/soc/codecs/ak4458.c
++++ b/sound/soc/codecs/ak4458.c
+@@ -616,6 +616,24 @@ static struct snd_soc_dai_driver ak4458_dai = {
+ 	.ops = &ak4458_dai_ops,
+ };
+ 
++#define AK4452_FORMATS	(SNDRV_PCM_FMTBIT_S16_LE |\
++			 SNDRV_PCM_FMTBIT_S20_3LE |\
++			 SNDRV_PCM_FMTBIT_S24_LE |\
++			 SNDRV_PCM_FMTBIT_S32_LE |\
++			 AK4458_FORMATS)
++
++static struct snd_soc_dai_driver ak4452_dai = {
++	.name = "ak4452-aif",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_KNOT,
++		.formats = AK4452_FORMATS,
++	},
++	.ops = &ak4458_dai_ops,
++};
++
+ static struct snd_soc_dai_driver ak4497_dai = {
+ 	.name = "ak4497-aif",
+ 	.playback = {
+@@ -726,6 +744,12 @@ static const struct ak4458_drvdata ak4458_drvdata = {
+ 	.type = AK4458,
+ };
+ 
++static const struct ak4458_drvdata ak4452_drvdata = {
++	.dai_drv = &ak4452_dai,
++	.comp_drv = &soc_codec_dev_ak4458,
++	.type = AK4458,
++};
++
+ static const struct ak4458_drvdata ak4497_drvdata = {
+ 	.dai_drv = &ak4497_dai,
+ 	.comp_drv = &soc_codec_dev_ak4497,
+@@ -798,6 +822,7 @@ static void ak4458_i2c_remove(struct i2c_client *i2c)
+ 
+ static const struct of_device_id ak4458_of_match[] = {
+ 	{ .compatible = "asahi-kasei,ak4458", .data = &ak4458_drvdata},
++	{ .compatible = "asahi-kasei,ak4452", .data = &ak4452_drvdata},
+ 	{ .compatible = "asahi-kasei,ak4497", .data = &ak4497_drvdata},
+ 	{ },
+ };
+-- 
+2.43.0

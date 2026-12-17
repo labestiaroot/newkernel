@@ -9,6 +9,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/sound/fsl-imx-audmux.h>
 
 / {
 	model = "Pioneer DJ TORAIZ SP-16 (DWX3864)";
@@ -121,12 +122,172 @@
 		regulator-max-microvolt = <5000000>;
 		regulator-always-on;
 	};
+
+	/* IC5203 Input ADC (SSI2 / AUD5, ERR-02) */
+	ak5386_in: codec-ak5386-in {
+		compatible = "asahi-kasei,ak5386";
+		#sound-dai-cells = <0>;
+		va-supply = <&reg_audio_avdd>;
+		vd-supply = <&reg_audio_dvdd>;
+	};
+
+	/* IC6001 Prophet-6 DSF Return ADC (SSI3 / AUD6, ERR-02) */
+	ak5386_dsf: codec-ak5386-dsf {
+		compatible = "asahi-kasei,ak5386";
+		#sound-dai-cells = <0>;
+		va-supply = <&reg_audio_avdd>;
+		vd-supply = <&reg_audio_dvdd>;
+	};
+
+	sound_sp16: sound-sp16 {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "TORAIZ-SP16";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		simple-audio-card,dai-link@0 {
+			/* ak4458-tdm: SSI1 -> IC5400 AK4458VN (16ch TDM256) */
+			reg = <0>;
+			format = "dsp_a";
+			bitclock-master = <&dailink0_cpu>;
+			frame-master = <&dailink0_cpu>;
+
+			dailink0_cpu: cpu {
+				sound-dai = <&ssi1>;
+				dai-tdm-slot-num = <16>;
+				dai-tdm-slot-width = <16>;
+			};
+
+			codec {
+				sound-dai = <&ak4458>;
+				dai-tdm-slot-num = <16>;
+				dai-tdm-slot-width = <16>;
+			};
+		};
+
+		simple-audio-card,dai-link@1 {
+			/* ak4452-io: SSI2 (clock master) <-> IC6600 AK4452 + IC5203 AK5386VT */
+			reg = <1>;
+			format = "i2s";
+			bitclock-master = <&dailink1_cpu>;
+			frame-master = <&dailink1_cpu>;
+
+			dailink1_cpu: cpu {
+				sound-dai = <&ssi2>;
+			};
+
+			codec-0 {
+				sound-dai = <&ak4452_io>;
+			};
+
+			codec-1 {
+				sound-dai = <&ak5386_in>;
+			};
+		};
+
+		simple-audio-card,dai-link@2 {
+			/* ak4452-dsf: SSI3 (Prophet-6 DSF) <-> IC6000 AK4452 + IC6001 AK5386VT */
+			reg = <2>;
+			format = "i2s";
+			bitclock-master = <&dailink2_cpu>;
+			frame-master = <&dailink2_cpu>;
+
+			dailink2_cpu: cpu {
+				sound-dai = <&ssi3>;
+			};
+
+			codec-0 {
+				sound-dai = <&ak4452_dsf>;
+			};
+
+			codec-1 {
+				sound-dai = <&ak5386_dsf>;
+			};
+		};
+	};
 };
 
 &audmux {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_audmux>;
 	status = "okay";
+
+	mux-ssi1 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT1_SSI0>;
+		fsl,port-config = <
+			IMX_AUDMUX_V2_PTCR_SYN
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT4)
+		>;
+	};
+
+	mux-aud4 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT4>;
+		fsl,port-config = <
+			(IMX_AUDMUX_V2_PTCR_TFSDIR |
+			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT1_SSI0) |
+			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
+			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT1_SSI0) |
+			 IMX_AUDMUX_V2_PTCR_SYN)
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT1_SSI0)
+		>;
+	};
+
+	mux-ssi2 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT2_SSI1>;
+		fsl,port-config = <
+			IMX_AUDMUX_V2_PTCR_SYN
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT5)
+		>;
+	};
+
+	mux-aud5 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT5>;
+		fsl,port-config = <
+			(IMX_AUDMUX_V2_PTCR_TFSDIR |
+			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT2_SSI1) |
+			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
+			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT2_SSI1) |
+			 IMX_AUDMUX_V2_PTCR_SYN)
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT2_SSI1)
+		>;
+	};
+
+	mux-ssi3 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT7>;
+		fsl,port-config = <
+			IMX_AUDMUX_V2_PTCR_SYN
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT6)
+		>;
+	};
+
+	mux-aud6 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT6>;
+		fsl,port-config = <
+			(IMX_AUDMUX_V2_PTCR_TFSDIR |
+			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT7) |
+			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
+			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT7) |
+			 IMX_AUDMUX_V2_PTCR_SYN)
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT7)
+		>;
+	};
+};
+
+/*
+ * Route PLL4_AUDIO via ANACLK1 (LVDS1_IN, 22,579,200 Hz from IC3502 CY2302SXI-1
+ * gated by GPIO7_IO12 CLK_CONT, ERR-07) to feed SSI1/SSI2/SSI3 cleanly.
+ */
+&clks {
+	assigned-clocks = <&clks IMX6QDL_PLL4_BYPASS_SRC>,
+			  <&clks IMX6QDL_PLL4_BYPASS>,
+			  <&clks IMX6QDL_CLK_SSI1_SEL>,
+			  <&clks IMX6QDL_CLK_SSI2_SEL>,
+			  <&clks IMX6QDL_CLK_SSI3_SEL>;
+	assigned-clock-parents = <&clks IMX6QDL_CLK_LVDS1_IN>,
+				 <&clks IMX6QDL_PLL4_BYPASS_SRC>,
+				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
+				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
+				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>;
 };
 
 &ecspi1 {
@@ -149,6 +310,11 @@
 	pinctrl-0 = <&pinctrl_ecspi3>;
 	status = "okay";
 
+	/*
+	 * IC7700 AD7147 Touch Strip (CDC ASSY):
+	 *   - GPIO4_IO25 (cdc_pcon): power switch Q8043 (V+3R3D)
+	 *   - GPIO4_IO28 (cdc_int):  active-LOW touch interrupt
+	 */
 	strip@0 {
 		compatible = "rohm,dh2228fv";
 		reg = <0>;
@@ -196,6 +362,19 @@
 	};
 };
 
+&gpio1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_midi_hog>;
+
+	/* IC3201 DIN MIDI THRU gate (GPIO1_IO05 MIDI_PASS, H-05 safe in GPIO_CDEV) */
+	midi-pass-hog {
+		gpio-hog;
+		gpios = <5 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "MIDI_PASS";
+	};
+};
+
 &gpio5 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_dsf_hog>;
@@ -205,6 +384,19 @@
 		gpios = <5 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "SEL_xDSF_THRU";
+	};
+};
+
+&gpio7 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_audio_clk_hog>;
+
+	/* Enables IC3500 NJM2831F33 (V+3R3D_CLK) + IC3502 CY2302SXI-1 -> anaclk1 22.5792 MHz (ERR-07) */
+	audio-clk-gate-hog {
+		gpio-hog;
+		gpios = <12 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "CLK_CONT";
 	};
 };
 
@@ -225,11 +417,30 @@
 	ak4458: dac@10 {
 		compatible = "asahi-kasei,ak4458";
 		reg = <0x10>;
+		#sound-dai-cells = <0>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&pinctrl_ak4458>;
 		AVDD-supply = <&reg_audio_avdd>;
 		DVDD-supply = <&reg_audio_dvdd>;
 		reset-gpios = <&gpio4 30 GPIO_ACTIVE_LOW>;
+	};
+
+	/* IC6600 Audio I/O stereo DAC (SSI2 / AUD5, ERR-04) */
+	ak4452_io: dac@12 {
+		compatible = "asahi-kasei,ak4452";
+		reg = <0x12>;
+		#sound-dai-cells = <0>;
+		AVDD-supply = <&reg_audio_avdd>;
+		DVDD-supply = <&reg_audio_dvdd>;
+	};
+
+	/* IC6000 Prophet-6 DSF Send stereo DAC (SSI3 / AUD6, ERR-04) */
+	ak4452_dsf: dac@13 {
+		compatible = "asahi-kasei,ak4452";
+		reg = <0x13>;
+		#sound-dai-cells = <0>;
+		AVDD-supply = <&reg_audio_avdd>;
+		DVDD-supply = <&reg_audio_dvdd>;
 	};
 };
 
@@ -398,14 +609,20 @@
 };
 
 &ssi1 {
+	assigned-clocks = <&clks IMX6QDL_CLK_SSI1>;
+	assigned-clock-rates = <22579200>;
 	status = "okay";
 };
 
 &ssi2 {
+	assigned-clocks = <&clks IMX6QDL_CLK_SSI2>;
+	assigned-clock-rates = <22579200>;
 	status = "okay";
 };
 
 &ssi3 {
+	assigned-clocks = <&clks IMX6QDL_CLK_SSI3>;
+	assigned-clock-rates = <22579200>;
 	status = "okay";
 };
 
@@ -419,12 +636,19 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_uart2>;
 	status = "okay";
+
+	midi {
+		compatible = "serial-midi";
+		current-speed = <31250>;
+	};
 };
 
 &usbh1 {
 	vbus-supply = <&reg_usb_h1_vbus>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_usbh1>;
 	dr_mode = "host";
-	disable-over-current;
+	over-current-active-low;
 	status = "okay";
 };
 
@@ -474,6 +698,13 @@
 		>;
 	};
 
+	pinctrl_audio_clk_hog: audioclkhoggrp {
+		fsl,pins = <
+			/* GPIO7_IO12 CLK_CONT -> IC3500 NJM2831F33 + IC3502 CY2302SXI-1 (ERR-07) */
+			MX6QDL_PAD_GPIO_17__GPIO7_IO12		0x1b0b0
+		>;
+	};
+
 	pinctrl_dsf_hog: dsfhoggrp {
 		fsl,pins = <
 			MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05	0x1b0b0
@@ -486,6 +717,12 @@
 			MX6QDL_PAD_KEY_ROW0__ECSPI1_MOSI	0x100b1
 			MX6QDL_PAD_KEY_COL0__ECSPI1_SCLK	0x100b1
 			MX6QDL_PAD_KEY_COL2__GPIO4_IO10		0x1b0b0
+			/*
+			 * M1/M2 uCOM handshake lines (XREADY1/XREADY2):
+			 * H-05 safe input in Linux 6.12 GPIO_CDEV (no legacy gpiodrv direction flip).
+			 */
+			MX6QDL_PAD_CSI0_DAT12__GPIO5_IO30	0x1b0b0
+			MX6QDL_PAD_CSI0_DAT13__GPIO5_IO31	0x1b0b0
 		>;
 	};
 
@@ -495,6 +732,7 @@
 			MX6QDL_PAD_DISP0_DAT1__ECSPI3_MOSI	0x100b1
 			MX6QDL_PAD_DISP0_DAT2__ECSPI3_MISO	0x100b1
 			MX6QDL_PAD_DISP0_DAT3__GPIO4_IO24	0x1b0b0
+			/* GPIO4_IO25 cdc_pcon (Q8043 V+3R3D) & GPIO4_IO28 cdc_int (AD7147 IRQ) */
 			MX6QDL_PAD_DISP0_DAT4__GPIO4_IO25	0x1b0b0
 			MX6QDL_PAD_DISP0_DAT7__GPIO4_IO28	0x1b0b0
 		>;
@@ -540,6 +778,13 @@
 		>;
 	};
 
+	pinctrl_midi_hog: midihoggrp {
+		fsl,pins = <
+			/* GPIO1_IO05 MIDI_PASS -> IC3201 DIN MIDI THRU gate */
+			MX6QDL_PAD_GPIO_5__GPIO1_IO05		0x1b0b0
+		>;
+	};
+
 	pinctrl_pmic: pmicgrp {
 		fsl,pins = <
 			MX6QDL_PAD_GPIO_18__GPIO7_IO13		0x1b0b0
@@ -563,6 +808,13 @@
 		fsl,pins = <
 			MX6QDL_PAD_GPIO_7__UART2_TX_DATA	0x1b0b1
 			MX6QDL_PAD_GPIO_8__UART2_RX_DATA	0x1b0b1
+		>;
+	};
+
+	pinctrl_usbh1: usbh1grp {
+		fsl,pins = <
+			/* GPIO4_IO14 USBPWR_OC <- IC502 TPS2557DRB over-current fault */
+			MX6QDL_PAD_KEY_COL4__GPIO4_IO14		0x1b0b0
 		>;
 	};
 

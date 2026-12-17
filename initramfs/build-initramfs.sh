@@ -105,6 +105,13 @@ chmod 0755 "$ROOTFS_DIR/bin/sp16-ramoops-probe"
     -o "$ROOTFS_DIR/bin/sp16-rt-tune"
 chmod 0755 "$ROOTFS_DIR/bin/sp16-rt-tune"
 
+"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
+    -I"$SCRIPT_DIR/rt_audio" \
+    "$SCRIPT_DIR/rt_audio/sp16_rt_guard.c" \
+    "$SCRIPT_DIR/rt_audio/sp16-dsf-probe.c" \
+    -o "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
+chmod 0755 "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
+
 # 3. Stage optional validated ARMv7 userspace binaries (BusyBox / Dropbear)
 if [ -n "$SP16_ARM_BUSYBOX" ]; then
     verify_arm32_binary "$SP16_ARM_BUSYBOX" "SP16_ARM_BUSYBOX"

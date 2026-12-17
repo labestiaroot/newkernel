@@ -1,2 +1,3 @@
 # Quilt patch series for Pioneer DJ TORAIZ SP-16 Mainline Linux 6.12.120 LTS
 # Stage 3+ board/postcode patches are appended here in apply order.
+0001-asoc-ak4458-add-ak4452-compatible.patch

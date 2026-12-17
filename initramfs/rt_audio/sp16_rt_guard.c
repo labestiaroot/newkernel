@@ -233,3 +233,169 @@ int sp16_modules_has_galcore(const char *proc_modules_text)
 
 	return 0;
 }
+
+static int starts_with_icase(const char *s, const char *prefix)
+{
+	size_t i = 0U;
+
+	while (prefix[i] != '\0') {
+		if (s[i] == '\0' || ascii_tolower(s[i]) != ascii_tolower(prefix[i])) {
+			return 0;
+		}
+		i++;
+	}
+	return 1;
+}
+
+static int has_dir_token_icase(const char *path, const char *dir_prefix,
+			       const char *name_prefix)
+{
+	size_t d_len;
+	size_t p_len;
+	size_t i;
+
+	if (path == NULL || dir_prefix == NULL || name_prefix == NULL) {
+		return 0;
+	}
+	d_len = strlen(dir_prefix);
+	p_len = strlen(path);
+	if (d_len == 0U || p_len < d_len) {
+		return 0;
+	}
+
+	for (i = 0U; i <= (p_len - d_len); i++) {
+		if (starts_with_icase(path + i, dir_prefix) != 0) {
+			const char *q = path + i + d_len;
+			while (*q == '/') {
+				q++;
+			}
+			if (starts_with_icase(q, name_prefix) != 0) {
+				return 1;
+			}
+		}
+	}
+
+	return 0;
+}
+
+uint16_t sp16_dac7811_clamp_code(uint32_t raw_code)
+{
+	if (raw_code < SP16_DAC7811_MIN_CODE) {
+		return (uint16_t)SP16_DAC7811_MIN_CODE;
+	}
+	if (raw_code > SP16_DAC7811_MAX_CODE) {
+		return (uint16_t)SP16_DAC7811_MAX_CODE;
+	}
+	return (uint16_t)raw_code;
+}
+
+int sp16_dac7811_encode_clamped_word(uint32_t raw_code, uint16_t *out_word)
+{
+	uint16_t clamped;
+
+	if (out_word == NULL) {
+		return -1;
+	}
+
+	clamped = sp16_dac7811_clamp_code(raw_code);
+	*out_word = (uint16_t)(SP16_DAC7811_CMD_WRITE_LOAD | clamped);
+	return 0;
+}
+
+int sp16_dac7811_validate_slew_ms(uint32_t slew_ms)
+{
+	if (slew_ms < SP16_DAC7811_SLEW_MIN_MS) {
+		return -1;
+	}
+	return 0;
+}
+
+int sp16_dsf_validate_relay_gpio_state(int pin133_value, int factory_test_unlocked)
+{
+	if (pin133_value == 0) {
+		return 0;
+	}
+	if (pin133_value == 1 && factory_test_unlocked != 0) {
+		return 0;
+	}
+	return -1;
+}
+
+static int has_forbidden_sysfs_backlight(const char *path)
+{
+	static const char sys_class_dir[] = "/sys/class/";
+	static const char bl_tok[] = "backlight";
+	size_t d_len = sizeof(sys_class_dir) - 1U;
+	size_t t_len = sizeof(bl_tok) - 1U;
+	size_t p_len = strlen(path);
+	size_t i;
+
+	if (p_len < d_len) {
+		return 0;
+	}
+
+	for (i = 0U; i <= (p_len - d_len); i++) {
+		if (starts_with_icase(path + i, sys_class_dir) != 0) {
+			const char *q = path + i + d_len;
+			while (*q == '/') {
+				q++;
+			}
+			if (starts_with_icase(q, bl_tok) != 0) {
+				q += t_len;
+				if (*q == '/') {
+					while (*q == '/') {
+						q++;
+					}
+					if (starts_with_icase(q, bl_tok) != 0) {
+						return 1;
+					}
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+int sp16_dsf_is_forbidden_device_path(const char *path)
+{
+	static const char *const dev_blocked[] = {
+		"mtd",
+		"ubi",
+		"mmcblk0",
+		"subucom_spi0.0",
+		"ttymxc1"
+	};
+	size_t i;
+
+	if (path == NULL || path[0] == '\0') {
+		return 1;
+	}
+	if (strstr(path, "..") != NULL) {
+		return 1;
+	}
+	if (contains_icase(path, "gpiodrv") != 0) {
+		return 1;
+	}
+	if (contains_icase(path, "watchdog") != 0) {
+		return 1;
+	}
+	if (has_forbidden_sysfs_backlight(path) != 0) {
+		return 1;
+	}
+	for (i = 0U; i < sizeof(dev_blocked) / sizeof(dev_blocked[0]); i++) {
+		if (has_dir_token_icase(path, "/dev/", dev_blocked[i]) != 0) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+int32_t sp16_dsf_apply_phase_negate(int32_t sample)
+{
+	if (sample == INT32_MIN) {
+		return INT32_MAX;
+	}
+	return -sample;
+}
