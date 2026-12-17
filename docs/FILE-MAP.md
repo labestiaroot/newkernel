@@ -17,6 +17,7 @@
 | `docs/01-bringup/` | Zero-UART, Mainline `6.12`, and Stage 4–5 Peripherals/RT bring-up runbooks | Docs / Bring-Up | [`STAGE3-MAINLINE-6-12-RUNBOOK.md`](./01-bringup/STAGE3-MAINLINE-6-12-RUNBOOK.md) |
 | `docs/02-qa/` | Wave 6 Forensic QA, Chaos, Mutation, and Red Team certification report | Tier S QA / Security | [`WAVE6-CERTIFICATION-REPORT.md`](./02-qa/WAVE6-CERTIFICATION-REPORT.md) |
 | `docs/HIL-WAVE7-REPORT.md` | Wave 7A/7B real-hardware SP-16 HIL chronicle, 11 silicon fixes (`41a3187`), & collaborator handoff | Tier B `docs-architect` | [`HIL-WAVE7-REPORT.md`](./HIL-WAVE7-REPORT.md) |
+| `docs/DEV-GROUP-ROADMAP.md` | Shareable English dev-group roadmap (done/proven, claimed Stage 5B scope, parallel zero-overlap workstreams, safety guardrails) | Tier B `docs-architect` | [`DEV-GROUP-ROADMAP.md`](./DEV-GROUP-ROADMAP.md) |
 | `docs/atlas/` | Code-First Architecture Atlas (`INDEX.md`, `01..04.md`, `newkernel-atlas-index.json`) & adjudicated gap ledger | Tier B `docs-architect` | [`docs/atlas/INDEX.md`](./atlas/INDEX.md) |
 | `.github/` | SHA-pinned CI, HIL stub, and Release SBOM/provenance workflows (`ci.yml`, `hil.yml`, `release.yml`) | Governance / CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
 | `docs/ROADMAP.md` | Wave 0–6 execution plan and exit gates | Tier 1 Architect | [`ROADMAP.md`](./ROADMAP.md) |

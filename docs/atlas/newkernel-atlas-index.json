@@ -47,6 +47,13 @@
       "domain": "qa-governance",
       "topic": "tooling-ci-cleanroom-and-wave-tests",
       "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-DEV-GROUP-ROADMAP",
+      "path": "docs/DEV-GROUP-ROADMAP.md",
+      "domain": "planning",
+      "topic": "dev-group-roadmap-and-workstream-claims",
+      "status": "active"
     }
   ],
   "modules": [
@@ -123,10 +130,10 @@
   },
   "knownGaps": [
     {
-      "id": "HIL-SSH-SMP-AUDIO",
+      "id": "STAGE5B-IMX-SDMA",
       "severity": "P1",
-      "hotfix": "Wave 7B",
-      "summary": "Initial 6.12.120-sp16 kernel + /init + LCD Tux/Bands 4-5 verified live on physical SP-16; live SSH, 4-core SMP, and Triple-SSI/cyclictest await next single HIL boot on 41a3187/e229c32"
+      "hotfix": "Stage 5B",
+      "summary": "PR #11 live HIL proved SSH/SMP/WDOG1/DRM/PFUZE100/I2C0 codecs on physical SP-16; SSI1-3 and ECSPI1-3 defer (Failed to init PCM DMA / can't get the TX DMA channel) because CONFIG_IMX_SDMA is disabled and sdma-imx6q.bin is not bundled in initramfs. Enable IMX_SDMA + bundle sdma-imx6q.bin, then verify ALSA Triple-SSI, spidev (M1/M2 uCOM, AD7147, DAC7811), sp16-dsf-probe, and Core-3 cyclictest."
     },
     {
       "id": "STAGE5A-PD-PU-ETNAVIV",

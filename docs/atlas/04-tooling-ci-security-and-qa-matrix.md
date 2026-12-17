@@ -33,7 +33,7 @@ code_anchors:
 
 > **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`) · **Wave 7 HIL Report:** [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md)  
 > **QA Baseline:** [`WAVE6-CERTIFICATION-REPORT.md`](../02-qa/WAVE6-CERTIFICATION-REPORT.md) · [`SPEC-TO-TEST-MATRIX.md`](../00-inception/SPEC-TO-TEST-MATRIX.md) · [`THREAT-MODEL.md`](../00-inception/THREAT-MODEL.md)  
-> **Go-Public Verdict:** **`HF-04` + Wave 7B QA (`97/97 OK`, `e229c32`) RESOLVED.** **NO-GO (`PRIVATE` retained)** on existing `origin` until `P0-01` (`refs/pull/1/head`) clean mirror lands.
+> **Go-Public Verdict:** **`HF-04` + Wave 7B QA (`97/97 OK`, `e229c32`) RESOLVED.** PR #11 merged to `main` at `181317d` with **`10/10` CI checks green** (including Wave 4 QEMU auto-split smoke test and Full `out/` artifact certification) + **live physical SP-16 HIL pass** (SSH `4.47 s`, 4-core SMP, WDOG1 `73.15 s`, clean `imx-drm`/`pwm-backlight 5/5`, PFUZE100/I2C0 codecs, ZERO-FLASH intact). **NO-GO (`PRIVATE` retained)** on existing `origin` until `P0-01` (`refs/pull/1/head`) clean mirror lands.
 
 ---
 
