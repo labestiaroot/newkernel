@@ -19,13 +19,7 @@ tags:
   - imx-sdma
 aliases:
   - pm-w7-silicon-hil-ldo-bypass-and-fec-cpuidle
-proposedGates:
-  - id: GATE-W7B-HIL-LIVE-PROOF
-    description: "Physical SP-16 PR #11 boot proves 4-core SMP, WDOG1 73.15s soak, SSH 4.47s, clean imx-drm/CWX4352/backlight 5/5, PFUZE100 1.25V LDO-bypass rails, I2C0 codecs, ZERO-FLASH intact."
-    status: passed
-  - id: GATE-S5B-IMX-SDMA-DMA
-    description: "Enable CONFIG_IMX_SDMA and bundle sdma-imx6q.bin in initramfs; verify SSI1..3/ECSPI1..3 DMA probes clear and ALSA/spidev/sp16-dsf-probe/cyclictest pass on physical SP-16."
-    status: pending
+proposedGates: [GATE-W7B-HIL-LIVE-PROOF, GATE-S5B-IMX-SDMA-DMA]
 ---
 
 # Postmortem: Wave 7 Real-Silicon HIL (`LDO-Bypass`, `FEC cpuidle`, Ring-0 MMIO & `WDOG1`)
@@ -35,6 +29,10 @@ proposedGates:
 > **Compliance:** `INV-FW-03` Clean-Room (`0` RFC 1918 IPs, `0` host paths, `0` real MACs, `0` `dm-crypt` material)
 
 **Resolution:** Resolved & Proven `[OBSERVED-HW-LIVE]` on physical SP-16 (PR #11 `181317d`, `10/10` CI green). Production boot (`6.12.120-sp16 #22`, `sp16_ip=${SP16_IP}/24 nohz_full=3 rcu_nocbs=3 fec.macaddr=<SCRUBBED_MAC>`) proved: 4-core SMP `0-3` (`CPU3=13` `twd` ticks/60 s, `Err:0`), WDOG1 soak `73.15 s` (no reset), Dropbear SSH live `4.47 s`, clean `imx-drm`/`CWX4352`/`pwm-backlight 5/5`, PFUZE100 1.25 V LDO-bypass rails, I2C0 codecs (`0x10/0x12/0x13`), CAAM/SNVS/USBH1/SerialMIDI0, eMMC read-only (ZERO-FLASH intact).
+
+**Tracked gates:**
+- `GATE-W7B-HIL-LIVE-PROOF` (passed) — Physical SP-16 PR #11 boot proves 4-core SMP, WDOG1 73.15s soak, SSH 4.47s, clean imx-drm/CWX4352/backlight 5/5, PFUZE100 1.25V LDO-bypass rails, I2C0 codecs, ZERO-FLASH intact.
+- `GATE-S5B-IMX-SDMA-DMA` (pending) — Enable `CONFIG_IMX_SDMA` and bundle `sdma-imx6q.bin` in initramfs; verify SSI1..3/ECSPI1..3 DMA probes clear and ALSA/spidev/sp16-dsf-probe/cyclictest pass on physical SP-16.
 
 This postmortem records the 11 real-hardware failures uncovered during Wave 7A/7B on-device SP-16 (`i.MX6Q` TO1.5) HIL bring-up (`e8da542` -> `41a3187` -> `e229c32`) so future `newkernel` and Stage 5A (`etnaviv`) evolutions never regress them.
 
@@ -80,4 +78,4 @@ This postmortem records the 11 real-hardware failures uncovered during Wave 7A/7
 - **Symptom (PR #11 live `dmesg`, `t=12.66s..12.72s`):** `fsl-ssi-dai` for SSI1 `0x02028000`, SSI2 `0x0202c000`, SSI3 `0x02030000` deferred with `Failed to init PCM DMA`; `spi_imx` for ECSPI1 `0x02008000`, ECSPI2 `0x02010000`, ECSPI3 `0x02018000` deferred with `can't get the TX DMA channel!`.
 - **Root Cause:** `CONFIG_IMX_SDMA` is not enabled in `kernel/configs/sp16.config` and `sdma-imx6q.bin` is not bundled in the initramfs, so SDMA DMA channels are unavailable to SSI/ECSPI drivers.
 - **Expected companion defer:** `anatop:tempmon` deferred with `imx_thermal: failed to register cpufreq cooling device` while `CONFIG_ARM_IMX6Q_CPUFREQ` is disabled (fixed `996 MHz` / `1.25 V` LDO-bypass policy) — not a regression.
-- **Next PR scope (claimed, no overlap):** enable `CONFIG_IMX_SDMA`, bundle `sdma-imx6q.bin` in `initramfs/` (wire staging in `kernel/build.sh`), then verify ALSA Triple-SSI (`AK4458VN`/`AK4452`), `/dev/spidev*` (`M1`/`M2` uCOM, `AD7147`, `DAC7811`), Prophet-6 `sp16-dsf-probe`, and RT Core-3 `cyclictest` on physical silicon. See [[../_index|knowledge-vault index]] and [`docs/DEV-GROUP-ROADMAP.md`](../../docs/DEV-GROUP-ROADMAP.md).
+- **Next PR scope (claimed, no overlap):** enable `CONFIG_IMX_SDMA`, bundle `sdma-imx6q.bin` in `initramfs/` (wire staging in `kernel/build.sh`), then verify ALSA Triple-SSI (`AK4458VN`/`AK4452`), `/dev/spidev*` (`M1`/`M2` uCOM, `AD7147`, `DAC7811`), Prophet-6 `sp16-dsf-probe`, and RT Core-3 `cyclictest` on physical silicon. See [[_index|knowledge-vault index]] and [`docs/DEV-GROUP-ROADMAP.md`](../../docs/DEV-GROUP-ROADMAP.md).
