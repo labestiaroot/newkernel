@@ -249,6 +249,10 @@ VALIDATOR_HARNESS_C = textwrap.dedent(
         put_le32(small + 0x2C, 64U);
         CHECK_INT(sp16_kexec_validate_zimage(small, sizeof(small)), -22, "z_end < z_start");
 
+        put_le32(small + 0x24, 0x016F2818U);
+        put_le32(small + 0x28, 64U);
+        put_le32(small + 0x2C, 64U);
+        CHECK_INT(sp16_kexec_validate_zimage(small, sizeof(small)), -22, "header_size==0");
         /* RT-03: appended FDT validation */
         memset(small, 0, sizeof(small));
         put_le32(small + 0x24, 0x016F2818U);
@@ -262,6 +266,13 @@ VALIDATOR_HARNESS_C = textwrap.dedent(
         put_be32(small + 68U, 32U);
         CHECK_INT(sp16_kexec_validate_zimage(small, 112U), -22, "invalid appended FDT totalsize < 40");
 
+        memset(small, 0, sizeof(small));
+        put_le32(small + 0x24, 0x016F2818U);
+        put_le32(small + 0x28, 0U);
+        put_le32(small + 0x2C, 64U);
+        put_be32(small + 64U, 0xDEADBEEFU);
+        put_be32(small + 68U, 64U);
+        CHECK_INT(sp16_kexec_validate_zimage(small, 128U), -22, "corrupt trailing FDT magic");
         max_buf = (uint8_t *)calloc(1U, 33554432U);
         CHECK_TRUE(max_buf != NULL, "calloc 32MiB");
         if (max_buf != NULL) {
@@ -289,12 +300,27 @@ VALIDATOR_HARNESS_C = textwrap.dedent(
         uint8_t *max_dtb;
         uint8_t *over_dtb;
 
+        /* valid v17 header helper values */
         memset(buf, 0, sizeof(buf));
         put_be32(buf, 0xD00DFEEDU);
         put_be32(buf + 4, 40U);
+        put_be32(buf + 8, 40U);
+        put_be32(buf + 12, 40U);
+        put_be32(buf + 16, 40U);
+        put_be32(buf + 20, 17U);
+        put_be32(buf + 24, 16U);
+        put_be32(buf + 32, 0U);
+        put_be32(buf + 36, 0U);
         CHECK_INT(sp16_kexec_validate_dtb(buf, 40U), 0, "valid 40B dtb");
 
         put_be32(buf + 4, 256U);
+        put_be32(buf + 8, 56U);
+        put_be32(buf + 12, 72U);
+        put_be32(buf + 16, 40U);
+        put_be32(buf + 20, 17U);
+        put_be32(buf + 24, 16U);
+        put_be32(buf + 32, 4U);
+        put_be32(buf + 36, 16U);
         CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), 0, "valid 256B dtb");
 
         CHECK_INT(sp16_kexec_validate_dtb(NULL, 40U), -22, "NULL dtb");
@@ -313,11 +339,55 @@ VALIDATOR_HARNESS_C = textwrap.dedent(
         put_be32(buf + 4, 257U);
         CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), -22, "totalsize > len");
 
+        /* corrupt header offset rejection */
+        put_be32(buf, 0xD00DFEEDU);
+        put_be32(buf + 4, 256U);
+        put_be32(buf + 8, 56U);
+        put_be32(buf + 12, 72U);
+        put_be32(buf + 16, 36U); /* off_mem_rsvmap < 40 */
+        put_be32(buf + 20, 17U);
+        put_be32(buf + 24, 16U);
+        put_be32(buf + 32, 4U);
+        put_be32(buf + 36, 16U);
+        CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), -22, "corrupt off_mem_rsvmap < 40");
+
+        put_be32(buf + 16, 40U);
+        put_be32(buf + 8, 57U); /* misaligned off_dt_struct */
+        CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), -22, "corrupt off_dt_struct misaligned");
+
+        put_be32(buf + 8, 56U);
+        put_be32(buf + 12, 257U); /* off_dt_strings > totalsize */
+        CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), -22, "corrupt off_dt_strings > totalsize");
+
+        put_be32(buf + 12, 72U);
+        put_be32(buf + 36, 253U); /* size_dt_struct > remaining */
+        CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), -22, "corrupt size_dt_struct overflow");
+
+        put_be32(buf + 36, 16U);
+        put_be32(buf + 32, 253U); /* size_dt_strings > remaining */
+        CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), -22, "corrupt size_dt_strings overflow");
+
+        put_be32(buf + 32, 4U);
+        put_be32(buf + 20, 16U); /* version < 17 */
+        CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), -22, "corrupt version < 17");
+
+        put_be32(buf + 20, 17U);
+        put_be32(buf + 24, 18U); /* last_comp_version > version */
+        CHECK_INT(sp16_kexec_validate_dtb(buf, 256U), -22, "corrupt last_comp > version");
+
         max_dtb = (uint8_t *)calloc(1U, 2097152U);
         CHECK_TRUE(max_dtb != NULL, "calloc 2MiB");
         if (max_dtb != NULL) {
+            memset(max_dtb, 0, 2097152U);
             put_be32(max_dtb, 0xD00DFEEDU);
             put_be32(max_dtb + 4, 2097152U);
+            put_be32(max_dtb + 8, 40U);
+            put_be32(max_dtb + 12, 40U);
+            put_be32(max_dtb + 16, 40U);
+            put_be32(max_dtb + 20, 17U);
+            put_be32(max_dtb + 24, 16U);
+            put_be32(max_dtb + 32, 0U);
+            put_be32(max_dtb + 36, 0U);
             CHECK_INT(sp16_kexec_validate_dtb(max_dtb, 2097152U), 0, "exact 2MiB max dtb");
             free(max_dtb);
         }
@@ -446,9 +516,12 @@ VALIDATOR_HARNESS_C = textwrap.dedent(
         CHECK_INT(sp16_kexec_validate_image_path("/dev/ubi0_0"), -22, "forbidden ubi0_0");
         CHECK_INT(sp16_kexec_validate_image_path("/dev/mmcblk0p1"), -22, "forbidden mmcblk0p1");
         CHECK_INT(sp16_kexec_validate_image_path("/dev/subucom_spi0.0"), -22, "forbidden subucom_spi0.0");
-        CHECK_INT(sp16_kexec_validate_image_path("/sys/class/backlight/backlight/brightness"), -22, "forbidden backlight");
+        CHECK_INT(sp16_kexec_validate_image_path("/dev/gpiodrv"), -22, "forbidden gpiodrv");
         CHECK_INT(sp16_kexec_validate_image_path("/dev/watchdog"), -22, "forbidden watchdog");
+        CHECK_INT(sp16_kexec_validate_image_path("/dev/mem"), -22, "forbidden mem");
         CHECK_INT(sp16_kexec_validate_image_path("/dev/ttymxc1"), -22, "forbidden ttymxc1");
+        CHECK_INT(sp16_kexec_validate_image_path("/sys/class/backlight/backlight"), -22, "forbidden backlight node");
+        CHECK_INT(sp16_kexec_validate_image_path("/sys/class/backlight/backlight/brightness"), -22, "forbidden backlight");
         CHECK_INT(sp16_kexec_validate_image_path("/./dev/mtd0"), -22, "obfuscated /./dev/mtd0");
         CHECK_INT(sp16_kexec_validate_image_path("//dev//watchdog"), -22, "obfuscated //dev//watchdog");
         CHECK_INT(sp16_kexec_validate_image_path("/sys/./class/backlight/backlight/brightness"), -22, "obfuscated backlight");
@@ -480,6 +553,101 @@ VALIDATOR_HARNESS_C = textwrap.dedent(
         CHECK_INT(sp16_kexec_validate_boot_trigger("BOOT", 4U, 4096U, 1U, 1), -16, "busy==1 -> -EBUSY");
     }
 
+    static void test_fdt_patch(void)
+    {
+        uint8_t buf[4096];
+        uint8_t small[76];
+        size_t len;
+        size_t i;
+        int found;
+        int rc;
+
+        memset(buf, 0, sizeof(buf));
+        put_be32(buf, 0xD00DFEEDU);
+        put_be32(buf + 4, 76U);
+        put_be32(buf + 8, 56U);
+        put_be32(buf + 12, 72U);
+        put_be32(buf + 16, 40U);
+        put_be32(buf + 20, 17U);
+        put_be32(buf + 24, 16U);
+        put_be32(buf + 28, 0U);
+        put_be32(buf + 32, 4U);
+        put_be32(buf + 36, 16U);
+        put_be32(buf + 56, 0x00000001U);
+        put_be32(buf + 64, 0x00000002U);
+        put_be32(buf + 68, 0x00000009U);
+        buf[72] = 0U;
+        len = 76U;
+
+        rc = sp16_fdt_patch_chosen(buf, sizeof(buf), &len,
+                                   "console=ttymxc0", 0x19000000U,
+                                   0x19800000U);
+        CHECK_INT(rc, 0, "fdt patch chosen insert");
+        CHECK_INT(sp16_kexec_validate_dtb(buf, len), 0, "patched dtb valid");
+
+        found = 0;
+        for (i = 0U; i + 15U <= len; i++) {
+            if (memcmp(buf + i, "console=ttymxc0", 15U) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        CHECK_TRUE(found, "bootargs inserted");
+
+        rc = sp16_fdt_patch_chosen(buf, sizeof(buf), &len,
+                                   "console=ttymxc0,115200",
+                                   0x19001000U, 0x19801000U);
+        CHECK_INT(rc, 0, "fdt patch chosen upsert");
+        CHECK_INT(sp16_kexec_validate_dtb(buf, len), 0, "upsert dtb valid");
+
+        found = 0;
+        for (i = 0U; i + 21U <= len; i++) {
+            if (memcmp(buf + i, "console=ttymxc0,115200", 21U) == 0) {
+                found = 1;
+                break;
+            }
+        }
+        CHECK_TRUE(found, "bootargs upserted");
+
+        /* initrd-start value (big-endian) presence */
+        {
+            uint8_t needle[4];
+            needle[0] = 0x19U;
+            needle[1] = 0x00U;
+            needle[2] = 0x10U;
+            needle[3] = 0x00U;
+            found = 0;
+            for (i = 0U; i + 4U <= len; i++) {
+                if (memcmp(buf + i, needle, 4U) == 0) {
+                    found = 1;
+                    break;
+                }
+            }
+            CHECK_TRUE(found, "initrd-start value present");
+        }
+
+        /* undersized buffer -> -ENOSPC */
+        memset(small, 0, sizeof(small));
+        put_be32(small, 0xD00DFEEDU);
+        put_be32(small + 4, 76U);
+        put_be32(small + 8, 56U);
+        put_be32(small + 12, 72U);
+        put_be32(small + 16, 40U);
+        put_be32(small + 20, 17U);
+        put_be32(small + 24, 16U);
+        put_be32(small + 28, 0U);
+        put_be32(small + 32, 4U);
+        put_be32(small + 36, 16U);
+        put_be32(small + 56, 0x00000001U);
+        put_be32(small + 64, 0x00000002U);
+        put_be32(small + 68, 0x00000009U);
+        small[72] = 0U;
+        len = 76U;
+        rc = sp16_fdt_patch_chosen(small, 76U, &len,
+                                   "console=ttymxc0", 0U, 0U);
+        CHECK_INT(rc, -28, "fdt patch chosen -ENOSPC");
+    }
+
     int main(void)
     {
         test_load_addr();
@@ -489,6 +657,7 @@ VALIDATOR_HARNESS_C = textwrap.dedent(
         test_cmdline();
         test_image_path();
         test_boot_trigger();
+        test_fdt_patch();
 
         if (g_failures > 0) {
             fprintf(stderr, "VALIDATOR_FAILED checks=%d failures=%d\\n", g_checks, g_failures);
@@ -1104,6 +1273,110 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                     img_link.unlink()
 
 
+class TestWave2LaunchKernelForensics(unittest.TestCase):
+    """Focused forensic sandbox assertions for launch-kernel.sh HF-01 hardening."""
+
+    def _create_sandbox(self, root: Path) -> dict[str, Path]:
+        # Reuse the main sandbox factory by importing method? Instead duplicate minimal via TestWave2LaunchKernelSandbox.
+        return TestWave2LaunchKernelSandbox()._create_sandbox(root)
+
+    def _run_launch(self, paths, **kw):
+        return TestWave2LaunchKernelSandbox()._run_launch(paths, **kw)
+
+    def test_missing_sha256sums_exits_2_fail_closed(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            sums = paths["app"] / "SHA256SUMS.txt"
+            self.assertTrue(sums.is_file())
+            sums.unlink()
+            before_app = snapshot_tree(paths["app"])
+
+            proc, calls = self._run_launch(paths)
+
+            self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+            self.assertFalse(any(c.startswith(("mount ", "insmod ", "killall ")) for c in calls))
+            self.assertFalse(paths["stage"].exists())
+            self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    def test_bootmenu_stopped_in_happy_path(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            proc, calls = self._run_launch(paths)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("killall -TERM bootmenu", calls)
+            self.assertIn("killall -KILL bootmenu", calls)
+
+    def test_multitoken_cmdline_quoted_for_insmod(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            cmdline = "console=ttymxc0,115200 sp16_ip=192.0.2.10/24"
+            proc, calls = self._run_launch(paths, cmdline=cmdline)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            insmod_calls = [c for c in calls if c.startswith("insmod ")]
+            self.assertEqual(len(insmod_calls), 1)
+            self.assertIn('cmdline="console=ttymxc0,115200 sp16_ip=192.0.2.10/24"', insmod_calls[0])
+
+    def test_passive_watchdog_fd_exits_1(self) -> None:
+        with robust_tempdir() as tmpdir:
+            sandbox = Path(tmpdir)
+            paths = self._create_sandbox(sandbox)
+            fd_dir = paths["proc"] / "101" / "fd"
+            fd_link = fd_dir / "3"
+            ln_proc = POSIX.run(["ln", "-s", "/dev/watchdog", POSIX.to_posix(fd_link)], cwd=sandbox)
+            self.assertEqual(ln_proc.returncode, 0, msg=ln_proc.stdout + ln_proc.stderr)
+
+            before_app = snapshot_tree(paths["app"])
+            proc, calls = self._run_launch(paths)
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            self.assertFalse(any(c.startswith(("mount ", "insmod ")) for c in calls))
+            self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    def test_tmpfs_uses_size_128m(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            proc, calls = self._run_launch(paths)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            tmpfs_calls = [c for c in calls if c.startswith("mount -t tmpfs ")]
+            self.assertTrue(tmpfs_calls, msg=f"calls={calls}")
+            self.assertTrue(any("size=128m" in c for c in tmpfs_calls), msg=f"calls={calls}")
+
+    def test_fb_paddr_forwarded(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            fb_tool = paths["bin"] / "sp16-fb-postcode"
+            fb_tool.write_text(
+                "#!/bin/sh\n"
+                "echo \"sp16-fb-postcode $*\" >> \"$SHIM_LOG\"\n"
+                "printf 'sp16_fb_paddr=0x18800000\\n'\n"
+                "exit 0\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            os.chmod(fb_tool, 0o755)
+
+            base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            env_vars = {
+                "PATH": f"{POSIX.to_posix(paths['bin'])}:{base_path}",
+                "BOOTMENU_UNIT": "sp16",
+                "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
+                "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
+                "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
+                "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
+                "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
+                "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+                "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
+                "SP16_SKIP_UNAME_CHECK": "0",
+                "SP16_UNAME_R": "",
+                "SP16_FB_TOOL": POSIX.to_posix(fb_tool),
+                "SHIM_LOG": POSIX.to_posix(paths["log"]),
+            }
+            proc = POSIX.run(["sh", POSIX.to_posix(LAUNCH_SCRIPT)], env_vars=env_vars, cwd=paths["app"])
+            calls = [line.strip() for line in paths["log"].read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr + paths["console"].read_text(encoding="utf-8"))
+            insmod_calls = [c for c in calls if c.startswith("insmod ")]
+            self.assertEqual(len(insmod_calls), 1)
+            self.assertIn("sp16_fb_paddr=0x18800000", insmod_calls[0])
+
 class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
     """Compiled ABI checks for stub/kexec_trampoline_abi.h and out/kexec_ram.ko."""
 
@@ -1410,8 +1683,8 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     int main(void)
                     {
                         static const char *const expected[9] = {
-                            "irq_off", "fiq_off", "l1_flush", "outer_flush",
-                            "outer_disable", "setup_mm", "dsb", "isb", "tramp"
+                            "irq_off", "fiq_off", "setup_mm", "l1_flush", "outer_flush",
+                            "outer_disable", "dsb", "isb", "tramp"
                         };
                         size_t i;
 
