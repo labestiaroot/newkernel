@@ -1,5 +1,6 @@
 {
-  "version": "0.4.1",
+  "version": "0.5.2",
+  "parentWorkspaceId": "toraiz-sp16",
   "projectType": "embedded-linux-kernel-loader",
   "coreDirs": [
     "loader",
@@ -28,14 +29,22 @@
   "enforceFileCollisionLock": true,
   "forbidPlaceholders": true,
   "forbidStaticStringTests": true,
+  "forbidUnflaggedLocalhost": true,
+  "requireInceptionSpecs": true,
+  "requireDocSync": false,
+  "lintDocsOnStop": true,
   "requireDualDeliverable": true,
+  "enforcePostInvocationDeliverable": true,
   "requireTestsPassBeforeStop": true,
+  "enforcementScope": "studio-only",
+  "sessionTtlMs": 86400000,
+  "fileOwnerLockTtlMs": 1800000,
+  "auditLedgerMaxBytes": 5242880,
   "testCommand": "sh tests/run-all.sh",
   "testCommands": [
     "sh tests/run-all.sh",
     "python3 -m unittest discover -s tests -v"
   ],
-  "auditLedgerMaxBytes": 5242880,
   "clientTerms": [],
   "coverageThreshold": {
     "branches": 90,
@@ -50,6 +59,58 @@
     "tierProfile": "auto",
     "quotaProfile": "balanced",
     "allowSwarm": true,
-    "allowWorkflows": true
+    "allowWorkflows": true,
+    "maxSubagentChainDepth": 3,
+    "enforceTreeTopology": true
+  },
+  "opencodeOffload": {
+    "enabled": true,
+    "allowGoEco": true,
+    "modeDefault": "plan",
+    "model": "auto-free",
+    "fallbackModel": "auto-free",
+    "preferredFreeOrder": [
+      "muse-spark-1.3",
+      "beam",
+      "muse-spark-1.2",
+      "iceman-contributor",
+      "deepseek",
+      "mimo",
+      "nemotron",
+      "qwen",
+      "glm"
+    ],
+    "preferredGoEcoOrder": [
+      "glm-5.3",
+      "deepseek-v4.1-flash",
+      "hy4-flash",
+      "qwen3.8-flash",
+      "mimo-v2.6-flash",
+      "glm-5.3-flash",
+      "minimax-m3.1-flash"
+    ],
+    "modelCacheTtlMs": 21600000,
+    "timeoutMs": 600000,
+    "fallbackTimeoutMs": 900000,
+    "idleTimeoutMs": 180000,
+    "useStandalone": false
+  },
+  "mcpApps": {
+    "enabled": true,
+    "maxTrajectoryBytes": 921600,
+    "maxConcurrentCalls": 4
+  },
+  "federatedVaults": {
+    "centralHub": "knowledge-vault",
+    "sovereignVaults": [],
+    "readOnlyMounts": [],
+    "distillationPolicy": "manualReview"
+  },
+  "customGates": [],
+  "github": {
+    "repo": "labestiaroot/newkernel",
+    "visibility": "private",
+    "license": "GPL-2.0-only",
+    "keepAChangelog": true
   }
 }

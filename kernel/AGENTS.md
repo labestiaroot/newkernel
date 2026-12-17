@@ -12,7 +12,11 @@ Override Freescale Sabre-SD defaults with verified SP-16 (`DWX3864`) silicon tru
 - **Ethernet (`ERR-05`):** `IC2602 LAN8720A-CP` is `100Base-TX` RMII ONLY (`phy-mode = "rmii"`, `PHYAD = 1`, `50 MHz` refclk, `GPIO2_IO14` reset) — NEVER `rgmii` or `AR8031`.
 - **Display & Backlight (`QRT-ERR-02`, `ERR-06`):** `CWX4352` `800x480` WVGA via `LVDS0` (`33 MHz` pixel clock, NEVER `LVDS1`) + `PWM2` backlight (`22 MHz`).
 - **Audio (`ERR-02`):** External `IC3502` `anaclk_1` (`22.5792 MHz`), `SSI1` (`AK4458VN`), `SSI2`/`SSI3` (`AK4452` + `AK5386VT`), `GPIO5_IO05` (`pin 133`) defaulted LOW (`0` per `ERR-11`).
-- **Storage & Power:** `uSDHC3` 8-bit `198 MHz` eMMC; `gpmi-nand` read-only safe partition map; `reserved-memory` `ramoops` node at `0x4FF00000` (`1 MiB`); `CONFIG_PREEMPT_RT=y`, `CONFIG_DRM_ETNAVIV=y`, `CONFIG_ARM_APPENDED_DTB=y`.
+- **Storage & Power (`ZERO-FLASH`):** `&usdhc3` 8-bit `198 MHz` eMMC must enforce `ZERO-FLASH` (`status = "disabled"` or explicit RO enforcement, as `read-only;` is ignored in Linux `6.12`); `&gpmi { status = "disabled"; }` (`# CONFIG_MTD is not set`); `reserved-memory` `ramoops` node at `0x4FF00000` (`1 MiB`); `CONFIG_PREEMPT_RT=y`, `CONFIG_DRM_ETNAVIV=y`, `CONFIG_ARM_APPENDED_DTB=y`.
 
 ## 3. Zero-UART `fb0` Postcode Contract
 - Early postcode patch MUST paint `800x480` `RGB565` (`stride = 1600`, `smem_len = 768000`) bands `1..3` (Cyan/Blue/Magenta) and Fault Red (`0xF800`) per [`LOADER-ABI-CONTRACT.md`](../docs/00-inception/LOADER-ABI-CONTRACT.md) without touching `/sys/class/backlight/backlight*`.
+
+## Studio v0.5.2 Reference
+- **Atlas & Config:** Consult [`docs/atlas/INDEX.md`](../docs/atlas/INDEX.md) and [`craftsman.config.json`](../craftsman.config.json) (`v0.5.2`) before structural changes.
+- **2-Pass SoD:** Run `opencode-qa-offload.js --model auto-free` (`--mode plan`, then `--mode build` after WIP commit) without crossing into `tests/`.

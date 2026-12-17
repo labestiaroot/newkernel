@@ -2,7 +2,7 @@
 id: newkernel-spec-to-test-matrix
 title: "1:1 Spec-to-Test Traceability & Forensic Mutation Matrix — Project newkernel"
 version: "1.0.0"
-status: "SEALED FOR WAVE 1"
+status: approved
 date: "2026-12-05"
 owner: "qa-coverage-auditor (Tier 2)"
 parent_prd: "./PRD.md"

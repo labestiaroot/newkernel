@@ -1,0 +1,234 @@
+{
+  "schemaVersion": "1.0.0",
+  "project": "newkernel",
+  "version": "1.0.0",
+  "license": "GPL-2.0-only",
+  "cleanRoomPolicy": "INV-FW-03",
+  "verifiedCommit": "1b32ff5c92ff3360a607e303629e3fab96bdaa6a",
+  "codeAtlasSummary": {
+    "indexedFiles": 26,
+    "indexedSymbols": 281,
+    "invariants": 7,
+    "docAnchors": 13,
+    "aliases": 9
+  },
+  "atlasDocs": [
+    {
+      "id": "NEWKERNEL-ATLAS-INDEX",
+      "path": "docs/atlas/INDEX.md",
+      "domain": "architecture",
+      "topic": "atlas-index",
+      "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-ATLAS-01",
+      "path": "docs/atlas/01-stock-kbuild-loader-and-trampoline.md",
+      "domain": "boot-handoff",
+      "topic": "stock-kbuild-loader-trampoline",
+      "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-ATLAS-02",
+      "path": "docs/atlas/02-mainline-kernel-dts-and-hardware-map.md",
+      "domain": "mainline-kernel",
+      "topic": "linux612-dts-and-sp16hal-alignment",
+      "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-ATLAS-03",
+      "path": "docs/atlas/03-zero-uart-initramfs-and-rt-runtime.md",
+      "domain": "runtime-bringup",
+      "topic": "zero-uart-diagnostics-initramfs-rt",
+      "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-ATLAS-04",
+      "path": "docs/atlas/04-tooling-ci-security-and-qa-matrix.md",
+      "domain": "qa-governance",
+      "topic": "tooling-ci-cleanroom-and-wave-tests",
+      "status": "active"
+    }
+  ],
+  "modules": [
+    "stock-kbuild",
+    "loader",
+    "stub",
+    "bootmenu-app",
+    "kernel",
+    "initramfs",
+    "tools",
+    "toolchain",
+    "tests"
+  ],
+  "safetyInvariants": [
+    "ZERO-FLASH",
+    "H-05",
+    "ERR-11",
+    "ERR-12",
+    "INV-MS-BL",
+    "INV-MS-WDG",
+    "CDC-SPI-32",
+    "SPI-LED-CLAMP",
+    "DAC7811-CLAMP",
+    "RED-09",
+    "TRAP-A",
+    "TRAP-B",
+    "TRAP-C",
+    "INV-FW-03"
+  ],
+  "hardwareBindings": {
+    "soc": "NXP MCIMX6Q5EYM10AD (i.MX6Quad, 996 MHz, ARMv7-A)",
+    "board": "DWX3864 MAIN ASSY",
+    "ddr3Range": "0x10000000..0x4FFFFFFF (1 GiB)",
+    "ramoopsRange": "0x4FF00000..0x4FFFFFFF (1 MiB)",
+    "defaultLoadAddr": "0x12000000",
+    "stockKernel": "3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7",
+    "mainlineKernel": "6.12.120",
+    "display": "CWX4352 800x480 LVDS0 RGB565 (33 MHz / 59.53 Hz) + PWM2 backlight",
+    "ethernet": "IC2602 LAN8720A-CP RMII PHYAD=1 100Base-TX",
+    "audioCodecs": [
+      "AK4458VN (i2c-0 0x10, SSI1 16ch TDM256)",
+      "AK4452VN IC6600 (i2c-0 0x12, SSI2/3 S24_LE)",
+      "AK4452VN IC6000 (i2c-0 0x13, SSI2/3 S24_LE)"
+    ],
+    "audioClock": "IC3502 CY2302SXI-1 anaclk1 22579200 Hz + GPIO7_IO12 CLK_CONT",
+    "pmic": "IC800 PFUZE100 (i2c-1 0x08, GPIO7_IO13 IRQ)"
+  },
+  "adjudicationCounts": {
+    "pass2aConfirmed": 18,
+    "pass2aRefuted": 0,
+    "pass2bTotalConfirmed": 13,
+    "pass2bElevatedSeverity": 1,
+    "newMissedFindings": 3,
+    "hotfixPackages": [
+      "HF-01",
+      "HF-02",
+      "HF-03",
+      "HF-04"
+    ]
+  },
+  "sp16HalAlignment": {
+    "targetHalContractVersion": "projects/sp16-hal/hal-contract.json",
+    "functionsCount": 144,
+    "cppWrappersCount": 10,
+    "ioctlsCount": 17,
+    "devicesCount": 27,
+    "requiredLinux612Adapters": [
+      "libgpiod-v2",
+      "spidev-3ms",
+      "etnaviv-gbm",
+      "simple-fb-handoff",
+      "dac7811-spidev-0x1000"
+    ]
+  },
+  "knownGaps": [
+    {
+      "id": "PA-01",
+      "severity": "P0",
+      "hotfix": "HF-01",
+      "summary": "kexec_ram.c never injects cmdline (sp16_fb_paddr=) or initrd into DTB /chosen or ATAGS"
+    },
+    {
+      "id": "PA-02",
+      "severity": "P0",
+      "hotfix": "HF-01",
+      "summary": "kexec_ram.c disables PL310 before setup_mm_for_reboot(0), omits DMA/GIC quiesce, and stub omits L1 D-cache clean before SCTLR.C=0"
+    },
+    {
+      "id": "PA-03",
+      "severity": "P0",
+      "hotfix": "HF-02",
+      "summary": "DTS omits ak4452@12/@13, AUDMUX routing, anaclk1/CLK_CONT, ASoC card, simple-framebuffer, and kernel/patches/series is empty"
+    },
+    {
+      "id": "PA-04",
+      "severity": "P1",
+      "hotfix": "HF-02",
+      "summary": "sp16.config enables CONFIG_PREEMPT=y instead of CONFIG_PREEMPT_RT=y and lacks nohz_full=/rcu_nocbs= bootargs"
+    },
+    {
+      "id": "PA-05",
+      "severity": "P1",
+      "hotfix": "HF-02",
+      "summary": "usdhc3 DTS read-only; property is ignored by Linux 6.12 mmc_of_parse(), leaving internal eMMC RW at block layer"
+    },
+    {
+      "id": "PA-06",
+      "severity": "P1",
+      "hotfix": "HF-03",
+      "summary": "Missing /dev/pts devpts mount, BusyBox mount/poweroff applets, authorized_keys provisioning, and silent /bin/sh skip"
+    },
+    {
+      "id": "PA-07",
+      "severity": "P1",
+      "hotfix": "HF-03",
+      "summary": "initramfs/init configures eth0 and emits SP16_NET_UP without polling carrier link-up or pinning Dropbear host keys"
+    },
+    {
+      "id": "PA-08",
+      "severity": "P1",
+      "hotfix": "HF-03",
+      "summary": "CLI/loader blacklists omit gpiodrv (H-05), watchdog (INV-MS-WDG), and backlight* (INV-MS-BL); CLIs lack O_NOFOLLOW/S_ISREG"
+    },
+    {
+      "id": "PA-13",
+      "severity": "P2",
+      "hotfix": "HF-03",
+      "summary": "sp16_rt_guard.c routes ssi IRQs to Core 3 (violating HAL-04 0-IRQ DSP rule) and sp16-rt-tune only dry-runs"
+    },
+    {
+      "id": "PB-01",
+      "severity": "P0",
+      "hotfix": "HF-04",
+      "summary": "test_wave0_gates.py:305 fails live asserting version 0.4.1 against craftsman.config.json 0.5.0"
+    },
+    {
+      "id": "PB-02",
+      "severity": "P1",
+      "hotfix": "HF-01",
+      "summary": "launch-kernel.sh omits bootmenu from killall and omits TX[102]=1 HardMute (Trap C)"
+    },
+    {
+      "id": "PB-03",
+      "severity": "P1",
+      "hotfix": "HF-01",
+      "summary": "launch-kernel.sh passes unquoted multi-word cmdline=$CMDLINE to BusyBox insmod"
+    },
+    {
+      "id": "PB-04",
+      "severity": "P1",
+      "hotfix": "HF-04",
+      "summary": "release.yml skips provenance attestation on private repos and omits SBOM/SHA256SUMS attestation and qemu-smoke/link gates"
+    },
+    {
+      "id": "PB-05",
+      "severity": "P1",
+      "hotfix": "HF-04",
+      "summary": "test_wave6_release_and_security.py:87-120 uses static string assertions violating forbidStaticStringTests"
+    },
+    {
+      "id": "NEW-1",
+      "severity": "P1",
+      "hotfix": "HF-02",
+      "summary": "DTS backlight: backlight node creates /sys/class/backlight/backlight/ colliding with sp16-hal INV-MS-BL; sp16-hal lacks Linux 6.12 backend"
+    },
+    {
+      "id": "NEW-2",
+      "severity": "P2",
+      "hotfix": "HF-02",
+      "summary": "PFUZE100 DTS binds vdd1p1/vdd2p5 to vgen5_reg, omits reg_vdd3p0 (vgen6_reg), and leaves SW1AB/SW1C unconstrained"
+    },
+    {
+      "id": "NEW-3",
+      "severity": "P2",
+      "hotfix": "HF-01",
+      "summary": "launch-kernel.sh discards sp16_fb_paddr= output and kernel/build.sh omits SP16_ARM_BUSYBOX/DROPBEAR wiring"
+    },
+    {
+      "id": "P0-01",
+      "severity": "P0",
+      "hotfix": "HF-04",
+      "summary": "GitHub origin refs/pull/1/head keeps commit 9e76650f9301 (85 host-user-path leaks) reachable, blocking Go-Public"
+    }
+  ]
+}

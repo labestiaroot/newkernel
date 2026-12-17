@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Code-First Architecture Atlas (`docs/atlas/INDEX.md`, `docs/atlas/01..04.md`, and `docs/atlas/newkernel-atlas-index.json`) anchored to commit `1b32ff5c92ff3360a607e303629e3fab96bdaa6a`, documenting the full boot handoff, Linux `6.12.120` DTS/`sp16-hal` silicon map, Zero-UART/RT runtime, QA/CI/Go-Public blockers (`HF-01..HF-04`), and updated `docs/FILE-MAP.md` and `knowledge-vault/_index.md` references.
+
+### Changed
+- Upgraded studio governance to `agentic-orchestrator v0.5.2` across `craftsman.config.json`, `AGENTS.md`, `.agents/rules/`, and normalized doc frontmatter statuses (`docs/FILE-MAP.md`, `knowledge-vault/_index.md`).
+
 ## [1.0.0] - 2026-12-06
 
 ### Added

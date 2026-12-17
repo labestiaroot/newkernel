@@ -302,8 +302,13 @@ class TestGovernanceAndLockfiles(unittest.TestCase):
 
     def test_craftsman_config_contract(self) -> None:
         cfg = json.loads((REPO_ROOT / "craftsman.config.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg.get("version"), "0.4.1")
+        self.assertEqual(cfg.get("version"), "0.5.2")
         self.assertEqual(cfg.get("orchestration", {}).get("quotaProfile"), "balanced")
+        self.assertEqual(cfg.get("orchestration", {}).get("maxSubagentChainDepth"), 3)
+        self.assertIs(cfg.get("orchestration", {}).get("enforceTreeTopology"), True)
+        self.assertIs(cfg.get("opencodeOffload", {}).get("enabled"), True)
+        self.assertEqual(cfg.get("opencodeOffload", {}).get("model"), "auto-free")
+        self.assertEqual(cfg.get("federatedVaults", {}).get("centralHub"), "knowledge-vault")
         self.assertEqual(cfg.get("auditLedgerMaxBytes"), 5242880)
         self.assertIs(cfg.get("enforceSoD"), True)
         self.assertEqual(cfg.get("testDirs"), ["tests"])

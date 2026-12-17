@@ -2,7 +2,7 @@
 id: newkernel-prd
 title: "Product Requirements Document (PRD) — Project newkernel (Strategy A: Zero-Flash Volatile Mainline Linux 6.12 LTS on TORAIZ SP-16)"
 version: "1.0.0"
-status: "SEALED FOR WAVE 1"
+status: approved
 date: "2026-12-05"
 owner: "product-director (Tier 1)"
 license: "GPL-2.0-only"

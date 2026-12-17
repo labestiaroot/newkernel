@@ -20,3 +20,13 @@ Mandatory rules for all AI agents and subagents operating inside `projects/newke
 ## 4. Clean-Room & Pinned-Ref Law (`INV-FW-03`)
 - Never commit `.UPD` images, extracted `uImage` / `.ko` binaries, `dm-crypt` key names/bytes, literal RFC1918 LAN IPs (use `${SP16_IP}`), real MACs, OCOTP serials, host paths, or vendored upstream Linux/BusyBox source trees.
 - Never leave unresolved placeholder markers or stub tags in any file.
+
+## 5. Build & Worktree Location (WSL2 / `D:\` Only)
+- **Archived Kernel Work Tree:** `work/` lives at `/mnt/d/sp16-work/newkernel-work` (`D:\sp16-work\newkernel-work`), NOT inside `projects/newkernel/work` on `C:\`.
+- **Out-of-Tree Builds Only:** All Linux kernel, initramfs, and loader builds MUST execute inside WSL2 under `$HOME/builds/newkernel` or `/mnt/d/sp16-work/newkernel-work` with `ulimit -c 0`. Never create `work/` or build trees on `C:\`.
+
+## 6. Studio v0.5.2 Orchestration, OpenCode-First & Architecture Atlas
+- **Architecture Atlas (`Code-First`):** Consult [`docs/atlas/INDEX.md`](./docs/atlas/INDEX.md) (`newkernel-atlas-index.json`) before editing; keep `code-atlas-indexer.js` and `docs-truth-auditor.js` aligned with [`craftsman.config.json`](./craftsman.config.json) (`v0.5.2`, `parentWorkspaceId: "toraiz-sp16"`).
+- **Tree Topology (`L0->L1->L2`):** Enforce `enforceTreeTopology: true` (`maxSubagentChainDepth: 3`) with `ROOT_ORCHESTRATOR_ID` propagation and `studio-only` scope.
+- **OpenCode-First (`2-pass SoD`):** Run `opencode-qa-offload.js --model auto-free` (`--mode plan --role opencode-qa-runner` for discovery; `--mode build --role <sod>` after WIP commit without crossing `coreDirs`/`testDirs`).
+- **Terminal Hygiene (`INV-15`) & Zero-Polling:** Avoid `node -e`, `python -c`, `rm -rf`, and polling loops; use `NotificationTimeoutSeconds` for *Reactive Wakeup*.

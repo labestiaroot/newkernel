@@ -2,7 +2,7 @@
 id: newkernel-user-workflow-matrix
 title: "1:1 End-to-End Wire-to-Glass Workflow Matrix — Project newkernel"
 version: "1.0.0"
-status: "SEALED FOR WAVE 1"
+status: approved
 date: "2026-12-05"
 owner: "product-director (Tier 1)"
 parent_prd: "./PRD.md"

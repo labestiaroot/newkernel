@@ -3,7 +3,7 @@ id: newkernel-stage4-5-peripherals-rt-runbook
 title: "Stage 4 & 5 Peripherals, Triple-SSI Audio & Real-Time Bring-Up Runbook"
 type: operational-runbook
 version: "1.0.0"
-status: "Wave 5 Bring-Up"
+status: active
 date: "2026-12-06"
 branch: "w5/peripherals-audio-panel-rt"
 parent_specs:

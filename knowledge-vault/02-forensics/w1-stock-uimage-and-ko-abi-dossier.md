@@ -1,3 +1,21 @@
+---
+title: "Wave 1 — Stock uImage & 15 .ko Module ABI Forensic Dossier"
+type: forensic-dossier
+date: 2026-12-05
+status: active
+tags:
+  - newkernel
+  - forensics
+  - uimage
+  - modversions
+  - kexec-ram
+  - abi
+  - inv-fw-03
+aliases:
+  - "W1 Stock uImage & .ko ABI Dossier"
+  - "w1-stock-uimage-and-ko-abi-dossier"
+---
+
 # Wave 1 — Stock `uImage` & 15 `.ko` Module ABI Forensic Dossier
 
 > **Status:** `Verified (Wave 1 — Read-Only Binary Forensic Audit)`  
