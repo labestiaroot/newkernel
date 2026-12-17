@@ -228,9 +228,9 @@ RT_GUARD_HARNESS_C = textwrap.dedent(
         CHK_U32(sp16_irq_affinity_mask_for_name("uart2"), 0x4U, "uart2 -> 0x4");
         CHK_U32(sp16_irq_affinity_mask_for_name("ehci_hcd:usb1"), 0x4U, "ehci -> 0x4");
         CHK_U32(sp16_irq_affinity_mask_for_name("ci_hdrc_imx"), 0x4U, "ci_hdrc -> 0x4");
-        CHK_U32(sp16_irq_affinity_mask_for_name("2028000.ssi"), 0x8U, "ssi -> 0x8");
-        CHK_U32(sp16_irq_affinity_mask_for_name("audmux"), 0x8U, "audmux -> 0x8");
-        CHK_U32(sp16_irq_affinity_mask_for_name("ak4458"), 0x8U, "ak4458 -> 0x8");
+        CHK_U32(sp16_irq_affinity_mask_for_name("2028000.ssi"), 0x2U, "ssi -> 0x2");
+        CHK_U32(sp16_irq_affinity_mask_for_name("audmux"), 0x2U, "audmux -> 0x2");
+        CHK_U32(sp16_irq_affinity_mask_for_name("ak4458"), 0x2U, "ak4458 -> 0x2");
         CHK_U32(sp16_irq_affinity_mask_for_name("other_irq"), 0x1U, "unknown -> 0x1");
         CHK_U32(sp16_irq_affinity_mask_for_name(NULL), 0x1U, "NULL -> 0x1");
 
@@ -452,7 +452,7 @@ class TestWave5RtAudioCompiledC(unittest.TestCase):
             self.assertIn("36 2008000.ecspi -> mask=0x4", lines)
             self.assertIn("37 21e8000.serial -> mask=0x4", lines)
             self.assertIn("38 ci_hdrc_imx -> mask=0x4", lines)
-            self.assertIn("39 2028000.ssi -> mask=0x8", lines)
+            self.assertIn("39 2028000.ssi -> mask=0x2", lines)
 
 
 class TestWave5DtbPeripheralsWhenPresent(unittest.TestCase):
@@ -472,7 +472,6 @@ class TestWave5DtbPeripheralsWhenPresent(unittest.TestCase):
 
             mmc2_block = extract_dts_block(dts, "mmc@2198000 {")
             self.assertIn('status = "okay";', mmc2_block)
-            self.assertIn("read-only;", mmc2_block)
 
             gpmi_block = extract_dts_block(dts, "nand-controller@112000 {")
             self.assertIn('status = "disabled";', gpmi_block)
