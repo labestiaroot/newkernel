@@ -7,10 +7,10 @@
 | Attribute | Specification |
 | :--- | :--- |
 | **Target Hardware** | Pioneer DJ TORAIZ SP-16 (`MCIMX6Q5EYM10AD`, `1 GiB` DDR3, stock `Linux 3.0.101-2790-gc248ed7`) |
-| **Target Kernel** | Mainline Linux `6.12.120` LTS (`ARMv7`, `PREEMPT` + IRQ threading + `etnaviv`/Mesa, zero `galcore` blobs) |
-| **Boot Mode** | Strategy A Zero-Flash Volatile DRAM `kexec` via `bootmenu 1.3.0` (`0` flash/NAND/eMMC writes) |
+| **Target Kernel** | Mainline Linux `6.12.120` LTS (`ARMv7`, `PREEMPT` + IRQ threading, `CWX4352` `imx-drm`, `etnaviv` deferred to Stage 5A, zero `galcore` blobs) |
+| **Boot Mode** | Strategy A Zero-Flash Volatile DRAM `kexec` via `bootmenu 1.3.0` (`0` flash/NAND writes) |
 | **Version & License** | `v1.0.0` · `GPL-2.0-only` ([`LICENSE`](LICENSE)) |
-| **Verification Status** | Host (`65/65` tests), Mutation (`12/12` / `31/31` killed), Red Team (`10/10` local, `23/23` `sp16_safety_preflight`), QEMU ARMv7 (`3/3` live `6.12.120` boots), Chaos ASan/UBSan (`120` C + `400` CLI/sh `0` errors) — **Physical SP-16 HIL bring-up pending** |
+| **Verification Status** | Host/CI/QEMU **`97/97 OK`** (`e229c32`), QEMU 4-core SMP boot (`2.09 s`), **Physical SP-16 HIL Milestone (`41a3187`):** first-ever Mainline `6.12.120-sp16` kernel + `/init` (`SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up`, Tux + Bands `4/5` on real LCD); live SSH + 4-core SMP on `41a3187` awaiting next HIL boot ([`docs/HIL-WAVE7-REPORT.md`](docs/HIL-WAVE7-REPORT.md)) |
 
 ---
 
@@ -60,7 +60,7 @@ Production SP-16 PCBs have no exposed UART header. Every stage paints an `800x48
 | Band | Color | Stage / Meaning |
 | :---: | :--- | :--- |
 | **`0`** | **Amber** | `kexec_ram.ko` armed (`WDOG1` + `ramoops` marker written, pre-jump quiesce) |
-| **`1`** | **Cyan** | `ARMv7` `1:1` MMU-off stub relocating `zImage-sp16-dtb` |
+| **`1`** | **Cyan** | `stub/kexec_trampoline.S` (`1:1` MMU-off stub relocating `zImage-sp16-dtb`) |
 | **`2`** | **Blue** | Mainline `Linux 6.12.120` kernel `fb0` early boot |
 | **`3`** | **Magenta** | `/init` (`stage3_init`) mounted `/proc`, `/sys`, `/dev` & collected `ramoops` |
 | **`4`** | **Yellow** | `eth0` (`LAN8720A-CP`, `${SP16_IP}`) network interface configured |
@@ -83,11 +83,13 @@ Production SP-16 PCBs have no exposed UART header. Every stage paints an `800x48
 | Document | Scope |
 | :--- | :--- |
 | [USAGE.md](USAGE.md) | End-to-end build, USB layout, SSH setup & safe staged bring-up (`Stage 0`–`Stage 3`) |
+| [docs/HIL-WAVE7-REPORT.md](docs/HIL-WAVE7-REPORT.md) | Wave 7A/7B real-hardware SP-16 HIL report, 11 silicon root causes (`41a3187`), & collaborator handoff |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor workflow, clean-room `INV-FW-03`, SoD rules & local test gates |
 | [SECURITY.md](SECURITY.md) | Hardware safety guardrails, vulnerability disclosure & supply-chain policy |
-| [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog `1.1.0` release history (`0.0.1`–`1.0.0`) |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | Wave 0–6 roadmap and Stage 0–5 bring-up checkpoints |
+| [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog `1.1.0` release history (`0.0.1`–`1.0.0` + `[Unreleased]`) |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | Wave 0–8 roadmap, Stage 0–5 bring-up checkpoints & Wave 7 HIL status |
 | [docs/FILE-MAP.md](docs/FILE-MAP.md) | Repository topology and directory ownership boundaries |
+| [docs/atlas/INDEX.md](docs/atlas/INDEX.md) | Code-First Architecture Atlas (`01..04.md` + `newkernel-atlas-index.json`) |
 | [docs/02-qa/WAVE6-CERTIFICATION-REPORT.md](docs/02-qa/WAVE6-CERTIFICATION-REPORT.md) | Forensic QA (`65/65`), Mutation (`12/12` / `31/31`), Chaos & Red Team (`10/10`) certification report |
 
 ---

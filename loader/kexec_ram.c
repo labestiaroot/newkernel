@@ -46,11 +46,77 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 #define SP16_MACH_TYPE_MX6Q_SABRESD 0x0F8CU
 #define SP16_MAX_HOLD_PAGES         16384U
 #define SP16_ATAGS_MIN_ADDR         0x10000100UL
+#define SP16_STOCK_PAGE_OFFSET      0x80000000UL
+#define SP16_STOCK_PHYS_OFFSET      0x10000000UL
+#define SP16_ZIMAGE_BSS_PAD_BYTES   0x00400000U
+
+#define SP16_FEC0_PHYS              0x02188000UL
+#define SP16_FEC_EIMR               0x008U
+#define SP16_FEC_ECR                0x024U
+#define SP16_FEC_ECR_RESET          1U
+
+#define SP16_USB_PHYS               0x02184000UL
+#define SP16_USB_OTG_OFF            0x000U
+#define SP16_USBH1_OFF              0x200U
+#define SP16_USB_USBCMD             0x140U
+#define SP16_USB_USBSTS             0x144U
+#define SP16_USB_USBINTR            0x148U
+#define SP16_USB_USBCMD_STOP_MASK   0x31U
+#define SP16_USB_USBSTS_HCH         (1U << 12)
+
+#define SP16_SDMA_PHYS              0x020EC000UL
+#define SP16_SDMA_RESET             0x024U
+
+#define SP16_GPC_PHYS               0x020DC000UL
+#define SP16_GPC_IMR1               0x008U
+#define SP16_GPC_IMR2               0x00CU
+#define SP16_GPC_IMR3               0x010U
+#define SP16_GPC_IMR4               0x014U
+
+#define SP16_GPT1_PHYS              0x02098000UL
+#define SP16_GPT_CR                 0x00U
+#define SP16_GPT_TSTAT              0x08U
+#define SP16_GPT_IR                 0x0CU
+#define SP16_GPT_TSTAT_CLEAR_ALL    0x3FU
+
+#define SP16_SCU_PHYS               0x00A00000UL
+#define SP16_SCU_CPU_STATUS         0x008U
+#define SP16_SCU_INVALIDATE         0x00CU
+#define SP16_GICC_OFF               0x100U
+#define SP16_GICC_CTLR              0x000U
+#define SP16_GICC_PMR               0x004U
+#define SP16_GICC_IAR               0x00CU
+#define SP16_GICC_EOIR              0x010U
+#define SP16_GICC_SPURIOUS_IRQ      1023U
 
 #define SP16_GIC_DIST_PHYS          0x00A01000UL
 #define SP16_GIC_DIST_CTRL          0x000U
 #define SP16_GIC_DIST_CTR           0x004U
 #define SP16_GIC_DIST_ENABLE_CLEAR  0x180U
+#define SP16_GIC_DIST_PENDING_CLEAR 0x280U
+#define SP16_GIC_DIST_ACTIVE_CLEAR  0x380U
+#define SP16_GIC_DIST_CPENDSGIR     0xF10U
+
+#define SP16_PL310_PHYS             0x00A02000UL
+#define SP16_PL310_INTR_CLEAR       0x220U
+#define SP16_PL310_INTR_CLEAR_ALL   0x1FFU
+
+#define SP16_SRC_PHYS               0x020D8000UL
+#define SP16_SRC_SCR                0x000U
+#define SP16_SRC_SCR_CORE1_3_ENABLE (0x7U << 22)
+#define SP16_SRC_GPR3               0x028U
+#define SP16_SRC_GPR_CLEAR_COUNT    6U
+
+#define SP16_CCM_PHYS               0x020C4000UL
+#define SP16_CCM_CLPCR              0x054U
+#define SP16_CCM_CLPCR_SAFE_RUN     0x00000079U
+#define SP16_CCM_CCGR1              0x06CU
+#define SP16_CCM_CCGR1_ENET_MASK    (0x3U << 10)
+#define SP16_CCM_CCGR1_GPT_MASK     (0x3U << 20)
+#define SP16_CCM_CCGR5              0x07CU
+#define SP16_CCM_CCGR5_SDMA_MASK    (0x3U << 6)
+#define SP16_CCM_CCGR6              0x080U
+#define SP16_CCM_CCGR6_USBOH3_MASK  (0x3U << 0)
 
 #define SP16_RAMOOPS_MARKER_OFFSET  0x000FF000U
 #define SP16_RAMOOPS_MARKER_PHYS    (SP16_RAMOOPS_START + SP16_RAMOOPS_MARKER_OFFSET)
@@ -128,7 +194,7 @@ enum sp16_payload_kind {
 };
 
 struct sp16_payload_buf {
-	struct page **pages;
+	void **pages;
 	size_t capacity_pages;
 	size_t num_pages;
 	size_t bytes;
@@ -162,9 +228,21 @@ struct sp16_kexec_state {
 };
 
 static struct sp16_kexec_state g_state;
-static sp16_flush_cache_fn_t g_proc_fin_fn = NULL;
 #ifndef SP16_HOST_TEST
-static void __iomem *g_gic_dist_base = NULL;
+struct sp16_quiesce_mmio {
+	void __iomem *fec0;
+	void __iomem *usb;
+	void __iomem *sdma;
+	void __iomem *gpc;
+	void __iomem *gpt1;
+	void __iomem *scu;
+	void __iomem *gicd;
+	void __iomem *pl310;
+	void __iomem *src;
+	void __iomem *ccm;
+};
+
+static struct sp16_quiesce_mmio g_mmio;
 #endif
 
 static uint32_t sp16_le32(const uint8_t *p)
@@ -183,6 +261,44 @@ static uint32_t sp16_be32(const uint8_t *p)
 	       ((uint32_t)p[3]);
 }
 
+#ifdef SP16_HOST_TEST
+static inline void *sp16_alloc_order_va(unsigned int order)
+{
+	(void)order;
+	return NULL;
+}
+
+static inline void sp16_free_order_va(void *va, unsigned int order)
+{
+	(void)va;
+	(void)order;
+}
+
+static inline uint32_t sp16_va_to_phys(void *va)
+{
+	return (uint32_t)(unsigned long)va;
+}
+#else
+static inline void *sp16_alloc_order_va(unsigned int order)
+{
+	return (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, order);
+}
+
+static inline void sp16_free_order_va(void *va, unsigned int order)
+{
+	if (va != NULL) {
+		free_pages((unsigned long)va, order);
+	}
+}
+
+static inline uint32_t sp16_va_to_phys(void *va)
+{
+	/* Stock 3.0.101 uses VMSPLIT_2G (PAGE_OFFSET=0x80000000, PHYS_OFFSET=0x10000000). */
+	return (uint32_t)(((unsigned long)(va) - SP16_STOCK_PAGE_OFFSET) +
+			  SP16_STOCK_PHYS_OFFSET);
+}
+#endif
+
 static void sp16_payload_free(struct sp16_payload_buf *buf)
 {
 	size_t i;
@@ -190,7 +306,7 @@ static void sp16_payload_free(struct sp16_payload_buf *buf)
 	if (buf->pages != NULL) {
 		for (i = 0U; i < buf->num_pages; i++) {
 			if (buf->pages[i] != NULL) {
-				__free_page(buf->pages[i]);
+				sp16_free_order_va(buf->pages[i], 0U);
 			}
 		}
 		vfree(buf->pages);
@@ -210,11 +326,11 @@ static int sp16_payload_init(struct sp16_payload_buf *buf, size_t max_bytes)
 	if (cap == 0U) {
 		return -EINVAL;
 	}
-	buf->pages = vmalloc(cap * sizeof(struct page *));
+	buf->pages = vmalloc(cap * sizeof(void *));
 	if (buf->pages == NULL) {
 		return -ENOMEM;
 	}
-	memset(buf->pages, 0, cap * sizeof(struct page *));
+	memset(buf->pages, 0, cap * sizeof(void *));
 	buf->capacity_pages = cap;
 	return 0;
 }
@@ -228,19 +344,15 @@ static void sp16_payload_replace(struct sp16_payload_buf *dst,
 }
 
 static int sp16_payload_append_page(struct sp16_payload_buf *buf,
-				    struct page **out_page)
+				    void **out_page)
 {
-	struct page *pg;
+	void *pg;
 
 	if (buf->num_pages >= buf->capacity_pages) {
 		return -EINVAL;
 	}
-	pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	pg = sp16_alloc_order_va(0U);
 	if (pg == NULL) {
-		return -ENOMEM;
-	}
-	if (page_address(pg) == NULL) {
-		__free_page(pg);
 		return -ENOMEM;
 	}
 	buf->pages[buf->num_pages] = pg;
@@ -275,7 +387,7 @@ static int sp16_payload_read_bytes(const struct sp16_payload_buf *buf,
 		if (chunk > (count - copied)) {
 			chunk = count - copied;
 		}
-		pg_ptr = (const uint8_t *)page_address(buf->pages[pg_idx]);
+		pg_ptr = (const uint8_t *)buf->pages[pg_idx];
 		memcpy(dst + copied, pg_ptr + pg_off, chunk);
 		copied += chunk;
 	}
@@ -459,23 +571,30 @@ static int sp16_validate_atags_addr(unsigned long addr, uint32_t load_start,
 	return 0;
 }
 
-static void sp16_release_hold_list(struct list_head *hold, unsigned int order)
+static void sp16_release_held_blocks(void **held, size_t count,
+				     unsigned int order)
 {
-	struct page *pg;
-	struct page *tmp;
+	size_t i;
 
-	list_for_each_entry_safe(pg, tmp, hold, lru) {
-		list_del(&pg->lru);
-		__free_pages(pg, order);
+	if (held == NULL) {
+		return;
 	}
+	for (i = 0U; i < count; i++) {
+		if (held[i] != NULL) {
+			sp16_free_order_va(held[i], order);
+		}
+	}
+	vfree(held);
 }
 
-static struct page *sp16_alloc_safe_order_pages(unsigned int order,
-						uint32_t dst_start,
-						uint32_t dst_bytes)
+static void *sp16_alloc_safe_order_pages(unsigned int order,
+					 uint32_t dst_start,
+					 uint32_t dst_bytes)
 {
-	struct list_head hold;
-	struct page *pg;
+	void **held;
+	size_t max_held;
+	size_t held_count;
+	void *va;
 	uint32_t size;
 	uint32_t phys;
 	unsigned long step_pages;
@@ -489,31 +608,37 @@ static struct page *sp16_alloc_safe_order_pages(unsigned int order,
 		return NULL;
 	}
 
-	INIT_LIST_HEAD(&hold);
+	held = NULL;
+	max_held = (size_t)((unsigned long)SP16_MAX_HOLD_PAGES / step_pages);
+	held_count = 0U;
 	size = (uint32_t)PAGE_SIZE << order;
 	held_pages = 0UL;
 
-	while (held_pages <= ((unsigned long)SP16_MAX_HOLD_PAGES - step_pages)) {
-		pg = alloc_pages(GFP_KERNEL | __GFP_ZERO, order);
-		if (pg == NULL) {
-			sp16_release_hold_list(&hold, order);
+	while (held_pages <= ((unsigned long)SP16_MAX_HOLD_PAGES - step_pages) &&
+	       held_count < max_held) {
+		va = sp16_alloc_order_va(order);
+		if (va == NULL) {
+			sp16_release_held_blocks(held, held_count, order);
 			return NULL;
 		}
-		if (page_address(pg) == NULL) {
-			__free_pages(pg, order);
-			sp16_release_hold_list(&hold, order);
-			return NULL;
-		}
-		phys = (uint32_t)page_to_phys(pg);
+		phys = sp16_va_to_phys(va);
 		if (sp16_phys_is_safe(phys, size, dst_start, dst_bytes)) {
-			sp16_release_hold_list(&hold, order);
-			return pg;
+			sp16_release_held_blocks(held, held_count, order);
+			return va;
 		}
-		list_add(&pg->lru, &hold);
+		if (held == NULL) {
+			held = vmalloc(max_held * sizeof(void *));
+			if (held == NULL) {
+				sp16_free_order_va(va, order);
+				return NULL;
+			}
+		}
+		held[held_count] = va;
+		held_count++;
 		held_pages += step_pages;
 	}
 
-	sp16_release_hold_list(&hold, order);
+	sp16_release_held_blocks(held, held_count, order);
 	return NULL;
 }
 
@@ -523,10 +648,10 @@ static int sp16_relocate_payload_conflicts(struct sp16_payload_buf *buf,
 {
 	size_t i;
 	uint32_t phys;
-	struct page *safe_pg;
+	void *safe_pg;
 
 	for (i = 0U; i < buf->num_pages; i++) {
-		phys = (uint32_t)page_to_phys(buf->pages[i]);
+		phys = sp16_va_to_phys(buf->pages[i]);
 		if (sp16_phys_is_safe(phys, (uint32_t)PAGE_SIZE,
 				      dst_start, dst_bytes)) {
 			continue;
@@ -535,9 +660,8 @@ static int sp16_relocate_payload_conflicts(struct sp16_payload_buf *buf,
 		if (safe_pg == NULL) {
 			return -ENOMEM;
 		}
-		memcpy(page_address(safe_pg), page_address(buf->pages[i]),
-		       PAGE_SIZE);
-		__free_page(buf->pages[i]);
+		memcpy(safe_pg, buf->pages[i], PAGE_SIZE);
+		sp16_free_order_va(buf->pages[i], 0U);
 		buf->pages[i] = safe_pg;
 	}
 	return 0;
@@ -676,8 +800,10 @@ static int sp16_write_ramoops_marker(uint32_t fb_paddr, uint32_t wdt_armed_sec)
 
 	base = ioremap(SP16_RAMOOPS_MARKER_PHYS, PAGE_SIZE);
 	if (base == NULL) {
-		printk(KERN_ERR "kexec_ram: ioremap ramoops marker region failed\n");
-		return -ENOMEM;
+		printk(KERN_WARNING
+		       "kexec_ram: ioremap ramoops marker 0x%08x returned NULL; continuing handoff\n",
+		       (unsigned int)SP16_RAMOOPS_MARKER_PHYS);
+		return 0;
 	}
 
 	memset(hdr, 0, sizeof(hdr));
@@ -775,7 +901,7 @@ static size_t sp16_append_chunks_bounded(struct sp16_kexec_chunk *chunks,
 	for (i = 0U; i < buf->num_pages && rem > 0U; i++) {
 		chunk_bytes = (rem >= PAGE_SIZE) ? PAGE_SIZE : rem;
 		words = (uint32_t)((chunk_bytes + 3U) >> 2);
-		src_phys = (uint32_t)page_to_phys(buf->pages[i]);
+		src_phys = sp16_va_to_phys(buf->pages[i]);
 
 		if (cur_count > 0U && prev_full_page &&
 		    (chunks[cur_count - 1U].phys_src +
@@ -799,28 +925,211 @@ static size_t sp16_append_chunks_bounded(struct sp16_kexec_chunk *chunks,
 }
 
 #ifndef SP16_HOST_TEST
-static void sp16_gic_dist_mask_all(void)
+static inline uint32_t sp16_mmio_rd32(void __iomem *base, uint32_t off)
+{
+	return readl((const volatile void __iomem *)((const u8 __iomem *)base + off));
+}
+
+static inline void sp16_mmio_wr32(uint32_t val, void __iomem *base, uint32_t off)
+{
+	writel(val, (volatile void __iomem *)((u8 __iomem *)base + off));
+}
+
+static void sp16_map_one_mmio(void __iomem **slot, unsigned long phys, const char *name)
+{
+	if (*slot != NULL) {
+		return;
+	}
+	*slot = ioremap(phys, PAGE_SIZE);
+	if (*slot == NULL) {
+		printk(KERN_WARNING
+		       "kexec_ram: ioremap %s (0x%08lx) failed; continuing quiesce\n",
+		       name, phys);
+	}
+}
+
+static void sp16_map_quiesce_mmio(void)
+{
+	sp16_map_one_mmio(&g_mmio.ccm,   SP16_CCM_PHYS,      "CCM");
+	sp16_map_one_mmio(&g_mmio.fec0,  SP16_FEC0_PHYS,     "FEC0");
+	sp16_map_one_mmio(&g_mmio.usb,   SP16_USB_PHYS,      "USB");
+	sp16_map_one_mmio(&g_mmio.sdma,  SP16_SDMA_PHYS,     "SDMA");
+	sp16_map_one_mmio(&g_mmio.gpc,   SP16_GPC_PHYS,      "GPC");
+	sp16_map_one_mmio(&g_mmio.gpt1,  SP16_GPT1_PHYS,     "GPT1");
+	sp16_map_one_mmio(&g_mmio.scu,   SP16_SCU_PHYS,      "SCU/GICC");
+	sp16_map_one_mmio(&g_mmio.gicd,  SP16_GIC_DIST_PHYS, "GICD");
+	sp16_map_one_mmio(&g_mmio.pl310, SP16_PL310_PHYS,    "PL310");
+	sp16_map_one_mmio(&g_mmio.src,   SP16_SRC_PHYS,      "SRC");
+}
+
+static void sp16_unmap_one_mmio(void __iomem **slot)
+{
+	if (*slot != NULL) {
+		iounmap(*slot);
+		*slot = NULL;
+	}
+}
+
+static void sp16_unmap_quiesce_mmio(void)
+{
+	sp16_unmap_one_mmio(&g_mmio.src);
+	sp16_unmap_one_mmio(&g_mmio.pl310);
+	sp16_unmap_one_mmio(&g_mmio.gicd);
+	sp16_unmap_one_mmio(&g_mmio.scu);
+	sp16_unmap_one_mmio(&g_mmio.gpt1);
+	sp16_unmap_one_mmio(&g_mmio.gpc);
+	sp16_unmap_one_mmio(&g_mmio.sdma);
+	sp16_unmap_one_mmio(&g_mmio.usb);
+	sp16_unmap_one_mmio(&g_mmio.fec0);
+	sp16_unmap_one_mmio(&g_mmio.ccm);
+}
+
+static int sp16_ccm_clk_active(uint32_t ccgr_off, uint32_t mask)
+{
+	if (g_mmio.ccm == NULL) {
+		return 1;
+	}
+	return (sp16_mmio_rd32(g_mmio.ccm, ccgr_off) & mask) != 0U;
+}
+
+static void sp16_quiesce_usb_ctrl(void __iomem *usb_base, uint32_t ctrl_off)
+{
+	uint32_t val;
+	uint32_t i;
+
+	sp16_mmio_wr32(0U, usb_base, ctrl_off + SP16_USB_USBINTR);
+	val = sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_USBCMD);
+	val &= ~SP16_USB_USBCMD_STOP_MASK;
+	sp16_mmio_wr32(val, usb_base, ctrl_off + SP16_USB_USBCMD);
+	for (i = 0U; i < 10000U; i++) {
+		if ((sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_USBSTS) &
+		     SP16_USB_USBSTS_HCH) != 0U) {
+			break;
+		}
+		cpu_relax();
+	}
+}
+
+static void sp16_quiesce_silicon_pre_mm(void)
 {
 	uint32_t ctr;
 	uint32_t regs;
+	uint32_t val;
+	uint32_t iar;
 	uint32_t i;
 
-	if (g_gic_dist_base == NULL) {
-		return;
+	/* 1. Halt FEC0 DMA & IRQs (only if ENET AIPS clock gate is enabled) */
+	if (g_mmio.fec0 != NULL &&
+	    sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_ENET_MASK)) {
+		sp16_mmio_wr32(0U, g_mmio.fec0, SP16_FEC_EIMR);
+		sp16_mmio_wr32(SP16_FEC_ECR_RESET, g_mmio.fec0, SP16_FEC_ECR);
+		for (i = 0U; i < 1000U; i++) {
+			if ((sp16_mmio_rd32(g_mmio.fec0, SP16_FEC_ECR) &
+			     SP16_FEC_ECR_RESET) == 0U) {
+				break;
+			}
+			cpu_relax();
+		}
+		sp16_mmio_wr32(0U, g_mmio.fec0, SP16_FEC_ECR);
 	}
-	writel(0U,
-	       (volatile void __iomem *)((u8 __iomem *)g_gic_dist_base + SP16_GIC_DIST_CTRL));
-	ctr = readl((const volatile void __iomem *)((const u8 __iomem *)g_gic_dist_base + SP16_GIC_DIST_CTR));
-	regs = (ctr & 0x1FU) + 1U;
-	if (regs > 32U) {
-		regs = 32U;
+
+	/* 2. Halt USBH1 & USB_OTG DMA/schedules (only if USBOH3 clock gate is enabled) */
+	if (g_mmio.usb != NULL &&
+	    sp16_ccm_clk_active(SP16_CCM_CCGR6, SP16_CCM_CCGR6_USBOH3_MASK)) {
+		sp16_quiesce_usb_ctrl(g_mmio.usb, SP16_USBH1_OFF);
+		sp16_quiesce_usb_ctrl(g_mmio.usb, SP16_USB_OTG_OFF);
 	}
-	for (i = 0U; i < regs; i++) {
-		writel(0xFFFFFFFFU,
-		       (volatile void __iomem *)((u8 __iomem *)g_gic_dist_base +
-						 SP16_GIC_DIST_ENABLE_CLEAR + (i * 4U)));
+
+	/* 3. Halt SDMA engine (only if SDMA clock gate is enabled) */
+	if (g_mmio.sdma != NULL &&
+	    sp16_ccm_clk_active(SP16_CCM_CCGR5, SP16_CCM_CCGR5_SDMA_MASK)) {
+		sp16_mmio_wr32(1U, g_mmio.sdma, SP16_SDMA_RESET);
+		for (i = 0U; i < 1000U; i++) {
+			if ((sp16_mmio_rd32(g_mmio.sdma, SP16_SDMA_RESET) & 1U) == 0U) {
+				break;
+			}
+			cpu_relax();
+		}
 	}
+
+	/* 4. Mask GPC wakeup/interrupt mask registers IMR1..IMR4 */
+	if (g_mmio.gpc != NULL) {
+		sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gpc, SP16_GPC_IMR1);
+		sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gpc, SP16_GPC_IMR2);
+		sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gpc, SP16_GPC_IMR3);
+		sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gpc, SP16_GPC_IMR4);
+	}
+
+	/* 5. Stop & clear GPT1 (only if GPT IPG clock gate is enabled) */
+	if (g_mmio.gpt1 != NULL &&
+	    sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_GPT_MASK)) {
+		sp16_mmio_wr32(0U, g_mmio.gpt1, SP16_GPT_IR);
+		sp16_mmio_wr32(SP16_GPT_TSTAT_CLEAR_ALL, g_mmio.gpt1, SP16_GPT_TSTAT);
+		sp16_mmio_wr32(0U, g_mmio.gpt1, SP16_GPT_CR);
+	}
+
+	/* 6. Complete GICD & GICC disable, pending/active clear, and IAR->EOIR drain */
+	if (g_mmio.gicd != NULL) {
+		sp16_mmio_wr32(0U, g_mmio.gicd, SP16_GIC_DIST_CTRL);
+		ctr = sp16_mmio_rd32(g_mmio.gicd, SP16_GIC_DIST_CTR);
+		regs = (ctr & 0x1FU) + 1U;
+		if (regs > 32U) {
+			regs = 32U;
+		}
+		for (i = 0U; i < regs; i++) {
+			sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gicd,
+				       SP16_GIC_DIST_ENABLE_CLEAR + (i * 4U));
+			sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gicd,
+				       SP16_GIC_DIST_PENDING_CLEAR + (i * 4U));
+			sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gicd,
+				       SP16_GIC_DIST_ACTIVE_CLEAR + (i * 4U));
+		}
+		for (i = 0U; i < 4U; i++) {
+			sp16_mmio_wr32(0xFFFFFFFFU, g_mmio.gicd,
+				       SP16_GIC_DIST_CPENDSGIR + (i * 4U));
+		}
+	}
+	if (g_mmio.scu != NULL) {
+		for (i = 0U; i < 1024U; i++) {
+			iar = sp16_mmio_rd32(g_mmio.scu, SP16_GICC_OFF + SP16_GICC_IAR);
+			if ((iar & 0x3FFU) == SP16_GICC_SPURIOUS_IRQ) {
+				break;
+			}
+			sp16_mmio_wr32(iar, g_mmio.scu, SP16_GICC_OFF + SP16_GICC_EOIR);
+		}
+		sp16_mmio_wr32(0xF0U, g_mmio.scu, SP16_GICC_OFF + SP16_GICC_PMR);
+		sp16_mmio_wr32(0U, g_mmio.scu, SP16_GICC_OFF + SP16_GICC_CTLR);
+	}
+
+	/* 7. Cold-boot SMP reset: disable secondary cores in SRC & clear GPR3..8 + SCU tags */
+	if (g_mmio.src != NULL) {
+		val = sp16_mmio_rd32(g_mmio.src, SP16_SRC_SCR);
+		val &= ~SP16_SRC_SCR_CORE1_3_ENABLE;
+		sp16_mmio_wr32(val, g_mmio.src, SP16_SRC_SCR);
+		for (i = 0U; i < SP16_SRC_GPR_CLEAR_COUNT; i++) {
+			sp16_mmio_wr32(0U, g_mmio.src, SP16_SRC_GPR3 + (i * 4U));
+		}
+	}
+	if (g_mmio.scu != NULL) {
+		sp16_mmio_wr32(0U, g_mmio.scu, SP16_SCU_CPU_STATUS);
+		sp16_mmio_wr32(0xFFFFU, g_mmio.scu, SP16_SCU_INVALIDATE);
+	}
+
+	/* 8. Reset CCM_CLPCR to safe RUN state so dirty 3.0.101 LPM bits do not break WFI */
+	if (g_mmio.ccm != NULL) {
+		sp16_mmio_wr32(SP16_CCM_CLPCR_SAFE_RUN, g_mmio.ccm, SP16_CCM_CLPCR);
+	}
+
 	wmb();
+}
+
+static void sp16_pl310_clear_intr(void)
+{
+	if (g_mmio.pl310 != NULL) {
+		sp16_mmio_wr32(SP16_PL310_INTR_CLEAR_ALL,
+			       g_mmio.pl310, SP16_PL310_INTR_CLEAR);
+		wmb();
+	}
 }
 #endif
 
@@ -833,15 +1142,15 @@ SP16_TESTABLE void sp16_kexec_ring0_quiesce_and_jump(
 	local_irq_disable();
 	local_fiq_disable();
 #ifndef SP16_HOST_TEST
-	sp16_gic_dist_mask_all();
+	sp16_quiesce_silicon_pre_mm();
 #endif
 	setup_mm_fn(0);
-	if (g_proc_fin_fn != NULL) {
-		g_proc_fin_fn();
-	}
 	flush_fn();
 	outer_flush_all();
 	outer_disable();
+#ifndef SP16_HOST_TEST
+	sp16_pl310_clear_intr();
+#endif
 	dsb();
 	isb();
 
@@ -860,7 +1169,7 @@ static int sp16_pack_buffer_pages(struct sp16_payload_buf *dst,
 				  const uint8_t *src, size_t len)
 {
 	size_t copied;
-	struct page *pg;
+	void *pg;
 	int rc;
 
 	rc = sp16_payload_init(dst, len);
@@ -880,7 +1189,7 @@ static int sp16_pack_buffer_pages(struct sp16_payload_buf *dst,
 		if (chunk > PAGE_SIZE) {
 			chunk = PAGE_SIZE;
 		}
-		memcpy(page_address(pg), src + copied, chunk);
+		memcpy(pg, src + copied, chunk);
 		copied += chunk;
 	}
 	dst->bytes = len;
@@ -913,9 +1222,9 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	size_t max_chunks;
 	size_t chunk_count;
 	unsigned int chunks_order;
-	struct page *tramp_page;
-	struct page *args_page;
-	struct page *chunks_page;
+	void *tramp_page;
+	void *args_page;
+	void *chunks_page;
 	void *tramp_virt;
 	uint32_t tramp_phys;
 	uint32_t args_phys;
@@ -1011,6 +1320,10 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		if (dtb_cap > (size_t)SP16_DTB_MAX_SIZE) {
 			dtb_cap = (size_t)SP16_DTB_MAX_SIZE;
 		}
+		if ((0xFFFFFFFFU - total_dst_bytes) < SP16_ZIMAGE_BSS_PAD_BYTES) {
+			return -EINVAL;
+		}
+		total_dst_bytes += SP16_ZIMAGE_BSS_PAD_BYTES;
 		if ((0xFFFFFFFFU - total_dst_bytes) < (uint32_t)dtb_cap) {
 			return -EINVAL;
 		}
@@ -1130,25 +1443,25 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	}
 	args_page = sp16_alloc_safe_order_pages(0U, image_dst, total_dst_bytes);
 	if (args_page == NULL) {
-		__free_page(tramp_page);
+		sp16_free_order_va(tramp_page, 0U);
 		sp16_payload_free(&patched_dtb);
 		return -ENOMEM;
 	}
 	chunks_page = sp16_alloc_safe_order_pages(chunks_order,
 						  image_dst, total_dst_bytes);
 	if (chunks_page == NULL) {
-		__free_page(args_page);
-		__free_page(tramp_page);
+		sp16_free_order_va(args_page, 0U);
+		sp16_free_order_va(tramp_page, 0U);
 		sp16_payload_free(&patched_dtb);
 		return -ENOMEM;
 	}
 
-	tramp_virt = page_address(tramp_page);
-	tramp_phys = (uint32_t)page_to_phys(tramp_page);
-	args = (struct sp16_kexec_trampoline_args *)page_address(args_page);
-	args_phys = (uint32_t)page_to_phys(args_page);
-	chunks = (struct sp16_kexec_chunk *)page_address(chunks_page);
-	chunks_phys = (uint32_t)page_to_phys(chunks_page);
+	tramp_virt = tramp_page;
+	tramp_phys = sp16_va_to_phys(tramp_page);
+	args = (struct sp16_kexec_trampoline_args *)args_page;
+	args_phys = sp16_va_to_phys(args_page);
+	chunks = (struct sp16_kexec_chunk *)chunks_page;
+	chunks_phys = sp16_va_to_phys(chunks_page);
 
 	chunk_count = 0U;
 	chunk_count = sp16_append_chunks_bounded(chunks, chunk_count,
@@ -1178,8 +1491,8 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		args->r1_val = 0xFFFFFFFFU;
 		args->r2_val = dtb_dst;
 	} else {
-		args->r1_val = atags_addr ? SP16_MACH_TYPE_MX6Q_SABRESD : 0xFFFFFFFFU;
-		args->r2_val = atags_addr ? (uint32_t)atags_addr : 0U;
+		args->r1_val = 0xFFFFFFFFU;
+		args->r2_val = 0U;
 	}
 	args->chunk_count = (uint32_t)chunk_count;
 	args->chunks_phys = chunks_phys;
@@ -1192,9 +1505,9 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		rc = sp16_write_ramoops_marker(fb_smem_start,
 					       (uint32_t)wdt_timeout_sec);
 		if (rc != 0) {
-			__free_pages(chunks_page, chunks_order);
-			__free_page(args_page);
-			__free_page(tramp_page);
+			sp16_free_order_va(chunks_page, chunks_order);
+			sp16_free_order_va(args_page, 0U);
+			sp16_free_order_va(tramp_page, 0U);
 			sp16_payload_free(&patched_dtb);
 			return rc;
 		}
@@ -1203,23 +1516,16 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	if (wdt_timeout_sec >= 10U && wdt_timeout_sec <= 128U) {
 		rc = sp16_arm_imx2_wdt((uint32_t)wdt_timeout_sec);
 		if (rc != 0) {
-			__free_pages(chunks_page, chunks_order);
-			__free_page(args_page);
-			__free_page(tramp_page);
+			sp16_free_order_va(chunks_page, chunks_order);
+			sp16_free_order_va(args_page, 0U);
+			sp16_free_order_va(tramp_page, 0U);
 			sp16_payload_free(&patched_dtb);
 			return rc;
 		}
 	}
 
 #ifndef SP16_HOST_TEST
-	if (g_gic_dist_base == NULL) {
-		g_gic_dist_base = ioremap(SP16_GIC_DIST_PHYS, PAGE_SIZE);
-		if (g_gic_dist_base == NULL) {
-			printk(KERN_WARNING
-			       "kexec_ram: ioremap GIC dist 0x%08lx failed; continuing with local IRQ/FIQ mask\n",
-			       SP16_GIC_DIST_PHYS);
-		}
-	}
+	sp16_map_quiesce_mmio();
 #endif
 
 	g_state.booting = 1;
@@ -1243,7 +1549,7 @@ static int sp16_load_l1_image(const char *path)
 	loff_t pos;
 	struct sp16_payload_buf buf;
 	mm_segment_t old_fs;
-	struct page *pg;
+	void *pg;
 	ssize_t nread;
 	size_t to_read;
 	int rc;
@@ -1305,7 +1611,7 @@ static int sp16_load_l1_image(const char *path)
 		if (to_read > PAGE_SIZE) {
 			to_read = PAGE_SIZE;
 		}
-		nread = vfs_read(filp, (char __user *)page_address(pg),
+		nread = vfs_read(filp, (char __user *)pg,
 				 to_read, &pos);
 		if (nread < 0) {
 			rc = (int)nread;
@@ -1322,7 +1628,7 @@ static int sp16_load_l1_image(const char *path)
 			uint32_t z_start;
 			uint32_t z_end;
 
-			hdr = (const uint8_t *)page_address(pg);
+			hdr = (const uint8_t *)pg;
 			if (sp16_le32(hdr + 0x24) != SP16_ZIMAGE_MAGIC) {
 				rc = -EINVAL;
 				break;
@@ -1417,7 +1723,7 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 	size_t remaining;
 	size_t offset_in_page;
 	size_t chunk;
-	struct page *pg;
+	void *pg;
 	uint8_t *kaddr;
 	int rc;
 
@@ -1484,7 +1790,7 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 		if (chunk > remaining) {
 			chunk = remaining;
 		}
-		kaddr = (uint8_t *)page_address(pg);
+		kaddr = (uint8_t *)pg;
 		if (copy_from_user(kaddr + offset_in_page, ubuf, chunk) != 0UL) {
 			sess->error = -EFAULT;
 			sp16_payload_free(&sess->pending);
@@ -1504,7 +1810,7 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 			uint32_t z_start;
 			uint32_t z_end;
 
-			hdr = (const uint8_t *)page_address(sess->pending.pages[0]);
+			hdr = (const uint8_t *)sess->pending.pages[0];
 			if (sp16_le32(hdr + 0x24) != SP16_ZIMAGE_MAGIC) {
 				sess->error = -EINVAL;
 				sp16_payload_free(&sess->pending);
@@ -1526,7 +1832,7 @@ static ssize_t sp16_proc_staging_write(struct file *file,
 			   sess->pending.bytes >= SP16_DTB_MIN_SIZE) {
 			uint32_t totalsize;
 
-			hdr = (const uint8_t *)page_address(sess->pending.pages[0]);
+			hdr = (const uint8_t *)sess->pending.pages[0];
 			if (sp16_be32(hdr) != SP16_FDT_MAGIC) {
 				sess->error = -EINVAL;
 				sp16_payload_free(&sess->pending);
@@ -1865,7 +2171,6 @@ SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 	if (rc != 0) {
 		return rc;
 	}
-	g_proc_fin_fn = (sp16_flush_cache_fn_t)kallsyms_lookup_name("cpu_v7_proc_fin");
 	if (cmdline != NULL && cmdline[0] != '\0') {
 		rc = sp16_kexec_validate_cmdline(cmdline, strlen(cmdline),
 						 g_state.cmdline,
@@ -1928,10 +2233,7 @@ SP16_TESTABLE void __exit sp16_kexec_ram_exit(void)
 	sp16_payload_free(&g_state.dtb);
 	sp16_payload_free(&g_state.image);
 #ifndef SP16_HOST_TEST
-	if (g_gic_dist_base != NULL) {
-		iounmap(g_gic_dist_base);
-		g_gic_dist_base = NULL;
-	}
+	sp16_unmap_quiesce_mmio();
 #endif
 	mutex_unlock(&g_state.lock);
 	printk(KERN_INFO "kexec_ram: unloaded cleanly\n");

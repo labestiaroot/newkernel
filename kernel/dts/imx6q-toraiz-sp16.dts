@@ -275,19 +275,44 @@
 
 /*
  * Route PLL4_AUDIO via ANACLK1 (LVDS1_IN, 22,579,200 Hz from IC3502 CY2302SXI-1
- * gated by GPIO7_IO12 CLK_CONT, ERR-07) to feed SSI1/SSI2/SSI3 cleanly.
+ * gated by GPIO7_IO12 CLK_CONT, ERR-07) to feed SSI1/SSI2/SSI3 cleanly, and
+ * route LDB_DI0_SEL to PLL5_VIDEO_DIV for CWX4352 800x480 LVDS0 display timing.
  */
 &clks {
 	assigned-clocks = <&clks IMX6QDL_PLL4_BYPASS_SRC>,
 			  <&clks IMX6QDL_PLL4_BYPASS>,
 			  <&clks IMX6QDL_CLK_SSI1_SEL>,
 			  <&clks IMX6QDL_CLK_SSI2_SEL>,
-			  <&clks IMX6QDL_CLK_SSI3_SEL>;
+			  <&clks IMX6QDL_CLK_SSI3_SEL>,
+			  <&clks IMX6QDL_CLK_LDB_DI0_SEL>;
 	assigned-clock-parents = <&clks IMX6QDL_CLK_LVDS1_IN>,
 				 <&clks IMX6QDL_PLL4_BYPASS_SRC>,
 				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
 				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
-				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>;
+				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
+				 <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>;
+};
+
+/*
+ * MCIMX6Q5EYM10AD is rated up to 996 MHz on SP-16's fixed 1.25 V LDO-bypass
+ * PFUZE100 SW1AB/SW1C rails; drop the invalid 1200 MHz OPP and pu-supply.
+ */
+&cpu0 {
+	/delete-property/ pu-supply;
+	operating-points = <
+		/* kHz    uV */
+		996000  1250000
+		852000  1250000
+		792000  1175000
+		396000  975000
+	>;
+	fsl,soc-operating-points = <
+		/* ARM kHz  SOC-PU uV */
+		996000	1250000
+		852000	1250000
+		792000	1175000
+		396000	1175000
+	>;
 };
 
 &ecspi1 {
@@ -343,8 +368,6 @@
 	pinctrl-0 = <&pinctrl_enet>;
 	phy-mode = "rmii";
 	phy-handle = <&ethphy1>;
-	phy-reset-gpios = <&gpio2 14 GPIO_ACTIVE_LOW>;
-	phy-reset-duration = <10>;
 	assigned-clocks = <&clks IMX6QDL_CLK_ENET_REF>;
 	assigned-clock-rates = <50000000>;
 	status = "okay";
@@ -353,13 +376,48 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		/*
+		 * IC2602 LAN8720A-CP RMII PHY:
+		 * Use PHY_POLL mode (matching stock 3.0.101 irq=-1) so GPIO2_IO13
+		 * strap variance cannot stall link detection, while preserving
+		 * MX6QDL_PAD_SD4_DAT5__GPIO2_IO13 in pinctrl_enet.
+		 */
 		ethphy1: ethernet-phy@1 {
 			reg = <1>;
-			interrupt-parent = <&gpio2>;
-			interrupts = <13 IRQ_TYPE_LEVEL_LOW>;
+			reset-gpios = <&gpio2 14 GPIO_ACTIVE_LOW>;
+			reset-assert-us = <10000>;
+			reset-deassert-us = <1000>;
 			smsc,disable-energy-detect;
 		};
 	};
+};
+
+/*
+ * Remove pd_pu (power-domain@1) while operating on fixed SW1C = 1.25 V
+ * LDO-bypass rails: drivers/pmdomain/imx/gpc.c iterates pgc children via
+ * for_each_child_of_node_scoped() (ignoring status = "disabled"), and toggling
+ * PU power/LDO froze real SP-16 hardware. Stage 5A will re-enable pd_pu safely
+ * alongside Etnaviv bring-up.
+ */
+&gpc {
+	pgc {
+		/delete-node/ power-domain@1;
+	};
+};
+
+&gpu_3d {
+	/delete-property/ power-domains;
+	status = "disabled";
+};
+
+&gpu_2d {
+	/delete-property/ power-domains;
+	status = "disabled";
+};
+
+&gpu_vg {
+	/delete-property/ power-domains;
+	status = "disabled";
 };
 
 &gpio1 {
@@ -459,20 +517,19 @@
 		interrupts = <13 IRQ_TYPE_LEVEL_LOW>;
 
 		regulators {
+			/* Fixed 1.25 V LDO-bypass rails (PFUZE100 SW1AB/SW1C, sp16-atlas rails) */
 			sw1a_reg: sw1ab {
-				regulator-min-microvolt = <925000>;
-				regulator-max-microvolt = <1425000>;
+				regulator-min-microvolt = <1250000>;
+				regulator-max-microvolt = <1250000>;
 				regulator-boot-on;
 				regulator-always-on;
-				regulator-ramp-delay = <6250>;
 			};
 
 			sw1c_reg: sw1c {
-				regulator-min-microvolt = <925000>;
-				regulator-max-microvolt = <1425000>;
+				regulator-min-microvolt = <1250000>;
+				regulator-max-microvolt = <1250000>;
 				regulator-boot-on;
 				regulator-always-on;
-				regulator-ramp-delay = <6250>;
 			};
 
 			sw2_reg: sw2 {
@@ -590,6 +647,9 @@
 
 &reg_pu {
 	vin-supply = <&sw1c_reg>;
+	regulator-min-microvolt = <1250000>;
+	regulator-max-microvolt = <1250000>;
+	regulator-allow-bypass;
 };
 
 &reg_soc {
@@ -670,6 +730,11 @@
 	non-removable;
 	vmmc-supply = <&reg_emmc_3v3>;
 	status = "okay";
+};
+
+&vpu {
+	/delete-property/ power-domains;
+	status = "disabled";
 };
 
 &wdog1 {

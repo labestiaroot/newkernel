@@ -174,17 +174,24 @@ if ! is_valid_ipv4_cidr "$NET_CIDR"; then
     NET_CIDR="169.254.16.16/16"
 fi
 
+carrier_final="unknown"
 if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
     "$IP_CMD" link set lo up 2>/dev/null || true
     "$IP_CMD" link set eth0 up 2>/dev/null || true
     if [ "$SANDBOX_MODE" != "1" ]; then
         carrier_wait=0
-        while [ "$carrier_wait" -lt 3 ]; do
+        while [ "$carrier_wait" -lt 6 ]; do
             if [ -r "$SYS_ROOT/class/net/eth0/carrier" ]; then
-                carrier_val=$(cat "$SYS_ROOT/class/net/eth0/carrier" 2>/dev/null || printf '0')
-                if [ "$carrier_val" = "1" ]; then
-                    break
-                fi
+                carrier_val=$(cat "$SYS_ROOT/class/net/eth0/carrier" 2>/dev/null || printf '')
+                case "$carrier_val" in
+                    1)
+                        carrier_final="1"
+                        break
+                        ;;
+                    0)
+                        carrier_final="0"
+                        ;;
+                esac
             fi
             sleep 1
             carrier_wait=$((carrier_wait + 1))
@@ -193,7 +200,16 @@ if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
     "$IP_CMD" addr flush dev eth0 2>/dev/null || true
     "$IP_CMD" addr add "$NET_CIDR" dev eth0 2>/dev/null || true
 fi
+if [ "$carrier_final" != "1" ] && [ -r "$SYS_ROOT/class/net/eth0/carrier" ]; then
+    carrier_val=$(cat "$SYS_ROOT/class/net/eth0/carrier" 2>/dev/null || printf '')
+    case "$carrier_val" in
+        0|1)
+            carrier_final="$carrier_val"
+            ;;
+    esac
+fi
 printf 'SP16_NET_UP: eth0 %s\n' "$NET_CIDR"
+printf 'SP16_NET_CARRIER: eth0 %s\n' "$carrier_final"
 
 if { command -v "$DROPBEAR_BIN" >/dev/null 2>&1 || [ -x "$DROPBEAR_BIN" ]; } && [ -s "$DROPBEAR_KEYS" ]; then
     if [ "$SANDBOX_MODE" != "1" ]; then

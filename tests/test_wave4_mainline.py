@@ -547,7 +547,7 @@ class TestWave4Stage3InitCompiledCAndSandbox(unittest.TestCase):
 
 
 class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
-    """Syntax and CLI argument guard checks for tests/qemu-smoke.sh."""
+    """Syntax, CLI argument guard, and runtime -append checks for tests/qemu-smoke.sh."""
 
     def test_qemu_smoke_sh_syntax_help_and_missing_image_guard(self) -> None:
         self.assertTrue(QEMU_SMOKE_SCRIPT.is_file(), f"Missing {QEMU_SMOKE_SCRIPT}")
@@ -574,6 +574,176 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
             )
             self.assertEqual(fail_proc.returncode, 1)
             self.assertIn("not found", fail_proc.stderr)
+
+    def test_qemu_smoke_sh_passes_fbdev_emulation_zero_without_initcall_blacklist(self) -> None:
+        with robust_tempdir() as sandbox:
+            bin_dir = sandbox / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            dummy_img = sandbox / "zImage-sp16-dtb"
+            dummy_img.write_bytes(b"DUMMY_ZIMAGE")
+            args_log = sandbox / "qemu_args.log"
+            args_log.write_text("", encoding="utf-8", newline="\n")
+
+            qemu_shim = bin_dir / "qemu-system-arm"
+            qemu_shim.write_text(
+                "\n".join(
+                    [
+                        "#!/bin/sh",
+                        'printf "%s\\n" "$@" > "$MOCK_QEMU_ARGS"',
+                        'printf "%s\\n" \\',
+                        '  "Linux version 6.12.120-sp16" \\',
+                        '  "Machine model: Pioneer DJ TORAIZ SP-16 (DWX3864)" \\',
+                        '  "ramoops: using 0x100000@0x4ff00000" \\',
+                        '  "SP16_STAGE3_INIT_START" \\',
+                        '  "SP16_UNAME: Linux 6.12.120-sp16" \\',
+                        '  "SP16_CPUS_ONLINE: 0-3" \\',
+                        '  "SP16_ZERO_FLASH_OK" \\',
+                        '  "SP16_STAGE3_INIT_READY"',
+                        'if [ "${MOCK_QEMU_OMIT_PASS:-0}" != "1" ]; then',
+                        '  printf "%s\\n" "SP16_QEMU_SMOKE_PASS"',
+                        "fi",
+                        "exit 0",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            os.chmod(qemu_shim, 0o755)
+
+            base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            env_vars = {
+                "PATH": f"{POSIX.to_posix(bin_dir)}:{base_path}",
+                "MOCK_QEMU_ARGS": POSIX.to_posix(args_log),
+            }
+            before_img_sha = hashlib.sha256(dummy_img.read_bytes()).hexdigest()
+            proc = POSIX.run(
+                [
+                    "sh",
+                    POSIX.to_posix(QEMU_SMOKE_SCRIPT),
+                    "--image",
+                    POSIX.to_posix(dummy_img),
+                ],
+                env_vars=env_vars,
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("qemu-smoke PASS", proc.stdout)
+
+            argv_lines = args_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("-append", argv_lines)
+            append_val = argv_lines[argv_lines.index("-append") + 1]
+            self.assertIn("drm_kms_helper.fbdev_emulation=0", append_val)
+            self.assertNotIn("initcall_blacklist", append_val)
+            self.assertEqual(
+                hashlib.sha256(dummy_img.read_bytes()).hexdigest(), before_img_sha
+            )
+
+            fail_env = dict(env_vars, MOCK_QEMU_OMIT_PASS="1")
+            fail_proc = POSIX.run(
+                [
+                    "sh",
+                    POSIX.to_posix(QEMU_SMOKE_SCRIPT),
+                    "--image",
+                    POSIX.to_posix(dummy_img),
+                ],
+                env_vars=fail_env,
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(fail_proc.returncode, 1)
+            self.assertIn("missing console milestone: SP16_QEMU_SMOKE_PASS", fail_proc.stderr)
+
+
+class TestWave4ConfigAndDtsWave7BContract(unittest.TestCase):
+    """Wave 7B silicon handoff & LDO-bypass assertions on sp16.config and DTS."""
+
+    def test_sp16_config_wave7b_ldo_bypass_and_atag_flags(self) -> None:
+        cfg_path = KERNEL_DIR / "configs" / "sp16.config"
+        self.assertTrue(cfg_path.is_file(), f"Missing {cfg_path}")
+        raw_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+
+        parsed: dict[str, str | None] = {}
+        for raw in raw_lines:
+            line = raw.strip()
+            if not line:
+                continue
+            m = re.match(r"^#\s*(CONFIG_[A-Za-z0-9_]+)\s+is not set$", line)
+            if m:
+                parsed[m.group(1)] = None
+                continue
+            if line.startswith("#"):
+                continue
+            if "=" in line:
+                key, val = line.split("=", 1)
+                parsed[key.strip()] = val.strip()
+
+        for disabled_sym in (
+            "CONFIG_ARM_ATAG_DTB_COMPAT",
+            "CONFIG_CPU_IDLE",
+            "CONFIG_ARM_IMX6Q_CPUFREQ",
+        ):
+            self.assertIn(disabled_sym, parsed, f"Missing {disabled_sym} directive")
+            self.assertIsNone(
+                parsed[disabled_sym], f"{disabled_sym} must not be set"
+            )
+            self.assertIn(f"# {disabled_sym} is not set", raw_lines)
+
+        self.assertEqual(parsed.get("CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED"), "y")
+
+    def test_dts_wave7b_ethphy1_ldo_bypass_gpc_clks_and_chosen(self) -> None:
+        dts_path = KERNEL_DIR / "dts" / "imx6q-toraiz-sp16.dts"
+        self.assertTrue(dts_path.is_file(), f"Missing {dts_path}")
+        dts_text = dts_path.read_text(encoding="utf-8")
+
+        chosen_block = extract_dts_block(dts_text, "chosen {")
+        self.assertNotIn("initcall_blacklist", chosen_block)
+        bootargs_match = re.search(r'bootargs\s*=\s*"([^"]*)";', chosen_block)
+        self.assertIsNotNone(bootargs_match)
+        assert bootargs_match is not None
+        self.assertNotIn("initcall_blacklist", bootargs_match.group(1))
+
+        fec_block = extract_dts_block(dts_text, "&fec {")
+        self.assertNotIn("phy-reset-gpios", fec_block)
+        ethphy1_block = extract_dts_block(fec_block, "ethphy1: ethernet-phy@1 {")
+        self.assertRegex(
+            ethphy1_block,
+            r"reset-gpios\s*=\s*<&gpio2\s+14\s+GPIO_ACTIVE_LOW>\s*;",
+        )
+        self.assertIn("reset-assert-us = <10000>;", ethphy1_block)
+        self.assertIn("reset-deassert-us = <1000>;", ethphy1_block)
+        self.assertNotIn("interrupts", ethphy1_block)
+
+        pmic_block = extract_dts_block(dts_text, "pmic: pfuze100@8 {")
+        regs_block = extract_dts_block(pmic_block, "regulators {")
+        for rail in ("sw1a_reg: sw1ab {", "sw1c_reg: sw1c {"):
+            rail_block = extract_dts_block(regs_block, rail)
+            min_line = next(
+                ln for ln in rail_block.splitlines() if "regulator-min-microvolt" in ln
+            )
+            max_line = next(
+                ln for ln in rail_block.splitlines() if "regulator-max-microvolt" in ln
+            )
+            self.assertEqual(parse_dts_cells(min_line), [1250000])
+            self.assertEqual(parse_dts_cells(max_line), [1250000])
+
+        gpc_block = extract_dts_block(dts_text, "&gpc {")
+        pgc_block = extract_dts_block(gpc_block, "pgc {")
+        self.assertRegex(pgc_block, r"/delete-node/\s+power-domain@1\s*;")
+
+        clks_block = extract_dts_block(dts_text, "&clks {")
+        clks_match = re.search(r"assigned-clocks\s*=\s*([^;]+);", clks_block, re.S)
+        parents_match = re.search(
+            r"assigned-clock-parents\s*=\s*([^;]+);", clks_block, re.S
+        )
+        self.assertIsNotNone(clks_match)
+        self.assertIsNotNone(parents_match)
+        assert clks_match is not None and parents_match is not None
+        assigned_clks = re.findall(r"<&clks\s+([A-Z0-9_]+)>", clks_match.group(1))
+        assigned_parents = re.findall(r"<&clks\s+([A-Z0-9_]+)>", parents_match.group(1))
+        self.assertEqual(len(assigned_clks), len(assigned_parents))
+        self.assertIn("IMX6QDL_CLK_LDB_DI0_SEL", assigned_clks)
+        ldb_idx = assigned_clks.index("IMX6QDL_CLK_LDB_DI0_SEL")
+        self.assertEqual(assigned_parents[ldb_idx], "IMX6QDL_CLK_PLL5_VIDEO_DIV")
 
 
 class TestWave4DtbAndImageArtifacts(unittest.TestCase):
@@ -741,9 +911,54 @@ class TestWave4DtbAndImageArtifacts(unittest.TestCase):
                 )
                 dts_out = dtc_decompile.stdout
 
+                chosen_out = extract_dts_block(dts_out, "chosen {")
+                self.assertNotIn("initcall_blacklist", chosen_out)
+
                 eth_block = extract_dts_block(dts_out, "ethernet@2188000 {")
                 self.assertIn('phy-mode = "rmii";', eth_block)
                 self.assertNotIn('phy-mode = "rgmii"', eth_block)
+                self.assertNotIn("phy-reset-gpios", eth_block)
+                phy_out = extract_dts_block(eth_block, "ethernet-phy@1 {")
+                reset_line = next(
+                    ln for ln in phy_out.splitlines() if "reset-gpios =" in ln
+                )
+                reset_cells = parse_dts_cells(reset_line)
+                self.assertEqual(len(reset_cells), 3)
+                self.assertEqual(reset_cells[1:], [14, 1])
+                self.assertNotIn("interrupts", phy_out)
+
+                sw1ab_out = extract_dts_block(dts_out, "sw1ab {")
+                sw1c_out = extract_dts_block(dts_out, "sw1c {")
+                for rail_out in (sw1ab_out, sw1c_out):
+                    rmin = next(
+                        ln for ln in rail_out.splitlines() if "regulator-min-microvolt =" in ln
+                    )
+                    rmax = next(
+                        ln for ln in rail_out.splitlines() if "regulator-max-microvolt =" in ln
+                    )
+                    self.assertEqual(parse_dts_cells(rmin), [1250000])
+                    self.assertEqual(parse_dts_cells(rmax), [1250000])
+
+                gpc_out = extract_dts_block(dts_out, "gpc@20dc000 {")
+                pgc_out = extract_dts_block(gpc_out, "pgc {")
+                self.assertIn("power-domain@0 {", pgc_out)
+                self.assertNotIn("power-domain@1", pgc_out)
+
+                ccm_out = extract_dts_block(dts_out, "clock-controller@20c4000 {")
+                clks_line = next(
+                    ln for ln in ccm_out.splitlines() if "assigned-clocks =" in ln
+                )
+                parents_line = next(
+                    ln for ln in ccm_out.splitlines() if "assigned-clock-parents =" in ln
+                )
+                clk_cells = parse_dts_cells(clks_line)
+                parent_cells = parse_dts_cells(parents_line)
+                self.assertEqual(len(clk_cells), len(parent_cells))
+                clk_pairs = list(zip(clk_cells[0::2], clk_cells[1::2]))
+                parent_pairs = list(zip(parent_cells[0::2], parent_cells[1::2]))
+                ldb_pair_indices = [idx for idx, (_ph, cid) in enumerate(clk_pairs) if cid == 33]
+                self.assertEqual(len(ldb_pair_indices), 1)
+                self.assertEqual(parent_pairs[ldb_pair_indices[0]][1], 195)
 
                 ramoops_block = extract_dts_block(dts_out, "ramoops@4ff00000 {")
                 ramoops_reg = next(

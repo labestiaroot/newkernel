@@ -1,6 +1,6 @@
 # `tests/` — Forensic QA, Boundary Fuzzing & SoD Agent Rules
 
-> **Scope:** `projects/newkernel/tests/` (`testDirs` verification harness for Wave 0–6 gates).
+> **Scope:** `projects/newkernel/tests/` (`testDirs` verification harness for Wave 0–8 gates, including integrated Wave 7B HIL regressions).
 
 ## 1. Separation of Duties (`INV-13` — `craftsman.config.json`)
 - **Strict Boundary:** Only `qa-test-engineer` creates or modifies files in `tests/`. NEVER create or modify files in `loader/`, `stub/`, `stock-kbuild/`, `kernel/`, `initramfs/`, `bootmenu-app/`, `tools/`, `toolchain/`, or `docs/`.
@@ -16,5 +16,5 @@
 - **Zero-Flash & Host Discipline:** Never target `/dev/mtd*`, `/dev/mmcblk0*`, or `/sys/class/backlight/backlight*`, and never invoke `node -e`, `python -c`, or `rm -rf`.
 
 ## Studio v0.5.2 Reference
-- Consult `../docs/atlas/INDEX.md` and `../craftsman.config.json` (`v0.5.2`) for Wave 0–6 contracts, `federatedVaults`, and tree topology invariants.
+- Consult `../docs/atlas/INDEX.md` and `../craftsman.config.json` (`v0.5.2`) for Wave 0–8 contracts, `federatedVaults`, and tree topology invariants.
 - Enforce 2-pass SoD when offloading test generation via `opencode-qa-offload.js --mode build --role qa-test-engineer --model auto-free`.

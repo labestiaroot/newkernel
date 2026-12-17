@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 LOADER_DIR = REPO_ROOT / "loader"
 FB_POSTCODE_DIR = REPO_ROOT / "initramfs" / "fb_postcode"
 RAMOOPS_DIR = REPO_ROOT / "initramfs" / "ramoops"
+INIT_SCRIPT = REPO_ROOT / "initramfs" / "init"
 LAUNCH_SCRIPT = REPO_ROOT / "bootmenu-app" / "launch-kernel.sh"
 STOCK_KBUILD_DIR = REPO_ROOT / "stock-kbuild"
 EXTRACT_SYMVERS = STOCK_KBUILD_DIR / "extract_symvers.py"
@@ -1292,6 +1293,126 @@ class TestWave3ModuleAbi(unittest.TestCase):
                 hashlib.sha256(symvers_path.read_bytes()).hexdigest(),
                 before_symvers_sha,
             )
+
+
+class TestWave3InitNetCarrierSandbox(unittest.TestCase):
+    """Wave 7B: Verify initramfs/init SANDBOX_MODE=1 emits SP16_NET_CARRIER alongside SP16_NET_UP & SP16_ZERO_FLASH_OK."""
+
+    def _run_init_with_carrier(
+        self,
+        *,
+        carrier_content: str | None,
+        cmdline_text: str,
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], dict[str, str], list[str]]:
+        with robust_tempdir() as sandbox:
+            bin_dir = sandbox / "bin"
+            proc_dir = sandbox / "proc"
+            sys_dir = sandbox / "sys"
+            eth0_dir = sys_dir / "class" / "net" / "eth0"
+            fb_dev = sandbox / "fb0"
+            keys_file = sandbox / "authorized_keys"
+            ip_log = sandbox / "ip.log"
+            db_log = sandbox / "dropbear.log"
+            fb_log = sandbox / "fb.log"
+
+            for d in (bin_dir, proc_dir, eth0_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            fb_dev.write_bytes(b"\x00" * 16)
+            (proc_dir / "mounts").write_text(
+                "tmpfs /run tmpfs rw 0 0\n/dev/mmcblk0p1 /mnt/emmc vfat ro 0 0\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (proc_dir / "cmdline").write_text(cmdline_text, encoding="utf-8", newline="\n")
+            keys_file.write_text(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnlySandbox test@example.invalid\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            for f in (ip_log, db_log, fb_log):
+                f.write_text("", encoding="utf-8", newline="\n")
+
+            if carrier_content is not None:
+                (eth0_dir / "carrier").write_text(
+                    carrier_content, encoding="utf-8", newline="\n"
+                )
+
+            for name, env_var in (
+                ("ip", "MOCK_IP_LOG"),
+                ("dropbear", "MOCK_DB_LOG"),
+                ("sp16-fb-postcode", "MOCK_FB_LOG"),
+            ):
+                shim = bin_dir / name
+                shim.write_text(
+                    f'#!/bin/sh\necho "$*" >> "${env_var}"\nexit 0\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                os.chmod(shim, 0o755)
+
+            before_sys_proc = snapshot_tree(sys_dir)
+            before_sys_proc.update(
+                {f"proc/{k}": v for k, v in snapshot_tree(proc_dir).items()}
+            )
+
+            env_vars = {
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "SP16_SANDBOX_MODE": "1",
+                "SP16_PROC_ROOT": POSIX.to_posix(proc_dir),
+                "SP16_SYS_ROOT": POSIX.to_posix(sys_dir),
+                "SP16_FB_DEV": POSIX.to_posix(fb_dev),
+                "SP16_FB_TOOL": POSIX.to_posix(bin_dir / "sp16-fb-postcode"),
+                "SP16_IP_CMD": POSIX.to_posix(bin_dir / "ip"),
+                "SP16_DROPBEAR_BIN": POSIX.to_posix(bin_dir / "dropbear"),
+                "SP16_DROPBEAR_KEYS": POSIX.to_posix(keys_file),
+                "MOCK_IP_LOG": POSIX.to_posix(ip_log),
+                "MOCK_DB_LOG": POSIX.to_posix(db_log),
+                "MOCK_FB_LOG": POSIX.to_posix(fb_log),
+            }
+            proc = POSIX.run(
+                ["sh", POSIX.to_posix(INIT_SCRIPT)], env_vars=env_vars, cwd=REPO_ROOT
+            )
+
+            after_sys_proc = snapshot_tree(sys_dir)
+            after_sys_proc.update(
+                {f"proc/{k}": v for k, v in snapshot_tree(proc_dir).items()}
+            )
+            tmp_files = [
+                p.relative_to(sandbox).as_posix()
+                for p in sandbox.rglob("*.tmp")
+            ]
+            return proc, before_sys_proc, after_sys_proc, tmp_files
+
+    def test_sandbox_mode_emits_net_carrier_0_1_and_unknown(self) -> None:
+        cases = [
+            ("carrier_down_0", "0\n", "console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n", "192.0.2.16/24", "0"),
+            ("carrier_up_1", "1\n", "console=ttymxc0,115200\n", "169.254.16.16/16", "1"),
+            ("carrier_missing_unknown", None, "console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n", "192.0.2.16/24", "unknown"),
+            ("carrier_invalid_2_unknown", "2\n", "console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n", "192.0.2.16/24", "unknown"),
+            ("carrier_empty_unknown", "", "console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n", "192.0.2.16/24", "unknown"),
+        ]
+        for label, carrier_val, cmdline, expected_cidr, expected_carrier in cases:
+            with self.subTest(case=label):
+                proc, before, after, tmp_files = self._run_init_with_carrier(
+                    carrier_content=carrier_val,
+                    cmdline_text=cmdline,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                lines = proc.stdout.splitlines()
+                self.assertIn("SP16_ZERO_FLASH_OK", lines)
+                self.assertIn(f"SP16_NET_UP: eth0 {expected_cidr}", lines)
+                self.assertIn(f"SP16_NET_CARRIER: eth0 {expected_carrier}", lines)
+                self.assertIn("SP16_STAGE3_INIT_READY", lines)
+                self.assertLess(
+                    lines.index("SP16_ZERO_FLASH_OK"),
+                    lines.index(f"SP16_NET_UP: eth0 {expected_cidr}"),
+                )
+                self.assertLess(
+                    lines.index(f"SP16_NET_UP: eth0 {expected_cidr}"),
+                    lines.index(f"SP16_NET_CARRIER: eth0 {expected_carrier}"),
+                )
+                self.assertEqual(before, after)
+                self.assertEqual(tmp_files, [])
 
 
 if __name__ == "__main__":

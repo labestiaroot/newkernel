@@ -4,26 +4,28 @@ title: "TORAIZ SP-16 NewKernel Architecture Atlas — Master Navigation & Teleme
 domain: architecture
 topic: atlas-index
 status: active
-verified_commit: 0f2e6a9320ad7117d32c5ca95f37c46b96463e35
+verified_commit: e229c32b2ff8714ede894dd43b6c7277682564ad
 code_anchors:
   - craftsman.config.json
   - bootmenu-app/app.ini
   - bootmenu-app/launch-kernel.sh
   - loader/kexec_ram.c#sp16_kexec_execute_handoff
+  - loader/kexec_ram.c#sp16_quiesce_silicon_pre_mm
   - stub/kexec_trampoline.S
   - kernel/dts/imx6q-toraiz-sp16.dts
   - kernel/configs/sp16.config
+  - kernel/patches/0002-watchdog-imx2-wdt-ping-when-running.patch
   - initramfs/stage3_init.c#run_pid1_init
   - tests/run-all.sh
 ---
 
 # TORAIZ SP-16 `newkernel` Architecture Atlas (`v1.0.0`)
 
-> **Repository Baseline:** `labestiaroot/newkernel` (`main` @ `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b`, tag `v1.0.0`, `GPL-2.0-only`, `INV-FW-03` Clean-Room)  
-> **Target Silicon:** Pioneer DJ TORAIZ SP-16 (`DWX3864 MAIN ASSY`, NXP `MCIMX6Q5EYM10AD` i.MX6Quad, `1 GiB` DDR3 `0x10000000..0x4FFFFFFF`)  
+> **Repository Baseline:** `labestiaroot/newkernel` (`main` @ `e229c32b2ff8714ede894dd43b6c7277682564ad`, tag `v1.0.0`, `GPL-2.0-only`, `INV-FW-03` Clean-Room)  
+> **Target Silicon:** Pioneer DJ TORAIZ SP-16 (`DWX3864 MAIN ASSY`, NXP `MCIMX6Q5EYM10AD` i.MX6Quad `rev 1.5 / TO1.5`, `1 GiB` DDR3 `0x10000000..0x4FFFFFFF`)  
 > **Stock Firmware Baseline:** `Linux 3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7` (`VMSPLIT_2G`, `PL310` L2, `galcore`, `bootmenu 1.3.0`)  
-> **Mainline Target:** `Linux 6.12.120` LTS (`ARMv7`, `imx_v7_defconfig` + `sp16.config`, `etnaviv` DRM/KMS, embedded `initramfs`)  
-> **Adjudication Status:** Host/QEMU/CI `v1.0.0` baseline verified; **`HF-01..HF-04` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b`; Wave 8 (Triple-SSI ASoC, `ak4452` codec, DTS GPIOs `PA-03a`/`PA-10`/`PA-18`, `sp16-dsf-probe`) RESOLVED at `0b327b573c299746508813449958282fbfe1d42c`; retained open roadmap gaps: physical SP-16 HIL bring-up (Wave 7), `sp16-hal` linux612 backend (Wave 9), and future Go-Public clean mirror (`P0-01` `refs/pull/1/head`, `PRIVATE` retained). **Physical SP-16 HIL = NO-GO** and **Existing `origin` Go-Public = NO-GO (`PRIVATE` retained)** until HIL bring-up and clean mirror land.
+> **Mainline Target:** `Linux 6.12.120` LTS (`ARMv7`, `imx_v7_defconfig` + `sp16.config`, `CWX4352` LVDS `imx-drm`, embedded `initramfs`; `etnaviv` deferred to Stage 5A)  
+> **Adjudication & HIL Status:** Host/QEMU/CI `97/97 OK` certified at `e229c32` (`HF-01..HF-04` + Wave 8 + Wave 7A/7B silicon fixes `41a3187`). **Wave 7A/7B Real-Silicon Milestone (`[OBSERVED-HW-LIVE]`):** first-ever Mainline `6.12.120-sp16` kernel + `/init` (`Run /init as init process` -> `SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up`, plus Tux + Band 4 Yellow + Band 5 Green on LCD) achieved on physical SP-16; all `11` real-HW bugs fixed in `e8da542..41a3187`. **Pending next single HIL boot:** live `ssh root@${SP16_IP}` + 4-core SMP certification (`[PENDING-HIL-VERIFICATION]`, see [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md)). Retained roadmap gaps: Stage 5A `pd_pu`/`etnaviv` (`0x1F` `VDD_PU` bypass), `sp16-hal` `linux612` backend (Wave 9), and Go-Public clean mirror (`P0-01` `refs/pull/1/head`, `PRIVATE` retained).
 
 ---
 
@@ -47,11 +49,11 @@ flowchart TD
 | Layer / Stage | Implementation Status `[OBSERVED-CODE-VERIFIED]` | Hardware / Runtime Truth `[OBSERVED-HW-LIVE]` / `[ADJUDICATED-GAP]` |
 | :--- | :--- | :--- |
 | **Stock Kbuild & ABI (`stock-kbuild/`)** | `Module.symvers` (`5,099` CRCs), `15/15` stock `.ko` parity, `hello_probe.ko` exact `vermagic` | `[OBSERVED-CODE-VERIFIED]` ABI parity certified; `build-symvers.sh` defaults `WORK_DIR` inside `C:\` unless overridden (`PA-17`). |
-| **`bootmenu` Launcher (`bootmenu-app/`)** | `BOOTMENU_UNIT=sp16` gate, `SIGKILL`-safe `EP085_Main_R` `SIGTERM`, RO remount, `cpu1..3` offline | `[RESOLVED HF-01]` Fail-closed `SHA256SUMS.txt` + `bootmenu` kill + `TX[102]=1` `Trap C` + FDs `>=3` + multi-token `cmdline` + `128m` tmpfs + watchdog abort; `sp16_fb_paddr` forwarded (`PB-02`, `PB-03`, `PB-10`, `NEW-3a` RESOLVED). |
-| **Ring-0 Loader & Stub (`loader/`, `stub/`)** | Stackless `<= 4 KiB` ARMv7 trampoline (`0x53503136`), DDR3 collision relocation, `WDOG1` arming | `[RESOLVED HF-01]` FDT v17 validation + `sp16_fdt_patch_chosen()` (`/chosen` bootargs + initrd); `setup_mm_for_reboot(0)` -> final `cpu_v7_proc_fin` + PL310 + L1 D-cache clean (`DCCISW`) + GIC mask in `stub/kexec_trampoline.S` (`328 B`, `0` relocs); `ramoops` tail `0x4FFFF000` (`PA-01`, `PA-02`, `PA-11` RESOLVED). |
-| **Mainline Kernel & DTS (`kernel/`)** | `linux-6.12.120` SHA-256 lock, `QRT-ERR-01/02`, `ERR-05/11`, `anaclk1`, `PFUZE100` `i2c2` | `[RESOLVED HF-02 + Wave 8]` Internal 8 GB eMMC (`&usdhc3`, `mmc0` alias) intentionally `status = okay` (dead read-only; removed) for internal user sample/project storage while `&gpmi` disabled + `!CONFIG_MTD` (ZERO-FLASH); backlight renamed `pwm_backlight: pwm-backlight` (`INV-MS-BL`) + `panel_cwx4352` (`panel-lvds`, `jeida-18`) + `CONFIG_DRM_PANEL_LVDS=y`; `&reg_vdd3p0` bound to `vgen6_reg`; honest vanilla `6.12.120` RT baseline (`PREEMPT` + `IRQ_FORCED_THREADING` + `nohz_full=3 rcu_nocbs=3`, `preemptRt=false` in `upstream-ref.lock.json`); Wave 8 Triple-SSI ASoC RESOLVED: `ak4452@12/@13`, `ak5386_in/dsf`, `audmux` 6 ports, `sound_sp16` 3 dai-links, `PLL4_AUDIO` via `anaclk1`, `GPIO7_IO12` CLK_CONT, `ecspi1` XREADY1/2, `ecspi3` GPIO4_IO25/28, `uart2` serial-midi 31250 + MIDI_PASS, `usbh1` OC GPIO4_IO14, `CONFIG_SND_SOC_AK5386=y`, ak4452 patch (`PA-03a`, `PA-10`, `PA-18` RESOLVED). |
-| **Initramfs & RT Runtime (`initramfs/`)** | `stage3_init` console reopen, `fb_postcode` (`800x480`), `ramoops` CRC32, `sp16_rt_guard`, `sp16-dsf-probe` | `[RESOLVED HF-03 + Wave 8]` `gpiodrv`/`watchdog`/`backlight*` blacklists + `O_NOFOLLOW` + `fstat()` in `sp16-fb-postcode` & `sp16-ramoops-probe`; `CWE-190` `uint64_t` wraparound fix + control-char escaping; fail-closed `/proc/mounts` + `ubi0:` match + `/dev/pts` `devpts` + strict IPv4 `NET_CIDR` + bounded `eth0`/carrier wait + Dropbear `-s -g -j -k`; HAL-04 Core 1 (`0x2`) `ssi`/`sdma` IRQ affinity keeping Core 3 0-IRQ DSP (`PA-06`, `PA-07`, `PA-08`, `PA-13`, `P1-03`, `P1-06`, `NEW-3b` RESOLVED); Wave 8 `sp16-dsf-probe` CLI at `/usr/bin/sp16-dsf-probe` (DAC7811 clamp/encode/slew, ERR-11 relay, RED-09 teardown, forbidden-path blacklist). |
-| **QA, Clean-Room & CI/CD (`tests/`, `tools/`, `.github/`)** | `20/20` GHA SHA-pinned, `2/2` Docker digests, `check-cleanroom.py` `exit 0` on `HEAD` & `out/` | `[RESOLVED HF-04]` Studio-Grade CI (`.github/workflows/ci.yml`: concurrency, fast-fail `needs: [lint, cleanroom]`, cached `3.0.101` headers, relocatable `6.12` ccache, gcc+clang ASan/UBSan sanitizers matrix, artifact-verify running `tests/run-all.sh` on live `out/*`, 2-boot `qemu-smoke`); `ci-images.yml` GHCR native docker build; `nightly-hardening.yml`; `stage-usb.ps1` excludes `SHA256SUMS.txt` + `-Force` + dest reparse + hash parity; armhf Dockerfile; structured YAML tests replacing `PB-05` static string test; `PB-01`/`PB-04`/`PB-05`/`PB-06`/`PB-07`/`PB-09`/`PB-11`/`PB-12` RESOLVED. Retained: `P0-01` Go-Public clean mirror. |
+| **`bootmenu` Launcher (`bootmenu-app/`)** | `BOOTMENU_UNIT=sp16`, `EP085_Main_R` `SIGTERM`-only, `flush.stop`/`runner.done`, `eth0 down`, `fec.macaddr=`, RO remount, `cpu1..3` offline | `[OBSERVED-HW-LIVE]` Verified on real SP-16 (`5d18e50`, `e8da542`, `41a3187`): skips blocking raw `-c` write to `/dev/subucom_spi0.1`, `trap '' TERM HUP`, stops `bootmenu 1.3.0` daemons & `eth0`, forwards `sp16_fb_paddr=` and `fec.macaddr=`, passes `atags_addr=0`. |
+| **Ring-0 Loader & Stub (`loader/`, `stub/`)** | `__get_free_pages`/`free_pages`, explicit `VMSPLIT_2G` (`sp16_va_to_phys`), `+4 MiB` `dtb_dst` pad, CCGR-guarded MMIO quiesce, stackless `DCCISW` + `ACTLR` + `SCU_CTRL=0` + Band 1 Cyan | `[OBSERVED-HW-LIVE]` Verified on real SP-16 (`e1c6b4f`, `cdb979e`, `41a3187`): fixes `contig_page_data` panic, `0x60000000` phys offset bug, `zImage` `.bss` DTB clobber, `PL310` order, and dirty `CCM_CLPCR`/`FEC0`/`USBH1`/`SDMA`/`GIC`/`SRC`/`SCU` handoff state. |
+| **Mainline Kernel & DTS (`kernel/`)** | `linux-6.12.120`, `LDO-bypass` DTS (`sw1ab`/`sw1c`/`reg_pu` `1.25 V`, `/delete-node/ power-domain@1`), `# CONFIG_CPU_IDLE is not set`, `# CONFIG_ARM_IMX6Q_CPUFREQ is not set`, `# CONFIG_ARM_ATAG_DTB_COMPAT is not set`, `ethphy1` `reset-gpios` (`PHY_POLL`), `0002-watchdog-imx2-wdt-ping-when-running.patch`, `LDB_DI0_SEL -> PLL5_VIDEO_DIV`, Triple-SSI ASoC | `[OBSERVED-HW-LIVE]` + `[PENDING-HIL-VERIFICATION]`: real silicon `rev 1.5`, `PFUZE100` LDO-bypass, `8 GB` eMMC, `CAAM`, `SNVS RTC`, `USBH1`, `I2C1/2`, `Triple-SSI`, `LAN8720A-CP` `PHYAD=1`, `CWX4352` LVDS `imx-drm` Tux + `ramoops` observed live (`[OBSERVED-HW-LIVE]`). `CPU_IDLE=n` + `imx2_wdt` ping (`41a3187`) certified `97/97 OK` + QEMU `2.09 s` (`e229c32`), awaiting next HIL boot for live SSH/SMP/Audio (`[PENDING-HIL-VERIFICATION]`). |
+| **Initramfs & RT Runtime (`initramfs/`)** | `stage3_init` console reopen, `fb_postcode` (`800x480`), `ramoops` CRC32, `sp16_rt_guard`, `sp16-dsf-probe`, `SP16_NET_CARRIER` + `6 s` carrier wait | `[OBSERVED-HW-LIVE]` + `[PENDING-HIL-VERIFICATION]`: `/init` reached `Run /init as init process` -> `SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up` + Band 4 Yellow / Band 5 Green on real LCD; `41a3187` `SP16_NET_CARRIER` + Dropbear SSH awaits next single HIL boot (`[PENDING-HIL-VERIFICATION]`). |
+| **QA, Clean-Room & CI/CD (`tests/`, `tools/`, `.github/`)** | `20/20` GHA SHA-pinned, `2/2` Docker digests, `check-cleanroom.py` `exit 0`, `97/97` tests PASS, `qemu-smoke.sh` (`drm_kms_helper.fbdev_emulation=0`) | `[OBSERVED-CODE-VERIFIED]` Certified at `e229c32` (`97/97 OK`, `2.09 s` 4-core SMP QEMU boot). Retained: `P0-01` Go-Public clean mirror. |
 
 ---
 
@@ -150,5 +152,5 @@ flowchart TD
 ## 5. Cross-Document Navigation
 
 - Wave 0 Contracts & ADRs: [`PRD.md`](../00-inception/PRD.md) · [`LOADER-ABI-CONTRACT.md`](../00-inception/LOADER-ABI-CONTRACT.md) · [`THREAT-MODEL.md`](../00-inception/THREAT-MODEL.md) · [`SPEC-TO-TEST-MATRIX.md`](../00-inception/SPEC-TO-TEST-MATRIX.md)
-- Bring-Up & QA Reports: [`ROADMAP.md`](../ROADMAP.md) · [`FILE-MAP.md`](../FILE-MAP.md) · [`WAVE6-CERTIFICATION-REPORT.md`](../02-qa/WAVE6-CERTIFICATION-REPORT.md)
-- Institutional Memory: [`knowledge-vault/_index.md`](../../knowledge-vault/_index.md)
+- Bring-Up & QA Reports: [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md) · [`ROADMAP.md`](../ROADMAP.md) · [`FILE-MAP.md`](../FILE-MAP.md) · [`WAVE6-CERTIFICATION-REPORT.md`](../02-qa/WAVE6-CERTIFICATION-REPORT.md)
+- Institutional Memory: [`knowledge-vault/_index.md`](../../knowledge-vault/_index.md) · [`pm-w7-silicon-hil-ldo-bypass-and-fec-cpuidle.md`](../../knowledge-vault/02-postmortems/pm-w7-silicon-hil-ldo-bypass-and-fec-cpuidle.md)

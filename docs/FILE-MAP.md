@@ -16,6 +16,7 @@
 | `docs/00-inception/` | Sealed Wave 0 specs (`ADR-001..003`, `LOADER-ABI-CONTRACT.md`, `PRD.md`, `THREAT-MODEL.md`, `SPEC-TO-TEST-MATRIX.md`) | Tier 1 Directors | [`LOADER-ABI-CONTRACT.md`](./00-inception/LOADER-ABI-CONTRACT.md) |
 | `docs/01-bringup/` | Zero-UART, Mainline `6.12`, and Stage 4–5 Peripherals/RT bring-up runbooks | Docs / Bring-Up | [`STAGE3-MAINLINE-6-12-RUNBOOK.md`](./01-bringup/STAGE3-MAINLINE-6-12-RUNBOOK.md) |
 | `docs/02-qa/` | Wave 6 Forensic QA, Chaos, Mutation, and Red Team certification report | Tier S QA / Security | [`WAVE6-CERTIFICATION-REPORT.md`](./02-qa/WAVE6-CERTIFICATION-REPORT.md) |
+| `docs/HIL-WAVE7-REPORT.md` | Wave 7A/7B real-hardware SP-16 HIL chronicle, 11 silicon fixes (`41a3187`), & collaborator handoff | Tier B `docs-architect` | [`HIL-WAVE7-REPORT.md`](./HIL-WAVE7-REPORT.md) |
 | `docs/atlas/` | Code-First Architecture Atlas (`INDEX.md`, `01..04.md`, `newkernel-atlas-index.json`) & adjudicated gap ledger | Tier B `docs-architect` | [`docs/atlas/INDEX.md`](./atlas/INDEX.md) |
 | `.github/` | SHA-pinned CI, HIL stub, and Release SBOM/provenance workflows (`ci.yml`, `hil.yml`, `release.yml`) | Governance / CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
 | `docs/ROADMAP.md` | Wave 0–6 execution plan and exit gates | Tier 1 Architect | [`ROADMAP.md`](./ROADMAP.md) |
@@ -23,7 +24,7 @@
 | `loader/` | Out-of-tree `kexec_ram.ko` kernel module (`L1` params, `L2` `/proc/kexec_ram/*`, `cpu_down`, `PL310` teardown) | `coreDirs` (Production) | [`loader/README.md`](../loader/README.md) · [`loader/AGENTS.md`](../loader/AGENTS.md) |
 | `stub/` | Position-independent ARMv7 1:1 MMU-off assembly trampoline (`SCTLR` clear, `TLBIALL`/`BPIALL`, copy, `r0/r1/r2` jump) | `coreDirs` (Production) | [`stub/README.md`](../stub/README.md) |
 | `stock-kbuild/` | Stock `3.0.101` `uImage` `__kcrctab` extractor (`extract_symvers.py`), `Module.symvers` generator, 15-module `.ko` CRC verifier, minimal Kbuild shim | `coreDirs` (Production) | [`stock-kbuild/README.md`](../stock-kbuild/README.md) |
-| `kernel/` | Pinned Mainline `6.12 LTS` ref (`upstream-ref.lock.json`), `imx6q-toraiz-sp16.dts`, `configs/sp16.config`, `fb0` postcode & driver patches | `coreDirs` (Production) | [`kernel/README.md`](../kernel/README.md) · [`kernel/AGENTS.md`](../kernel/AGENTS.md) |
+| `kernel/` | Pinned Mainline `6.12 LTS` ref (`upstream-ref.lock.json`), `imx6q-toraiz-sp16.dts`, `configs/sp16.config`, `0001` ak4452 + `0002` `imx2_wdt` patches | `coreDirs` (Production) | [`kernel/README.md`](../kernel/README.md) · [`kernel/AGENTS.md`](../kernel/AGENTS.md) |
 | `initramfs/` | Minimal `musl`/BusyBox `/init`, `eth0` (`LAN8720A` `${SP16_IP}`), Dropbear SSH, `fb0` band `4/5` writer, `ramoops` reader | `coreDirs` (Production) | [`initramfs/README.md`](../initramfs/README.md) |
 | `bootmenu-app/` | `bootmenu 1.3.0` folder app (`app.ini`, `launch-kernel.sh` preflight, `128 MiB` `tmpfs` staging, RO remount, `TX[102]=1` mute) | `coreDirs` (Production) | [`bootmenu-app/README.md`](../bootmenu-app/README.md) |
 | `tools/` | Build orchestration, clean-room BYO-UPD staging helpers, `fb0` image/postcode tools, QEMU launch helpers | `coreDirs` (Production) | [`tools/AGENTS.md`](../tools/AGENTS.md) |
@@ -34,10 +35,13 @@
 
 ---
 
-## Wave 8 Artifacts (`2026-12-17`)
+## Wave 7B & Wave 8 Artifacts (`2026-12-17`)
 
 | Path | Role / Scope | Governance Boundary |
 | :--- | :--- | :--- |
 | `kernel/patches/0001-asoc-ak4458-add-ak4452-compatible.patch` | ASoC patch registering `asahi-kasei,ak4452` compatible + 2-channel `ak4452-aif` DAI in `sound/soc/codecs/ak4458.c` (registered in `kernel/patches/series`) | `coreDirs` (Production) |
+| `kernel/patches/0002-watchdog-imx2-wdt-ping-when-running.patch` | Wave 7B `imx2_wdt_probe()` patch calling `imx2_wdt_ping(wdog)` when `WDOG1` is already running (`41a3187`) | `coreDirs` (Production) |
 | `initramfs/rt_audio/sp16-dsf-probe.c` | Prophet-6 `DAC7811` safe bring-up & Triple-SSI CLI (`--encode-code`, `--write-sim`, `--check-relay`, `--check-teardown`), installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` | `coreDirs` (Production) |
-| `tests/test_wave8_silicon_audio.py` | Wave 8 forensic suite covering Triple-SSI ASoC, ak4452 patch, DTS GPIOs & `sp16-dsf-probe` (part of 89 total tests) | `testDirs` (QA Only — SoD) |
+| `tests/test_wave8_silicon_audio.py` | Wave 8 & Wave 7B patch/DTS forensic suite (`97/97` total tests across `tests/run-all.sh`) | `testDirs` (QA Only — SoD) |
+| `knowledge-vault/01-playbooks/pb-imx6q-mainline-kexec-zero-uart.md` | Wave 7B Zero-UART silicon handoff & `0x18000000` Virtual-UART debugging playbook | Institutional Memory |
+| `knowledge-vault/02-postmortems/pm-w7-silicon-hil-ldo-bypass-and-fec-cpuidle.md` | Wave 7A/7B real-hardware postmortem (`FEC_OPEN_1` `cpuidle`, `PFUZE100` LDO-bypass, Ring-0 MMIO, `WDOG1`) | Institutional Memory |

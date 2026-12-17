@@ -4,7 +4,7 @@ title: "Stock 3.0.101 Kbuild ABI, kexec_ram Loader, ARMv7 Trampoline & Bootmenu 
 domain: boot-handoff
 topic: stock-kbuild-loader-trampoline
 status: active
-verified_commit: 9d2036f256fd4c5ff7a917aa4376b7d65a7a345b
+verified_commit: e229c32b2ff8714ede894dd43b6c7277682564ad
 code_anchors:
   - stock-kbuild/upstream-ref.lock.json
   - stock-kbuild/build-symvers.sh
@@ -29,11 +29,14 @@ code_anchors:
   - loader/kexec_validate.c#sp16_kexec_validate_wdt_timeout
   - loader/kexec_validate.c#sp16_kexec_wdt_wcr_value
   - loader/kexec_validate.c#sp16_kexec_append_fb_paddr
+  - loader/kexec_ram.c#sp16_va_to_phys
   - loader/kexec_ram.c#sp16_payload_init
   - loader/kexec_ram.c#sp16_payload_validate_zimage
   - loader/kexec_ram.c#sp16_write_ramoops_marker
   - loader/kexec_ram.c#sp16_arm_imx2_wdt
   - loader/kexec_ram.c#sp16_query_fb0_smem_start
+  - loader/kexec_ram.c#sp16_quiesce_silicon_pre_mm
+  - loader/kexec_ram.c#sp16_kexec_ring0_quiesce_and_jump
   - loader/kexec_ram.c#sp16_kexec_execute_handoff
   - loader/kexec_ram.c#sp16_load_l1_image
   - loader/kexec_ram.c#sp16_kexec_ram_init
@@ -47,9 +50,9 @@ code_anchors:
 
 # 01 — Stock `3.0.101` Kbuild ABI, `kexec_ram` Loader, ARMv7 Trampoline & Bootmenu Handoff
 
-> **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`)  
+> **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`) · **Wave 7 HIL Report:** [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md)  
 > **Contract Reference:** [`LOADER-ABI-CONTRACT.md`](../00-inception/LOADER-ABI-CONTRACT.md) · [`ADR-001`](../00-inception/ADR-001-strategy-a-zero-flash-ram-kexec.md)  
-> **HIL Readiness:** **`HF-01` RESOLVED** at `9d2036f256fd4c5ff7a917aa4376b7d65a7a345b` (`PA-01`, `PA-02`, `PB-02`, `PB-03`, `PB-10`, `NEW-3a` RESOLVED). Retained open roadmap gaps: Wave 8 Triple-SSI ASoC, physical SP-16 HIL bring-up, future Go-Public clean mirror (`P0-01`).
+> **HIL Readiness:** **`HF-01` + Wave 7A/7B Real-Silicon Handoff VERIFIED (`[OBSERVED-HW-LIVE]`)** at `e229c32b2ff8714ede894dd43b6c7277682564ad` (`5d18e50`, `e8da542`, `e1c6b4f`, `cdb979e`, `41a3187`). Physical SP-16 cleanly transitions from stock `3.0.101` `bootmenu 1.3.0` through `launch-kernel.sh` -> `kexec_ram.ko` -> `stub/kexec_trampoline.S` into `Linux 6.12.120-sp16`. Retained gap: `P0-01` Go-Public clean mirror.
 
 ---
 
@@ -79,16 +82,15 @@ Stock SP-16 firmware runs `Linux 3.0.101-2790-gc248ed7 SMP preempt mod_unload mo
 1. **Unit & Kernel Guard (`EXIT_UNIT_GUARD = 1`):** Enforces exact literal `BOOTMENU_UNIT == "sp16"`, checks `uname -r` (`SKIP_UNAME_CHECK=0` default), and scans for symlink traversal (`..` / `-L` checks).
 2. **Payload & Checksum Checks (`EXIT_MISSING_PAYLOAD = 2`):** Verifies regular files (`kexec_ram.ko`, `$IMAGE_NAME`) and calls `verify_sha256` using BusyBox `openssl dgst -sha256`.
 3. **Passive Watchdog Probe:** Inspects `/proc/*/fd` passively without ever opening `/dev/watchdog` (`INV-MS-WDG`).
-4. **RAM Staging & Log Detach (`EXIT_RO_REMOUNT_FAIL = 3`):** Mounts `tmpfs` at `$STAGE_DIR`, copies payloads, runs `( exec >"$CONSOLE_DEV" 2>/dev/null )` to detach `$LOG_RUN` from FAT32 USB, sends `SIGTERM` only to `EP085_Main_R` (avoiding `SIGSEGV` -> `/dev/mtd12` dump), sends `SIGTERM`/`SIGKILL` to `run.sh`, `dropbear`, `Xfbdev`, `udevd`, `syslogd`, `klogd`, `cd /`, remounts `/mnt/emmc` and `$BOOTMENU_STICK` `ro`, offlines `cpu1..cpu3` (`echo 0 > online`), and invokes `insmod`.
+4. **RAM Staging, Log Detach & `bootmenu 1.3.0` Teardown (`EXIT_RO_REMOUNT_FAIL = 3`):** Mounts `128m` `tmpfs` at `$STAGE_DIR`, copies payloads, optionally forwards `sp16_fb_paddr=` and `fec.macaddr=` (`SYS_NET_ROOT/eth0/address`), runs `( exec >"$CONSOLE_DEV" 2>/dev/null )` to detach `$LOG_RUN` from FAT32 USB and closes all inherited FDs `>= 3`, skips blocking raw writes to `/dev/subucom_spi0.1` `-c` when `SP16_MUTE_TOOL` is unset (`e8da542`), installs `trap '' TERM HUP`, touches `$BOOTMENU_TMP_DIR/{flush.stop,runner.done}` (`41a3187`), sends `SIGTERM` only to `EP085_Main_R` (avoiding `SIGSEGV` -> `/dev/mtd12` dump), stops `bootmenu`/`run.sh`/`launcher.sh`/`httpd`/`nc`/`udhcpc`/`dropbear`/`Xfbdev`/`udevd`/`syslogd`/`klogd`, brings stock `eth0` down, `cd /`, remounts `/mnt/emmc` and `$BOOTMENU_STICK` `ro`, offlines `cpu1..cpu3` (`echo 0 > online`), and invokes `insmod` with `atags_addr=0` (`5d18e50`, `41a3187`).
 
-### 2.2 Adjudicated Bootmenu & Launcher Defects `[ADJUDICATED-GAP]`
+### 2.2 Wave 7A/7B Real-Silicon Launcher & Loader Fixes `[OBSERVED-HW-LIVE]`
 
-| Finding | Sev | Exact Location | Defect & Required `HF-01` Remediation |
-| :--- | :---: | :--- | :--- |
-| **`PB-02`** | `P1` | `launch-kernel.sh:289,293` | Omits `bootmenu` from `killall` (open FD hazard on USB / SPI) and performs **zero `TX[102]=1` (`HardMute`) + `>= 12 ms` SPI flush (`Trap C`)** on `/dev/subucom_spi0.1`. Must terminate `bootmenu` and assert `TX[102]=1` before stopping panel SPI. |
-| **`PB-03`** | `P1` | `launch-kernel.sh:330-341` | Passes `"cmdline=$CMDLINE"` in `insmod` `argv`. BusyBox `1.20.2` `insmod` joins arguments with spaces, so multi-token `$CMDLINE` (`sp16_ip=... sp16_wdt_hang_test=1`) breaks `parse_args()`. Must stage via `/proc/kexec_ram/cmdline` (L2 mode) before `boot` trigger, or escape/quote safely. |
-| **`PB-10`** | `P2/P3` | `launch-kernel.sh:67-136,230,255,286` | `L230` fails **open** if `SHA256SUMS.txt` is deleted (`if [ -f "$SUMS_FILE" ]`); `L286` closes only FDs `3..9` (leaking FDs `>= 10` on FAT32); `L123-126` `is_mounted_rw` fails open on unreadable `/proc/mounts` & resets `is_rw` on stacked mounts; `L104` watchdog detection warns without aborting; `L254` omits `$3 == "tmpfs"` check; `L255` mounts `64m` vs `128 MiB` spec; `verify_sha256` lacks 64-hex & duplicate checks and `$FB_TOOL` verification. |
-| **`NEW-3a`** | `P2` | `launch-kernel.sh:271-276` | Captures `sp16-fb-postcode --query-paddr --pan-reset` into `fb_out` and prints it, discarding the `sp16_fb_paddr=0x...` token instead of appending it to `CMDLINE`. |
+- **Resolved `HF-01` + Wave 7A/7B Fixes (`5d18e50..41a3187`):**
+  - `e8da542`: Avoided blocking raw write to `/dev/subucom_spi0.1` (`-c`) when SPI timer is off; trapped `TERM`/`HUP`.
+  - `41a3187`: Added `BOOTMENU_TMP_DIR/{flush.stop,runner.done}`, `bootmenu`/`launcher.sh`/`httpd`/`nc`/`udhcpc` cleanup, `eth0 down`, `fec.macaddr=` runtime forwarding, `nohz_full=3 rcu_nocbs=3` preservation, and `atags_addr=0`.
+  - `e1c6b4f`: Replaced `alloc_page()`/`__free_page()` (`contig_page_data` layout mismatch vs `stock-kbuild`) with `vmlinux`-exported `__get_free_pages(GFP_KERNEL | __GFP_ZERO, order)` and `free_pages()`.
+  - `41a3187`: Added explicit `sp16_va_to_phys()` (`(va - 0x80000000UL) + 0x10000000UL`, `VMSPLIT_2G`) overriding `stock-kbuild`'s `0x60000000` `PLAT_PHYS_OFFSET`; added `SP16_ZIMAGE_BSS_PAD_BYTES` (`+4 MiB`, `0x00400000U`) before `dtb_dst` against `zImage` `.bss` zeroing; made `sp16_write_ramoops_marker()` non-fatal when `ioremap(0x4FFFF000)` returns `NULL`; set `r2_val = 0U` when `!have_dtb`.
 
 ---
 
@@ -98,7 +100,7 @@ Stock SP-16 firmware runs `Linux 3.0.101-2790-gc248ed7 SMP preempt mod_unload mo
 
 | Endpoint | Mode | Contract (`kexec_validate.c` & `kexec_ram.c`) |
 | :--- | :---: | :--- |
-| `/proc/kexec_ram/image` | `0200` | `64 B..32 MiB`, ARM `zImage` magic `0x016F2818` at `0x24`, optional appended FDT (`0xD00DFEED`) |
+| `/proc/kexec_ram/image` | `0200` | `64 B..32 MiB`, appended `zImage-sp16-dtb` (or raw ARM `zImage`) with magic `0x016F2818` at `0x24`; optional appended FDT (`0xD00DFEED`) |
 | `/proc/kexec_ram/dtb` | `0200` | `40 B..2 MiB`, big-endian FDT magic `0xD00DFEED`, exact `totalsize == len` |
 | `/proc/kexec_ram/initrd` | `0200` | `0..32 MiB` standalone initramfs buffer |
 | `/proc/kexec_ram/cmdline` | `0200` | `<= 1023 B` NUL-terminated ASCII (`SP16_CMDLINE_MAX_LEN`) |
@@ -121,22 +123,23 @@ Stock SP-16 firmware runs `Linux 3.0.101-2790-gc248ed7 SMP preempt mod_unload mo
 
 ---
 
-## 4. Ring-0 Teardown & `stub/kexec_trampoline.S` Protocol (`PA-01` & `PA-02`)
+## 4. Ring-0 MMIO Quiesce & `stub/kexec_trampoline.S` Protocol (`41a3187` Silicon-Verified)
 
-### 4.1 Current Implemented Sequence `[OBSERVED-CODE-VERIFIED]`
+### 4.1 Implemented Ring-0 Quiesce Sequence `[OBSERVED-HW-LIVE]`
 
-- `stub/kexec_trampoline.S` (`<= 4096 B`, stackless registers `r0..r10`): masks IRQ/FIQ (`cpsid if`), clears `SCTLR.M|C|I` (`0x1005`), issues `ICIALLU`, `BPIALL`, `TLBIALL`, `dsb`, `isb`, validates `SP16_KEXEC_TRAMPOLINE_MAGIC` (`0x53503136`), copies `{phys_src, phys_dst, word_count}` chunks (`struct sp16_kexec_chunk`), paints optional Band `0` Amber (`0xFC00FC00U` x `32,000` words = `128,000 B`) at `fb_smem_start`, loads `r0=0`, `r1`, `r2`, and jumps via `bx r3` (`entry_phys`).
-- `stub/kexec_trampoline_abi.h` defines the shared `32 B` `struct sp16_kexec_trampoline_args` and `12 B` `struct sp16_kexec_chunk` ABI across `loader/`, `stub/`, and host C99 tests.
-
-### 4.2 Critical `P0` Handoff Defects & `HF-01` Required Sequence `[ADJUDICATED-GAP]`
-
-1. **`PA-01` (`r2` / `/chosen` Blind Handoff):** `sp16_kexec_execute_handoff` (`L830-835`) sets `r0 = 0`, `r1 = atags_addr ? 0x0F8C : 0xFFFFFFFF`, `r2 = atags_addr ? atags_addr : dtb_dst`, **without ever writing `g_state.cmdline` (including `sp16_fb_paddr=`) or `g_state.initrd` into FDT `/chosen` or generating ATAGS**. When booting appended-DTB `zImage-sp16-dtb` (`atags_addr=0`, `dtb_dst=0`), `r2=0` causes `CONFIG_ARM_ATAG_DTB_COMPAT=y` to skip cmdline/initrd patching entirely.
-   - **`HF-01` Fix:** Either patch FDT `/chosen/{bootargs,linux,initrd-start,linux,initrd-end}` in-place (with `>= 4 KiB` FDT headroom) OR synthesize a valid low-DDR3 ATAGS block (`ATAG_CORE`, `ATAG_MEM` `0x10000000`/`0x40000000`, `ATAG_CMDLINE`, `ATAG_INITRD2`, `ATAG_NONE` at `0x10000100`) and pass its physical pointer in `r2`.
-2. **`PA-02` (Bus-Master DMA & Cache Teardown Order):** Currently `kexec_ram.c:651-656` executes `v7_flush_kern_cache_all()`, `outer_flush_all()`, `outer_disable()` **before** `setup_mm_for_reboot(0)`, omits `cpu_v7_proc_fin` (despite pinning it in `stock-kbuild/upstream-ref.lock.json:21`), performs zero GIC or bus-master DMA quiesce (`FEC0`, `SDMA`, `EHCI`, `uSDHC3`, `ECSPI1`, `galcore`), and `kexec_trampoline.S` clears `SCTLR.C` without cleaning/invalidating L1 D-cache.
-   - **`HF-01` Required Teardown Order:**
-     1. Quiesce bus-master DMA engines (`FEC` `ENET_ECR=0`, `SDMA`, `EHCI` `USBCMD.RS=0`, `subucom_spi` timer `0`, `SSI`) while sparing active `IPUv3` scanout only if `sp16_fb_paddr` is preserved; mask GIC distributor (`GICD_CTLR = 0`).
-     2. `local_irq_disable(); local_fiq_disable();`
-     3. Call `setup_mm_for_reboot(0)` **first** while caches remain coherent.
-     4. Call `cpu_v7_proc_fin()` + `v7_flush_kern_cache_all()` (`dsb` + `isb`).
-     5. Flush and disable `PL310` L2 last: `outer_flush_all(); outer_disable(); dsb(); isb();`.
-     6. Inside `kexec_trampoline.S`, execute an ARMv7 L1 D-cache clean/invalidate loop by set/way (`DCCISW`, `dsb`, `isb`) **immediately before** clearing `SCTLR.M|C|I`.
+- **CCGR-Guarded Pre-MM Silicon Quiesce (`loader/kexec_ram.c#sp16_quiesce_silicon_pre_mm`):**
+  1. `FEC0` (`0x02188000`, gated by `CCM_CCGR1` ENET): mask `EIMR=0`, issue `ECR=1` reset + poll.
+  2. `USBH1` & `USB_OTG` (`0x02184000`, gated by `CCM_CCGR6` USBOH3): clear `USBINTR=0`, stop `USBCMD` (`0x31`), poll `USBSTS.HCH`.
+  3. `SDMA` (`0x020EC000`, gated by `CCM_CCGR5` SDMA): issue `SDMA_RESET=1` + poll.
+  4. `GPC` (`0x020DC000`): mask `IMR1..IMR4 = 0xFFFFFFFF`.
+  5. `GPT1` (`0x02098000`, gated by `CCM_CCGR1` GPT): clear `GPT_IR=0`, `GPT_TSTAT=0x3F`, `GPT_CR=0`.
+  6. `GICD` (`0x00A01000`) & `GICC` (`0x00A00100`): disable distributor/CPU interface, clear all `ENABLE`/`PENDING`/`ACTIVE`/`CPENDSGIR`, drain `IAR -> EOIR` until spurious `1023`.
+  7. `SRC` (`0x020D8000`) & `SCU` (`0x00A00000`): clear `SRC_SCR` secondary core enables (`0x7 << 22`), zero `GPR3..8`, zero `SCU_CPU_STATUS`, invalidate all SCU tags (`0xFFFF`).
+  8. `CCM_CLPCR` (`0x020C4054`): reset to `0x00000079U` (`SP16_CCM_CLPCR_SAFE_RUN`) so dirty `3.0.101` LPM bits do not trap `6.12` `WFI`.
+- **Cache & PL310 Teardown (`sp16_kexec_ring0_quiesce_and_jump`):** `local_irq_disable()` -> `local_fiq_disable()` -> `sp16_quiesce_silicon_pre_mm()` -> `setup_mm_for_reboot(0)` -> `v7_flush_kern_cache_all()` -> `outer_flush_all()` -> `outer_disable()` -> `PL310 L2X0_INTR_CLEAR (0x220) = 0x1FF` -> `dsb(); isb();` -> `tramp_fn(args_phys)` (C `g_proc_fin_fn()` removed in `cdb979e`/`41a3187`).
+- **Stackless 1:1 MMU-Off Trampoline (`stub/kexec_trampoline.S`, `<= 4096 B`):**
+  1. `cpsid if`, preserve `args_phys` in `r8`.
+  2. Clean/invalidate ARMv7 L1 D-cache by set/way (`DCCISW`, `dsb`, `isb`).
+  3. Clear `SCTLR.M|C|I` (`0x1005`), invalidate `ICIALLU`, `BPIALL`, `TLBIALL` (`dsb`, `isb`).
+  4. Sanitize Cortex-A9 `ACTLR` (`bic r4, r4, #0x4F`) and disable `SCU` (`SCU_CTRL` bit 0 at `0x00A00000`, `dsb`, `isb`) with MMU/caches off (`41a3187`).
+  5. Verify `SP16_KEXEC_TRAMPOLINE_MAGIC` (`0x53503136`), copy `{phys_src, phys_dst, word_count}` chunks, paint optional Band `1` Cyan (`0x07FF07FF`, `+0x1F400`, `32,000` words) at `fb_smem_start` (`cdb979e`), load `r0=0`, `r1=0xFFFFFFFF`, `r2=dtb_dst` (or `0` when `!have_dtb`), and jump via `bx r3` (`entry_phys`).

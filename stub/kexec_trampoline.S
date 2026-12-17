@@ -79,6 +79,22 @@ sp16_kexec_trampoline_start:
 	dsb
 	isb
 
+	@ 4b. Sanitize Cortex-A9 ACTLR (clear SMP/FW/prefetch bits 0x4F)
+	mrc	p15, 0, r4, c1, c0, 1
+	bic	r4, r4, #0x4F
+	mcr	p15, 0, r4, c1, c0, 1
+	dsb
+	isb
+
+	@ 4c. Disable SCU (SCU_CTRL bit 0 at physical 0x00A00000) with MMU/caches off
+	movw	r4, #0x0000
+	movt	r4, #0x00A0
+	ldr	r5, [r4]
+	bic	r5, r5, #1
+	str	r5, [r4]
+	dsb
+	isb
+
 	@ 5. Verify magic ("SP16") before copying staged image chunks
 	ldr	r4, [r8, #TRAMP_OFF_MAGIC]
 	movw	r5, #(SP16_KEXEC_TRAMPOLINE_MAGIC & 0xFFFF)
@@ -113,13 +129,16 @@ sp16_kexec_trampoline_start:
 	bne	.Lchunk_loop
 
 .Lchunks_done:
-	@ 6. Optional Band-0 Amber (0xFC00 RGB565, 800x80) if fb_smem_start != 0
+	@ 6. Optional Band-1 Cyan (0x07FF RGB565, y=80..159, +0x1F400) if fb_smem_start != 0
 	ldr	r4, [r8, #TRAMP_OFF_FB_SMEM]
 	cmp	r4, #0
 	beq	.Lfb_done
-	movw	r5, #(SP16_FB0_BAND0_AMBER_WORD & 0xFFFF)
-	movt	r5, #((SP16_FB0_BAND0_AMBER_WORD >> 16) & 0xFFFF)
-	movw	r6, #SP16_FB0_BAND0_WORDS
+	movw	r5, #(SP16_FB0_BAND1_OFFSET_BYTES & 0xFFFF)
+	movt	r5, #((SP16_FB0_BAND1_OFFSET_BYTES >> 16) & 0xFFFF)
+	add	r4, r4, r5
+	movw	r5, #(SP16_FB0_BAND1_CYAN_WORD & 0xFFFF)
+	movt	r5, #((SP16_FB0_BAND1_CYAN_WORD >> 16) & 0xFFFF)
+	movw	r6, #SP16_FB0_BAND1_WORDS
 
 .Lfb_loop:
 	str	r5, [r4], #4

@@ -1,0 +1,33 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 1/1] watchdog: imx2_wdt: ping running watchdog after updating timeout in probe
+
+When WDOG1 is already active at probe time (for example after kexec_ram or
+early bootloader handoff), imx2_wdt_probe() writes the configured timeout
+into WCR.WT via imx2_wdt_set_timeout() without issuing a WSR service sequence.
+On i.MX6Q WDOG hardware the updated WT value is only reloaded into the live
+down-counter on the next service ping, matching what imx2_wdt_shutdown() and
+imx2_wdt_resume() already do.
+
+Call imx2_wdt_ping(wdog) immediately after imx2_wdt_set_timeout() inside the
+imx2_wdt_is_running() branch in imx2_wdt_probe() so the 60 s timeout takes
+effect immediately before userspace takes over.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+ drivers/watchdog/imx2_wdt.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/watchdog/imx2_wdt.c b/drivers/watchdog/imx2_wdt.c
+index 111111111111..222222222222 100644
+--- a/drivers/watchdog/imx2_wdt.c
++++ b/drivers/watchdog/imx2_wdt.c
+@@ -349,6 +349,7 @@ static int __init imx2_wdt_probe(struct platform_device *pdev)
+ 
+ 	if (imx2_wdt_is_running(wdev)) {
+ 		imx2_wdt_set_timeout(wdog, wdog->timeout);
++		imx2_wdt_ping(wdog);
+ 		set_bit(WDOG_HW_RUNNING, &wdog->status);
+ 	}
+ 
+-- 
+2.43.0
