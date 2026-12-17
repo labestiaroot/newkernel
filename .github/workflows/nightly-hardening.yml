@@ -1,0 +1,72 @@
+name: Nightly Hardening
+
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-hardening:
+    name: Nightly ASan + UBSan & full test hardening
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install compilers and cross-toolchain test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc clang gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi device-tree-compiler
+
+      - name: Run ASan + UBSan C99 hardening checks (gcc & clang)
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ulimit -c 0
+          SAN_CFLAGS="-std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer"
+          for cc in gcc clang; do
+            san_dir="/tmp/sp16-nightly-san-$cc"
+            mkdir -p "$san_dir"
+            "$cc" $SAN_CFLAGS -c loader/kexec_validate.c -o "$san_dir/kexec_validate.o"
+            "$cc" $SAN_CFLAGS -Iinitramfs/fb_postcode \
+              initramfs/fb_postcode/fb_postcode.c initramfs/fb_postcode/sp16-fb-postcode.c \
+              -o "$san_dir/sp16-fb-postcode"
+            "$cc" $SAN_CFLAGS -Iinitramfs/ramoops \
+              initramfs/ramoops/sp16_ramoops.c initramfs/ramoops/sp16-ramoops-probe.c \
+              -o "$san_dir/sp16-ramoops-probe"
+            "$cc" $SAN_CFLAGS -Iinitramfs/rt_audio \
+              initramfs/rt_audio/sp16_rt_guard.c initramfs/rt_audio/sp16-rt-tune.c \
+              -o "$san_dir/sp16-rt-tune"
+            "$cc" $SAN_CFLAGS -Iinitramfs \
+              initramfs/stage3_init.c initramfs/fb_postcode/fb_postcode.c \
+              -o "$san_dir/stage3_init"
+
+            "$san_dir/sp16-fb-postcode" --help >/dev/null 2>&1
+            "$san_dir/sp16-ramoops-probe" --help >/dev/null 2>&1
+            "$san_dir/sp16-rt-tune" --help >/dev/null 2>&1
+            "$san_dir/stage3_init" --help >/dev/null 2>&1
+            "$san_dir/sp16-rt-tune" --check-p99 50 >/dev/null
+            "$san_dir/sp16-rt-tune" --verify-fpscr >/dev/null
+          done
+
+      - name: Build Stage 2-5 diagnostic tools and run full test suite
+        run: |
+          ulimit -c 0
+          make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
+          make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
+          make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
+          sh tests/run-all.sh
+          python3 tools/check-cleanroom.py --root .
+
+      - name: Write nightly hardening summary
+        run: |
+          {
+            echo "### Nightly Hardening Scorecard"
+            echo "- ASan + UBSan C99 (\`gcc\` & \`clang\`): **PASS**"
+            echo "- Diagnostic builds + \`sh tests/run-all.sh\`: **PASS**"
+            echo "- \`python3 tools/check-cleanroom.py --root .\`: **PASS**"
+          } >> "$GITHUB_STEP_SUMMARY"

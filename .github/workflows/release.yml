@@ -14,6 +14,7 @@ jobs:
   release:
     name: Package, attest & draft release
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     environment: release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -29,10 +30,10 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           python3 tools/changelog.py "$version" > release-notes.md
 
-      - name: Install ARMv7 softfp + hardfp toolchains and build dependencies
+      - name: Install ARMv7 softfp + hardfp toolchains, QEMU, and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross linux-libc-dev-armhf-cross bc bison flex cpio device-tree-compiler libelf-dev libssl-dev kmod xz-utils ccache file zip jq
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross linux-libc-dev-armhf-cross bc bison flex cpio device-tree-compiler libelf-dev libssl-dev kmod xz-utils ccache file zip jq qemu-system-arm
 
       - name: Cache upstream kernel tarballs
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -46,13 +47,20 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.ccache
-          key: mainline-6.12-ccache-${{ hashFiles('kernel/**') }}
+          key: mainline-6.12-ccache-${{ hashFiles('kernel/configs/**', 'kernel/upstream-ref.lock.json') }}-${{ github.sha }}
           restore-keys: |
+            mainline-6.12-ccache-${{ hashFiles('kernel/configs/**', 'kernel/upstream-ref.lock.json') }}-
             mainline-6.12-ccache-
 
-      - name: Run clean-room, diagnostic host build, and test gates
+      - name: Run clean-room, link, shell syntax, diagnostic host build, and test gates
         run: |
           python3 tools/check-cleanroom.py --root .
+          python3 tools/check-markdown-links.py --root .
+          find . \( -path './.git' -o -path './work' -o -path './out' -o -path './build' \) -prune -o \
+            \( -name '*.sh' -o -path './initramfs/init' \) -type f -print0 | \
+            while IFS= read -r -d '' f; do
+              sh -n "$f" || exit 1
+            done
           make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
@@ -73,6 +81,11 @@ jobs:
           [ -s out/imx6q-toraiz-sp16.dtb ]
           zimage_size=$(wc -c < out/zImage-sp16-dtb)
           [ "$zimage_size" -le 16777216 ]
+
+      - name: Verify live ARMv7 QEMU smoke boot before packaging
+        run: |
+          ulimit -c 0
+          sh tests/qemu-smoke.sh
 
       - name: Build deterministic release bundle and SPDX 2.3 SBOM
         run: |
@@ -107,7 +120,7 @@ jobs:
           rm -r "$stage_dir"
 
           zip_sha256=$(sha256sum "dist/${bundle}" | awk '{print $1}')
-          created_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          created_utc="2026-12-06T00:00:00Z"
           jq -n \
             --arg ver "$version" \
             --arg bundle "$bundle" \
@@ -166,7 +179,10 @@ jobs:
         if: ${{ github.event.repository.private == false }}
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: dist/newkernel-live-kernel-${{ steps.meta.outputs.version }}.zip
+          subject-path: |
+            dist/*.zip
+            dist/*.spdx.json
+            dist/SHA256SUMS
 
       - name: Create draft GitHub release
         env:
