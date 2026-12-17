@@ -1,0 +1,48 @@
+name: CI Toolchain Images
+
+on:
+  push:
+    paths:
+      - 'toolchain/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-images-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    name: Build & push ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: stock-3-0-101
+            dockerfile: toolchain/stock-3.0.101/Dockerfile
+            context: toolchain/stock-3.0.101
+            image: ghcr.io/labestiaroot/newkernel-stock-3-0-101:latest
+          - name: mainline-6-12
+            dockerfile: toolchain/mainline-6.12/Dockerfile
+            context: toolchain/mainline-6.12
+            image: ghcr.io/labestiaroot/newkernel-mainline-6-12:latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push toolchain image (${{ matrix.name }})
+        run: |
+          docker build \
+            --file "${{ matrix.dockerfile }}" \
+            --tag "${{ matrix.image }}" \
+            "${{ matrix.context }}"
+          docker push "${{ matrix.image }}"

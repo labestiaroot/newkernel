@@ -46,12 +46,16 @@ EMMC_DIR=${SP16_EMMC_DIR:-/mnt/emmc}
 PROC_ROOT=${SP16_PROC_ROOT:-/proc}
 SYS_CPU_ROOT=${SP16_SYS_CPU_ROOT:-/sys/devices/system/cpu}
 CONSOLE_DEV=${SP16_CONSOLE_DEV:-/dev/console}
+SUBUCOM_DEV=${SP16_SUBUCOM_DEV:-/dev/subucom_spi0.1}
+MUTE_TOOL=${SP16_MUTE_TOOL:-}
 IMAGE_NAME=${SP16_IMAGE_NAME:-zImage-sp16-dtb}
 CMDLINE=${SP16_CMDLINE:-}
 SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
 
 [ "$APP_DIR" != "/" ] && APP_DIR=${APP_DIR%/}
 [ "$STAGE_DIR" != "/" ] && STAGE_DIR=${STAGE_DIR%/}
+[ "$EMMC_DIR" != "/" ] && EMMC_DIR=${EMMC_DIR%/}
+[ "$BOOTMENU_STICK" != "/" ] && BOOTMENU_STICK=${BOOTMENU_STICK%/}
 [ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
 [ "$SYS_CPU_ROOT" != "/" ] && SYS_CPU_ROOT=${SYS_CPU_ROOT%/}
 
@@ -59,27 +63,69 @@ WDT_TIMEOUT_SEC=${SP16_WDT_TIMEOUT_SEC-0}
 RAMOOPS_PROBE=${SP16_RAMOOPS_PROBE-0}
 FB_TOOL=${SP16_FB_TOOL:-$APP_DIR/sp16-fb-postcode}
 
+emit_tx102_mute_frame() {
+    # 128-byte TX[0]=0x02, TX[102]=0x01 (HardMute), TX[110]=0x04, TX[119]=0xAA,
+    # CRC-16/X-25(0..123) LE = 0xA21E -> [124]=0x1E, [125]=0xA2.
+    z10='\000\000\000\000\000\000\000\000\000\000'
+    z50="${z10}${z10}${z10}${z10}${z10}"
+    z100="${z50}${z50}"
+    printf "\\002${z100}\\000\\001\\000\\000\\000\\000\\000\\000\\000\\004\\000\\000\\000\\000\\000\\000\\000\\000\\252\\000\\000\\000\\000\\036\\242\\000\\000"
+}
+
 verify_sha256() {
     vs_manifest="$1"
     vs_name="$2"
     vs_path="$3"
 
+    if [ -L "$vs_manifest" ] || [ ! -f "$vs_manifest" ] || [ ! -r "$vs_manifest" ]; then
+        echo "launch-kernel: missing or unreadable SHA-256 manifest: $vs_manifest" >&2
+        return 1
+    fi
+
     vs_expected=$(awk -v target="$vs_name" '
         {
             sub(/\r$/, "", $0)
             if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
+            if (NF < 2) {
+                bad = 1
+                next
+            }
+            h = tolower($1)
+            if (length(h) != 64 || h !~ /^[0-9a-f]+$/) {
+                bad = 1
+                next
+            }
             f = $2
             sub(/^\*/, "", f)
             sub(/^\.\//, "", f)
+            if (f in seen) {
+                dup = 1
+            }
+            seen[f] = 1
             if (f == target) {
-                print tolower($1)
-                exit 0
+                matches++
+                digest = h
             }
         }
-    ' "$vs_manifest")
+        END {
+            if (bad || dup || matches != 1) {
+                exit 1
+            }
+            print digest
+        }
+    ' "$vs_manifest") || {
+        echo "launch-kernel: invalid, missing, or duplicate SHA-256 entry for $vs_name in $vs_manifest" >&2
+        return 1
+    }
 
-    if [ -z "$vs_expected" ]; then
-        echo "launch-kernel: missing SHA-256 entry for $vs_name in $vs_manifest" >&2
+    case "$vs_expected" in
+        *[!0-9a-f]*)
+            echo "launch-kernel: malformed expected SHA-256 digest for $vs_name" >&2
+            return 1
+            ;;
+    esac
+    if [ "${#vs_expected}" -ne 64 ]; then
+        echo "launch-kernel: invalid SHA-256 length for $vs_name in $vs_manifest" >&2
         return 1
     fi
 
@@ -89,7 +135,13 @@ verify_sha256() {
     fi
 
     vs_actual=$(printf '%s\n' "$vs_dgst" | sed 's/^.*= //' | tr 'A-F' 'a-f' | tr -d ' \t\r\n')
-    if [ -z "$vs_actual" ] || [ "$vs_actual" != "$vs_expected" ]; then
+    case "$vs_actual" in
+        *[!0-9a-f]*)
+            echo "launch-kernel: invalid openssl SHA-256 output for $vs_name" >&2
+            return 1
+            ;;
+    esac
+    if [ "${#vs_actual}" -ne 64 ] || [ "$vs_actual" != "$vs_expected" ]; then
         echo "launch-kernel: SHA-256 mismatch for $vs_name" >&2
         return 1
     fi
@@ -101,7 +153,8 @@ check_watchdog_passive() {
         [ -d "$cwp_fd_dir" ] || continue
         # shellcheck disable=SC2010
         if ls -l "$cwp_fd_dir" 2>/dev/null | grep -F '/dev/watch''dog' >/dev/null 2>&1; then
-            echo "launch-kernel: WARNING: open watchdog fd detected in $cwp_fd_dir" >&2
+            echo "launch-kernel: ERROR: open watchdog fd detected in $cwp_fd_dir" >&2
+            return 1
         fi
     done
     return 0
@@ -117,27 +170,59 @@ is_mounted() {
     ' "$im_mounts"
 }
 
+is_tmpfs_mounted() {
+    itm_mp="$1"
+    itm_mounts="$PROC_ROOT/mounts"
+    [ -r "$itm_mounts" ] || return 1
+    awk -v mp="$itm_mp" '
+        $2 == mp { is_tmpfs = ($3 == "tmpfs") ? 1 : 0 }
+        END { exit(is_tmpfs ? 0 : 1) }
+    ' "$itm_mounts"
+}
+
 is_mounted_rw() {
     imr_mp="$1"
     imr_mounts="$PROC_ROOT/mounts"
-    [ -r "$imr_mounts" ] || return 1
+    [ -r "$imr_mounts" ] || return 0
     awk -v mp="$imr_mp" '
         $2 == mp {
-            is_rw = 0
+            found = 1
+            seen_rw = 0
+            seen_ro = 0
             n = split($4, opts, ",")
             for (i = 1; i <= n; i++) {
                 if (opts[i] == "rw") {
-                    is_rw = 1
+                    seen_rw = 1
+                } else if (opts[i] == "ro") {
+                    seen_ro = 1
                 }
             }
+            is_rw = (seen_rw || !seen_ro) ? 1 : 0
         }
-        END { exit(is_rw ? 0 : 1) }
+        END {
+            if (!found) {
+                exit 1
+            }
+            exit(is_rw ? 0 : 1)
+        }
     ' "$imr_mounts"
+    imr_rc=$?
+    [ "$imr_rc" -eq 1 ] && return 1
+    return 0
 }
 
 has_traversal() {
     case "$1" in
         ..|../*|*/..|*/../*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+is_forbidden_device_path() {
+    case "$1" in
+        *subucom_spi0.0*|*mtd*|*ubi*|*mmcblk0*|*watch''dog*|*gpiodrv*|*ttymxc1*|*/sys/class/back''light/back''light*)
             return 0
             ;;
     esac
@@ -198,8 +283,21 @@ case "$RAMOOPS_PROBE" in
         ;;
 esac
 
-if has_traversal "$APP_DIR" || has_traversal "$STAGE_DIR" || has_traversal "$FB_TOOL"; then
-    echo "launch-kernel: path traversal ('..') rejected in directory or tool path" >&2
+for guard_path in "$APP_DIR" "$STAGE_DIR" "$FB_TOOL" "$CONSOLE_DEV" "$EMMC_DIR" "$BOOTMENU_STICK" "$SUBUCOM_DEV" "$PROC_ROOT" "$SYS_CPU_ROOT"; do
+    [ -n "$guard_path" ] || continue
+    if has_traversal "$guard_path" || is_forbidden_device_path "$guard_path"; then
+        echo "launch-kernel: forbidden or traversal path rejected: $guard_path" >&2
+        exit "$EXIT_UNIT_GUARD"
+    fi
+done
+if [ -n "$MUTE_TOOL" ]; then
+    if has_traversal "$MUTE_TOOL" || is_forbidden_device_path "$MUTE_TOOL" || [ -L "$MUTE_TOOL" ]; then
+        echo "launch-kernel: invalid SP16_MUTE_TOOL path rejected: $MUTE_TOOL" >&2
+        exit "$EXIT_UNIT_GUARD"
+    fi
+fi
+if [ -L "$SUBUCOM_DEV" ] || [ -L "$CONSOLE_DEV" ]; then
+    echo "launch-kernel: symlink rejected at device path" >&2
     exit "$EXIT_UNIT_GUARD"
 fi
 
@@ -227,13 +325,28 @@ if [ ! -f "$IMG_FILE" ]; then
     exit "$EXIT_MISSING_PAYLOAD"
 fi
 
-if [ -f "$SUMS_FILE" ]; then
-    verify_sha256 "$SUMS_FILE" "kexec_ram.ko" "$KO_FILE" || exit "$EXIT_MISSING_PAYLOAD"
-    verify_sha256 "$SUMS_FILE" "$IMAGE_NAME" "$IMG_FILE" || exit "$EXIT_MISSING_PAYLOAD"
+if [ -L "$SUMS_FILE" ] || [ ! -f "$SUMS_FILE" ] || [ ! -r "$SUMS_FILE" ]; then
+    echo "launch-kernel: missing or unreadable SHA256SUMS.txt: $SUMS_FILE" >&2
+    exit "$EXIT_MISSING_PAYLOAD"
 fi
 
+verify_sha256 "$SUMS_FILE" "kexec_ram.ko" "$KO_FILE" || exit "$EXIT_MISSING_PAYLOAD"
+verify_sha256 "$SUMS_FILE" "$IMAGE_NAME" "$IMG_FILE" || exit "$EXIT_MISSING_PAYLOAD"
+case "$FB_TOOL" in
+    "$APP_DIR"/*)
+        if [ -e "$FB_TOOL" ]; then
+            if [ -L "$FB_TOOL" ] || [ ! -f "$FB_TOOL" ]; then
+                echo "launch-kernel: invalid fb tool payload: $FB_TOOL" >&2
+                exit "$EXIT_MISSING_PAYLOAD"
+            fi
+            fb_rel=${FB_TOOL#"$APP_DIR"/}
+            verify_sha256 "$SUMS_FILE" "$fb_rel" "$FB_TOOL" || exit "$EXIT_MISSING_PAYLOAD"
+        fi
+        ;;
+esac
+
 # 3. Passive watchdog fd check (never opens the device node)
-check_watchdog_passive
+check_watchdog_passive || exit "$EXIT_UNIT_GUARD"
 
 # 4. Preflight-only exit point
 if [ "$PREFLIGHT_ONLY" = "1" ]; then
@@ -241,7 +354,7 @@ if [ "$PREFLIGHT_ONLY" = "1" ]; then
     exit "$EXIT_OK"
 fi
 
-# 5. Stage payloads into dedicated tmpfs (never 10 MiB /tmp by default)
+# 5. Stage payloads into dedicated 128 MiB tmpfs (never 10 MiB /tmp by default)
 if [ -L "$STAGE_DIR" ]; then
     echo "launch-kernel: symlink rejected at stage dir: $STAGE_DIR" >&2
     exit "$EXIT_MISSING_PAYLOAD"
@@ -251,8 +364,13 @@ if ! mkdir -p "$STAGE_DIR"; then
     exit "$EXIT_INSMOD_OR_STAGE_FAIL"
 fi
 
-if ! is_mounted "$STAGE_DIR"; then
-    if ! mount -t tmpfs -o size=64m,mode=0755 tmpfs "$STAGE_DIR"; then
+if is_mounted "$STAGE_DIR"; then
+    if ! is_tmpfs_mounted "$STAGE_DIR"; then
+        echo "launch-kernel: stage dir is mounted non-tmpfs: $STAGE_DIR" >&2
+        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+    fi
+else
+    if ! mount -t tmpfs -o size=128m,mode=0755 tmpfs "$STAGE_DIR"; then
         echo "launch-kernel: failed to mount tmpfs at $STAGE_DIR" >&2
         exit "$EXIT_INSMOD_OR_STAGE_FAIL"
     fi
@@ -269,13 +387,30 @@ fi
 sync
 
 if [ ! -L "$FB_TOOL" ] && [ -x "$FB_TOOL" ]; then
-    fb_out=$("$FB_TOOL" --query-paddr --pan-reset 2>&1) || true
-    if [ -n "$fb_out" ]; then
-        echo "launch-kernel: fb0 pre-handoff: $fb_out"
+    if fb_out=$("$FB_TOOL" --query-paddr --pan-reset); then
+        fb_out=$(printf '%s' "$fb_out" | tr -d '\r\n')
+        if [ -n "$fb_out" ]; then
+            echo "launch-kernel: fb0 pre-handoff: $fb_out"
+            case "$fb_out" in
+                sp16_fb_paddr=0x[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+                    case " $CMDLINE " in
+                        *" sp16_fb_paddr="*)
+                            ;;
+                        *)
+                            if [ -n "$CMDLINE" ]; then
+                                CMDLINE="$CMDLINE $fb_out"
+                            else
+                                CMDLINE="$fb_out"
+                            fi
+                            ;;
+                    esac
+                    ;;
+            esac
+        fi
     fi
 fi
 
-# 6. Detach LOG_RUN FDs and extra inherited FDs 3..9 from FAT32 stick
+# 6. Detach LOG_RUN FDs and close all inherited FDs >= 3 (proc/self/fd + 3..9 fallback)
 echo "launch-kernel: staged payloads in $STAGE_DIR; detaching log to $CONSOLE_DEV"
 sync
 if ( exec >"$CONSOLE_DEV" 2>/dev/null ); then
@@ -283,19 +418,55 @@ if ( exec >"$CONSOLE_DEV" 2>/dev/null ); then
 else
     exec </dev/null >/dev/null 2>&1
 fi
+if [ -d /proc/self/fd ]; then
+    for fd_num in $(ls /proc/self/fd 2>/dev/null || true); do
+        case "$fd_num" in
+            ""|*[!0-9]*|0|1|2)
+                continue
+                ;;
+            *)
+                if (eval "exec ${fd_num}>&-") >/dev/null 2>&1; then
+                    eval "exec ${fd_num}>&-" || true
+                fi
+                ;;
+        esac
+    done
+fi
 exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- || true
 
-# 7. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump)
-for proc in EP085_Main_R run.sh dropbear Xfbdev udevd syslogd klogd; do
+# 7a. Assert TX[102]=1 HardMute (Trap C: hold >= 12 ms before stopping SPI consumers)
+if [ -e "$SUBUCOM_DEV" ]; then
+    if [ -L "$SUBUCOM_DEV" ]; then
+        echo "launch-kernel: symlink rejected at subucom device: $SUBUCOM_DEV" >&2
+        exit "$EXIT_UNIT_GUARD"
+    fi
+    if [ -n "$MUTE_TOOL" ]; then
+        if [ -L "$MUTE_TOOL" ] || [ ! -x "$MUTE_TOOL" ]; then
+            echo "launch-kernel: invalid SP16_MUTE_TOOL: $MUTE_TOOL" >&2
+            exit "$EXIT_UNIT_GUARD"
+        fi
+        emit_tx102_mute_frame | "$MUTE_TOOL" "$SUBUCOM_DEV" >/dev/null 2>&1 || true
+    elif [ -w "$SUBUCOM_DEV" ]; then
+        emit_tx102_mute_frame > "$SUBUCOM_DEV" 2>/dev/null || true
+    fi
+    usleep 15000 2>/dev/null || sleep 1
+fi
+
+# 7b. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump)
+for proc in EP085_Main_R bootmenu run.sh dropbear Xfbdev udevd syslogd klogd; do
     killall -TERM "$proc" 2>/dev/null || true
 done
 sleep 1
-for proc in run.sh dropbear Xfbdev udevd; do
+for proc in bootmenu run.sh dropbear Xfbdev udevd; do
     killall -KILL "$proc" 2>/dev/null || true
 done
 
-# 8. Sync & remount storage read-only BEFORE insmod
+# 8. Sync & remount storage read-only BEFORE insmod (fail-closed if mounts unreadable)
 sync
+if [ ! -r "$PROC_ROOT/mounts" ]; then
+    echo "launch-kernel: unreadable $PROC_ROOT/mounts; refusing unsafe launch" >&2
+    exit "$EXIT_RO_REMOUNT_FAIL"
+fi
 for mnt in "$EMMC_DIR" "$BOOTMENU_STICK"; do
     [ -n "$mnt" ] || continue
     [ "$mnt" != "/" ] && mnt=${mnt%/}
@@ -329,7 +500,14 @@ done
 
 set -- "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME"
 if [ -n "$CMDLINE" ]; then
-    set -- "$@" "cmdline=$CMDLINE"
+    case "$CMDLINE" in
+        *" "*|*"	"*)
+            set -- "$@" "cmdline=\"$CMDLINE\""
+            ;;
+        *)
+            set -- "$@" "cmdline=$CMDLINE"
+            ;;
+    esac
 fi
 if [ "$WDT_TIMEOUT_SEC" -ne 0 ]; then
     set -- "$@" "wdt_timeout_sec=$WDT_TIMEOUT_SEC"

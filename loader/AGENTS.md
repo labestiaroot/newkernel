@@ -16,3 +16,7 @@
 - **Preflight Enforcement:** Refuse boot unless `num_online_cpus() == 1` (`cpu_down(1..3)` completed), `$LOG_RUN` is detached from `/media/` and `/mnt/`, storage is RO, and `load_addr` is 4-byte aligned within `0x10008000..0x4BEFFFFF` without overlapping `0x4FF00000..0x4FFFFFFF` (`ramoops`).
 - **Cache & Interrupt Teardown:** Execute `local_irq_disable()`, `local_fiq_disable()`, `flush_cache_all()`, `outer_flush_all()`, and `outer_disable()` (`PL310`) before branching to the 1:1 identity-mapped `stub/` trampoline.
 - **Safety Gate:** Run `sp16_safety_preflight` on all C sources; never reference `/dev/mtd*`, `/dev/mmcblk0*`, or `/sys/class/backlight/backlight*`.
+
+## Studio v0.5.2 Reference
+- **Atlas & Config:** Consult [`docs/atlas/INDEX.md`](../docs/atlas/INDEX.md) and [`craftsman.config.json`](../craftsman.config.json) (`v0.5.2`) before structural changes.
+- **2-Pass SoD:** Run `opencode-qa-offload.js --model auto-free` (`--mode plan`, then `--mode build` after WIP commit) without crossing into `tests/`.

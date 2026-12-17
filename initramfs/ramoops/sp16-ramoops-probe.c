@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define SP16_RAMOOPS_MAX_RECORD (SP16_RAMOOPS_HEADER_BYTES + SP16_RAMOOPS_MAX_PAYLOAD)
@@ -95,17 +96,13 @@ static int parse_u64_hex(const char *s, uint64_t *out)
 
 static int check_dev_mem_window(uint64_t offset, size_t len)
 {
-	uint64_t end;
+	const uint64_t base = (uint64_t)SP16_RAMOOPS_PHYS_BASE;
+	const uint64_t end_limit = base + (uint64_t)SP16_RAMOOPS_SIZE;
 
-	if (offset < (uint64_t)SP16_RAMOOPS_PHYS_BASE) {
+	if (offset < base || offset >= end_limit) {
 		return -EINVAL;
 	}
-	if ((uint64_t)len > ((uint64_t)SP16_RAMOOPS_PHYS_BASE +
-			     (uint64_t)SP16_RAMOOPS_SIZE - offset)) {
-		return -EINVAL;
-	}
-	end = offset + (uint64_t)len;
-	if (end > ((uint64_t)SP16_RAMOOPS_PHYS_BASE + (uint64_t)SP16_RAMOOPS_SIZE)) {
+	if ((uint64_t)len > (end_limit - offset)) {
 		return -EINVAL;
 	}
 	return 0;
@@ -178,6 +175,20 @@ static void print_json_escaped(const uint8_t *buf, size_t len)
 	putchar('"');
 }
 
+static void print_sanitized_payload(const uint8_t *buf, size_t len)
+{
+	size_t i;
+
+	for (i = 0U; i < len; i++) {
+		unsigned char c = buf[i];
+		if (c < 0x20U || c >= 0x7FU) {
+			printf("\\x%02x", (unsigned int)c);
+		} else {
+			putchar((int)c);
+		}
+	}
+}
+
 static void print_usage(const char *prog)
 {
 	fprintf(stderr,
@@ -193,6 +204,7 @@ static int run_write(const char *path, uint64_t offset,
 		     const char *msg)
 {
 	uint8_t record[SP16_RAMOOPS_MAX_RECORD];
+	struct stat st;
 	size_t msg_len;
 	size_t record_len = 0U;
 	int dev_mem;
@@ -224,10 +236,23 @@ static int run_write(const char *path, uint64_t offset,
 		return 1;
 	}
 
-	flags = dev_mem ? O_RDWR : (O_RDWR | O_CREAT);
+	flags = dev_mem
+		? (O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+		: (O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC);
 	fd = open(path, flags, 0644);
 	if (fd < 0) {
 		fprintf(stderr, "error: open('%s'): %s\n", path, strerror(errno));
+		return 1;
+	}
+
+	if (fstat(fd, &st) < 0) {
+		fprintf(stderr, "error: fstat('%s'): %s\n", path, strerror(errno));
+		close(fd);
+		return 1;
+	}
+	if (dev_mem ? !S_ISCHR(st.st_mode) : !S_ISREG(st.st_mode)) {
+		fprintf(stderr, "error: unexpected file type for '%s'\n", path);
+		close(fd);
 		return 1;
 	}
 
@@ -254,6 +279,7 @@ static int run_read_or_verify(const char *path, uint64_t offset, int verify_only
 	uint8_t buf[SP16_RAMOOPS_MAX_RECORD];
 	uint8_t payload[SP16_RAMOOPS_MAX_PAYLOAD + 1U];
 	struct sp16_ramoops_record_hdr hdr;
+	struct stat st;
 	size_t to_read;
 	size_t nread = 0U;
 	int dev_mem;
@@ -280,9 +306,20 @@ static int run_read_or_verify(const char *path, uint64_t offset, int verify_only
 		to_read = sizeof(buf);
 	}
 
-	fd = open(path, O_RDONLY);
+	fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
 		fprintf(stderr, "error: open('%s'): %s\n", path, strerror(errno));
+		return 1;
+	}
+
+	if (fstat(fd, &st) < 0) {
+		fprintf(stderr, "error: fstat('%s'): %s\n", path, strerror(errno));
+		close(fd);
+		return 1;
+	}
+	if (dev_mem ? !S_ISCHR(st.st_mode) : !S_ISREG(st.st_mode)) {
+		fprintf(stderr, "error: unexpected file type for '%s'\n", path);
+		close(fd);
 		return 1;
 	}
 
@@ -324,12 +361,13 @@ static int run_read_or_verify(const char *path, uint64_t offset, int verify_only
 		printf("magic=0x%08x\nversion=%u\nstage=%u\nband=%u\n"
 		       "seq=%u\nwdt_armed=%u\nfb_paddr=0x%08x\n"
 		       "payload_len=%u\npayload_crc32=0x%08x\n"
-		       "header_crc32=0x%08x\npayload=%s\n",
+		       "header_crc32=0x%08x\npayload=",
 		       hdr.magic, (unsigned int)hdr.version,
 		       (unsigned int)hdr.stage, (unsigned int)hdr.band,
 		       hdr.seq, hdr.wdt_armed, hdr.fb_paddr,
-		       hdr.payload_len, hdr.payload_crc32, hdr.header_crc32,
-		       (const char *)payload);
+		       hdr.payload_len, hdr.payload_crc32, hdr.header_crc32);
+		print_sanitized_payload(payload, (size_t)hdr.payload_len);
+		putchar('\n');
 	}
 
 	return 0;

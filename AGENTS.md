@@ -20,3 +20,13 @@ Mandatory rules for all AI agents and subagents operating inside `projects/newke
 ## 4. Clean-Room & Pinned-Ref Law (`INV-FW-03`)
 - Never commit `.UPD` images, extracted `uImage` / `.ko` binaries, `dm-crypt` key names/bytes, literal RFC1918 LAN IPs (use `${SP16_IP}`), real MACs, OCOTP serials, host paths, or vendored upstream Linux/BusyBox source trees.
 - Never leave unresolved placeholder markers or stub tags in any file.
+
+## 5. Build & Worktree Location (WSL2 / `D:\` Only)
+- **Native Linux ext4 Only:** Active WSL2 builds MUST run on native Linux ext4 (`$HOME/builds/newkernel`, physically backed by `D:\WSL`, `ulimit -c 0`), NEVER on `/mnt/d/...` 9p mounts (reserve `/mnt/d/sp16-work/` for cold tarballs/archives only) and NEVER on `C:\` (`projects/newkernel/work`).
+- **Local vs. CI Verification Split:** Always run the complete fast local suite (`sh tests/run-all.sh` / `unittest`), `cpp+dtc` on `imx6q-toraiz-sp16.dts`, `stub/`, `loader/build-loader.sh` + `extract_symvers.py --check-abi`, `sp16_safety_preflight`, and `docs-truth-auditor` locally; delegate heavy full `kernel/build.sh` (`zImage-sp16-dtb`) compilation to GitHub Actions CI (`ci.yml` `kernel-6-12` + `artifact-verify` + `qemu-smoke`).
+
+## 6. Studio v0.5.2 Orchestration, OpenCode-First & Architecture Atlas
+- **Architecture Atlas (`Code-First`):** Consult [`docs/atlas/INDEX.md`](./docs/atlas/INDEX.md) (`newkernel-atlas-index.json`) before editing; keep `code-atlas-indexer.js` and `docs-truth-auditor.js` aligned with [`craftsman.config.json`](./craftsman.config.json) (`v0.5.2`, `parentWorkspaceId: "toraiz-sp16"`).
+- **Tree Topology (`L0->L1->L2`):** Enforce `enforceTreeTopology: true` (`maxSubagentChainDepth: 3`) with `ROOT_ORCHESTRATOR_ID` propagation and `studio-only` scope.
+- **OpenCode-First (`2-pass SoD`):** Run `opencode-qa-offload.js --model auto-free` (`--mode plan --role opencode-qa-runner` for discovery; `--mode build --role <sod>` after WIP commit without crossing `coreDirs`/`testDirs`).
+- **Terminal Hygiene (`INV-15`) & Zero-Polling:** Avoid `node -e`, `python -c`, `rm -rf`, and polling loops; use `NotificationTimeoutSeconds` for *Reactive Wakeup*.

@@ -127,7 +127,7 @@ foreach ($dir in $dirs) {
     Assert-NoReparsePoint -TargetPath $dir.FullName
 }
 
-$files = @(Get-ChildItem -LiteralPath $sourceRoot -File -Recurse | Sort-Object FullName)
+$files = @(Get-ChildItem -LiteralPath $sourceRoot -File -Recurse -Force | Where-Object { $_.Name -ine 'SHA256SUMS.txt' } | Sort-Object FullName)
 if ($files.Count -eq 0) {
     throw "No files found under source directory: $sourceRoot"
 }
@@ -147,7 +147,14 @@ foreach ($file in $files) {
 }
 
 $targetDir = Join-Path -Path "$deviceId\" -ChildPath 'apps\live-kernel'
+$appsDir = Join-Path -Path "$deviceId\" -ChildPath 'apps'
 $manifestPath = Join-Path -Path $targetDir -ChildPath 'SHA256SUMS.txt'
+
+foreach ($destPath in @($appsDir, $targetDir)) {
+    if (Test-Path -LiteralPath $destPath) {
+        Assert-NoReparsePoint -TargetPath $destPath
+    }
+}
 
 if ($DryRun) {
     Write-Output "[DRY-RUN] Verified removable USB drive $deviceId (FileSystem=$($disk.FileSystem), DriveType=2, BusType=USB)"
@@ -173,15 +180,21 @@ if ($PSCmdlet.ShouldProcess($targetDir, "Stage $($files.Count) file(s) to remova
         if (-not (Test-Path -LiteralPath $destParent -PathType Container)) {
             New-Item -ItemType Directory -Path $destParent -Force | Out-Null
         }
+        $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
         Copy-Item -LiteralPath $file.FullName -Destination $destFile -Force
-        $hash = (Get-FileHash -LiteralPath $destFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        $destHash = (Get-FileHash -LiteralPath $destFile -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($sourceHash -ne $destHash) {
+            throw "SHA-256 mismatch after copy for ${rel}: source=$sourceHash destination=$destHash"
+        }
+        $hash = $destHash
         $relPosix = $rel -replace '\\', '/'
         $sumLines.Add("$hash  $relPosix")
     }
 
     $manifestContent = ($sumLines -join "`n") + "`n"
     $manifestTmp = "$manifestPath.tmp"
-    [System.IO.File]::WriteAllText($manifestTmp, $manifestContent, [System.Text.UTF8Encoding]::new($false))
+    $manifestTmpFs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($manifestTmp)
+    [System.IO.File]::WriteAllText($manifestTmpFs, $manifestContent, [System.Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $manifestTmp -Destination $manifestPath -Force
     Write-Output "Staged $($files.Count) file(s) to $targetDir and wrote $manifestPath"
 }

@@ -24,6 +24,178 @@ PINNED_FROM_RE = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}$")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
+def _parse_scalar(value: str):
+    value = value.strip()
+    if not value:
+        return None
+    if (value.startswith('"') and value.endswith('"')) or (
+        value.startswith("'") and value.endswith("'")
+    ):
+        return value[1:-1]
+    low = value.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    if low in ("null", "~"):
+        return None
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_scalar(x.strip()) for x in inner.split(",")]
+    try:
+        return int(value)
+    except ValueError:
+        pass
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    return value
+
+
+def _first_nonblank(lines, i):
+    n = len(lines)
+    while i < n and lines[i].strip() == "":
+        i += 1
+    return i
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+_BLOCK_SCALARS = {"|", ">", "|-", ">-", "|+", ">+", "|2", ">2"}
+
+
+def _parse_map(lines, i, indent):
+    result = {}
+    n = len(lines)
+    while True:
+        i = _first_nonblank(lines, i)
+        if i >= n:
+            break
+        ind = _indent(lines[i])
+        if ind < indent or ind > indent:
+            break
+        if lines[i].lstrip().startswith("- "):
+            break
+        stripped = lines[i].strip()
+        if stripped.startswith("#"):
+            i += 1
+            continue
+        if ":" not in stripped:
+            break
+        key, _sep, val = stripped.partition(":")
+        key = key.strip()
+        val = val.strip()
+        i += 1
+        if val == "":
+            child, i = _parse_node(lines, i, indent + 1)
+            result[key] = child if child is not None else {}
+        elif val in _BLOCK_SCALARS or val.startswith("|") or val.startswith(">"):
+            block_lines = []
+            block_indent = None
+            while i < n:
+                if lines[i].strip() == "":
+                    block_lines.append("")
+                    i += 1
+                    continue
+                ind2 = _indent(lines[i])
+                if ind2 <= indent:
+                    break
+                if block_indent is None:
+                    block_indent = ind2
+                if ind2 < block_indent:
+                    break
+                block_lines.append(lines[i][block_indent:])
+                i += 1
+            if val.startswith(">"):
+                result[key] = " ".join(x for x in block_lines).strip()
+            else:
+                result[key] = "\n".join(block_lines).rstrip("\n")
+        else:
+            result[key] = _parse_scalar(val)
+    return result, i
+
+
+def _parse_seq(lines, i, indent):
+    result = []
+    n = len(lines)
+    while True:
+        i = _first_nonblank(lines, i)
+        if i >= n:
+            break
+        ind = _indent(lines[i])
+        if ind < indent or ind > indent:
+            break
+        if not lines[i].lstrip().startswith("- "):
+            break
+        content_indent = indent + 2
+        rest = lines[i].strip()[1:].strip()
+        if ":" not in rest:
+            result.append(_parse_scalar(rest))
+            i += 1
+            continue
+        collected = [" " * content_indent + rest]
+        i += 1
+        while i < n:
+            if lines[i].strip() == "":
+                collected.append(lines[i])
+                i += 1
+                continue
+            if _indent(lines[i]) <= indent:
+                break
+            collected.append(lines[i])
+            i += 1
+        obj, _ = _parse_map(collected, 0, content_indent)
+        result.append(obj)
+    return result, i
+
+
+def _parse_node(lines, i, min_indent=0):
+    i = _first_nonblank(lines, i)
+    if i >= len(lines):
+        return None, i
+    ind = _indent(lines[i])
+    if ind < min_indent:
+        return None, i
+    if lines[i].lstrip().startswith("- "):
+        return _parse_seq(lines, i, ind)
+    return _parse_map(lines, i, ind)
+
+
+def _parse_yaml_stdlib(text: str):
+    lines = text.split("\n")
+    # Drop a trailing empty from final newline without affecting content.
+    if lines and lines[-1] == "":
+        lines = lines[:-1]
+    obj, _ = _parse_node(lines, 0, 0)
+    return obj if obj is not None else {}
+
+
+def _load_workflow(path: Path):
+    text = path.read_text(encoding="utf-8")
+    try:
+        import yaml  # type: ignore
+
+        return yaml.safe_load(text)
+    except Exception:
+        return _parse_yaml_stdlib(text)
+
+
+def _triggers(doc: dict):
+    if not isinstance(doc, dict):
+        return {}
+    if "on" in doc:
+        return doc.get("on") or {}
+    # PyYAML 1.1 parses unquoted 'on' as boolean True.
+    if True in doc:
+        return doc.get(True) or {}
+    return {}
+
+
 def extract_yaml_uses_targets(yml_text: str) -> list[str]:
     """Extract all step ``uses:`` targets from a GitHub Actions workflow file."""
     targets: list[str] = []
@@ -53,9 +225,10 @@ class TestWave6WorkflowAndContainerPinning(unittest.TestCase):
     """Supply-chain pinning gates for GitHub Actions and toolchain Dockerfiles."""
 
     def test_all_workflow_actions_pinned_to_40_hex_sha(self) -> None:
-        for wf_name in ("ci.yml", "hil.yml", "release.yml"):
-            wf_path = WORKFLOWS_DIR / wf_name
-            self.assertTrue(wf_path.is_file(), f"Missing workflow: {wf_path}")
+        wf_paths = sorted(WORKFLOWS_DIR.glob("*.yml"))
+        self.assertGreater(len(wf_paths), 0)
+        for wf_path in wf_paths:
+            wf_name = wf_path.name
             uses_targets = extract_yaml_uses_targets(wf_path.read_text(encoding="utf-8"))
             self.assertGreater(len(uses_targets), 0, f"No uses: entries in {wf_name}")
             for target in uses_targets:
@@ -85,39 +258,114 @@ class TestWave6ReleaseWorkflowContract(unittest.TestCase):
     """Verify deterministic release bundle, SPDX 2.3 SBOM, attestation, and draft gate."""
 
     def test_release_workflow_stages_bundle_sbom_provenance_and_draft(self) -> None:
+        # --- release.yml structured assertions ---
         rel_path = WORKFLOWS_DIR / "release.yml"
         self.assertTrue(rel_path.is_file(), f"Missing {rel_path}")
-        text = rel_path.read_text(encoding="utf-8")
+        release_doc = _load_workflow(rel_path)
+        self.assertIsInstance(release_doc, dict)
 
-        uses_targets = extract_yaml_uses_targets(text)
+        triggers = _triggers(release_doc)
+        self.assertIsInstance(triggers, dict)
+        push_triggers = triggers.get("push", {})
+        self.assertIsInstance(push_triggers, dict)
+        self.assertIn("v*", push_triggers.get("tags", []))
+
+        jobs = release_doc.get("jobs", {})
+        self.assertIn("release", jobs)
+        release_job = jobs["release"]
+        self.assertIsInstance(release_job, dict)
+
+        # permissions may be top-level or job-level
+        perms = release_job.get("permissions")
+        if not perms:
+            perms = release_doc.get("permissions")
+        self.assertIsInstance(perms, dict)
+        self.assertEqual(perms.get("contents"), "write")
+        self.assertEqual(perms.get("id-token"), "write")
+        self.assertEqual(perms.get("attestations"), "write")
+
+        steps = release_job.get("steps", [])
+        self.assertIsInstance(steps, list)
+        step_runs = [s.get("run", "") for s in steps if isinstance(s, dict)]
+        self.assertTrue(any("check-markdown-links.py" in str(r) for r in step_runs))
+        self.assertTrue(any("qemu-smoke.sh" in str(r) for r in step_runs))
+
+        spdx_runs = [r for r in step_runs if "SPDX" in str(r)]
+        self.assertTrue(spdx_runs, "release.yml must build an SPDX SBOM")
         self.assertTrue(
-            any(
-                t.startswith("actions/attest-build-provenance@") and PINNED_ACTION_RE.match(t)
-                for t in uses_targets
-            ),
-            "release.yml must pin actions/attest-build-provenance to a 40-hex commit SHA",
+            any("2026-12-06T00:00:00Z" in str(r) for r in spdx_runs),
+            "SPDX SBOM must use deterministic timestamp 2026-12-06T00:00:00Z",
         )
 
-        required_fragments = (
-            "- 'v*'",
-            "contents: write",
-            "id-token: write",
-            "attestations: write",
-            "stock-kbuild/build-symvers.sh",
-            "loader/build-loader.sh",
-            "kernel/build.sh",
-            "bootmenu-app/launch-kernel.sh",
-            "apps/live-kernel/launch-kernel.sh",
-            "bootmenu-app/app.ini",
-            "SHA256SUMS.txt",
-            "SPDX-2.3",
-            "gh release create",
-            "--draft",
-            "--verify-tag",
+        attest_steps = [
+            s for s in steps
+            if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/attest-build-provenance@")
+        ]
+        self.assertTrue(attest_steps, "release.yml must invoke attest-build-provenance")
+        self.assertTrue(
+            any("github.event.repository.private == false" in str(s.get("if", "")) for s in attest_steps),
+            "attest-build-provenance must be gated on repository private == false",
         )
-        for fragment in required_fragments:
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, text)
+
+        self.assertTrue(
+            any("gh release create" in str(r) and "--draft" in str(r) for r in step_runs),
+            "release.yml must create a draft GitHub release",
+        )
+
+        # --- ci.yml structured assertions ---
+        ci_path = WORKFLOWS_DIR / "ci.yml"
+        self.assertTrue(ci_path.is_file(), f"Missing {ci_path}")
+        ci_doc = _load_workflow(ci_path)
+        self.assertIsInstance(ci_doc, dict)
+
+        concurrency = ci_doc.get("concurrency")
+        self.assertIsInstance(concurrency, dict)
+        self.assertTrue(concurrency.get("cancel-in-progress") is True)
+
+        ci_jobs = ci_doc.get("jobs", {})
+        self.assertIsInstance(ci_jobs, dict)
+        for job_name in ("tests", "sanitizers", "stock-kbuild", "loader", "kernel-6-12"):
+            self.assertIn(job_name, ci_jobs, f"ci.yml missing job {job_name}")
+            needs = ci_jobs[job_name].get("needs")
+            needs_list = needs if isinstance(needs, list) else ([needs] if needs is not None else [])
+            self.assertIn("lint", needs_list, f"{job_name} must need lint")
+            self.assertIn("cleanroom", needs_list, f"{job_name} must need cleanroom")
+
+        sanitizers_matrix = ci_jobs["sanitizers"].get("strategy", {}).get("matrix", {})
+        self.assertEqual(sanitizers_matrix.get("compiler"), ["gcc", "clang"])
+
+        artifact_verify = ci_jobs.get("artifact-verify")
+        self.assertIsInstance(artifact_verify, dict)
+        av_steps = artifact_verify.get("steps", [])
+        download_steps = [
+            s for s in av_steps
+            if isinstance(s, dict) and str(s.get("uses", "")).startswith("actions/download-artifact@")
+        ]
+        self.assertGreaterEqual(len(download_steps), 3, "artifact-verify must download all 3 build artifacts")
+        av_runs = [s.get("run", "") for s in av_steps if isinstance(s, dict)]
+        self.assertTrue(
+            any("tests/run-all.sh" in str(r) for r in av_runs),
+            "artifact-verify must run tests/run-all.sh",
+        )
+
+        self.assertIn("qemu-smoke", ci_jobs, "ci.yml must define qemu-smoke job")
+
+        # --- ci-images.yml and nightly-hardening.yml ---
+        for wf_name in ("ci-images.yml", "nightly-hardening.yml"):
+            wf_path = WORKFLOWS_DIR / wf_name
+            self.assertTrue(wf_path.is_file(), f"Missing {wf_path}")
+            parsed = _load_workflow(wf_path)
+            self.assertIsInstance(parsed, dict, f"{wf_name} must parse cleanly")
+            text = wf_path.read_text(encoding="utf-8")
+            self.assertNotIn("docker/setup-buildx-action", text, f"{wf_name} must have zero docker/setup-buildx-action references")
+
+        # all uses: across ALL workflows remain 40-char SHA pinned
+        for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
+            uses_targets = extract_yaml_uses_targets(wf_path.read_text(encoding="utf-8"))
+            self.assertGreater(len(uses_targets), 0, f"No uses: entries in {wf_path.name}")
+            for target in uses_targets:
+                with self.subTest(workflow=wf_path.name, uses=target):
+                    self.assertRegex(target, PINNED_ACTION_RE)
 
 
 class TestWave6VersionAndChangelogCertification(unittest.TestCase):

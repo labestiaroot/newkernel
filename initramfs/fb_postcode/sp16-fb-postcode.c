@@ -46,7 +46,11 @@ static int is_forbidden_target(const char *path)
 		"ubi",
 		"mmcblk0",
 		"subucom_spi0.0",
-		"ttymxc1"
+		"ttymxc1",
+		"gpiodrv",
+		"watchdog",
+		"mem",
+		"kmem"
 	};
 	size_t i;
 	size_t seg_start;
@@ -85,6 +89,17 @@ static int is_forbidden_target(const char *path)
 				return 1;
 			}
 		}
+	} else if (has_prefix(cursor, "sys") && cursor[3] == '/') {
+		cursor = skip_slash_dot(cursor + 4);
+		if (has_prefix(cursor, "class") && cursor[5] == '/') {
+			cursor = skip_slash_dot(cursor + 6);
+			if (has_prefix(cursor, "backlight") && cursor[9] == '/') {
+				cursor = skip_slash_dot(cursor + 10);
+				if (has_prefix(cursor, "backlight")) {
+					return 1;
+				}
+			}
+		}
 	}
 
 	return 0;
@@ -103,6 +118,7 @@ static int open_and_check_fb(const char *fb_path, int flags, int pan_reset,
 			     struct fb_fix_screeninfo *finfo,
 			     struct fb_var_screeninfo *vinfo)
 {
+	struct stat st;
 	int fd;
 
 	if (is_forbidden_target(fb_path)) {
@@ -110,10 +126,22 @@ static int open_and_check_fb(const char *fb_path, int flags, int pan_reset,
 		return -EINVAL;
 	}
 
-	fd = open(fb_path, flags);
+	fd = open(fb_path, flags | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
 		fprintf(stderr, "error: open('%s'): %s\n", fb_path, strerror(errno));
 		return -errno;
+	}
+
+	if (fstat(fd, &st) < 0) {
+		fprintf(stderr, "error: fstat('%s'): %s\n", fb_path, strerror(errno));
+		close(fd);
+		return -errno;
+	}
+
+	if (!S_ISCHR(st.st_mode)) {
+		fprintf(stderr, "error: '%s' is not a character device\n", fb_path);
+		close(fd);
+		return -EINVAL;
 	}
 
 	if (ioctl(fd, FBIOGET_FSCREENINFO, finfo) < 0) {
@@ -220,7 +248,7 @@ static int run_paint_file(const char *file_path, enum sp16_fb_band band)
 		return 1;
 	}
 
-	fd = open(file_path, O_RDWR);
+	fd = open(file_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
 		fprintf(stderr, "error: open('%s'): %s\n", file_path, strerror(errno));
 		return 1;
@@ -228,6 +256,12 @@ static int run_paint_file(const char *file_path, enum sp16_fb_band band)
 
 	if (fstat(fd, &st) < 0) {
 		fprintf(stderr, "error: fstat('%s'): %s\n", file_path, strerror(errno));
+		close(fd);
+		return 1;
+	}
+
+	if (!S_ISREG(st.st_mode)) {
+		fprintf(stderr, "error: '%s' is not a regular file\n", file_path);
 		close(fd);
 		return 1;
 	}

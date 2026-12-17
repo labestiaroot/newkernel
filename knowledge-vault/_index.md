@@ -1,6 +1,26 @@
+---
+id: newkernel-moc
+title: "projects/newkernel — Local Knowledge Vault Index (Tier 3)"
+type: moc
+date: 2026-12-06
+status: active
+tags:
+  - knowledge-vault
+  - moc
+  - newkernel
+  - linux-6-12
+  - kexec-ram
+  - strategy-a
+  - inv-19
+aliases:
+  - "newkernel Sovereign Vault MOC"
+  - "projects/newkernel Knowledge Vault Index"
+---
+
 # `projects/newkernel` — Local Knowledge Vault Index (Tier 3)
 
-> **Governance:** Agentic Craftsman Suite v0.4.1 (`INV-19` Tier 3 Sovereign Vault)  
+> **Governance:** Agentic Craftsman Suite v0.5.2 (`INV-19` Tier 3 Sovereign Vault)  
+> **Architecture Atlas:** [`docs/atlas/INDEX.md`](../docs/atlas/INDEX.md) · [`newkernel-atlas-index.json`](../docs/atlas/newkernel-atlas-index.json)  
 > **Inception Specs:** [`PRD.md`](../docs/00-inception/PRD.md) · [`LOADER-ABI-CONTRACT.md`](../docs/00-inception/LOADER-ABI-CONTRACT.md) · [`ROADMAP.md`](../docs/ROADMAP.md) · [`FILE-MAP.md`](../docs/FILE-MAP.md)
 
 This vault records `projects/newkernel`-specific architectural notes, kexec/ABI lessons learned, kernel bring-up postmortems, and physical/emulated SP-16 telemetry captured across Waves 0–6.
@@ -11,11 +31,11 @@ This vault records `projects/newkernel`-specific architectural notes, kexec/ABI 
 
 | Section | Directory | Purpose & Notes |
 | :--- | :--- | :--- |
-| **Playbooks** | `01-playbooks/` | [`pb-imx6q-mainline-kexec-bringup.md`](./01-playbooks/pb-imx6q-mainline-kexec-bringup.md) — Strategy A `3.0.101` symvers, `launch-kernel.sh` safety sequence, `kexec_ram.ko` Ring-0 quiesce, and `stage-usb.ps1` hardening. |
-| **Forensics** | `02-forensics/` | [`w1-stock-uimage-and-ko-abi-dossier.md`](./02-forensics/w1-stock-uimage-and-ko-abi-dossier.md) — Wave 1 read-only ELF, `uImage`, `__kcrctab` (`5,099` symbols), and `15/15` stock `.ko` ABI dossier. |
-| **Postmortems** | `02-postmortems/` | [`pm-w4-dt-anaclk1-and-initramfs-console.md`](./02-postmortems/pm-w4-dt-anaclk1-and-initramfs-console.md) — Wave 4 `anaclk1` DT panic, QEMU `imx_ipu_init` stall, rootless CPIO `/dev/console` stdio reopen, and Wave 6 Red Team / L4 mutation catches. |
+| **Playbooks** | `01-playbooks/` | [`pb-imx6q-mainline-kexec-bringup.md`](./01-playbooks/pb-imx6q-mainline-kexec-bringup.md) ([[01-playbooks/pb-imx6q-mainline-kexec-bringup]]) — Strategy A `3.0.101` symvers, `launch-kernel.sh` safety sequence, `kexec_ram.ko` Ring-0 quiesce, and `stage-usb.ps1` hardening. |
+| **Forensics** | `02-forensics/` | [`w1-stock-uimage-and-ko-abi-dossier.md`](./02-forensics/w1-stock-uimage-and-ko-abi-dossier.md) ([[02-forensics/w1-stock-uimage-and-ko-abi-dossier]]) — Wave 1 read-only ELF, `uImage`, `__kcrctab` (`5,099` symbols), and `15/15` stock `.ko` ABI dossier. |
+| **Postmortems** | `02-postmortems/` | [`pm-w4-dt-anaclk1-and-initramfs-console.md`](./02-postmortems/pm-w4-dt-anaclk1-and-initramfs-console.md) ([[02-postmortems/pm-w4-dt-anaclk1-and-initramfs-console]]) — Wave 4 `anaclk1` DT panic, QEMU `imx_ipu_init` stall, rootless CPIO `/dev/console` stdio reopen, and Wave 6 Red Team / L4 mutation catches. |
 | **Architecture Decisions** | `03-architecture-decisions/` | Cross-links to sealed Wave 0 ADRs in `docs/00-inception/` (`ADR-001`, `ADR-002`, `ADR-003`). |
-| **Agent & HW Telemetry** | `04-agent-telemetry/` | [`wave0-to-wave6-summary.md`](./04-agent-telemetry/wave0-to-wave6-summary.md) — Wave 0–6 execution ledger, PRs `#1..#5` CI status, and Wave 6 QA / Red Team / Chaos / Mutation certification metrics. |
+| **Agent & HW Telemetry** | `04-agent-telemetry/` | [`wave0-to-wave6-summary.md`](./04-agent-telemetry/wave0-to-wave6-summary.md) ([[04-agent-telemetry/wave0-to-wave6-summary]]) — Wave 0–6 execution ledger, PRs `#1..#5` CI status, and Wave 6 QA / Red Team / Chaos / Mutation certification metrics.<br>[`harvest-2026-12-06.md`](./04-agent-telemetry/harvest-2026-12-06.md) ([[04-agent-telemetry/harvest-2026-12-06]]) — Retro-harvest `2026-12-05..06` (Strategy A, `kexec_ram.ko`, Rule #14a). |
 
 ---
 

@@ -3,7 +3,7 @@ id: newkernel-stage3-mainline-6-12-runbook
 title: "Stage 3 Mainline Linux 6.12.120 LTS Minimal Bring-Up Runbook"
 type: operational-runbook
 version: "1.0.0"
-status: "Wave 4 Bring-Up"
+status: active
 date: "2026-12-06"
 branch: "w4/mainline-6-12-lts-minimal"
 parent_specs:

@@ -14,3 +14,7 @@
 ## 3. Clean-Room & Hardware Survival (`INV-FW-03`)
 - **Clean-Room Payloads:** `tools/check-cleanroom.py --root .` scans `tests/`. Construct adversarial RFC 1918 IPs, MACs, host user paths, and `dm-crypt` key strings dynamically at runtime inside sandboxes; NEVER commit literals in `tests/`.
 - **Zero-Flash & Host Discipline:** Never target `/dev/mtd*`, `/dev/mmcblk0*`, or `/sys/class/backlight/backlight*`, and never invoke `node -e`, `python -c`, or `rm -rf`.
+
+## Studio v0.5.2 Reference
+- Consult `../docs/atlas/INDEX.md` and `../craftsman.config.json` (`v0.5.2`) for Wave 0–6 contracts, `federatedVaults`, and tree topology invariants.
+- Enforce 2-pass SoD when offloading test generation via `opencode-qa-offload.js --mode build --role qa-test-engineer --model auto-free`.

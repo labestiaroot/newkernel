@@ -3,7 +3,7 @@ id: newkernel-wave6-certification-report
 title: "Wave 6 Forensic QA, Chaos, Mutation & Red Team Certification Report (v1.0.0)"
 type: certification-report
 version: "1.0.0"
-status: "CERTIFIED (Host/CI/QEMU) — PRIVATE REPO RETAINED"
+status: completed
 date: "2026-12-06"
 branch: "w6/forensic-qa-redteam-release"
 repository: "labestiaroot/newkernel"

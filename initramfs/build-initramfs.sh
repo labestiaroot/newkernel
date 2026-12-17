@@ -3,14 +3,13 @@
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
-
-WORK_DIR=${WORK_DIR:-$REPO_ROOT/work}
+WORK_DIR=${WORK_DIR:-${SP16_WORK_DIR:-/tmp/sp16-nk-work}}
 CROSS_COMPILE=${CROSS_COMPILE:-arm-linux-gnueabihf-}
 CC="${CROSS_COMPILE}gcc"
 CFLAGS=${CFLAGS:--O2}
 SP16_ARM_BUSYBOX=${SP16_ARM_BUSYBOX:-}
 SP16_ARM_DROPBEAR=${SP16_ARM_DROPBEAR:-}
+SP16_DROPBEAR_KEYS=${SP16_DROPBEAR_KEYS:-}
 
 INITRAMFS_WORK="$WORK_DIR/initramfs"
 ROOTFS_DIR="$INITRAMFS_WORK/root"
@@ -61,6 +60,7 @@ mkdir -p \
     "$ROOTFS_DIR/bin" \
     "$ROOTFS_DIR/sbin" \
     "$ROOTFS_DIR/dev" \
+    "$ROOTFS_DIR/dev/pts" \
     "$ROOTFS_DIR/proc" \
     "$ROOTFS_DIR/sys" \
     "$ROOTFS_DIR/sys/fs/pstore" \
@@ -110,16 +110,28 @@ if [ -n "$SP16_ARM_BUSYBOX" ]; then
     verify_arm32_binary "$SP16_ARM_BUSYBOX" "SP16_ARM_BUSYBOX"
     cp "$SP16_ARM_BUSYBOX" "$ROOTFS_DIR/bin/busybox"
     chmod 0755 "$ROOTFS_DIR/bin/busybox"
-    for app in sh cat sleep awk sed; do
+    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir sync; do
         ln -sf busybox "$ROOTFS_DIR/bin/$app"
     done
-    ln -sf ../bin/busybox "$ROOTFS_DIR/sbin/ip"
+    for sapp in ip poweroff; do
+        ln -sf ../bin/busybox "$ROOTFS_DIR/sbin/$sapp"
+    done
 fi
 
 if [ -n "$SP16_ARM_DROPBEAR" ]; then
     verify_arm32_binary "$SP16_ARM_DROPBEAR" "SP16_ARM_DROPBEAR"
     cp "$SP16_ARM_DROPBEAR" "$ROOTFS_DIR/usr/sbin/dropbear"
     chmod 0755 "$ROOTFS_DIR/usr/sbin/dropbear"
+fi
+
+if [ -n "$SP16_DROPBEAR_KEYS" ]; then
+    if [ ! -f "$SP16_DROPBEAR_KEYS" ] || [ ! -s "$SP16_DROPBEAR_KEYS" ]; then
+        printf 'error: SP16_DROPBEAR_KEYS file not found or empty: %s\n' \
+            "$SP16_DROPBEAR_KEYS" >&2
+        exit 1
+    fi
+    cp "$SP16_DROPBEAR_KEYS" "$ROOTFS_DIR/etc/dropbear/authorized_keys"
+    chmod 0600 "$ROOTFS_DIR/etc/dropbear/authorized_keys"
 fi
 
 # 4. Stage early userspace bring-up script & minimal root account files

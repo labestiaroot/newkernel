@@ -5,7 +5,7 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 
 ENV DEBIAN_FRONTEND=noninteractive \
     ARCH=arm \
-    CROSS_COMPILE=arm-linux-gnueabi-
+    CROSS_COMPILE=arm-linux-gnueabihf-
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bc \
@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       bison \
       busybox-static \
       ca-certificates \
+      ccache \
       cpio \
       device-tree-compiler \
       dwarves \
@@ -24,8 +25,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc-arm-linux-gnueabihf \
       kmod \
       libc6-dev \
+      libc6-dev-armhf-cross \
       libelf-dev \
       libssl-dev \
+      linux-libc-dev-armhf-cross \
       lzop \
       make \
       python3 \

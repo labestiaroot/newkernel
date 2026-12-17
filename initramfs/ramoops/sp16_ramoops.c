@@ -157,7 +157,9 @@ int sp16_ramoops_is_forbidden_path(const char *path)
 		"ubi",
 		"mmcblk0",
 		"subucom_spi0.0",
-		"ttymxc1"
+		"ttymxc1",
+		"gpiodrv",
+		"watchdog"
 	};
 	size_t i;
 	size_t seg_start;
@@ -197,6 +199,17 @@ int sp16_ramoops_is_forbidden_path(const char *path)
 		for (i = 0U; i < sizeof(blocked_dev) / sizeof(blocked_dev[0]); i++) {
 			if (has_prefix(cursor, blocked_dev[i])) {
 				return 1;
+			}
+		}
+	} else if (has_prefix(cursor, "sys") && cursor[3] == '/') {
+		cursor = skip_slash_dot(cursor + 4);
+		if (has_prefix(cursor, "class") && cursor[5] == '/') {
+			cursor = skip_slash_dot(cursor + 6);
+			if (has_prefix(cursor, "backlight") && cursor[9] == '/') {
+				cursor = skip_slash_dot(cursor + 10);
+				if (has_prefix(cursor, "backlight")) {
+					return 1;
+				}
 			}
 		}
 	}

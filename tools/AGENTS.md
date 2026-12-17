@@ -16,3 +16,7 @@ Target shell scripts running on stock SP-16 BusyBox `1.20.2` MUST follow these i
 - Run `sp16_safety_preflight` on all target shell/C tools; zero `BLOCK` findings permitted.
 - Never reference `/dev/mtd*`, `/dev/mtdblock*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/dev/subucom_spi0.0`, `/dev/ttymxc1`, or `/sys/class/backlight/backlight*` for write/read operations.
 - Avoid `node -e`, `python -c`, `rm -rf`, or non-portable GNU-only flags in target scripts; use atomic `.tmp` + `fsync` + `rename` for host manifest outputs.
+
+## Studio v0.5.2 Reference
+- **Atlas & Config:** Consult [`docs/atlas/INDEX.md`](../docs/atlas/INDEX.md) and [`craftsman.config.json`](../craftsman.config.json) (`v0.5.2`) before structural changes.
+- **2-Pass SoD:** Run `opencode-qa-offload.js --model auto-free` (`--mode plan`, then `--mode build` after WIP commit) without crossing into `tests/`.

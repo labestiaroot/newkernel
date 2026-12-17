@@ -639,6 +639,71 @@ class TestWave3FbPostcodeCompiledC(unittest.TestCase):
             )
             self.assertNotEqual(forb_proc.returncode, 0)
 
+    def test_sp16_fb_postcode_rejects_forbidden_and_symlink_targets(self) -> None:
+        with robust_tempdir() as sandbox:
+            cli_bin = sandbox / "sp16-fb-postcode"
+            comp = POSIX.run(
+                [
+                    "gcc",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{POSIX.to_posix(FB_POSTCODE_DIR)}",
+                    POSIX.to_posix(FB_POSTCODE_DIR / "sp16-fb-postcode.c"),
+                    POSIX.to_posix(FB_POSTCODE_DIR / "fb_postcode.c"),
+                    "-o",
+                    POSIX.to_posix(cli_bin),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(comp.returncode, 0, msg=comp.stdout + comp.stderr)
+
+            for forbidden in (
+                "/dev/mtd0",
+                "/dev/gpiodrv",
+                "/dev/watchdog",
+                "/sys/class/backlight/backlight",
+            ):
+                with self.subTest(forbidden=forbidden):
+                    fb_file = sandbox / "fb.bin"
+                    fb_file.write_bytes(b"\x00" * 768000)
+                    before_sha = hashlib.sha256(fb_file.read_bytes()).hexdigest()
+                    proc = POSIX.run(
+                        [
+                            POSIX.to_posix(cli_bin),
+                            "--file",
+                            forbidden,
+                            "--band",
+                            "0",
+                        ],
+                        cwd=sandbox,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(hashlib.sha256(fb_file.read_bytes()).hexdigest(), before_sha)
+
+            fb_file = sandbox / "real_fb.bin"
+            fb_file.write_bytes(b"\x00" * 768000)
+            before_sha = hashlib.sha256(fb_file.read_bytes()).hexdigest()
+            link_path = sandbox / "fb_link.bin"
+            ln_proc = POSIX.run(
+                ["ln", "-s", "real_fb.bin", "fb_link.bin"],
+                cwd=sandbox,
+            )
+            self.assertEqual(ln_proc.returncode, 0, msg=ln_proc.stdout + ln_proc.stderr)
+            sym_proc = POSIX.run(
+                [
+                    POSIX.to_posix(cli_bin),
+                    "--file",
+                    "fb_link.bin",
+                    "--band",
+                    "0",
+                ],
+                cwd=sandbox,
+            )
+            self.assertNotEqual(sym_proc.returncode, 0)
+            self.assertEqual(hashlib.sha256(fb_file.read_bytes()).hexdigest(), before_sha)
+
 
 class TestWave3RamoopsCompiledC(unittest.TestCase):
     """W3-03 / M-09: Compiled C99 ramoops region validator + sp16-ramoops-probe CLI."""
@@ -801,6 +866,128 @@ class TestWave3RamoopsCompiledC(unittest.TestCase):
                         cwd=sandbox,
                     )
                     self.assertNotEqual(proc.returncode, 0)
+
+    def test_ramoops_probe_rejects_forbidden_symlink_wraparound_and_escapes(self) -> None:
+        with robust_tempdir() as sandbox:
+            probe_bin = sandbox / "sp16-ramoops-probe"
+            comp = POSIX.run(
+                [
+                    "gcc",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{POSIX.to_posix(RAMOOPS_DIR)}",
+                    POSIX.to_posix(RAMOOPS_DIR / "sp16-ramoops-probe.c"),
+                    POSIX.to_posix(RAMOOPS_DIR / "sp16_ramoops.c"),
+                    "-o",
+                    POSIX.to_posix(probe_bin),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(comp.returncode, 0, msg=comp.stdout + comp.stderr)
+
+            for forbidden in (
+                "/dev/mtd0",
+                "/dev/gpiodrv",
+                "/dev/watchdog",
+                "/sys/class/backlight/backlight",
+            ):
+                with self.subTest(forbidden=forbidden):
+                    proc = POSIX.run(
+                        [
+                            POSIX.to_posix(probe_bin),
+                            "--read",
+                            "--file",
+                            forbidden,
+                        ],
+                        cwd=sandbox,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+
+            rec_file = sandbox / "ramoops_probe.bin"
+            write_proc = POSIX.run(
+                [
+                    POSIX.to_posix(probe_bin),
+                    "--write",
+                    "--file",
+                    POSIX.to_posix(rec_file),
+                    "--stage",
+                    "2",
+                    "--band",
+                    "0",
+                    "--seq",
+                    "7",
+                    "--msg",
+                    "stage2-probe",
+                ],
+                cwd=sandbox,
+            )
+            self.assertEqual(write_proc.returncode, 0, msg=write_proc.stdout + write_proc.stderr)
+
+            link_path = sandbox / "ramoops_link.bin"
+            ln_proc = POSIX.run(
+                ["ln", "-s", "ramoops.bin", "ramoops_link.bin"],
+                cwd=sandbox,
+            )
+            self.assertEqual(ln_proc.returncode, 0, msg=ln_proc.stdout + ln_proc.stderr)
+            sym_proc = POSIX.run(
+                [
+                    POSIX.to_posix(probe_bin),
+                    "--read",
+                    "--file",
+                    "ramoops_link.bin",
+                ],
+                cwd=sandbox,
+            )
+            self.assertNotEqual(sym_proc.returncode, 0)
+
+            wrap_proc = POSIX.run(
+                [
+                    POSIX.to_posix(probe_bin),
+                    "--read",
+                    "--file",
+                    "/dev/mem",
+                    "--offset",
+                    "0xFFFFFFFFFFFFFFF0",
+                ],
+                cwd=sandbox,
+            )
+            self.assertNotEqual(wrap_proc.returncode, 0)
+
+            esc_rec = sandbox / "esc_probe.bin"
+            esc_write = POSIX.run(
+                [
+                    POSIX.to_posix(probe_bin),
+                    "--write",
+                    "--file",
+                    POSIX.to_posix(esc_rec),
+                    "--stage",
+                    "2",
+                    "--band",
+                    "0",
+                    "--seq",
+                    "9",
+                    "--msg",
+                    "\x01\x1f",
+                ],
+                cwd=sandbox,
+            )
+            self.assertEqual(esc_write.returncode, 0, msg=esc_write.stdout + esc_write.stderr)
+            esc_read = POSIX.run(
+                [
+                    POSIX.to_posix(probe_bin),
+                    "--read",
+                    "--file",
+                    POSIX.to_posix(esc_rec),
+                ],
+                cwd=sandbox,
+            )
+            self.assertEqual(esc_read.returncode, 0, msg=esc_read.stdout + esc_read.stderr)
+            self.assertIn("\\x01", esc_read.stdout)
+            self.assertIn("\\x1f", esc_read.stdout)
+            self.assertNotIn("\x01", esc_read.stdout)
+            self.assertNotIn("\x1f", esc_read.stdout)
 
 
 class TestWave3LoaderWdtAndFbValidateCompiledC(unittest.TestCase):

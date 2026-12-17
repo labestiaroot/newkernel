@@ -302,8 +302,13 @@ class TestGovernanceAndLockfiles(unittest.TestCase):
 
     def test_craftsman_config_contract(self) -> None:
         cfg = json.loads((REPO_ROOT / "craftsman.config.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg.get("version"), "0.4.1")
+        self.assertEqual(cfg.get("version"), "0.5.2")
         self.assertEqual(cfg.get("orchestration", {}).get("quotaProfile"), "balanced")
+        self.assertEqual(cfg.get("orchestration", {}).get("maxSubagentChainDepth"), 3)
+        self.assertIs(cfg.get("orchestration", {}).get("enforceTreeTopology"), True)
+        self.assertIs(cfg.get("opencodeOffload", {}).get("enabled"), True)
+        self.assertEqual(cfg.get("opencodeOffload", {}).get("model"), "auto-free")
+        self.assertEqual(cfg.get("federatedVaults", {}).get("centralHub"), "knowledge-vault")
         self.assertEqual(cfg.get("auditLedgerMaxBytes"), 5242880)
         self.assertIs(cfg.get("enforceSoD"), True)
         self.assertEqual(cfg.get("testDirs"), ["tests"])
@@ -356,7 +361,8 @@ class TestGovernanceAndLockfiles(unittest.TestCase):
         self.assertEqual(lock.get("arch"), "arm")
         self.assertEqual(lock.get("defconfig"), "imx_v7_defconfig")
         self.assertIs(lock.get("appendedDtb"), True)
-        self.assertIs(lock.get("preemptRt"), True)
+        self.assertIs(lock.get("preemptRt"), False)
+        self.assertEqual(lock.get("preemptModel"), "PREEMPT+IRQ_FORCED_THREADING")
         self.assertEqual(lock.get("gpuStack"), "etnaviv")
         self.assertEqual(lock.get("configFragment"), "kernel/configs/sp16.config")
         self.assertEqual(lock.get("dts"), "kernel/dts/imx6q-toraiz-sp16.dts")
@@ -911,6 +917,216 @@ class TestStageUsbGuard(unittest.TestCase):
                         os.unlink(link_dir)
 
 
+    def test_sandboxed_stage_usb_excludes_preexisting_sha256sums_from_manifest(self) -> None:
+        ps_exe, is_windows_ps = _find_powershell()
+        with _ps_accessible_tempdir(is_windows_ps) as sandbox:
+            src_dir = sandbox / "src"
+            src_dir.mkdir()
+            (src_dir / "zImage-sp16-dtb").write_bytes(b"\x00" * 64)
+            (src_dir / "payload.bin").write_bytes(b"hello world")
+            (src_dir / "SHA256SUMS.txt").write_text("cafebabe  old.txt\n", encoding="utf-8")
+
+            drive_root = sandbox / "drive"
+            drive_root.mkdir()
+
+            src_ps = _to_ps_path(src_dir, is_windows_ps)
+            drive_root_ps = _to_ps_path(drive_root, is_windows_ps)
+            stage_ps = _to_ps_path(self.STAGE_USB_PS1, is_windows_ps)
+
+            drive_letter = "Q"
+            use_subst = os.name == "nt" or is_windows_ps
+
+            if use_subst:
+                subst_proc = subprocess.run(
+                    (["cmd.exe", "/c", "subst", f"{drive_letter}:", drive_root_ps]
+                     if os.name == "nt"
+                     else ["/mnt/c/Windows/System32/cmd.exe", "/c", "subst", f"{drive_letter}:", drive_root_ps]),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                )
+                if subst_proc.returncode != 0:
+                    subst_exe = "subst.exe" if os.name == "nt" else "/mnt/c/Windows/System32/subst.exe"
+                    subst_proc = subprocess.run(
+                        [subst_exe, f"{drive_letter}:", drive_root_ps],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                self.assertEqual(subst_proc.returncode, 0, msg=subst_proc.stdout + subst_proc.stderr)
+
+            try:
+                if use_subst:
+                    runner_ps1 = sandbox / "run_stage_usb_sha.ps1"
+                    runner_ps1.write_text(
+                        textwrap.dedent(
+                            """
+                            param(
+                                [string]$ScriptPath,
+                                [string]$SourceDirArg
+                            )
+                            $ErrorActionPreference = 'Stop'
+                            function Get-CimInstance {
+                                param([string]$ClassName, [string]$Filter)
+                                [PSCustomObject]@{ DriveType = 2; FileSystem = 'FAT32' }
+                            }
+                            function Get-Partition {
+                                param([string]$DriveLetter)
+                                [PSCustomObject]@{ DriveLetter = $DriveLetter }
+                            }
+                            function Get-Disk {
+                                param([Parameter(ValueFromPipeline=$true)]$InputObject)
+                                process { [PSCustomObject]@{ BusType = 'USB' } }
+                            }
+                            & $ScriptPath -DriveLetter '""" + drive_letter + """' -SourceDir $SourceDirArg
+                            """
+                        ),
+                        encoding="utf-8",
+                    )
+                    cmd = [ps_exe, "-NoProfile"]
+                    if is_windows_ps:
+                        cmd.extend(["-ExecutionPolicy", "Bypass"])
+                    cmd.extend(
+                        [
+                            "-File",
+                            _to_ps_path(runner_ps1, is_windows_ps),
+                            "-ScriptPath",
+                            stage_ps,
+                            "-SourceDirArg",
+                            src_ps,
+                        ]
+                    )
+                    proc = subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+                else:
+                    runner_ps1 = sandbox / "run_stage_usb_sha.ps1"
+                    runner_ps1.write_text(
+                        textwrap.dedent(
+                            """
+                            param(
+                                [string]$ScriptPath,
+                                [string]$SourceDirArg,
+                                [string]$DriveRoot
+                            )
+                            $ErrorActionPreference = 'Stop'
+                            function Get-CimInstance {
+                                param([string]$ClassName, [string]$Filter)
+                                [PSCustomObject]@{ DriveType = 2; FileSystem = 'FAT32' }
+                            }
+                            function Get-Partition {
+                                param([string]$DriveLetter)
+                                [PSCustomObject]@{ DriveLetter = $DriveLetter }
+                            }
+                            function Get-Disk {
+                                param([Parameter(ValueFromPipeline=$true)]$InputObject)
+                                process { [PSCustomObject]@{ BusType = 'USB' } }
+                            }
+                            $driveName = '""" + drive_letter + """'
+                            $createdMockDrive = $false
+                            if (-not (Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue)) {
+                                $null = New-PSDrive -Name $driveName -PSProvider FileSystem -Root $DriveRoot -Scope Script
+                                $createdMockDrive = $true
+                            }
+                            try {
+                                & $ScriptPath -DriveLetter '""" + drive_letter + """' -SourceDir $SourceDirArg
+                            } finally {
+                                if ($createdMockDrive) {
+                                    Remove-PSDrive -Name $driveName -Force -ErrorAction SilentlyContinue
+                                }
+                            }
+                            """
+                        ),
+                        encoding="utf-8",
+                    )
+                    cmd = [ps_exe, "-NoProfile"]
+                    if is_windows_ps:
+                        cmd.extend(["-ExecutionPolicy", "Bypass"])
+                    cmd.extend(
+                        [
+                            "-File",
+                            _to_ps_path(runner_ps1, is_windows_ps),
+                            "-ScriptPath",
+                            stage_ps,
+                            "-SourceDirArg",
+                            src_ps,
+                            "-DriveRoot",
+                            drive_root_ps,
+                        ]
+                    )
+                    proc = subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
+
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+                target_dir = drive_root / "apps" / "live-kernel"
+                manifest_path = target_dir / "SHA256SUMS.txt"
+                self.assertTrue(manifest_path.is_file(), msg=proc.stdout + proc.stderr)
+                manifest_text = manifest_path.read_text(encoding="utf-8")
+
+                for line in manifest_text.splitlines():
+                    if not line.strip():
+                        continue
+                    tokens = line.split()
+                    if len(tokens) >= 2:
+                        self.assertNotEqual(
+                            tokens[-1],
+                            "SHA256SUMS.txt",
+                            msg=f"self-hash entry found: {line}",
+                        )
+
+                import hashlib
+
+                for src_file in sorted(src_dir.rglob("*")):
+                    if not src_file.is_file() or src_file.name == "SHA256SUMS.txt":
+                        continue
+                    rel = src_file.relative_to(src_dir).as_posix()
+                    staged_file = target_dir / rel
+                    self.assertTrue(staged_file.is_file(), f"missing staged file: {rel}")
+                    src_hash = hashlib.sha256(src_file.read_bytes()).hexdigest()
+                    dst_hash = hashlib.sha256(staged_file.read_bytes()).hexdigest()
+                    self.assertEqual(src_hash, dst_hash, f"digest mismatch for {rel}")
+
+                    found = False
+                    for line in manifest_text.splitlines():
+                        tokens = line.split()
+                        if len(tokens) >= 2 and tokens[-1] == rel:
+                            self.assertEqual(tokens[0], dst_hash, f"manifest digest mismatch for {rel}")
+                            found = True
+                            break
+                    self.assertTrue(found, f"missing manifest entry for {rel}")
+            finally:
+                if use_subst:
+                    subprocess.run(
+                        (["cmd.exe", "/c", "subst", f"{drive_letter}:", "/D"]
+                         if os.name == "nt"
+                         else ["/mnt/c/Windows/System32/cmd.exe", "/c", "subst", f"{drive_letter}:", "/D"]),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        check=False,
+                    )
 class TestWave0ExitGateIntegrity(unittest.TestCase):
     """Wave 0 inception doc completeness, placeholder scan, and AGENTS.md size budgets."""
 

@@ -18,12 +18,14 @@
 		ethernet0 = &fec;
 		i2c0 = &i2c1;
 		i2c1 = &i2c2;
+		mmc0 = &usdhc3;
 		serial0 = &uart1;
 		serial1 = &uart2;
 	};
 
 	chosen {
 		stdout-path = &uart1;
+		bootargs = "nohz_full=3 rcu_nocbs=3";
 	};
 
 	memory@10000000 {
@@ -54,11 +56,38 @@
 		};
 	};
 
-	backlight: backlight {
+	pwm_backlight: pwm-backlight {
 		compatible = "pwm-backlight";
 		pwms = <&pwm2 0 50000 0>;
 		brightness-levels = <0 19 44 91 158 248>;
 		default-brightness-level = <5>;
+	};
+
+	panel_cwx4352: panel-cwx4352 {
+		compatible = "panel-lvds";
+		backlight = <&pwm_backlight>;
+		label = "cwx4352";
+		width-mm = <152>;
+		height-mm = <91>;
+		data-mapping = "jeida-18";
+
+		panel-timing {
+			clock-frequency = <33000000>;
+			hactive = <800>;
+			vactive = <480>;
+			hback-porch = <88>;
+			hfront-porch = <40>;
+			vback-porch = <33>;
+			vfront-porch = <10>;
+			hsync-len = <128>;
+			vsync-len = <2>;
+		};
+
+		port {
+			panel_cwx4352_in: endpoint {
+				remote-endpoint = <&lvds0_out>;
+			};
+		};
 	};
 
 	reg_emmc_3v3: regulator-emmc-3v3 {
@@ -179,6 +208,10 @@
 	};
 };
 
+/*
+ * ZERO-FLASH protection: keep GPMI SLC NAND permanently disabled (and MTD
+ * disabled in Kconfig) so stock firmware partitions are never exposed.
+ */
 &gpmi {
 	status = "disabled";
 };
@@ -216,16 +249,16 @@
 
 		regulators {
 			sw1a_reg: sw1ab {
-				regulator-min-microvolt = <300000>;
-				regulator-max-microvolt = <1875000>;
+				regulator-min-microvolt = <925000>;
+				regulator-max-microvolt = <1425000>;
 				regulator-boot-on;
 				regulator-always-on;
 				regulator-ramp-delay = <6250>;
 			};
 
 			sw1c_reg: sw1c {
-				regulator-min-microvolt = <300000>;
-				regulator-max-microvolt = <1875000>;
+				regulator-min-microvolt = <925000>;
+				regulator-max-microvolt = <1425000>;
 				regulator-boot-on;
 				regulator-always-on;
 				regulator-ramp-delay = <6250>;
@@ -324,19 +357,11 @@
 		fsl,data-width = <18>;
 		status = "okay";
 
-		display-timings {
-			native-mode = <&timing_cwx4352>;
+		port@4 {
+			reg = <4>;
 
-			timing_cwx4352: timing-cwx4352 {
-				clock-frequency = <33000000>;
-				hactive = <800>;
-				vactive = <480>;
-				hback-porch = <88>;
-				hfront-porch = <40>;
-				vback-porch = <33>;
-				vfront-porch = <10>;
-				hsync-len = <128>;
-				vsync-len = <2>;
+			lvds0_out: endpoint {
+				remote-endpoint = <&panel_cwx4352_in>;
 			};
 		};
 	};
@@ -366,6 +391,10 @@
 
 &reg_vdd2p5 {
 	vin-supply = <&vgen5_reg>;
+};
+
+&reg_vdd3p0 {
+	vin-supply = <&vgen6_reg>;
 };
 
 &ssi1 {
@@ -399,12 +428,16 @@
 	status = "okay";
 };
 
+/*
+ * Internal 8 GB eMMC (IC3800): kept enabled as /dev/mmcblk0 for internal user
+ * sample/project storage while &gpmi stays disabled to protect SLC NAND
+ * firmware (ZERO-FLASH). Bring-up initramfs never auto-mounts /dev/mmcblk0.
+ */
 &usdhc3 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_usdhc3>;
 	bus-width = <8>;
 	non-removable;
-	read-only;
 	vmmc-supply = <&reg_emmc_3v3>;
 	status = "okay";
 };

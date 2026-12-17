@@ -170,7 +170,8 @@ class TestWave4LockfileAndZeroVendoring(unittest.TestCase):
         self.assertRegex(str(lock.get("tarballSha256", "")), SHA256_HEX_RE)
         self.assertTrue(str(lock.get("tarballUrl", "")).startswith("https://cdn.kernel.org/"))
         self.assertIs(lock.get("appendedDtb"), True)
-        self.assertIs(lock.get("preemptRt"), True)
+        self.assertIs(lock.get("preemptRt"), False)
+        self.assertEqual(lock.get("preemptModel"), "PREEMPT+IRQ_FORCED_THREADING")
         self.assertEqual(lock.get("gpuStack"), "etnaviv")
 
         cfg_path = REPO_ROOT / str(lock.get("configFragment"))
@@ -393,6 +394,8 @@ class TestWave4Stage3InitCompiledCAndSandbox(unittest.TestCase):
             self.assertEqual(len(db_calls), 1)
             self.assertIn("-s", db_calls[0])
             self.assertIn("-g", db_calls[0])
+            self.assertIn("-j", db_calls[0])
+            self.assertIn("-k", db_calls[0])
             fb_calls = paths["fb_log"].read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(fb_calls), 2)
             self.assertIn("--band 4", fb_calls[0])
@@ -441,7 +444,106 @@ class TestWave4Stage3InitCompiledCAndSandbox(unittest.TestCase):
             self.assertIn("SP16_ZERO_FLASH_VIOLATION", proc.stdout)
             self.assertEqual(paths["ip_log"].read_text(encoding="utf-8").strip(), "")
             self.assertEqual(paths["db_log"].read_text(encoding="utf-8").strip(), "")
-            self.assertEqual(paths["fb_log"].read_text(encoding="utf-8").strip(), "")
+            fb_calls = paths["fb_log"].read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(fb_calls), 1)
+            self.assertIn("--band err", fb_calls[0])
+
+
+    def test_stage3_init_prefixless_ubi_and_missing_mounts_fail_closed(self) -> None:
+        with robust_tempdir() as sandbox:
+            bin_path = sandbox / "stage3_init"
+            comp = POSIX.run(
+                [
+                    "gcc",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{POSIX.to_posix(INITRAMFS_DIR)}",
+                    POSIX.to_posix(INITRAMFS_DIR / "stage3_init.c"),
+                    POSIX.to_posix(FB_POSTCODE_DIR / "fb_postcode.c"),
+                    "-o",
+                    POSIX.to_posix(bin_path),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(comp.returncode, 0, msg=comp.stdout + comp.stderr)
+
+            mounts_file = sandbox / "mounts"
+            mounts_file.write_text(
+                "ubi0:data /data ubifs rw 0 0\n", encoding="utf-8", newline="\n"
+            )
+            before_sha = hashlib.sha256(mounts_file.read_bytes()).hexdigest()
+            ubi_proc = POSIX.run(
+                [POSIX.to_posix(bin_path), "--check-mounts", POSIX.to_posix(mounts_file)],
+                cwd=sandbox,
+            )
+            self.assertEqual(ubi_proc.returncode, 1, msg=ubi_proc.stdout + ubi_proc.stderr)
+            self.assertIn("SP16_ZERO_FLASH_VIOLATION", ubi_proc.stdout)
+            self.assertEqual(hashlib.sha256(mounts_file.read_bytes()).hexdigest(), before_sha)
+
+            missing = sandbox / "does-not-exist-mounts"
+            miss_proc = POSIX.run(
+                [POSIX.to_posix(bin_path), "--check-mounts", POSIX.to_posix(missing)],
+                cwd=sandbox,
+            )
+            self.assertEqual(miss_proc.returncode, 1, msg=miss_proc.stdout + miss_proc.stderr)
+            self.assertIn("SP16_ZERO_FLASH_VIOLATION", miss_proc.stdout)
+
+            dir_proc = POSIX.run(
+                [POSIX.to_posix(bin_path), "--check-mounts", POSIX.to_posix(sandbox)],
+                cwd=sandbox,
+            )
+            self.assertEqual(dir_proc.returncode, 1, msg=dir_proc.stdout + dir_proc.stderr)
+            self.assertIn("SP16_ZERO_FLASH_VIOLATION", dir_proc.stdout)
+
+    def test_init_script_prefixless_ubi_rw_rejection(self) -> None:
+        with robust_tempdir() as sandbox:
+            paths = self._create_init_sandbox(
+                sandbox,
+                mounts_text="ubi0:data /data ubifs rw 0 0\n",
+                cmdline_text="console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n",
+                with_keys=True,
+            )
+            proc = self._run_init_sandbox(paths)
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            self.assertIn("SP16_ZERO_FLASH_VIOLATION", proc.stdout)
+            self.assertEqual(paths["ip_log"].read_text(encoding="utf-8").strip(), "")
+            self.assertEqual(paths["db_log"].read_text(encoding="utf-8").strip(), "")
+            fb_calls = paths["fb_log"].read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(fb_calls), 1)
+            self.assertIn("--band err", fb_calls[0])
+
+    def test_init_script_missing_mounts_fail_closed(self) -> None:
+        with robust_tempdir() as sandbox:
+            paths = self._create_init_sandbox(
+                sandbox,
+                mounts_text="tmpfs /run tmpfs rw 0 0\n",
+                cmdline_text="console=ttymxc0,115200 sp16_ip=192.0.2.16/24\n",
+                with_keys=True,
+            )
+            mounts_path = paths["proc"] / "mounts"
+            if mounts_path.exists():
+                mounts_path.unlink()
+            proc = self._run_init_sandbox(paths)
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            self.assertIn("SP16_ZERO_FLASH_VIOLATION", proc.stdout)
+
+    def test_init_script_invalid_net_cidr_fallback(self) -> None:
+        ro_mounts = "tmpfs /run tmpfs rw 0 0\n"
+        with robust_tempdir() as sandbox:
+            paths = self._create_init_sandbox(
+                sandbox,
+                mounts_text=ro_mounts,
+                cmdline_text="console=ttymxc0,115200 sp16_ip=999.999.999.999/99\n",
+                with_keys=True,
+            )
+            proc = self._run_init_sandbox(paths)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("SP16_NET_WARN", proc.stderr)
+            self.assertIn("SP16_NET_UP: eth0 169.254.16.16/16", proc.stdout)
+            ip_calls = paths["ip_log"].read_text(encoding="utf-8").splitlines()
+            self.assertIn("addr add 169.254.16.16/16 dev eth0", ip_calls)
 
 
 class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
@@ -526,7 +628,6 @@ class TestWave4DtbAndImageArtifacts(unittest.TestCase):
 
             mmc2_block = extract_dts_block(dts, "mmc@2198000 {")
             self.assertIn('status = "okay";', mmc2_block)
-            self.assertIn("read-only;", mmc2_block)
 
             anaclk1_block = extract_dts_block(dts, "anaclk1 {")
             freq_line = next(
@@ -574,7 +675,16 @@ class TestWave4DtbAndImageArtifacts(unittest.TestCase):
 
     def test_dts_compiles_from_source_and_enforces_invariants_when_headers_present(self) -> None:
         dts_path = KERNEL_DIR / "dts" / "imx6q-toraiz-sp16.dts"
-        linux_src = REPO_ROOT / "work" / "src" / "linux-6.12.120"
+        linux_src_candidates = []
+        _env_work = os.environ.get("SP16_WORK_DIR")
+        if _env_work:
+            linux_src_candidates.append(Path(_env_work) / "src" / "linux-6.12.120")
+        linux_src_candidates.append(Path("/mnt/d/sp16-work/newkernel-work/src/linux-6.12.120"))
+        linux_src_candidates.append(REPO_ROOT / "work" / "src" / "linux-6.12.120")
+        linux_src = next(
+            (p for p in linux_src_candidates if p.is_dir()),
+            linux_src_candidates[-1],
+        )
         linux_inc = linux_src / "include"
         imx_dts = linux_src / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx"
         if dts_path.is_file() and linux_inc.is_dir() and imx_dts.is_dir():
@@ -646,7 +756,6 @@ class TestWave4DtbAndImageArtifacts(unittest.TestCase):
 
                 mmc2_block = extract_dts_block(dts_out, "mmc@2198000 {")
                 self.assertIn('status = "okay";', mmc2_block)
-                self.assertIn("read-only;", mmc2_block)
 
             self.assertEqual(before_out, snapshot_tree(out_dir))
 

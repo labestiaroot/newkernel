@@ -76,14 +76,18 @@ uint32_t sp16_fpscr_enable_current_thread(void)
 
 uint32_t sp16_irq_affinity_mask_for_name(const char *irq_name)
 {
-	static const char *const core3_names[] = {
-		"ssi", "audmux", "audio", "ak4458"
+	/*
+	 * HAL-04 SMP partitioning:
+	 *   Core 3 (0x8): 0-IRQ dedicated ForkJoin DSP worker core
+	 *   Core 1 (0x2): Audio & SDMA DMA IRQs (ssi, audmux, audio, ak4458, sdma)
+	 *   Core 2 (0x4): Front-panel SPI, MIDI UART2, USB EHCI
+	 *   Core 0 (0x1): General, FEC Ethernet, IPU/DRM display (default)
+	 */
+	static const char *const core1_names[] = {
+		"ssi", "audmux", "audio", "ak4458", "sdma"
 	};
 	static const char *const core2_names[] = {
 		"ecspi", "spi", "uart2", "21e8000", "ehci", "ci_hdrc"
-	};
-	static const char *const core1_names[] = {
-		"sdma"
 	};
 	static const char *const core0_names[] = {
 		"fec", "enet", "ipu", "ldb", "drm", "etnaviv"
@@ -94,19 +98,14 @@ uint32_t sp16_irq_affinity_mask_for_name(const char *irq_name)
 		return SP16_IRQ_MASK_CORE0;
 	}
 
-	for (i = 0U; i < sizeof(core3_names) / sizeof(core3_names[0]); i++) {
-		if (contains_icase(irq_name, core3_names[i])) {
-			return SP16_IRQ_MASK_CORE3;
+	for (i = 0U; i < sizeof(core1_names) / sizeof(core1_names[0]); i++) {
+		if (contains_icase(irq_name, core1_names[i])) {
+			return SP16_IRQ_MASK_CORE1;
 		}
 	}
 	for (i = 0U; i < sizeof(core2_names) / sizeof(core2_names[0]); i++) {
 		if (contains_icase(irq_name, core2_names[i])) {
 			return SP16_IRQ_MASK_CORE2;
-		}
-	}
-	for (i = 0U; i < sizeof(core1_names) / sizeof(core1_names[0]); i++) {
-		if (contains_icase(irq_name, core1_names[i])) {
-			return SP16_IRQ_MASK_CORE1;
 		}
 	}
 	for (i = 0U; i < sizeof(core0_names) / sizeof(core0_names[0]); i++) {

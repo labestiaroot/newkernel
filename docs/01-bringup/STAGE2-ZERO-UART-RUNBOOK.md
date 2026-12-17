@@ -3,7 +3,7 @@ id: newkernel-stage2-zero-uart-runbook
 title: "Stage 2 Zero-UART Diagnostics & Watchdog Recovery Runbook"
 type: operational-runbook
 version: "1.0.0"
-status: "Wave 3 Bring-Up"
+status: active
 date: "2026-12-06"
 branch: "w3/zero-uart-diagnostics"
 parent_specs:

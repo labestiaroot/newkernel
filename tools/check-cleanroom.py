@@ -34,7 +34,6 @@ RFC1918_RE = re.compile(
     rf"|10\.{OCTET}\.{OCTET}\.{OCTET}"
     rf"|172\.(?:1[6-9]|2\d|3[01])\.{OCTET}\.{OCTET})(?![\d.])"
 )
-ALLOWED_IP_PREFIXES = ("127.0.0.", "0.0.0.", "192.0.2.", "198.51.100.", "203.0.113.")
 
 MAC_RE = re.compile(
     r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])"
@@ -52,7 +51,7 @@ HOST_PATH_RE = re.compile(
     r"|(?<![A-Za-z0-9_])/(?:home|Users)/[A-Za-z0-9._-]+)"
 )
 
-PEM_RE = re.compile(r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?[P]RIVATE\s+KEY-----", re.I)
+PEM_RE = re.compile(r"-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----", re.I)
 KEYFILE_RE = re.compile(
     r"(?:^|[\\/\s\"'=:])(?:aes[2]56|dm[-_]?crypt|luks|pdj[-_]?key)[-_a-z0-9]*\.key(?:$|[\\/\s\"',;:])",
     re.I,
@@ -77,11 +76,8 @@ def is_binary_file(path: Path) -> bool:
 def scan_line(line: str) -> list[str]:
     rules: list[str] = []
 
-    for match in RFC1918_RE.finditer(line):
-        ip = match.group(0)
-        if not ip.startswith(ALLOWED_IP_PREFIXES):
-            rules.append("rfc1918-ipv4")
-            break
+    if RFC1918_RE.search(line):
+        rules.append("rfc1918-ipv4")
 
     for match in MAC_RE.finditer(line):
         mac = match.group(0).lower()
@@ -107,7 +103,9 @@ def scan_tree(root: Path, exclude_tests: bool) -> list[str]:
             continue
         rel = path.relative_to(root_resolved)
         parts = rel.parts
-        if any(part in SKIP_DIRS for part in parts):
+        if parts and parts[0] in {"work", "build", "out", "dist", ".gemini"}:
+            continue
+        if any(part in {".git", "__pycache__"} for part in parts):
             continue
         if exclude_tests and parts and parts[0] == "tests":
             continue

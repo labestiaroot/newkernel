@@ -1,0 +1,151 @@
+{
+  "schemaVersion": "1.0.0",
+  "project": "newkernel",
+  "version": "1.0.0",
+  "license": "GPL-2.0-only",
+  "cleanRoomPolicy": "INV-FW-03",
+  "verifiedCommit": "9d2036f256fd4c5ff7a917aa4376b7d65a7a345b",
+  "codeAtlasSummary": {
+    "indexedFiles": 26,
+    "indexedSymbols": 281,
+    "invariants": 7,
+    "docAnchors": 13,
+    "aliases": 9
+  },
+  "atlasDocs": [
+    {
+      "id": "NEWKERNEL-ATLAS-INDEX",
+      "path": "docs/atlas/INDEX.md",
+      "domain": "architecture",
+      "topic": "atlas-index",
+      "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-ATLAS-01",
+      "path": "docs/atlas/01-stock-kbuild-loader-and-trampoline.md",
+      "domain": "boot-handoff",
+      "topic": "stock-kbuild-loader-trampoline",
+      "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-ATLAS-02",
+      "path": "docs/atlas/02-mainline-kernel-dts-and-hardware-map.md",
+      "domain": "mainline-kernel",
+      "topic": "linux612-dts-and-sp16hal-alignment",
+      "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-ATLAS-03",
+      "path": "docs/atlas/03-zero-uart-initramfs-and-rt-runtime.md",
+      "domain": "runtime-bringup",
+      "topic": "zero-uart-diagnostics-initramfs-rt",
+      "status": "active"
+    },
+    {
+      "id": "NEWKERNEL-ATLAS-04",
+      "path": "docs/atlas/04-tooling-ci-security-and-qa-matrix.md",
+      "domain": "qa-governance",
+      "topic": "tooling-ci-cleanroom-and-wave-tests",
+      "status": "active"
+    }
+  ],
+  "modules": [
+    "stock-kbuild",
+    "loader",
+    "stub",
+    "bootmenu-app",
+    "kernel",
+    "initramfs",
+    "tools",
+    "toolchain",
+    "tests"
+  ],
+  "safetyInvariants": [
+    "ZERO-FLASH",
+    "H-05",
+    "ERR-11",
+    "ERR-12",
+    "INV-MS-BL",
+    "INV-MS-WDG",
+    "CDC-SPI-32",
+    "SPI-LED-CLAMP",
+    "DAC7811-CLAMP",
+    "RED-09",
+    "TRAP-A",
+    "TRAP-B",
+    "TRAP-C",
+    "INV-FW-03"
+  ],
+  "hardwareBindings": {
+    "soc": "NXP MCIMX6Q5EYM10AD (i.MX6Quad, 996 MHz, ARMv7-A)",
+    "board": "DWX3864 MAIN ASSY",
+    "ddr3Range": "0x10000000..0x4FFFFFFF (1 GiB)",
+    "ramoopsRange": "0x4FF00000..0x4FFFFFFF (1 MiB)",
+    "defaultLoadAddr": "0x12000000",
+    "stockKernel": "3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7",
+    "mainlineKernel": "6.12.120",
+    "display": "CWX4352 800x480 LVDS0 RGB565 (33 MHz / 59.53 Hz) + PWM2 backlight",
+    "ethernet": "IC2602 LAN8720A-CP RMII PHYAD=1 100Base-TX",
+    "audioCodecs": [
+      "AK4458VN (i2c-0 0x10, SSI1 16ch TDM256)",
+      "AK4452VN IC6600 (i2c-0 0x12, SSI2/3 S24_LE)",
+      "AK4452VN IC6000 (i2c-0 0x13, SSI2/3 S24_LE)"
+    ],
+    "audioClock": "IC3502 CY2302SXI-1 anaclk1 22579200 Hz + GPIO7_IO12 CLK_CONT",
+    "pmic": "IC800 PFUZE100 (i2c-1 0x08, GPIO7_IO13 IRQ)"
+  },
+  "adjudicationCounts": {
+    "pass2aConfirmed": 18,
+    "pass2aRefuted": 0,
+    "pass2bTotalConfirmed": 13,
+    "pass2bElevatedSeverity": 1,
+    "newMissedFindings": 3,
+    "hotfixPackages": [
+      "HF-01",
+      "HF-02",
+      "HF-03",
+      "HF-04"
+    ]
+  },
+  "sp16HalAlignment": {
+    "targetHalContractVersion": "projects/sp16-hal/hal-contract.json",
+    "functionsCount": 144,
+    "cppWrappersCount": 10,
+    "ioctlsCount": 17,
+    "devicesCount": 27,
+    "requiredLinux612Adapters": [
+      "libgpiod-v2",
+      "spidev-3ms",
+      "etnaviv-gbm",
+      "simple-fb-handoff",
+      "dac7811-spidev-0x1000"
+    ]
+  },
+  "knownGaps": [
+    {
+      "id": "WAVE8-TRIPLE-SSI",
+      "severity": "P2",
+      "hotfix": "Wave 8",
+      "summary": "Triple-SSI ASoC machine driver & ak4452 codec support (ak4452@12/@13, AUDMUX routing, anaclk1/CLK_CONT, ASoC card) remains unimplemented"
+    },
+    {
+      "id": "HIL-BRINGUP",
+      "severity": "P1",
+      "hotfix": "HIL",
+      "summary": "Physical SP-16 HIL bring-up validation pending"
+    },
+    {
+      "id": "P0-01",
+      "severity": "P0",
+      "hotfix": "HF-04",
+      "summary": "GitHub origin refs/pull/1/head keeps commit 9e76650f9301 (85 host-user-path leaks) reachable, blocking Go-Public; future clean mirror required"
+    }
+  ],
+  "resolvedHotfixes": {
+    "verifiedCommit": "9d2036f256fd4c5ff7a917aa4376b7d65a7a345b",
+    "HF-01": "RESOLVED (PA-01, PA-02, PA-11, PA-12, PA-14, PA-15, PB-02, PB-03, PB-10, NEW-3a)",
+    "HF-02": "RESOLVED (PA-03, PA-04, PA-05, PA-09, PA-10, PA-18, NEW-1, NEW-2)",
+    "HF-03": "RESOLVED (PA-06, PA-07, PA-08, PA-13, P1-03, P1-06, NEW-3b)",
+    "HF-04": "RESOLVED (PA-16, PA-17, PB-01, PB-04, PB-05, PB-06, PB-07, PB-08, PB-09, PB-11, PB-12, PB-13, P0-01 partial)"
+  }
+}

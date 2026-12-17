@@ -27,6 +27,42 @@ sp16_kexec_trampoline_start:
 	@ 2. Preserve physical args pointer in r8
 	mov	r8, r0
 
+	@ 2b. Clean and invalidate ARMv7 L1 D-cache by set/way (DCCISW) before SCTLR.M|C|I=0
+	mrc	p15, 1, r0, c0, c0, 1		@ read CLIDR
+	ands	r0, r0, #0x07			@ Ctype1 (bits 2:0)
+	cmp	r0, #2
+	blt	.Ll1_dcache_done		@ skip if no L1 D-cache / unified
+
+	mov	r10, #0				@ CSSELR = 0 (Level 1 Data/Unified)
+	mcr	p15, 2, r10, c0, c0, 0		@ write CSSELR
+	isb					@ synchronize CSSELR selection
+	mrc	p15, 1, r1, c0, c0, 0		@ read CCSIDR
+
+	and	r2, r1, #0x07			@ LineSize = log2(words) - 2
+	add	r2, r2, #4			@ r2 = log2(line bytes)
+
+	movw	r4, #0x03FF
+	ands	r4, r4, r1, lsr #3		@ r4 = max way index (Assoc - 1)
+	clz	r5, r4				@ r5 = way bit shift in DCCISW
+
+	movw	r7, #0x7FFF
+	ands	r7, r7, r1, lsr #13		@ r7 = max set index (NumSets - 1)
+
+.Ll1_way_loop:
+	mov	r9, r7				@ r9 = set index
+.Ll1_set_loop:
+	orr	r11, r10, r4, lsl r5		@ level (0) | (way << way_shift)
+	orr	r11, r11, r9, lsl r2		@ |= (set << set_shift)
+	mcr	p15, 0, r11, c7, c14, 2		@ DCCISW
+	subs	r9, r9, #1
+	bge	.Ll1_set_loop
+	subs	r4, r4, #1
+	bge	.Ll1_way_loop
+
+.Ll1_dcache_done:
+	dsb
+	isb
+
 	@ 3. Read SCTLR, clear M (0x1), C (0x4), I (0x1000), write SCTLR
 	mrc	p15, 0, r4, c1, c0, 0
 	bic	r4, r4, #0x1000

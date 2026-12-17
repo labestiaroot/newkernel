@@ -41,10 +41,23 @@ static int is_flash_dev_node(const char *dev, size_t dev_len)
 	const char *node;
 	size_t node_len;
 
-	if (dev == NULL || dev_len < 6U) {
+	if (dev == NULL || dev_len == 0U) {
 		return 0;
 	}
-	if (strncmp(dev, "/dev/", 5U) != 0) {
+
+	/* Prefixless UBIFS mount source syntax: ubi<N>:<volume> */
+	if (dev_len >= 5U && strncmp(dev, "ubi", 3U) == 0 &&
+	    dev[3] >= '0' && dev[3] <= '9') {
+		size_t i = 4U;
+		while (i < dev_len && dev[i] >= '0' && dev[i] <= '9') {
+			i++;
+		}
+		if (i < dev_len && dev[i] == ':') {
+			return 1;
+		}
+	}
+
+	if (dev_len < 6U || strncmp(dev, "/dev/", 5U) != 0) {
 		return 0;
 	}
 	node = dev + 5;
@@ -209,6 +222,25 @@ static int read_text_file(const char *path, char *buf, size_t cap, size_t *out_l
 		total += (size_t)n;
 	}
 
+	if (total + 1U >= cap) {
+		char extra;
+		for (;;) {
+			ssize_t extra_n = read(fd, &extra, 1U);
+			if (extra_n < 0) {
+				if (errno == EINTR) {
+					continue;
+				}
+				close(fd);
+				return -errno;
+			}
+			if (extra_n > 0) {
+				close(fd);
+				return -EFBIG;
+			}
+			break;
+		}
+	}
+
 	close(fd);
 	buf[total] = '\0';
 	if (out_len != NULL) {
@@ -265,6 +297,8 @@ static void mount_early_filesystems(void)
 {
 	ensure_dir_and_mount("devtmpfs", "/dev", "devtmpfs", 0UL, NULL);
 	reopen_console_stdio();
+	ensure_dir_and_mount("devpts", "/dev/pts", "devpts", 0UL,
+			     "mode=0620,ptmxmode=0666");
 	ensure_dir_and_mount("proc", "/proc", "proc", 0UL, NULL);
 	ensure_dir_and_mount("sysfs", "/sys", "sysfs", 0UL, NULL);
 	ensure_dir_and_mount("tmpfs", "/run", "tmpfs", 0UL, "mode=0755");
@@ -276,19 +310,21 @@ static void mount_early_filesystems(void)
 	}
 }
 
-static void paint_band4_if_available(void)
+static void paint_band_if_available(enum sp16_fb_band band)
 {
 	struct fb_fix_screeninfo finfo;
 	struct fb_var_screeninfo vinfo;
+	struct stat st;
 	void *map;
 	int fd;
 
-	fd = open("/dev/fb0", O_RDWR);
+	fd = open("/dev/fb0", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
 	if (fd < 0) {
 		return;
 	}
 
-	if (ioctl(fd, FBIOGET_FSCREENINFO, &finfo) == 0 &&
+	if (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode) &&
+	    ioctl(fd, FBIOGET_FSCREENINFO, &finfo) == 0 &&
 	    ioctl(fd, FBIOGET_VSCREENINFO, &vinfo) == 0 &&
 	    finfo.smem_len >= SP16_FB_SMEM_LEN &&
 	    finfo.line_length == SP16_FB_STRIDE &&
@@ -300,7 +336,7 @@ static void paint_band4_if_available(void)
 		if (map != MAP_FAILED) {
 			(void)sp16_fb_paint_band((uint8_t *)map,
 						  (size_t)SP16_FB_SMEM_LEN,
-						  SP16_FB_BAND_4);
+						  band);
 			munmap(map, (size_t)SP16_FB_SMEM_LEN);
 		}
 	}
@@ -308,13 +344,22 @@ static void paint_band4_if_available(void)
 	close(fd);
 }
 
+static void paint_band4_if_available(void)
+{
+	paint_band_if_available(SP16_FB_BAND_4);
+}
+
 static int run_check_mounts_cli(const char *path)
 {
 	static char buf[SP16_READ_BUF_CAP];
+	int rc;
 
-	if (read_text_file(path, buf, sizeof(buf), NULL) != 0) {
+	rc = read_text_file(path, buf, sizeof(buf), NULL);
+	if (rc != 0) {
 		fprintf(stderr, "stage3_init: cannot read '%s': %s\n",
-			path, strerror(errno));
+			path, strerror(-rc));
+		printf("SP16_ZERO_FLASH_VIOLATION\n");
+		fflush(stdout);
 		return 1;
 	}
 
@@ -380,14 +425,21 @@ static int run_pid1_init(void)
 	}
 	fflush(stdout);
 
-	if (read_text_file("/proc/mounts", mounts_buf, sizeof(mounts_buf), NULL) == 0) {
-		zero_flash_bad = sp16_mounts_have_rw_flash(mounts_buf);
+	if (read_text_file("/proc/mounts", mounts_buf, sizeof(mounts_buf), NULL) != 0 ||
+	    sp16_mounts_have_rw_flash(mounts_buf) != 0) {
+		zero_flash_bad = 1;
 	}
 	if (zero_flash_bad != 0) {
 		printf("SP16_ZERO_FLASH_VIOLATION\n");
-	} else {
-		printf("SP16_ZERO_FLASH_OK\n");
+		fflush(stdout);
+		paint_band_if_available(SP16_FB_BAND_ERR);
+		sync();
+		(void)reboot(LINUX_REBOOT_CMD_HALT);
+		for (;;) {
+			pause();
+		}
 	}
+	printf("SP16_ZERO_FLASH_OK\n");
 	fflush(stdout);
 
 	paint_band4_if_available();
@@ -422,6 +474,8 @@ static int run_pid1_init(void)
 		execv("/bin/sh", sh_argv);
 	}
 
+	fprintf(stderr, "stage3_init: /bin/sh or /etc/sp16-init.sh unavailable\n");
+	paint_band_if_available(SP16_FB_BAND_ERR);
 	printf("SP16_STAGE3_INIT_READY\n");
 	fflush(stdout);
 
