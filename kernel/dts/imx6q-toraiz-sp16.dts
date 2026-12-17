@@ -50,10 +50,21 @@
 	};
 
 	clocks {
+		/*
+		 * Audio master clock on the LVDS1 (CLK1) input pads, feeding
+		 * PLL4 in bypass. 45.1584 MHz = 1024 x 44.1 kHz: stock runs the
+		 * SSIs from this clock undivided (PLL4 bypass, POST_DIV /1,
+		 * CS1CDR/CS2CDR /1/1) with SSI1 PM=1 (BCLK 256 fs) and SSI2
+		 * PM=7 (BCLK 64 fs), and measures 44099.85 Hz; 22.5792 MHz
+		 * would give 22.05 kHz with those dividers. On i.MX6Q
+		 * pll4_audio_div is a fixed /1 and PLL4 is bypassed, so nothing
+		 * between the pads and the SSIs can multiply: the 2x must be at
+		 * the pads (IC3502 CY2302 2x output, assumed, not yet scoped).
+		 */
 		anaclk1: anaclk1 {
 			compatible = "fixed-clock";
 			#clock-cells = <0>;
-			clock-frequency = <22579200>;
+			clock-frequency = <45158400>;
 		};
 	};
 
@@ -123,87 +134,46 @@
 		regulator-always-on;
 	};
 
-	/* IC5203 Input ADC (SSI2 / AUD5, ERR-02) */
+	/* IC5203 Input ADC (SSI2 / AUD5, ERR-02). No control port: straps only. */
 	ak5386_in: codec-ak5386-in {
 		compatible = "asahi-kasei,ak5386";
 		#sound-dai-cells = <0>;
+		sound-name-prefix = "In";
 		va-supply = <&reg_audio_avdd>;
 		vd-supply = <&reg_audio_dvdd>;
 	};
 
-	/* IC6001 Prophet-6 DSF Return ADC (SSI3 / AUD6, ERR-02) */
+	/* IC6001 Prophet-6 DSF Return ADC (SSI3 / AUD6, ERR-02). Straps only. */
 	ak5386_dsf: codec-ak5386-dsf {
 		compatible = "asahi-kasei,ak5386";
 		#sound-dai-cells = <0>;
+		sound-name-prefix = "Return";
 		va-supply = <&reg_audio_avdd>;
 		vd-supply = <&reg_audio_dvdd>;
 	};
 
-	sound_sp16: sound-sp16 {
-		compatible = "simple-audio-card";
-		simple-audio-card,name = "TORAIZ-SP16";
-		#address-cells = <1>;
-		#size-cells = <0>;
+	/*
+	 * The two stock ALSA cards (pioneer,toraiz-sp16-*-audio machine
+	 * driver, kernel/patches/0005). Applications open hw:ak4458audio,0
+	 * and hw:ak4452audio,0 / hw:ak4452audio,1 as on the stock kernel.
+	 * Formats and clock roles are fixed in the driver:
+	 *   MasterOut:            SSI1 provider, DSP_B, CPU 16x16 / codec 8x32
+	 *   HeadphoneOut & Input: SSI2 provider, I2S (64 fs)
+	 *   Send & Return:        SSI3 consumer, I2S, clocked by SSI2 (AUDMUX)
+	 */
+	sound_main: sound-ak4458 {
+		compatible = "pioneer,toraiz-sp16-main-audio";
+		model = "ak4458audio";
+		ssi-controller = <&ssi1>;
+		audio-codec = <&ak4458>;
+	};
 
-		simple-audio-card,dai-link@0 {
-			/* ak4458-tdm: SSI1 -> IC5400 AK4458VN (16ch TDM256) */
-			reg = <0>;
-			format = "dsp_a";
-			bitclock-master = <&dailink0_cpu>;
-			frame-master = <&dailink0_cpu>;
-
-			dailink0_cpu: cpu {
-				sound-dai = <&ssi1>;
-				dai-tdm-slot-num = <16>;
-				dai-tdm-slot-width = <16>;
-			};
-
-			codec {
-				sound-dai = <&ak4458>;
-				dai-tdm-slot-num = <16>;
-				dai-tdm-slot-width = <16>;
-			};
-		};
-
-		simple-audio-card,dai-link@1 {
-			/* ak4452-io: SSI2 (clock master) <-> IC6600 AK4452 + IC5203 AK5386VT */
-			reg = <1>;
-			format = "i2s";
-			bitclock-master = <&dailink1_cpu>;
-			frame-master = <&dailink1_cpu>;
-
-			dailink1_cpu: cpu {
-				sound-dai = <&ssi2>;
-			};
-
-			codec-0 {
-				sound-dai = <&ak4452_io>;
-			};
-
-			codec-1 {
-				sound-dai = <&ak5386_in>;
-			};
-		};
-
-		simple-audio-card,dai-link@2 {
-			/* ak4452-dsf: SSI3 (Prophet-6 DSF) <-> IC6000 AK4452 + IC6001 AK5386VT */
-			reg = <2>;
-			format = "i2s";
-			bitclock-master = <&dailink2_cpu>;
-			frame-master = <&dailink2_cpu>;
-
-			dailink2_cpu: cpu {
-				sound-dai = <&ssi3>;
-			};
-
-			codec-0 {
-				sound-dai = <&ak4452_dsf>;
-			};
-
-			codec-1 {
-				sound-dai = <&ak5386_dsf>;
-			};
-		};
+	sound_io: sound-ak4452 {
+		compatible = "pioneer,toraiz-sp16-io-audio";
+		model = "ak4452audio";
+		ssi-controller = <&ssi2>, <&ssi3>;
+		audio-codec = <&ak4452_io>, <&ak4452_dsf>;
+		audio-adc = <&ak5386_in>, <&ak5386_dsf>;
 	};
 };
 
@@ -252,29 +222,39 @@
 		>;
 	};
 
+	/*
+	 * SSI3 is a clock consumer, as on stock: port 7 (SSI3) takes TX
+	 * frame sync and bit clock from port 2 (SSI2), PTCR = 0x8C400800.
+	 */
 	mux-ssi3 {
 		fsl,audmux-port = <MX51_AUDMUX_PORT7>;
 		fsl,port-config = <
-			IMX_AUDMUX_V2_PTCR_SYN
+			(IMX_AUDMUX_V2_PTCR_TFSDIR |
+			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT2_SSI1) |
+			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
+			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT2_SSI1) |
+			 IMX_AUDMUX_V2_PTCR_SYN)
 			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT6)
 		>;
 	};
 
+	/*
+	 * AUD6: data only. PTCR = SYN (0x800): the AUD6_TXC/AUD6_TXFS pads
+	 * are INPUTS, never driven by the SoC (stock does the same). Do not
+	 * set TFSDIR/TCLKDIR here: the PCB clock routing of these pads is
+	 * not known and driving them could fight another clock driver.
+	 */
 	mux-aud6 {
 		fsl,audmux-port = <MX51_AUDMUX_PORT6>;
 		fsl,port-config = <
-			(IMX_AUDMUX_V2_PTCR_TFSDIR |
-			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT7) |
-			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
-			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT7) |
-			 IMX_AUDMUX_V2_PTCR_SYN)
+			IMX_AUDMUX_V2_PTCR_SYN
 			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT7)
 		>;
 	};
 };
 
 /*
- * Route PLL4_AUDIO via ANACLK1 (LVDS1_IN, 22,579,200 Hz from IC3502 CY2302SXI-1
+ * Route PLL4_AUDIO via ANACLK1 (LVDS1_IN, 45,158,400 Hz from IC3502 CY2302SXI-1
  * gated by GPIO7_IO12 CLK_CONT, ERR-07) to feed SSI1/SSI2/SSI3 cleanly, and
  * route LDB_DI0_SEL to PLL5_VIDEO_DIV for CWX4352 800x480 LVDS0 display timing.
  */
@@ -471,7 +451,7 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_audio_clk_hog>;
 
-	/* Enables IC3500 NJM2831F33 (V+3R3D_CLK) + IC3502 CY2302SXI-1 -> anaclk1 22.5792 MHz (ERR-07) */
+	/* Enables IC3500 NJM2831F33 (V+3R3D_CLK) + IC3502 CY2302SXI-1 -> anaclk1 45.1584 MHz (ERR-07) */
 	audio-clk-gate-hog {
 		gpio-hog;
 		gpios = <12 GPIO_ACTIVE_HIGH>;
@@ -498,6 +478,8 @@
 		compatible = "asahi-kasei,ak4458";
 		reg = <0x10>;
 		#sound-dai-cells = <0>;
+		/* kernel/patches/0003: register setup as on the stock kernel */
+		pioneer,stock-codec-setup;
 		/*
 		 * No reset-gpios here: GPIO4_IO30 (ADDA_xRST) is shared with both
 		 * AK4452s and is held released by the adda-reset-hog in &gpio4.
@@ -511,6 +493,8 @@
 		compatible = "asahi-kasei,ak4452";
 		reg = <0x12>;
 		#sound-dai-cells = <0>;
+		sound-name-prefix = "Headphone";
+		pioneer,stock-codec-setup;
 		AVDD-supply = <&reg_audio_avdd>;
 		DVDD-supply = <&reg_audio_dvdd>;
 	};
@@ -520,6 +504,8 @@
 		compatible = "asahi-kasei,ak4452";
 		reg = <0x13>;
 		#sound-dai-cells = <0>;
+		sound-name-prefix = "Send";
+		pioneer,stock-codec-setup;
 		AVDD-supply = <&reg_audio_avdd>;
 		DVDD-supply = <&reg_audio_dvdd>;
 	};
@@ -691,21 +677,33 @@
 	vin-supply = <&vgen6_reg>;
 };
 
+/*
+ * SSI clocks = anaclk1 undivided (45158400 Hz), as on stock. The assigned
+ * rate matches what PLL4 bypass + POST_DIV /1 + pred/podf /1/1 already give,
+ * so it changes no register when the clock tree is in the stock state.
+ * pioneer,fixed-baudclk (kernel/patches/0004): fsl_ssi divides with PM only
+ * and never re-rates the SSI clock, so STCCR ends up as on stock
+ * (SSI1 PM=1, SSI2 PM=7).
+ */
 &ssi1 {
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI1>;
-	assigned-clock-rates = <22579200>;
+	assigned-clock-rates = <45158400>;
+	pioneer,fixed-baudclk;
 	status = "okay";
 };
 
 &ssi2 {
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI2>;
-	assigned-clock-rates = <22579200>;
+	assigned-clock-rates = <45158400>;
+	pioneer,fixed-baudclk;
 	status = "okay";
 };
 
+/* SSI3 is a clock consumer (bit clock and frame sync from SSI2) */
 &ssi3 {
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI3>;
-	assigned-clock-rates = <22579200>;
+	assigned-clock-rates = <45158400>;
+	pioneer,fixed-baudclk;
 	status = "okay";
 };
 
@@ -802,7 +800,10 @@
 			MX6QDL_PAD_DISP0_DAT17__AUD5_TXD	0x110b0
 			MX6QDL_PAD_DISP0_DAT18__AUD5_TXFS	0x130b0
 			MX6QDL_PAD_DISP0_DAT19__AUD5_RXD	0x130b0
-			/* AUD6 (SSI3 -> AK4452 / AK5386VT Prophet-6 slave) */
+			/*
+			 * AUD6 (SSI3 -> AK4452 / AK5386VT Prophet-6): TXC/TXFS are
+			 * muxed as on stock but stay inputs (mux-aud6 PTCR = SYN)
+			 */
 			MX6QDL_PAD_DI0_PIN15__AUD6_TXC		0x130b0
 			MX6QDL_PAD_DI0_PIN2__AUD6_TXD		0x110b0
 			MX6QDL_PAD_DI0_PIN3__AUD6_TXFS		0x130b0
