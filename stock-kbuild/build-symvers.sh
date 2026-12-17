@@ -11,7 +11,7 @@ resolve_path() {
   esac
 }
 
-WORK_DIR=$(resolve_path "${WORK_DIR:-work}")
+WORK_DIR=$(resolve_path "${WORK_DIR:-${SP16_WORK_DIR:-/tmp/sp16-nk-work}}")
 CACHE_DIR=$(resolve_path "${CACHE_DIR:-$WORK_DIR/cache}")
 OUT_DIR=$(resolve_path "${OUT_DIR:-out}")
 

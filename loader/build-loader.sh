@@ -11,7 +11,7 @@ resolve_path() {
   esac
 }
 
-WORK_DIR=$(resolve_path "${WORK_DIR:-work}")
+WORK_DIR=$(resolve_path "${WORK_DIR:-${SP16_WORK_DIR:-/tmp/sp16-nk-work}}")
 OUT_DIR=$(resolve_path "${OUT_DIR:-out}")
 KSRC_DIR="$WORK_DIR/src/linux-3.0.101"
 BUILD_DIR="$WORK_DIR/build-kexec-ram"
