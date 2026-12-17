@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -588,8 +589,243 @@ class TestWave8DtsAudio(unittest.TestCase):
         self.assertEqual(hashlib.sha256(dtb_path.read_bytes()).hexdigest(), before_sha)
 
 
+class TestWave8Stage5BRegressions(unittest.TestCase):
+    """Executable Stage 5B (PR #13) regressions: config pins, DTS routing, firmware, cpio emitter."""
+
+    INITRAMFS_BUILD = REPO_ROOT / "initramfs" / "build-initramfs.sh"
+    FIRMWARE_DIR = REPO_ROOT / "kernel" / "firmware"
+
+    @staticmethod
+    def _strip_dts_comments(block: str) -> str:
+        """Remove C and C++ comments so comment prose cannot satisfy property checks."""
+        block = re.sub(r"/\*.*?\*/", "", block, flags=re.DOTALL)
+        return re.sub(r"//[^\n]*", "", block)
+
+    @staticmethod
+    def _parse_kconfig(path: Path) -> dict[str, str | None]:
+        config: dict[str, str | None] = {}
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            m = re.match(r"#\s*(CONFIG_[A-Za-z0-9_]*)\s+is not set", line)
+            if m:
+                config[m.group(1)] = None
+                continue
+            if line.startswith("#"):
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                config[k.strip()] = v.strip()
+        return config
+
+    @staticmethod
+    def _extract_emit_dev_console_python(script_text: str) -> str:
+        # Extract the python heredoc body from emit_dev_console_cpio().
+        m = re.search(
+            r"emit_dev_console_cpio\s*\(\)\s*\{.*?python3\s*-\s*<<'PY'\n(.*?)\n\s*PY",
+            script_text,
+            re.DOTALL,
+        )
+        if not m:
+            raise AssertionError("emit_dev_console_cpio python heredoc not found in build-initramfs.sh")
+        body = m.group(1)
+        # Dedent common leading spaces.
+        lines = body.splitlines()
+        non_empty = [l for l in lines if l.strip()]
+        if not non_empty:
+            raise AssertionError("emit_dev_console_cpio python heredoc is empty")
+        min_indent = min(len(l) - len(l.lstrip(" ")) for l in non_empty)
+        stripped = [l[min_indent:] if len(l) >= min_indent else l for l in lines]
+        src = "\n".join(stripped).rstrip() + "\n"
+        compile(src, "<emit_dev_console_cpio>", "exec")
+        return src
+
+    @staticmethod
+    def _parse_newc_entries(blob: bytes) -> list[dict[str, object]]:
+        entries: list[dict[str, object]] = []
+        off = 0
+        while off < len(blob):
+            # Skip alignment/padding to next header.
+            if blob[off:off + 6] == b"070701":
+                pass
+            else:
+                # scan forward for next magic or end
+                next_magic = blob.find(b"070701", off)
+                if next_magic < 0:
+                    break
+                off = next_magic
+            hdr = blob[off:off + 110]
+            if len(hdr) < 110:
+                break
+            if hdr[:6] != b"070701":
+                raise AssertionError(f"Bad newc magic at offset {off}: {hdr[:6]!r}")
+            fields = [int(hdr[6 + i * 8:6 + (i + 1) * 8], 16) for i in range(13)]
+            (ino, mode, uid, gid, nlink, mtime, filesize,
+             devmajor, devminor, rdevmajor, rdevminor, namesize, check) = fields
+            name_start = off + 110
+            name_end = name_start + namesize
+            name = blob[name_start:name_end].split(b"\x00", 1)[0].decode("ascii", errors="strict")
+            # Header+name is padded to 4-byte boundary.
+            data_start = name_start + ((4 - ((110 + namesize) % 4)) % 4)
+            data_end = data_start + filesize
+            entries.append({
+                "ino": ino,
+                "mode": mode,
+                "uid": uid,
+                "gid": gid,
+                "nlink": nlink,
+                "mtime": mtime,
+                "filesize": filesize,
+                "devmajor": devmajor,
+                "devminor": devminor,
+                "rdevmajor": rdevmajor,
+                "rdevminor": rdevminor,
+                "namesize": namesize,
+                "check": check,
+                "name": name,
+                "data": blob[data_start:data_end],
+                "_offset": off,
+            })
+            off = data_end
+            # data padded to 4-byte boundary
+            off += (4 - (filesize % 4)) % 4
+            if name == "TRAILER!!!":
+                break
+        return entries
+
+    def test_stage5b_config_pins_dma_sdma_thermal_and_cpufreq_off(self) -> None:
+        self.assertTrue(CONFIG_PATH.is_file(), f"Missing {CONFIG_PATH}")
+        cfg = self._parse_kconfig(CONFIG_PATH)
+
+        # Pinned ON.
+        self.assertEqual(cfg.get("CONFIG_DMADEVICES"), "y")
+        self.assertEqual(cfg.get("CONFIG_IMX_SDMA"), "y")
+        self.assertEqual(cfg.get("CONFIG_IMX_THERMAL"), "y")
+
+        # CPUFREQ explicitly not set (thermal must not wait for cpufreq policy).
+        self.assertIn("CONFIG_CPU_FREQ", cfg)
+        self.assertIsNone(cfg["CONFIG_CPU_FREQ"], "CONFIG_CPU_FREQ must be '# CONFIG_CPU_FREQ is not set'")
+        self.assertIn("CONFIG_ARM_IMX6Q_CPUFREQ", cfg)
+        self.assertIsNone(
+            cfg["CONFIG_ARM_IMX6Q_CPUFREQ"],
+            "CONFIG_ARM_IMX6Q_CPUFREQ must be '# CONFIG_ARM_IMX6Q_CPUFREQ is not set'",
+        )
+
+        # Guard against accidental =y/m regressions.
+        self.assertNotEqual(cfg.get("CONFIG_CPU_FREQ"), "y")
+        self.assertNotEqual(cfg.get("CONFIG_CPU_FREQ"), "m")
+        self.assertNotEqual(cfg.get("CONFIG_ARM_IMX6Q_CPUFREQ"), "y")
+        self.assertNotEqual(cfg.get("CONFIG_ARM_IMX6Q_CPUFREQ"), "m")
+
+    def test_stage5b_dts_usbotg_host_and_adda_reset_hog(self) -> None:
+        self.assertTrue(DTS_PATH.is_file(), f"Missing {DTS_PATH}")
+        dts = DTS_PATH.read_text(encoding="utf-8")
+
+        # &usbotg: dr_mode = "host" + disable-over-current.
+        usbotg = extract_dts_block(dts, "&usbotg {")
+        self.assertIn('dr_mode = "host";', usbotg)
+        self.assertIn("disable-over-current;", usbotg)
+        # No OTG/peripheral mode regression.
+        self.assertNotIn('dr_mode = "otg"', usbotg)
+        self.assertNotIn('dr_mode = "peripheral"', usbotg)
+
+        # ADDA_xRST hog on &gpio4: GPIO4_IO30 output-high, not on ak4458 reset-gpios.
+        gpio4 = extract_dts_block(dts, "&gpio4 {")
+        hog = extract_dts_block(gpio4, "adda-reset-hog {")
+        self.assertIn("gpio-hog;", hog)
+        # GPIO4_IO30 is index 30 in the gpio4 controller.
+        self.assertIn("gpios = <30 GPIO_ACTIVE_HIGH>;", hog)
+        self.assertIn("output-high;", hog)
+        self.assertIn('line-name = "ADDA_xRST";', hog)
+
+        # ak4458 must NOT carry reset-gpios property (shared line would be busy / runtime suspend hazard).
+        i2c1 = extract_dts_block(dts, "&i2c1 {")
+        ak4458 = extract_dts_block(i2c1, "ak4458: dac@10 {")
+        # Structural check: no reset-gpios DTS property assignment (ignore comments).
+        self.assertIsNone(
+            re.search(r"(?m)^\s*reset-gpios\s*[=;]", ak4458),
+            "ak4458 must not declare a reset-gpios property while ADDA_xRST is hogged",
+        )
+        # Ensure the hog is the documented owner.
+        self.assertIn("adda-reset-hog", gpio4)
+
+    def test_stage5b_kernel_firmware_artifacts_and_no_bins(self) -> None:
+        readme = self.FIRMWARE_DIR / "README.md"
+        license_file = self.FIRMWARE_DIR / "LICENSE.sdma-firmware"
+        self.assertTrue(readme.is_file(), f"Missing {readme}")
+        self.assertTrue(license_file.is_file(), f"Missing {license_file}")
+        self.assertGreater(readme.stat().st_size, 0)
+        self.assertGreater(license_file.stat().st_size, 0)
+
+        # No binary .bin blobs in kernel/firmware (INV-FW-03).
+        bin_files = sorted(p for p in self.FIRMWARE_DIR.rglob("*") if p.is_file() and p.suffix.lower() == ".bin")
+        self.assertEqual(bin_files, [], f"Binary .bin blobs found in kernel/firmware: {bin_files}")
+
+        # Also ensure no stray firmware binaries by common extensions.
+        forbidden_exts = {".bin", ".fw", ".img", ".elf"}
+        forbidden = sorted(
+            p.relative_to(self.FIRMWARE_DIR).as_posix()
+            for p in self.FIRMWARE_DIR.rglob("*")
+            if p.is_file() and p.suffix.lower() in forbidden_exts
+        )
+        self.assertEqual(forbidden, [], f"Forbidden firmware binaries in kernel/firmware: {forbidden}")
+
+    def test_stage5b_emit_dev_console_cpio_newc_header(self) -> None:
+        self.assertTrue(self.INITRAMFS_BUILD.is_file(), f"Missing {self.INITRAMFS_BUILD}")
+        script_text = self.INITRAMFS_BUILD.read_text(encoding="utf-8")
+        # Extract and compile the real emitter python block (executable proof, not string-only).
+        emitter_src = self._extract_emit_dev_console_python(script_text)
+
+        with robust_tempdir() as sandbox:
+            emitter_py = sandbox / "emit_dev_console.py"
+            emitter_py.write_text(emitter_src, encoding="utf-8", newline="\n")
+            out_bin = sandbox / "dev_console.cpio"
+
+            # Execute the extracted emitter in a temp subprocess.
+            proc = subprocess.run(
+                [sys.executable, str(emitter_py)],
+                cwd=str(sandbox),
+                capture_output=True,
+                text=False,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=(proc.stderr or b"").decode("utf-8", errors="replace"))
+            blob = proc.stdout
+            out_bin.write_bytes(blob)
+
+            self.assertGreater(len(blob), 110, "Emitter produced no usable cpio bytes")
+            self.assertTrue(blob.startswith(b"070701"), "newc magic 070701 missing")
+
+            entries = self._parse_newc_entries(blob)
+            names = [e["name"] for e in entries]
+            self.assertIn("dev/console", names)
+            self.assertIn("TRAILER!!!", names)
+
+            console = next(e for e in entries if e["name"] == "dev/console")
+            trailer = next(e for e in entries if e["name"] == "TRAILER!!!")
+
+            # dev/console: char device, mode 020600, major 5, minor 1.
+            self.assertEqual(console["mode"], 0o020600)
+            self.assertEqual(console["rdevmajor"], 5)
+            self.assertEqual(console["rdevminor"], 1)
+            self.assertEqual(console["filesize"], 0)
+            self.assertEqual(console["name"], "dev/console")
+            # Sanity: it's a char device (S_IFCHR 0020000) + 0600.
+            self.assertEqual(console["mode"] & 0o170000, 0o020000)
+
+            # Trailer is present and empty.
+            self.assertEqual(trailer["name"], "TRAILER!!!")
+            self.assertEqual(trailer["filesize"], 0)
+
+            # Whole archive is 512-byte padded as the emitter specifies.
+            self.assertEqual(len(blob) % 512, 0)
+
+            # The on-disk output matches exactly what was emitted (no mutation).
+            self.assertEqual(out_bin.read_bytes(), blob)
+
+
 class TestWave8DsfProbe(unittest.TestCase):
-    """W8-05: compiled C99 DSF guard unit + sp16-dsf-probe CLI verification."""
 
     def test_dsf_guard_library_c99_boundaries(self) -> None:
         with robust_tempdir() as sandbox:
