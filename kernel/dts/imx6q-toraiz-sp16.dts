@@ -742,6 +742,23 @@
 };
 
 /*
+ * USB-A stick port = the i.MX OTG controller (usb@2184000) in host mode.
+ * Verified on stock 3.0.101 (read-only): the stick enumerates on fsl-ehci.0
+ * at 0x02184000 (OTG core, IRQ 75); H1 (0x02184200) has nothing attached.
+ * The USB-B (computer) port is NOT this core: stock g_midi runs on an external
+ * Epson S1R72V27 device controller, so forcing host here does not take a
+ * device role away from USB-B.
+ * VBUS: no vbus-supply on purpose. The VBUS switch enable for this port is not
+ * known; it is left as stock/U-Boot set it (the pin is never touched). The
+ * over-current input is not muxed to USB_OTG_OC, hence disable-over-current.
+ */
+&usbotg {
+	dr_mode = "host";
+	disable-over-current;
+	status = "okay";
+};
+
+/*
  * Internal 8 GB eMMC (IC3800): kept enabled as /dev/mmcblk0 for internal user
  * sample/project storage while &gpmi stays disabled to protect SLC NAND
  * firmware (ZERO-FLASH). Bring-up initramfs never auto-mounts /dev/mmcblk0.
