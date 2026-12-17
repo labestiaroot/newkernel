@@ -53,6 +53,11 @@ if ! command -v "$CC" >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+    printf 'error: python3 is required to emit the /dev/console cpio member\n' >&2
+    exit 1
+fi
+
 mkdir -p "$ROOTFS_DIR"
 find "$ROOTFS_DIR" -mindepth 1 -delete
 
@@ -149,10 +154,34 @@ printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOTFS_DIR/etc/passwd"
 printf 'root:x:0:\n' > "$ROOTFS_DIR/etc/group"
 chmod 0644 "$ROOTFS_DIR/etc/passwd" "$ROOTFS_DIR/etc/group"
 
-# 5. Pack deterministic compressed cpio archive
+# 5. Pack deterministic compressed cpio archive.
+# The kernel opens /dev/console from the initramfs BEFORE /init runs (devtmpfs is
+# only mounted later by /init), so the archive must carry a static
+# /dev/console (char 5:1). mknod would need root, so a second tiny newc member
+# holding only that node is appended to the stream; the kernel unpacks
+# concatenated cpio archives in order.
+emit_dev_console_cpio() {
+    python3 - <<'PY'
+import sys
+
+def newc(name, mode, rdevmajor=0, rdevminor=0, ino=0):
+    nb = name.encode("ascii") + b"\0"
+    hdr = "070701" + "".join("%08X" % v for v in (
+        ino, mode, 0, 0, 1, 0, 0, 0, 0, rdevmajor, rdevminor, len(nb), 0))
+    out = hdr.encode("ascii") + nb
+    out += b"\0" * ((4 - len(out) % 4) % 4)
+    return out
+
+data = newc("dev/console", 0o020600, 5, 1, ino=1) + newc("TRAILER!!!", 0)
+data += b"\0" * ((512 - len(data) % 512) % 512)
+sys.stdout.buffer.write(data)
+PY
+}
+
 (
     cd "$ROOTFS_DIR"
     find . | LC_ALL=C sort | cpio --quiet -o -H newc --owner=+0:+0 --reproducible
+    emit_dev_console_cpio
 ) | gzip -n -9 > "$OUT_CPIO"
 
 CPIO_BYTES=$(wc -c < "$OUT_CPIO")

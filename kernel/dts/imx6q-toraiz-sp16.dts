@@ -433,6 +433,28 @@
 	};
 };
 
+&gpio4 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_adda_rst_hog>;
+
+	/*
+	 * GPIO4_IO30 ADDA_xRST (active low) resets IC5400 AK4458VN AND both
+	 * AK4452s (IC6600 audio I/O, IC6000 DSF send). Hold it released (pad
+	 * HIGH) for the whole kernel lifetime instead of giving it to one
+	 * codec driver: 6.12 ak4458.c asserts its reset in runtime suspend,
+	 * which would also hold the two AK4452 cards in reset whenever the
+	 * 16-channel card is idle. The hog also keeps the line away from
+	 * userspace gpioset. Do not add reset-gpios to any codec node while
+	 * this hog exists (the line would be busy).
+	 */
+	adda-reset-hog {
+		gpio-hog;
+		gpios = <30 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "ADDA_xRST";
+	};
+};
+
 &gpio5 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_dsf_hog>;
@@ -476,11 +498,12 @@
 		compatible = "asahi-kasei,ak4458";
 		reg = <0x10>;
 		#sound-dai-cells = <0>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&pinctrl_ak4458>;
+		/*
+		 * No reset-gpios here: GPIO4_IO30 (ADDA_xRST) is shared with both
+		 * AK4452s and is held released by the adda-reset-hog in &gpio4.
+		 */
 		AVDD-supply = <&reg_audio_avdd>;
 		DVDD-supply = <&reg_audio_dvdd>;
-		reset-gpios = <&gpio4 30 GPIO_ACTIVE_LOW>;
 	};
 
 	/* IC6600 Audio I/O stereo DAC (SSI2 / AUD5, ERR-04) */
@@ -719,6 +742,23 @@
 };
 
 /*
+ * USB-A stick port = the i.MX OTG controller (usb@2184000) in host mode.
+ * Verified on stock 3.0.101 (read-only): the stick enumerates on fsl-ehci.0
+ * at 0x02184000 (OTG core, IRQ 75); H1 (0x02184200) has nothing attached.
+ * The USB-B (computer) port is NOT this core: stock g_midi runs on an external
+ * Epson S1R72V27 device controller, so forcing host here does not take a
+ * device role away from USB-B.
+ * VBUS: no vbus-supply on purpose. The VBUS switch enable for this port is not
+ * known; it is left as stock/U-Boot set it (the pin is never touched). The
+ * over-current input is not muxed to USB_OTG_OC, hence disable-over-current.
+ */
+&usbotg {
+	dr_mode = "host";
+	disable-over-current;
+	status = "okay";
+};
+
+/*
  * Internal 8 GB eMMC (IC3800): kept enabled as /dev/mmcblk0 for internal user
  * sample/project storage while &gpmi stays disabled to protect SLC NAND
  * firmware (ZERO-FLASH). Bring-up initramfs never auto-mounts /dev/mmcblk0.
@@ -743,8 +783,9 @@
 };
 
 &iomuxc {
-	pinctrl_ak4458: ak4458grp {
+	pinctrl_adda_rst_hog: addarsthoggrp {
 		fsl,pins = <
+			/* GPIO4_IO30 ADDA_xRST -> AK4458VN + 2x AK4452 reset (shared) */
 			MX6QDL_PAD_DISP0_DAT9__GPIO4_IO30	0x1b0b0
 		>;
 	};
