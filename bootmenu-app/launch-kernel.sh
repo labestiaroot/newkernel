@@ -448,11 +448,17 @@ if [ -e "$SUBUCOM_DEV" ]; then
             exit "$EXIT_UNIT_GUARD"
         fi
         emit_tx102_mute_frame | "$MUTE_TOOL" "$SUBUCOM_DEV" >/dev/null 2>&1 || true
-    elif [ -w "$SUBUCOM_DEV" ]; then
+        usleep 15000 2>/dev/null || sleep 1
+    elif [ -f "$SUBUCOM_DEV" ] && [ -w "$SUBUCOM_DEV" ]; then
         emit_tx102_mute_frame > "$SUBUCOM_DEV" 2>/dev/null || true
+        usleep 15000 2>/dev/null || sleep 1
+    elif [ -c "$SUBUCOM_DEV" ]; then
+        echo "launch-kernel: skipping raw subucom write on char device $SUBUCOM_DEV (SPI timer off)"
     fi
-    usleep 15000 2>/dev/null || sleep 1
 fi
+
+# Ignore TERM/HUP from parent bootmenu/run.sh exit traps during daemon teardown
+trap '' TERM HUP
 
 # 7b. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump;
 #     also stop bootmenu 1.3.0 background daemons so bootmenu.log on USB is closed)
