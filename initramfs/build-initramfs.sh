@@ -3,8 +3,6 @@
 set -eu
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
-
 WORK_DIR=${WORK_DIR:-${SP16_WORK_DIR:-/tmp/sp16-nk-work}}
 CROSS_COMPILE=${CROSS_COMPILE:-arm-linux-gnueabihf-}
 CC="${CROSS_COMPILE}gcc"
