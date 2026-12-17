@@ -400,7 +400,9 @@ if [ ! -L "$FB_TOOL" ] && [ -x "$FB_TOOL" ]; then
                             if [ -n "$CMDLINE" ]; then
                                 CMDLINE="$CMDLINE $fb_out"
                             else
-                                CMDLINE="$fb_out"
+                                # Preserve DTB /chosen/bootargs Core 3 RT isolation when
+                                # kexec_ram.ko overrides bootargs to pass sp16_fb_paddr=.
+                                CMDLINE="nohz_full=3 rcu_nocbs=3 $fb_out"
                             fi
                             ;;
                     esac
@@ -452,8 +454,9 @@ if [ -e "$SUBUCOM_DEV" ]; then
     usleep 15000 2>/dev/null || sleep 1
 fi
 
-# 7b. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump)
-for proc in EP085_Main_R bootmenu run.sh dropbear Xfbdev udevd syslogd klogd; do
+# 7b. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump;
+#     also stop bootmenu 1.3.0 background daemons so bootmenu.log on USB is closed)
+for proc in EP085_Main_R bootmenu run.sh launcher.sh httpd nc udhcpc dropbear Xfbdev udevd syslogd klogd; do
     killall -TERM "$proc" 2>/dev/null || true
 done
 sleep 1

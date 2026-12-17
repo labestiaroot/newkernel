@@ -374,8 +374,11 @@ class TestWave8DtsAudio(unittest.TestCase):
 
     def test_usbh1_uart2_gpmi_usdhc3_backlight_dsf(self) -> None:
         usbh1_block = extract_dts_block(self.dts_text, "&usbh1 {")
-        self.assertIn("over-current-active-low;", usbh1_block)
-        self.assertNotIn("disable-over-current", usbh1_block)
+        self.assertIn("disable-over-current;", usbh1_block)
+        self.assertNotIn("over-current-active-low", usbh1_block)
+
+        pinctrl_usbh1_block = extract_dts_block(self.dts_text, "pinctrl_usbh1:")
+        self.assertIn("GPIO4_IO14", pinctrl_usbh1_block)
 
         uart2_block = extract_dts_block(self.dts_text, "&uart2 {")
         self.assertIn('compatible = "serial-midi";', uart2_block)

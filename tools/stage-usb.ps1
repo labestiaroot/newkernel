@@ -15,6 +15,14 @@
 .PARAMETER SourceDir
     Directory containing built payload artifacts to stage.
 
+.PARAMETER BootmenuAppDir
+    Optional directory containing bootmenu application files (e.g. app.ini,
+    launch-kernel.sh) to stage alongside SourceDir into apps\live-kernel\.
+
+.PARAMETER CleanTarget
+    When set (and not DryRun), remove existing files inside apps\live-kernel\
+    after reparse-point verification and before copying the fresh bundle.
+
 .PARAMETER DryRun
     Validate target drive and source files without modifying the USB stick.
 #>
@@ -26,6 +34,10 @@ param(
 
     [Parameter(Mandatory = $true)]
     [string]$SourceDir,
+
+    [string]$BootmenuAppDir = '',
+
+    [switch]$CleanTarget,
 
     [switch]$DryRun
 )
@@ -54,20 +66,103 @@ $forbiddenSegments = @(
 )
 $forbiddenPattern = $forbiddenSegments -join '|'
 
-if ([string]::IsNullOrWhiteSpace($SourceDir)) {
-    throw 'SourceDir must not be empty.'
+function Assert-SafeStagePathString {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$PathValue,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ParameterName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ForbiddenRegex
+    )
+
+    if ([string]::IsNullOrWhiteSpace($PathValue)) {
+        throw "$ParameterName must not be empty."
+    }
+    if ($PathValue.IndexOf([char]0) -ge 0) {
+        throw "Refused NUL byte in $ParameterName."
+    }
+    if ($PathValue -match '^(\\\\|//)') {
+        throw "Refused UNC path in ${ParameterName}: $PathValue"
+    }
+    if ($PathValue -match '(^|[\\/])\.\.([\\/]|$)') {
+        throw "Refused parent-directory traversal in ${ParameterName}: $PathValue"
+    }
+    if ($PathValue -imatch $ForbiddenRegex) {
+        throw "Refused unsafe flash device reference in ${ParameterName}: $PathValue"
+    }
 }
-if ($SourceDir.IndexOf([char]0) -ge 0) {
-    throw 'Refused NUL byte in SourceDir.'
+
+function Get-ValidatedStageEntries {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$ParameterName
+    )
+
+    $rawFull = [System.IO.Path]::GetFullPath($RootPath)
+    $canonicalRoot = if ($rawFull.Length -gt 3) { $rawFull.TrimEnd('\', '/') } else { $rawFull }
+    if (-not (Test-Path -LiteralPath $canonicalRoot -PathType Container)) {
+        throw "$ParameterName directory does not exist: $RootPath"
+    }
+
+    $cursor = $canonicalRoot
+    while (-not [string]::IsNullOrEmpty($cursor)) {
+        if (Test-Path -LiteralPath $cursor) {
+            Assert-NoReparsePoint -TargetPath $cursor
+        }
+        $parent = Split-Path -Path $cursor -Parent
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $cursor) {
+            break
+        }
+        $cursor = $parent
+    }
+
+    $dirs = @(Get-ChildItem -LiteralPath $canonicalRoot -Directory -Recurse -Force | Sort-Object FullName)
+    foreach ($dir in $dirs) {
+        Assert-NoReparsePoint -TargetPath $dir.FullName
+    }
+
+    $files = @(Get-ChildItem -LiteralPath $canonicalRoot -File -Recurse -Force | Where-Object { $_.Name -ine 'SHA256SUMS.txt' } | Sort-Object FullName)
+    if ($files.Count -eq 0) {
+        throw "No files found under $ParameterName directory: $canonicalRoot"
+    }
+
+    $expectedPrefix = if ($canonicalRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+        $canonicalRoot
+    } else {
+        $canonicalRoot + [System.IO.Path]::DirectorySeparatorChar
+    }
+
+    $entries = New-Object System.Collections.Generic.List[PSCustomObject]
+    foreach ($file in $files) {
+        Assert-NoReparsePoint -TargetPath $file.FullName
+        $fileFull = [System.IO.Path]::GetFullPath($file.FullName)
+        if (-not $fileFull.StartsWith($expectedPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing file outside canonical $ParameterName root: $fileFull"
+        }
+        $rel = $file.FullName.Substring($canonicalRoot.Length).TrimStart('\', '/')
+        $relPosix = $rel -replace '\\', '/'
+        $entries.Add([PSCustomObject]@{
+            SourceFile = $file
+            RelPath    = $rel
+            RelPosix   = $relPosix
+            Origin     = $ParameterName
+        })
+    }
+
+    return $entries.ToArray()
 }
-if ($SourceDir -match '^(\\\\|//)') {
-    throw "Refused UNC path in SourceDir: $SourceDir"
-}
-if ($SourceDir -match '(^|[\\/])\.\.([\\/]|$)') {
-    throw "Refused parent-directory traversal in SourceDir: $SourceDir"
-}
-if ($SourceDir -imatch $forbiddenPattern) {
-    throw "Refused unsafe flash device reference in SourceDir: $SourceDir"
+
+Assert-SafeStagePathString -PathValue $SourceDir -ParameterName 'SourceDir' -ForbiddenRegex $forbiddenPattern
+$hasBootmenuAppDir = -not [string]::IsNullOrEmpty($BootmenuAppDir)
+if ($hasBootmenuAppDir) {
+    Assert-SafeStagePathString -PathValue $BootmenuAppDir -ParameterName 'BootmenuAppDir' -ForbiddenRegex $forbiddenPattern
 }
 
 $letter = $DriveLetter.TrimEnd(':').ToUpperInvariant()
@@ -104,47 +199,35 @@ foreach ($phys in $usbDiskList) {
     }
 }
 
-$rawFull = [System.IO.Path]::GetFullPath($SourceDir)
-$sourceRoot = if ($rawFull.Length -gt 3) { $rawFull.TrimEnd('\', '/') } else { $rawFull }
-if (-not (Test-Path -LiteralPath $sourceRoot -PathType Container)) {
-    throw "Source directory does not exist: $SourceDir"
-}
+$sourceEntries = @(Get-ValidatedStageEntries -RootPath $SourceDir -ParameterName 'SourceDir')
+$allEntries = New-Object System.Collections.Generic.List[PSCustomObject]
+$sourceRelSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-$cursor = $sourceRoot
-while (-not [string]::IsNullOrEmpty($cursor)) {
-    if (Test-Path -LiteralPath $cursor) {
-        Assert-NoReparsePoint -TargetPath $cursor
+foreach ($entry in $sourceEntries) {
+    if (-not $sourceRelSet.Add($entry.RelPosix)) {
+        throw "Duplicate relative path in SourceDir: $($entry.RelPosix)"
     }
-    $parent = Split-Path -Path $cursor -Parent
-    if ([string]::IsNullOrEmpty($parent) -or $parent -eq $cursor) {
-        break
-    }
-    $cursor = $parent
+    $allEntries.Add($entry)
 }
 
-$dirs = @(Get-ChildItem -LiteralPath $sourceRoot -Directory -Recurse -Force | Sort-Object FullName)
-foreach ($dir in $dirs) {
-    Assert-NoReparsePoint -TargetPath $dir.FullName
-}
-
-$files = @(Get-ChildItem -LiteralPath $sourceRoot -File -Recurse -Force | Where-Object { $_.Name -ine 'SHA256SUMS.txt' } | Sort-Object FullName)
-if ($files.Count -eq 0) {
-    throw "No files found under source directory: $sourceRoot"
-}
-
-$expectedPrefix = if ($sourceRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
-    $sourceRoot
-} else {
-    $sourceRoot + [System.IO.Path]::DirectorySeparatorChar
-}
-
-foreach ($file in $files) {
-    Assert-NoReparsePoint -TargetPath $file.FullName
-    $fileFull = [System.IO.Path]::GetFullPath($file.FullName)
-    if (-not $fileFull.StartsWith($expectedPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing file outside canonical source root: $fileFull"
+if ($hasBootmenuAppDir) {
+    $bootmenuEntries = @(Get-ValidatedStageEntries -RootPath $BootmenuAppDir -ParameterName 'BootmenuAppDir')
+    $bootmenuRelSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $bootmenuEntries) {
+        if (-not $bootmenuRelSet.Add($entry.RelPosix)) {
+            throw "Duplicate relative path in BootmenuAppDir: $($entry.RelPosix)"
+        }
+        if ($sourceRelSet.Contains($entry.RelPosix)) {
+            throw "Duplicate relative filename '$($entry.RelPosix)' found in both SourceDir and BootmenuAppDir."
+        }
+        $allEntries.Add($entry)
     }
 }
+
+$allEntries.Sort([System.Comparison[PSCustomObject]]{
+    param($a, $b)
+    [System.String]::CompareOrdinal($a.RelPosix, $b.RelPosix)
+})
 
 $targetDir = Join-Path -Path "$deviceId\" -ChildPath 'apps\live-kernel'
 $appsDir = Join-Path -Path "$deviceId\" -ChildPath 'apps'
@@ -153,42 +236,59 @@ $manifestPath = Join-Path -Path $targetDir -ChildPath 'SHA256SUMS.txt'
 foreach ($destPath in @($appsDir, $targetDir)) {
     if (Test-Path -LiteralPath $destPath) {
         Assert-NoReparsePoint -TargetPath $destPath
+        if (-not (Test-Path -LiteralPath $destPath -PathType Container)) {
+            throw "Refusing non-directory staging path: $destPath"
+        }
     }
 }
 
 if ($DryRun) {
     Write-Output "[DRY-RUN] Verified removable USB drive $deviceId (FileSystem=$($disk.FileSystem), DriveType=2, BusType=USB)"
     Write-Output "[DRY-RUN] Target staging path: $targetDir"
-    foreach ($file in $files) {
-        $rel = $file.FullName.Substring($sourceRoot.Length).TrimStart('\', '/')
-        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        Write-Output "[DRY-RUN] $hash  $rel"
+    if ($CleanTarget) {
+        Write-Output "[DRY-RUN] CleanTarget requested: would remove existing files in $targetDir"
+    }
+    foreach ($entry in $allEntries) {
+        $hash = (Get-FileHash -LiteralPath $entry.SourceFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        Write-Output "[DRY-RUN] $hash  $($entry.RelPosix)"
     }
     exit 0
 }
 
-if ($PSCmdlet.ShouldProcess($targetDir, "Stage $($files.Count) file(s) to removable drive $deviceId")) {
+if ($PSCmdlet.ShouldProcess($targetDir, "Stage $($allEntries.Count) file(s) to removable drive $deviceId")) {
+    if ($CleanTarget -and (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        $existingDirs = @(Get-ChildItem -LiteralPath $targetDir -Directory -Recurse -Force)
+        foreach ($existingDir in $existingDirs) {
+            Assert-NoReparsePoint -TargetPath $existingDir.FullName
+        }
+        $existingFiles = @(Get-ChildItem -LiteralPath $targetDir -File -Recurse -Force)
+        foreach ($existingFile in $existingFiles) {
+            Assert-NoReparsePoint -TargetPath $existingFile.FullName
+        }
+        $topChildren = @(Get-ChildItem -LiteralPath $targetDir -Force)
+        foreach ($child in $topChildren) {
+            Remove-Item -LiteralPath $child.FullName -Recurse -Force
+        }
+    }
+
     if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
         New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
     }
 
     $sumLines = New-Object System.Collections.Generic.List[string]
-    foreach ($file in $files) {
-        $rel = $file.FullName.Substring($sourceRoot.Length).TrimStart('\', '/')
-        $destFile = Join-Path -Path $targetDir -ChildPath $rel
+    foreach ($entry in $allEntries) {
+        $destFile = Join-Path -Path $targetDir -ChildPath $entry.RelPath
         $destParent = Split-Path -Path $destFile -Parent
         if (-not (Test-Path -LiteralPath $destParent -PathType Container)) {
             New-Item -ItemType Directory -Path $destParent -Force | Out-Null
         }
-        $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        Copy-Item -LiteralPath $file.FullName -Destination $destFile -Force
+        $sourceHash = (Get-FileHash -LiteralPath $entry.SourceFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        Copy-Item -LiteralPath $entry.SourceFile.FullName -Destination $destFile -Force
         $destHash = (Get-FileHash -LiteralPath $destFile -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($sourceHash -ne $destHash) {
-            throw "SHA-256 mismatch after copy for ${rel}: source=$sourceHash destination=$destHash"
+            throw "SHA-256 mismatch after copy for $($entry.RelPosix): source=$sourceHash destination=$destHash"
         }
-        $hash = $destHash
-        $relPosix = $rel -replace '\\', '/'
-        $sumLines.Add("$hash  $relPosix")
+        $sumLines.Add("$destHash  $($entry.RelPosix)")
     }
 
     $manifestContent = ($sumLines -join "`n") + "`n"
@@ -196,5 +296,5 @@ if ($PSCmdlet.ShouldProcess($targetDir, "Stage $($files.Count) file(s) to remova
     $manifestTmpFs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($manifestTmp)
     [System.IO.File]::WriteAllText($manifestTmpFs, $manifestContent, [System.Text.UTF8Encoding]::new($false))
     Move-Item -LiteralPath $manifestTmp -Destination $manifestPath -Force
-    Write-Output "Staged $($files.Count) file(s) to $targetDir and wrote $manifestPath"
+    Write-Output "Staged $($allEntries.Count) file(s) to $targetDir and wrote $manifestPath"
 }

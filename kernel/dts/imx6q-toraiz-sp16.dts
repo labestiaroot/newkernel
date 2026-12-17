@@ -643,12 +643,18 @@
 	};
 };
 
+/*
+ * IC502 TPS2557DRB USBPWR_OC is wired to GPIO4_IO14 (KEY_COL4 ALT5 GPIO),
+ * which cannot mux to i.MX6Q USB_H1_OC (EIM_D30/GPIO_3 only). Use
+ * disable-over-current to prevent spurious EHCI over-current trips while
+ * keeping pinctrl_usbh1 (GPIO4_IO14) wired for GPIO monitoring.
+ */
 &usbh1 {
 	vbus-supply = <&reg_usb_h1_vbus>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_usbh1>;
 	dr_mode = "host";
-	over-current-active-low;
+	disable-over-current;
 	status = "okay";
 };
 
