@@ -15,50 +15,125 @@ SANDBOX_MODE=${SP16_SANDBOX_MODE:-0}
 [ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
 [ "$SYS_ROOT" != "/" ] && SYS_ROOT=${SYS_ROOT%/}
 
-if [ "$SANDBOX_MODE" != "1" ]; then
-    [ -d /proc ] || mkdir -p /proc
-    [ -d /sys ] || mkdir -p /sys
-    [ -d /run ] || mkdir -p /run
-    [ -d /tmp ] || mkdir -p /tmp
-    [ -r "$PROC_ROOT/mounts" ] || mount -t proc proc "$PROC_ROOT" 2>/dev/null || true
-    [ -d "$SYS_ROOT/class" ] || mount -t sysfs sysfs "$SYS_ROOT" 2>/dev/null || true
-    mkdir -p "$SYS_ROOT/fs/pstore" 2>/dev/null || true
-    mount -t pstore pstore "$SYS_ROOT/fs/pstore" 2>/dev/null || true
-fi
-
-if [ -r "$PROC_ROOT/mounts" ]; then
-    zf_bad=$(awk '
-        {
-            if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
-            dev = $1
-            opts = $4
-            if (substr(dev, 1, 5) == "/dev/") {
-                node = substr(dev, 6)
-                if (node ~ /^(mtd|ubi|mmcblk0)/) {
-                    n = split(opts, arr, ",")
-                    for (i = 1; i <= n; i++) {
-                        if (arr[i] == "rw") {
-                            print dev
-                            exit 0
-                        }
-                    }
-                }
-            }
-        }
-    ' "$PROC_ROOT/mounts")
-    if [ -n "$zf_bad" ]; then
-        printf 'SP16_ZERO_FLASH_VIOLATION: %s\n' "$zf_bad"
-        exit 1
-    fi
-fi
-printf 'SP16_ZERO_FLASH_OK\n'
-
 paint_band() {
     pb_band="$1"
     if [ -x "$FB_TOOL" ] && [ -e "$FB_DEV" ]; then
         "$FB_TOOL" --band "$pb_band" --fb "$FB_DEV" >/dev/null 2>&1 || true
     fi
 }
+
+fail_zero_flash() {
+    fzf_reason="$1"
+    printf 'SP16_ZERO_FLASH_VIOLATION: %s\n' "$fzf_reason"
+    paint_band err
+    if [ "$SANDBOX_MODE" != "1" ]; then
+        sync 2>/dev/null || true
+        poweroff -f 2>/dev/null || true
+    fi
+    exit 1
+}
+
+is_valid_ipv4_cidr() {
+    iv_cidr="$1"
+    case "$iv_cidr" in
+        *[!0-9./]*|"")
+            return 1
+            ;;
+    esac
+    iv_ip=${iv_cidr%%/*}
+    iv_pfx=${iv_cidr#*/}
+    if [ "$iv_ip" = "$iv_cidr" ] || [ "$iv_pfx" = "$iv_cidr" ]; then
+        return 1
+    fi
+    case "$iv_pfx" in
+        */*|""|*[!0-9]*)
+            return 1
+            ;;
+    esac
+    if [ "${#iv_pfx}" -gt 2 ] || [ "$iv_pfx" -gt 32 ]; then
+        return 1
+    fi
+    case "$iv_ip" in
+        .*|*.|*..*)
+            return 1
+            ;;
+    esac
+    iv_old_ifs=$IFS
+    IFS='.'
+    set -f
+    set -- $iv_ip
+    set +f
+    IFS=$iv_old_ifs
+    if [ "$#" -ne 4 ]; then
+        return 1
+    fi
+    for iv_oct in "$1" "$2" "$3" "$4"; do
+        case "$iv_oct" in
+            ""|*[!0-9]*)
+                return 1
+                ;;
+        esac
+        if [ "${#iv_oct}" -gt 3 ] || [ "$iv_oct" -gt 255 ]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+if [ "$SANDBOX_MODE" != "1" ]; then
+    [ -d /proc ] || mkdir -p /proc
+    [ -d /sys ] || mkdir -p /sys
+    [ -d /run ] || mkdir -p /run
+    [ -d /tmp ] || mkdir -p /tmp
+    [ -d /dev/pts ] || mkdir -p /dev/pts
+    [ -r "$PROC_ROOT/mounts" ] || mount -t proc proc "$PROC_ROOT" 2>/dev/null || true
+    [ -d "$SYS_ROOT/class" ] || mount -t sysfs sysfs "$SYS_ROOT" 2>/dev/null || true
+    mount -t devpts -o mode=0620,ptmxmode=0666 devpts /dev/pts 2>/dev/null || true
+    mkdir -p "$SYS_ROOT/fs/pstore" 2>/dev/null || true
+    mount -t pstore pstore "$SYS_ROOT/fs/pstore" 2>/dev/null || true
+fi
+
+if [ ! -r "$PROC_ROOT/mounts" ]; then
+    fail_zero_flash "mounts unreadable"
+fi
+
+zf_bad=$(awk '
+    {
+        if ($0 ~ /^[ \t]*$/ || $0 ~ /^[ \t]*#/) next
+        lines++
+        dev = $1
+        opts = $4
+        is_flash = 0
+        if (dev ~ /^ubi[0-9]+:/) {
+            is_flash = 1
+        } else if (substr(dev, 1, 5) == "/dev/") {
+            node = substr(dev, 6)
+            if (node ~ /^(mtd|ubi|mmcblk0)/) {
+                is_flash = 1
+            }
+        }
+        if (is_flash) {
+            n = split(opts, arr, ",")
+            for (i = 1; i <= n; i++) {
+                if (arr[i] == "rw") {
+                    print dev
+                    found = 1
+                    exit 0
+                }
+            }
+        }
+    }
+    END {
+        if (!found && lines == 0) {
+            exit 2
+        }
+    }
+' "$PROC_ROOT/mounts") || fail_zero_flash "mounts unreadable or empty"
+
+if [ -n "$zf_bad" ]; then
+    fail_zero_flash "$zf_bad"
+fi
+printf 'SP16_ZERO_FLASH_OK\n'
 
 paint_band 4
 
@@ -94,16 +169,27 @@ case "$NET_CIDR" in
         ;;
 esac
 
-case "$NET_CIDR" in
-    *[!0-9./]*)
-        printf 'SP16_NET_WARN: invalid sp16_ip token, using link-local fallback\n' >&2
-        NET_CIDR="169.254.16.16/16"
-        ;;
-esac
+if ! is_valid_ipv4_cidr "$NET_CIDR"; then
+    printf 'SP16_NET_WARN: invalid sp16_ip token, using link-local fallback\n' >&2
+    NET_CIDR="169.254.16.16/16"
+fi
 
 if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
     "$IP_CMD" link set lo up 2>/dev/null || true
     "$IP_CMD" link set eth0 up 2>/dev/null || true
+    if [ "$SANDBOX_MODE" != "1" ]; then
+        carrier_wait=0
+        while [ "$carrier_wait" -lt 3 ]; do
+            if [ -r "$SYS_ROOT/class/net/eth0/carrier" ]; then
+                carrier_val=$(cat "$SYS_ROOT/class/net/eth0/carrier" 2>/dev/null || printf '0')
+                if [ "$carrier_val" = "1" ]; then
+                    break
+                fi
+            fi
+            sleep 1
+            carrier_wait=$((carrier_wait + 1))
+        done
+    fi
     "$IP_CMD" addr flush dev eth0 2>/dev/null || true
     "$IP_CMD" addr add "$NET_CIDR" dev eth0 2>/dev/null || true
 fi
@@ -111,16 +197,44 @@ printf 'SP16_NET_UP: eth0 %s\n' "$NET_CIDR"
 
 if { command -v "$DROPBEAR_BIN" >/dev/null 2>&1 || [ -x "$DROPBEAR_BIN" ]; } && [ -s "$DROPBEAR_KEYS" ]; then
     if [ "$SANDBOX_MODE" != "1" ]; then
-        mkdir -p /etc/dropbear /root/.ssh
-        chmod 0700 /root/.ssh
+        mkdir -p /etc/dropbear /root/.ssh || {
+            printf 'SP16_SSH_ERR: failed to create dropbear directories\n' >&2
+            paint_band err
+            exit 1
+        }
+        chmod 0700 /root/.ssh || {
+            printf 'SP16_SSH_ERR: failed to chmod /root/.ssh\n' >&2
+            paint_band err
+            exit 1
+        }
         if [ "$DROPBEAR_KEYS" != "/root/.ssh/authorized_keys" ]; then
-            cp "$DROPBEAR_KEYS" /root/.ssh/authorized_keys 2>/dev/null || true
-            chmod 0600 /root/.ssh/authorized_keys 2>/dev/null || true
+            if ! cp "$DROPBEAR_KEYS" /root/.ssh/authorized_keys || \
+               ! chmod 0600 /root/.ssh/authorized_keys; then
+                printf 'SP16_SSH_ERR: failed to stage authorized_keys\n' >&2
+                paint_band err
+                exit 1
+            fi
         fi
     fi
-    "$DROPBEAR_BIN" -s -g -R
-    paint_band 5
-    printf 'SP16_SSH_READY\n'
+    if [ -s /etc/dropbear/dropbear_ed25519_host_key ] || \
+       [ -s /etc/dropbear/dropbear_ecdsa_host_key ] || \
+       [ -s /etc/dropbear/dropbear_rsa_host_key ]; then
+        if "$DROPBEAR_BIN" -s -g -j -k; then
+            paint_band 5
+            printf 'SP16_SSH_READY\n'
+        else
+            printf 'SP16_SSH_ERR: dropbear failed to start\n' >&2
+            paint_band err
+        fi
+    else
+        if "$DROPBEAR_BIN" -s -g -j -k -R; then
+            paint_band 5
+            printf 'SP16_SSH_READY\n'
+        else
+            printf 'SP16_SSH_ERR: dropbear failed to start\n' >&2
+            paint_band err
+        fi
+    fi
 fi
 
 printf 'SP16_STAGE3_INIT_READY\n'

@@ -25,9 +25,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-WORK_DIR=$(resolve_path "${WORK_DIR:-work}")
+WORK_DIR=$(resolve_path "${WORK_DIR:-${SP16_WORK_DIR:-/tmp/sp16-nk-work}}")
 CACHE_DIR=$(resolve_path "${CACHE_DIR:-$WORK_DIR/cache}")
-OUT_DIR=$(resolve_path "${OUT_DIR:-out}")
+OUT_DIR=$(resolve_path "${OUT_DIR:-$WORK_DIR/out}")
 CROSS_COMPILE=${CROSS_COMPILE:-arm-linux-gnueabihf-}
 SKIP_INITRAMFS=${SKIP_INITRAMFS:-0}
 
@@ -154,7 +154,11 @@ INITRAMFS_CPIO=""
 if [ "$DTB_ONLY" = "0" ] && [ "$SKIP_INITRAMFS" != "1" ]; then
   INITRAMFS_SCRIPT="$REPO_ROOT/initramfs/build-initramfs.sh"
   if [ -f "$INITRAMFS_SCRIPT" ]; then
-    WORK_DIR="$WORK_DIR" sh "$INITRAMFS_SCRIPT"
+    WORK_DIR="$WORK_DIR" \
+    SP16_ARM_BUSYBOX="${SP16_ARM_BUSYBOX:-}" \
+    SP16_ARM_DROPBEAR="${SP16_ARM_DROPBEAR:-}" \
+    SP16_DROPBEAR_KEYS="${SP16_DROPBEAR_KEYS:-}" \
+      sh "$INITRAMFS_SCRIPT"
   fi
   for cand in \
     "$WORK_DIR/initramfs/initramfs.cpio.gz" \
@@ -179,7 +183,8 @@ mkdir -p "$BUILD_DIR"
 
 KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-builder}
 KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-sp16-cleanroom}
-export KBUILD_BUILD_USER KBUILD_BUILD_HOST
+KCFLAGS="${KCFLAGS:+$KCFLAGS }-ffile-prefix-map=$KSRC_DIR=. -ffile-prefix-map=$BUILD_DIR=. -ffile-prefix-map=$REPO_ROOT=."
+export KBUILD_BUILD_USER KBUILD_BUILD_HOST KCFLAGS
 
 JOBS=1
 if command -v nproc >/dev/null 2>&1; then

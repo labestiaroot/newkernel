@@ -9,7 +9,9 @@
   "configFragment": "kernel/configs/sp16.config",
   "dts": "kernel/dts/imx6q-toraiz-sp16.dts",
   "appendedDtb": true,
-  "preemptRt": true,
+  "preemptRt": false,
+  "preemptModel": "PREEMPT+IRQ_FORCED_THREADING",
+  "preemptRtNote": "Vanilla Linux 6.12.120 ARM32 lacks ARCH_SUPPORTS_RT; using PREEMPT + IRQ_FORCED_THREADING with NO_HZ_FULL/rcu_nocbs on CPU 3.",
   "gpuStack": "etnaviv",
   "status": "w4-pinned"
 }
