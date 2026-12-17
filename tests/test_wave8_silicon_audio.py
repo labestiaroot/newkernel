@@ -267,9 +267,10 @@ DSF_GUARD_HARNESS_C = textwrap.dedent(
 
 
 class TestWave8PatchesConfig(unittest.TestCase):
-    """W8-01/W8-02: patches series + AK4452 patch header + sp16.config audio/zero-flash."""
+    """W8-01/W8-02: patches series + AK4452/imx2_wdt patches + sp16.config audio/zero-flash."""
 
     PATCH_NAME = "0001-asoc-ak4458-add-ak4452-compatible.patch"
+    WDT_PATCH_NAME = "0002-watchdog-imx2-wdt-ping-when-running.patch"
 
     def test_series_lists_patch_and_exists(self) -> None:
         series_path = PATCHES_DIR / "series"
@@ -282,6 +283,12 @@ class TestWave8PatchesConfig(unittest.TestCase):
             entries.append(line)
         self.assertIn(self.PATCH_NAME, entries)
         self.assertTrue((PATCHES_DIR / self.PATCH_NAME).is_file())
+        self.assertIn(self.WDT_PATCH_NAME, entries)
+        self.assertTrue((PATCHES_DIR / self.WDT_PATCH_NAME).is_file())
+        self.assertLess(
+            entries.index(self.PATCH_NAME),
+            entries.index(self.WDT_PATCH_NAME),
+        )
 
     def test_patch_header_targets_and_defines(self) -> None:
         patch_path = PATCHES_DIR / self.PATCH_NAME
@@ -294,6 +301,169 @@ class TestWave8PatchesConfig(unittest.TestCase):
         self.assertIn("asahi-kasei,ak4452", text)
         hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", re.MULTILINE)
         self.assertTrue(hunk_re.search(text), "No valid hunk headers found in patch")
+
+    def test_imx2_wdt_ping_patch_applies_cleanly_in_sandbox(self) -> None:
+        patch_path = PATCHES_DIR / self.WDT_PATCH_NAME
+        self.assertTrue(patch_path.is_file(), f"Missing {patch_path}")
+        patch_text = patch_path.read_text(encoding="utf-8")
+        self.assertIn("diff --git a/drivers/watchdog/imx2_wdt.c b/drivers/watchdog/imx2_wdt.c", patch_text)
+        self.assertIn("--- a/drivers/watchdog/imx2_wdt.c", patch_text)
+        self.assertIn("+++ b/drivers/watchdog/imx2_wdt.c", patch_text)
+        hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", re.MULTILINE)
+        self.assertTrue(hunk_re.search(patch_text), "No valid hunk headers found in imx2_wdt patch")
+
+        def _assert_ping_inside_running_branch(patched_src: str) -> None:
+            m = re.search(
+                r"if\s*\(\s*imx2_wdt_is_running\s*\(\s*wdev\s*\)\s*\)\s*\{([^}]*)\}",
+                patched_src,
+                re.S,
+            )
+            self.assertIsNotNone(m, "if (imx2_wdt_is_running(wdev)) block missing")
+            assert m is not None
+            body = m.group(1)
+            self.assertIn("imx2_wdt_set_timeout(wdog, wdog->timeout);", body)
+            self.assertIn("imx2_wdt_ping(wdog);", body)
+            self.assertLess(
+                body.index("imx2_wdt_set_timeout(wdog, wdog->timeout);"),
+                body.index("imx2_wdt_ping(wdog);"),
+            )
+
+        with robust_tempdir() as sandbox:
+            target_rel = Path("drivers") / "watchdog" / "imx2_wdt.c"
+            target_file = sandbox / target_rel
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            padding = "\n" * 345
+            fixture = (
+                padding
+                + "\tif (wdev->no_ping)\n"
+                + "\t\twatchdog_stop_ping_on_suspend(wdog);\n\n"
+                + "\tif (imx2_wdt_is_running(wdev)) {\n"
+                + "\t\timx2_wdt_set_timeout(wdog, wdog->timeout);\n"
+                + "\t\tset_bit(WDOG_HW_RUNNING, &wdog->status);\n"
+                + "\t}\n\n"
+                + "\t/* trailing context */\n"
+            )
+            target_file.write_text(fixture, encoding="utf-8", newline="\n")
+            before_sha = hashlib.sha256(target_file.read_bytes()).hexdigest()
+
+            dry = POSIX.run(
+                [
+                    "patch",
+                    "-d",
+                    POSIX.to_posix(sandbox),
+                    "-p1",
+                    "-N",
+                    "--dry-run",
+                    "-i",
+                    POSIX.to_posix(patch_path),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(dry.returncode, 0, msg=dry.stdout + dry.stderr)
+            self.assertEqual(hashlib.sha256(target_file.read_bytes()).hexdigest(), before_sha)
+
+            apply_proc = POSIX.run(
+                [
+                    "patch",
+                    "-d",
+                    POSIX.to_posix(sandbox),
+                    "-p1",
+                    "-N",
+                    "--batch",
+                    "-i",
+                    POSIX.to_posix(patch_path),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(apply_proc.returncode, 0, msg=apply_proc.stdout + apply_proc.stderr)
+            self.assertEqual(list(sandbox.rglob("*.rej")), [])
+            patched_text = target_file.read_text(encoding="utf-8")
+            _assert_ping_inside_running_branch(patched_text)
+
+            patched_sha = hashlib.sha256(target_file.read_bytes()).hexdigest()
+            reapply_dry = POSIX.run(
+                [
+                    "patch",
+                    "-d",
+                    POSIX.to_posix(sandbox),
+                    "-p1",
+                    "-N",
+                    "--batch",
+                    "--dry-run",
+                    "-i",
+                    POSIX.to_posix(patch_path),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertNotEqual(reapply_dry.returncode, 0)
+            self.assertEqual(hashlib.sha256(target_file.read_bytes()).hexdigest(), patched_sha)
+
+        linux_src_candidates = []
+        _env_work = os.environ.get("SP16_WORK_DIR")
+        if _env_work:
+            linux_src_candidates.append(Path(_env_work) / "src" / "linux-6.12.120")
+        linux_src_candidates.append(Path("/mnt/d/sp16-work/newkernel-work/src/linux-6.12.120"))
+        linux_src_candidates.append(REPO_ROOT / "work" / "src" / "linux-6.12.120")
+        linux_src = next((p for p in linux_src_candidates if p.is_dir()), None)
+        if linux_src is not None:
+            upstream_wdt = linux_src / "drivers" / "watchdog" / "imx2_wdt.c"
+            if upstream_wdt.is_file():
+                before_upstream_sha = hashlib.sha256(upstream_wdt.read_bytes()).hexdigest()
+                with robust_tempdir() as sandbox:
+                    sandbox_wdt = sandbox / "drivers" / "watchdog" / "imx2_wdt.c"
+                    sandbox_wdt.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(upstream_wdt, sandbox_wdt)
+
+                    n_dry = POSIX.run(
+                        [
+                            "patch",
+                            "-d",
+                            POSIX.to_posix(sandbox),
+                            "-p1",
+                            "-N",
+                            "--dry-run",
+                            "-i",
+                            POSIX.to_posix(patch_path),
+                        ],
+                        cwd=REPO_ROOT,
+                    )
+                    if n_dry.returncode != 0:
+                        rev_proc = POSIX.run(
+                            [
+                                "patch",
+                                "-d",
+                                POSIX.to_posix(sandbox),
+                                "-p1",
+                                "-R",
+                                "--batch",
+                                "-i",
+                                POSIX.to_posix(patch_path),
+                            ],
+                            cwd=REPO_ROOT,
+                        )
+                        self.assertEqual(rev_proc.returncode, 0, msg=rev_proc.stdout + rev_proc.stderr)
+
+                    apply_real = POSIX.run(
+                        [
+                            "patch",
+                            "-d",
+                            POSIX.to_posix(sandbox),
+                            "-p1",
+                            "-N",
+                            "--batch",
+                            "-i",
+                            POSIX.to_posix(patch_path),
+                        ],
+                        cwd=REPO_ROOT,
+                    )
+                    self.assertEqual(apply_real.returncode, 0, msg=apply_real.stdout + apply_real.stderr)
+                    self.assertEqual(list(sandbox.rglob("*.rej")), [])
+                    _assert_ping_inside_running_branch(sandbox_wdt.read_text(encoding="utf-8"))
+
+                self.assertEqual(
+                    hashlib.sha256(upstream_wdt.read_bytes()).hexdigest(),
+                    before_upstream_sha,
+                )
 
     def test_config_kv_audio_and_zero_flash(self) -> None:
         self.assertTrue(CONFIG_PATH.is_file(), f"Missing {CONFIG_PATH}")

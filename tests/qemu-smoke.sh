@@ -51,7 +51,7 @@ trap cleanup EXIT INT TERM
 QEMU_RC=0
 timeout 60 qemu-system-arm -M sabrelite -m 1024 -smp 4 \
     -kernel "$IMAGE" \
-    -append "console=ttymxc0,115200 earlycon initcall_blacklist=imx_ipu_init panic=-1 sp16_qemu_smoke=1" \
+    -append "console=ttymxc0,115200 earlycon drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1" \
     -nographic -no-reboot -monitor none -serial stdio >"$LOG_FILE" 2>&1 || QEMU_RC=$?
 
 if [ "$QEMU_RC" -ne 0 ]; then
