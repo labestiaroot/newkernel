@@ -93,6 +93,23 @@ if [ "$SANDBOX_MODE" != "1" ]; then
     mount -t pstore pstore "$SYS_ROOT/fs/pstore" 2>/dev/null || true
 fi
 
+# Boot contract 0.2 (6.4): the menu started an app (sp16_app= on the command
+# line). The app start has its own flow (watchdog keeper, storage, splash,
+# network, app.ini, the app, restart); without sp16_app= this script carries
+# on as the plain bring-up below.
+EARLY_CMDLINE=$(cat "$PROC_ROOT/cmdline" 2>/dev/null || true)
+case " $EARLY_CMDLINE " in
+    *" sp16_qemu_smoke=1 "*)
+        ;;
+    *" sp16_app="*)
+        APP_INIT="$(dirname "$0")/sp16-app-init.sh"
+        if [ -r "$APP_INIT" ]; then
+            exec sh "$APP_INIT"
+        fi
+        printf 'SP16_K612_ERR: %s missing, plain bring-up only\n' "$APP_INIT"
+        ;;
+esac
+
 if [ ! -r "$PROC_ROOT/mounts" ]; then
     fail_zero_flash "mounts unreadable"
 fi
