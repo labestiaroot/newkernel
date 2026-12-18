@@ -82,13 +82,21 @@ uint32_t sp16_irq_affinity_mask_for_name(const char *irq_name)
 	 *   Core 1 (0x2): Audio & SDMA DMA IRQs (ssi, audmux, audio, ak4458, sdma)
 	 *   Core 2 (0x4): Front-panel SPI, MIDI UART2, USB EHCI
 	 *   Core 0 (0x1): General, FEC Ethernet, IPU/DRM display (default)
+	 *
+	 * Names matched here are the v6.12.120 /proc/interrupts LAST-TOKEN
+	 * names, which are device names: SSI/SDMA register IRQs with
+	 * dev_name() (fsl_ssi.c:1682, imx-sdma.c:2285), giving
+	 * "2028000.ssi"/"20ec000.sdma" -- the "ssi"/"sdma" substrings are
+	 * therefore REQUIRED (an exact-match list would miss them). The
+	 * loop checks Core1 first, so an audio name containing "spi"
+	 * (none today) cannot be stolen by Core2; keep that order.
 	 */
 	static const char *const core1_names[] = {
 		"ssi", "audmux", "audio", "ak4458", "sdma"
 	};
 	static const char *const core2_names[] = {
-		"ecspi", "spi", "uart2", "21e8000", "ehci", "ci_hdrc",
-		"2184000", "2184200", "s1r72"
+		"ecspi", "2008000", "2010000", "2014000", "uart2", "21e8000",
+		"ehci", "ci_hdrc", "2184000", "2184200", "s1r72"
 	};
 	static const char *const core0_names[] = {
 		"fec", "enet", "ipu", "ldb", "drm", "etnaviv"
