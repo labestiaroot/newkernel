@@ -18,6 +18,7 @@ if [ -z "$WDT_DEV" ]; then
     WDT_DEV=/dev/watch"dog"
 fi
 UDHCPC_CMD=${SP16_UDHCPC_CMD:-udhcpc}
+UDHCPC_SCRIPT=${SP16_UDHCPC_SCRIPT:-/etc/udhcpc.script}
 TELNETD_CMD=${SP16_TELNETD_CMD:-telnetd}
 HTTPD_CMD=${SP16_HTTPD_CMD:-httpd}
 MOUNT_CMD=${SP16_MOUNT_CMD:-mount}
@@ -99,6 +100,36 @@ is_valid_ipv4_cidr() {
         fi
     done
     return 0
+}
+
+stop_wdt_keeper() {
+    if [ -f "$RUN_DIR/sp16-wdt-keeper.pid" ]; then
+        wsk_stop_pid=$(cat "$RUN_DIR/sp16-wdt-keeper.pid" 2>/dev/null || printf '')
+        if [ -n "$wsk_stop_pid" ]; then
+            kill "$wsk_stop_pid" 2>/dev/null || true
+        fi
+        rm -f "$RUN_DIR/sp16-wdt-keeper.pid" 2>/dev/null || true
+    fi
+}
+
+# Single finish path for every failure AFTER start_wdt_keeper_if_needed
+# has run (initramfs/init:178). Once the keeper feeds WDOG1 a bare
+# `exit` strands the unit in 6.12 until power-cycle (F37): the keeper
+# keeps the watchdog fed, so neither exit nor hang falls back to
+# stock. Funnel: stop feeding (keeper SIGTERM -> stops, unlinks
+# pidfile; its close() disarms WDOG), sync, then reboot -f. Sandbox
+# and non-sandbox both exit with the caller's code after stopping
+# the keeper and syncing; only the reboot is sandbox-gated.
+# Pre-keeper failures use fail_zero_flash / plain exit and must NOT
+# call this (there is nothing feeding yet).
+finish_boot() {
+    printf 'SP16_BOOT_FINISH: %s\n' "$1"
+    stop_wdt_keeper
+    sync 2>/dev/null || true
+    if [ "$SANDBOX_MODE" != "1" ]; then
+        "$REBOOT_CMD" -f 2>/dev/null || poweroff -f 2>/dev/null || true
+    fi
+    exit 1
 }
 
 start_wdt_keeper_if_needed() {
@@ -243,16 +274,26 @@ fi
 
 carrier_final="unknown"
 udhcpc_ok=0
+# Link up FIRST (F37): udhcpc on a down interface can never lease, and
+# the old order ran DHCP before link-up with no bounds, blocking boot
+# forever while the WDT keeper fed. Bounded DHCP (-q -n -t 3 -T 2 -s)
+# then falls through to the static NET_CIDR path below on failure.
+if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
+    "$IP_CMD" link set lo up 2>/dev/null || true
+    "$IP_CMD" link set eth0 up 2>/dev/null || true
+fi
 if command -v "$UDHCPC_CMD" >/dev/null 2>&1 || [ -x "$UDHCPC_CMD" ]; then
-    if "$UDHCPC_CMD" -i eth0 >/dev/null 2>&1; then
+    if [ -f "$UDHCPC_SCRIPT" ]; then
+        if "$UDHCPC_CMD" -i eth0 -q -n -t 3 -T 2 -s "$UDHCPC_SCRIPT" >/dev/null 2>&1; then
+            udhcpc_ok=1
+        fi
+    elif "$UDHCPC_CMD" -i eth0 -q -n -t 3 -T 2 >/dev/null 2>&1; then
         udhcpc_ok=1
     fi
 fi
 
 if [ "$udhcpc_ok" != "1" ]; then
     if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
-        "$IP_CMD" link set lo up 2>/dev/null || true
-        "$IP_CMD" link set eth0 up 2>/dev/null || true
         if [ "$SANDBOX_MODE" != "1" ]; then
             carrier_wait=0
             while [ "$carrier_wait" -lt 6 ]; do
@@ -294,19 +335,19 @@ if [ -z "$SP16_APP_ID" ]; then
             mkdir -p /etc/dropbear /root/.ssh || {
                 printf 'SP16_SSH_ERR: failed to create dropbear directories\n' >&2
                 paint_band err
-                exit 1
+                finish_boot "SP16_SSH_ERR"
             }
             chmod 0700 /root/.ssh || {
                 printf 'SP16_SSH_ERR: failed to chmod /root/.ssh\n' >&2
                 paint_band err
-                exit 1
+                finish_boot "SP16_SSH_ERR"
             }
             if [ "$DROPBEAR_KEYS" != "/root/.ssh/authorized_keys" ]; then
                 if ! cp "$DROPBEAR_KEYS" /root/.ssh/authorized_keys || \
                    ! chmod 0600 /root/.ssh/authorized_keys; then
                     printf 'SP16_SSH_ERR: failed to stage authorized_keys\n' >&2
                     paint_band err
-                    exit 1
+                    finish_boot "SP16_SSH_ERR"
                 fi
             fi
         fi
@@ -366,12 +407,12 @@ fi
 case "$SP16_APP_ID" in
     ""|*[!a-z0-9_-]*)
         printf 'SP16_APP_ERR: invalid app id\n' >&2
-        exit 1
+        finish_boot "SP16_APP_ERR"
         ;;
 esac
 if [ "${#SP16_APP_ID}" -lt 1 ] || [ "${#SP16_APP_ID}" -gt 32 ]; then
     printf 'SP16_APP_ERR: invalid app id length\n' >&2
-    exit 1
+    finish_boot "SP16_APP_ERR"
 fi
 
 if [ -z "$SP16_SOURCE" ]; then
@@ -389,21 +430,21 @@ case "$SP16_SOURCE" in
         ;;
     *)
         printf 'SP16_APP_ERR: invalid sp16_source\n' >&2
-        exit 1
+        finish_boot "SP16_APP_ERR"
         ;;
 esac
 
 case "$APP_DEV" in
     /dev/mt"d"*|/dev/ub"i"*|/dev/mmcblk[0])
         printf 'SP16_APP_ERR: unsafe device\n' >&2
-        exit 1
+        finish_boot "SP16_APP_ERR"
         ;;
 esac
 
 mkdir -p "$APP_MNT" 2>/dev/null || true
 if ! "$MOUNT_CMD" -t vfat -o rw "$APP_DEV" "$APP_MNT"; then
     printf 'SP16_APP_ERR: mount failed\n' >&2
-    exit 1
+    finish_boot "SP16_APP_ERR"
 fi
 
 STICK="$APP_MNT"
@@ -415,7 +456,7 @@ fi
 case "$SP16_FOLDER" in
     *..*)
         printf 'SP16_APP_ERR: invalid folder\n' >&2
-        exit 1
+        finish_boot "SP16_APP_ERR"
         ;;
 esac
 
@@ -501,7 +542,7 @@ fi
 APP_INI="$APP_DIR/app.ini"
 if [ ! -f "$APP_INI" ]; then
     printf 'SP16_APP_ERR: missing app.ini\n' >&2
-    exit 1
+    finish_boot "SP16_APP_ERR"
 fi
 
 APP_INI_CLEAN="$RUN_DIR/sp16-app.ini.$$"
@@ -526,7 +567,7 @@ while IFS='=' read -r key value || [ -n "$key" ]; do
     esac
     if [ "${#value}" -gt 255 ]; then
         printf 'SP16_APP_ERR: value too long\n' >&2
-        exit 1
+        finish_boot "SP16_APP_ERR"
     fi
     case "$key" in
         exe) exe="$value" ;;
@@ -544,18 +585,18 @@ rm -f "$APP_INI_CLEAN" 2>/dev/null || true
 
 if [ -z "$exe" ]; then
     printf 'SP16_APP_ERR: missing exe\n' >&2
-    exit 1
+    finish_boot "SP16_APP_ERR"
 fi
 
 case "$exe" in
     /*)
         printf 'SP16_APP_ERR: exe must be relative\n' >&2
-        exit 1
+        finish_boot "SP16_APP_ERR"
         ;;
 esac
 if printf '%s' "$exe" | grep -q '\.\.'; then
     printf 'SP16_APP_ERR: exe contains ..\n' >&2
-    exit 1
+    finish_boot "SP16_APP_ERR"
 fi
 
 if [ "$data_set" = "0" ]; then
@@ -600,7 +641,7 @@ if [ "$run_from" = "ram" ]; then
     mkdir -p "$RAM_DIR" 2>/dev/null || true
     if ! cp "$EXE_PATH" "$RAM_DIR/"; then
         printf 'SP16_APP_ERR: failed to stage exe in ram\n' >&2
-        exit 1
+        finish_boot "SP16_APP_ERR"
     fi
     EXE_PATH="$RAM_DIR/$(basename "$exe")"
     chmod 0755 "$EXE_PATH" 2>/dev/null || true
