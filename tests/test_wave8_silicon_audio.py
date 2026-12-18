@@ -657,9 +657,40 @@ class TestWave8DtsAudio(unittest.TestCase):
         self.assertIn("pwm_backlight: pwm-backlight {", self.dts_text)
         self.assertNotIn("backlight: backlight {", self.dts_text)
 
-        dsf_block = extract_dts_block(self.dts_text, "dsf-thru-hog {")
-        self.assertIn("output-low;", dsf_block)
-        self.assertNotIn("output-high;", dsf_block)
+        # SEL_xDSF/THRU (GPIO5_IO05) + LMT_xOFF/ON (GPIO5_IO06): named,
+        # driven low once at probe, then released to userspace (patch 0007).
+        self.assertNotIn("dsf-thru-hog", self.dts_text)
+        gpio5 = extract_dts_block(self.dts_text, "&gpio5 {")
+        names_m = re.search(r"gpio-line-names\s*=(.*?);", gpio5, re.S)
+        self.assertIsNotNone(names_m, "gpio5 gpio-line-names missing")
+        names_src = re.sub(r"/\*.*?\*/", "", names_m.group(1), flags=re.S)
+        names = re.findall(r'"([^"]*)"', names_src)
+        self.assertEqual(len(names), 32)
+        self.assertEqual(names[5], "SEL_xDSF_THRU")
+        self.assertEqual(names[6], "LMT_xOFF_ON")
+        for header, offset in (("dsf-thru-init {", 5), ("input-limiter-init {", 6)):
+            node = extract_dts_block(gpio5, header)
+            self.assertIn("gpio-hog;", node, msg=header)
+            self.assertIn(f"gpios = <{offset} GPIO_ACTIVE_HIGH>;", node, msg=header)
+            self.assertIn("output-low;", node, msg=header)
+            self.assertNotIn("output-high;", node, msg=header)
+            self.assertIn("pioneer,release-after-init;", node, msg=header)
+        pins = extract_dts_block(self.dts_text, "pinctrl_dsf_lines:")
+        self.assertIn("MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05\t0x130b0", pins)
+        self.assertIn("MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06\t0x130b0", pins)
+
+    def test_patch_0007_hog_release_after_init(self) -> None:
+        name = "0007-gpiolib-of-hog-release-after-init.patch"
+        entries = [
+            ln.strip()
+            for ln in (PATCHES_DIR / "series").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        self.assertIn(name, entries)
+        text = (PATCHES_DIR / name).read_text(encoding="utf-8")
+        self.assertIn("+++ b/drivers/gpio/gpiolib-of.c", text)
+        self.assertIn('+\t\tif (of_property_read_bool(hog, "pioneer,release-after-init")) {', text)
+        self.assertIn("+\t\t\tgpiochip_free_own_desc(desc);", text)
 
     def test_dtb_wave8_audio_when_present(self) -> None:
         dtb_path = REPO_ROOT / "out" / "imx6q-toraiz-sp16.dtb"

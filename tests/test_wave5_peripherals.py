@@ -506,9 +506,29 @@ class TestWave5DtbPeripheralsWhenPresent(unittest.TestCase):
             uart2_block = extract_dts_block(dts, "serial@21e8000 {")
             self.assertIn('status = "okay";', uart2_block)
 
-            dsf_block = extract_dts_block(dts, "dsf-thru-hog {")
-            self.assertIn("output-low;", dsf_block)
-            self.assertNotIn("output-high;", dsf_block)
+            # GPIO5_IO05 SEL_xDSF_THRU / GPIO5_IO06 LMT_xOFF_ON: named,
+            # set low at probe and released (pioneer,release-after-init).
+            self.assertNotIn("dsf-thru-hog", dts)
+            gpio5_block = extract_dts_block(dts, "gpio@20ac000 {")
+            names_m = re.search(r"gpio-line-names\s*=(.*?);", gpio5_block, re.S)
+            self.assertIsNotNone(names_m, "gpio5 gpio-line-names missing")
+            raw_names = names_m.group(1).strip()
+            if raw_names.startswith("<"):
+                # dtc prints a string list that starts with "" as u32 cells.
+                blob = b"".join(c.to_bytes(4, "big") for c in parse_dts_cells(raw_names))
+                names = blob.rstrip(b"\0").split(b"\0")
+                names = [n.decode("ascii") for n in names]
+            else:
+                names = re.findall(r'"([^"]*)"', raw_names)
+            self.assertEqual(names[5], "SEL_xDSF_THRU")
+            self.assertEqual(names[6], "LMT_xOFF_ON")
+            for header, offset in (("dsf-thru-init {", 5), ("input-limiter-init {", 6)):
+                node = extract_dts_block(gpio5_block, header)
+                self.assertIn("output-low;", node, msg=header)
+                self.assertNotIn("output-high;", node, msg=header)
+                self.assertIn("pioneer,release-after-init;", node, msg=header)
+                gpios_line = next(ln for ln in node.splitlines() if "gpios =" in ln)
+                self.assertEqual(parse_dts_cells(gpios_line), [offset, 0])
 
             self.assertEqual(
                 hashlib.sha256(dtb_path.read_bytes()).hexdigest(),

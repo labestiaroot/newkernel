@@ -437,13 +437,48 @@
 
 &gpio5 {
 	pinctrl-names = "default";
-	pinctrl-0 = <&pinctrl_dsf_hog>;
+	pinctrl-0 = <&pinctrl_dsf_lines>;
 
-	dsf-thru-hog {
+	/* Schematic net names; userspace finds the lines by name (gpio-cdev). */
+	gpio-line-names =
+		"", "", "", "", "",					/*  0..4  */
+		"SEL_xDSF_THRU", "LMT_xOFF_ON", "", "", "",		/*  5..9  */
+		"", "", "", "", "", "", "", "", "", "",			/* 10..19 */
+		"", "", "", "", "", "", "", "", "", "",			/* 20..29 */
+		"", "";							/* 30..31 */
+
+	/*
+	 * GPIO5_IO05 SEL_xDSF/THRU (stock "pin 133") selects WHERE the Dave
+	 * Smith analog filter sits: 0 = on the send/return loop (AK4452 #2
+	 * out -> filter -> in), MAIN direct; 1 = in the MAIN analog path
+	 * (MAIN DAC -> filter -> MAIN jacks). Stock EP085 writes 1 only in
+	 * filter MASTER + ACTIVE and 0 otherwise (DaveSmithManager, Ghidra),
+	 * so the application owns this line. Boot level 0 = stock default.
+	 *
+	 * GPIO5_IO06 LMT_xOFF/ON (stock "pin 134"): audio input limiter,
+	 * 1 = on. Stock board code (board-mx6q_sabresd.c) drives it 0 at
+	 * boot ("Audio Input Limit Off"). Boot level 0.
+	 *
+	 * Both are set once at gpiochip probe and then released (patch 0007,
+	 * pioneer,release-after-init): the pads stay outputs at 0 until the
+	 * application requests them as outputs through gpio-cdev. A kernel
+	 * without patch 0007 treats these as permanent hogs (old behaviour).
+	 * Userspace: never request these lines as inputs (H-05 output-only).
+	 */
+	dsf-thru-init {
 		gpio-hog;
 		gpios = <5 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "SEL_xDSF_THRU";
+		pioneer,release-after-init;
+	};
+
+	input-limiter-init {
+		gpio-hog;
+		gpios = <6 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "LMT_xOFF_ON";
+		pioneer,release-after-init;
 	};
 };
 
@@ -818,9 +853,14 @@
 		>;
 	};
 
-	pinctrl_dsf_hog: dsfhoggrp {
+	pinctrl_dsf_lines: dsflinesgrp {
 		fsl,pins = <
-			MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05	0x1b0b0
+			/*
+			 * 100k pull-DOWN (0x130b0, not the 0x1b0b0 pull-up): if a
+			 * line is ever left as an input it idles at the safe 0.
+			 */
+			MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05	0x130b0	/* SEL_xDSF/THRU */
+			MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06	0x130b0	/* LMT_xOFF/ON */
 		>;
 	};
 

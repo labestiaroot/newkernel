@@ -1,0 +1,42 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] gpiolib: of: hog property to set the initial state and release the line
+
+The SP-16 has board lines that need a defined level from early boot but
+must be driven by the application later: SEL_xDSF/THRU (GPIO5_IO05, where
+the analog filter sits) and LMT_xOFF/ON (GPIO5_IO06, input limiter). A
+gpio-hog sets the level at probe but keeps the line claimed for the whole
+kernel lifetime, so userspace gets EBUSY.
+
+Add an optional hog property, "pioneer,release-after-init": the hog is
+applied as usual (direction + level set at gpiochip probe), then the line
+is freed again. gpiod_free_commit() only clears software flags; gpio-mxc
+keeps GDIR/DR, so the pad stays an output at the hog level until a
+gpio-cdev consumer requests it. A DTB without the property, or a kernel
+without this patch, keeps today's permanent hog.
+
+---
+--- a/drivers/gpio/gpiolib-of.c
++++ b/drivers/gpio/gpiolib-of.c
+@@ -825,6 +825,22 @@
+ #ifdef CONFIG_OF_DYNAMIC
+ 		WRITE_ONCE(desc->hog, hog);
+ #endif
++
++		/*
++		 * "pioneer,release-after-init": the hog only sets the line's
++		 * initial direction and level at chip probe, then gives the
++		 * line back so a consumer (userspace gpio-cdev) can request it
++		 * later. Freeing a line does not touch the hardware: on
++		 * gpio-mxc it stays an output at the level set here until the
++		 * next owner drives it. Without this property (or on a kernel
++		 * without this patch) the node is an ordinary, permanent hog.
++		 */
++		if (of_property_read_bool(hog, "pioneer,release-after-init")) {
++			gpiochip_free_own_desc(desc);
++			dev_info(&chip->gpiodev->dev,
++				 "line %u (%s): initial state set, line released\n",
++				 gpio_chip_hwgpio(desc), name);
++		}
+ 	}
+ 
+ 	return 0;

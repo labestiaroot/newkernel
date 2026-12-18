@@ -6,3 +6,4 @@
 0004-asoc-fsl-ssi-fixed-baudclk.patch
 0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
+0007-gpiolib-of-hog-release-after-init.patch
