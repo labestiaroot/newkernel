@@ -55,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **Round 10 #22 closers + ground-up audio (F37/F39, WP13/WP21/F13):** closed remaining issue #22 contract gaps (k612 10s reset, HOME=<id>-data fallback, .sh via /bin/sh, run_from=ram whole-dir, /run/sp16-next, escalating restart); wired `sp16-rt-tune --apply` into boot; SSI1-3 to `IMX_DMATYPE_SSI_DUAL` (RAM-script dual-FIFO, mandatory `sdma-imx6q.bin`); added `CONFIG_PSI` + `FTRACE`/`TIMERLAT`/`OSNOISE` measurement surface; relocated ramoops window to `0x4F000000` (below U-Boot warm-reset relocation). Known QA deltas (tests/ untouched): `test_udhcpc_success_skips_ip`, `test_ramoops_region_and_forbidden_paths_c99` hardcoded old values.
 
+- **Round 11 adversarial review fixes:** `sp16-rt-tune --apply` moved before the 10 s k612 wait (audio no longer runs 10 s untuned); app-success exit now uses the same escalating restart as failures; `finish_boot` escalation extracted to `escalating_restart()` with `$PROC_ROOT`-correct SysRq; F46 headroom math corrected for dual-FIFO (2×11 words). No behavior regressions: suite delta stays the two named QA assertions.
+
 ## [1.0.0] - 2026-12-06
 
 ### Added

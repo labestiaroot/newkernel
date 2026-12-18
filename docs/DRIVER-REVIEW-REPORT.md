@@ -509,7 +509,11 @@ adds optional DT property `fsl,fifo-watermark` (validated `1 .. fifo_depth - 2`)
 [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) set `fsl,fifo-watermark = <4>;`:
 - Increases TX underrun and RX overrun margin from 7 to **11 words** (`15.6 µs` on `SSI1`, `124.7 µs` on `SSI2/3`, **+57% headroom**);
 - Uses power-of-2 4-word bursts dividing 16ch TDM evenly and halves `period_bytes_min` to 32 bytes;
-- Preserves single-FIFO ROM-script SDMA compatibility.
+- With Round 10 dual-FIFO (F39) the same `<4>` watermark programs both FIFOs
+  (`TFWM0/TFWM1`): effective headroom is 2×11 = 22 words before underrun
+  (`31.2 µs` on SSI1 TDM256, `249 µs` on SSI2/3) at half the SDMA request rate.
+  (Supersedes the single-FIFO compatibility note: ROM-script fallback is now
+  explicitly refused in `kernel/build.sh`.)
 
 ### F47 (RT LATENCY — FIXED in Round 8, DTS + `launch-kernel.sh`) — Active `threadirqs` & kexec cmdline parity
 1. Although `CONFIG_IRQ_FORCED_THREADING=y` was enabled in `sp16.config`, Linux `6.12.120` `kernel/irq/manage.c:28-36`
