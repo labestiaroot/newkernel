@@ -50,7 +50,7 @@ clean_room_policy: "INV-FW-03"
 | GPIO hogs | **ACCURATE** | GPIO5_IO05=0 (ERR-11), GPIO7_IO12=1 (ERR-07 clock enable), GPIO4_IO30 HIGH (shared ADDA reset, protected from codec runtime-suspend and userspace), GPIO1_IO05 low — all consistent with the H-05/ERR-11 runtime contract |
 | `uart1`/`uart2` | **ACCURATE** | uart1 = stdout-path console; uart2 = 31250 DIN MIDI (`serial-midi` child; live `SerialMIDI0`); the ZERO-FLASH `/dev/ttymxc1` rule is a runtime-script rule, not a DTA conflict |
 | SDMA (Stage 5B) | **ACCURATE** | `CONFIG_IMX_SDMA=y`; firmware fetched at a pinned commit with SHA-256 check and a hard refusal on mismatch; ROM-script fallback documented (SSI uses ROM scripts; ECSPI TX needs the RAM script, PIO fallback otherwise); SSI/ECSPI `dmas`/`dma-names` inherited from `imx6qdl.dtsi` |
-| `anaclk1` + SSI rates (22.5792 MHz) | **ACCURATE (F5 corrected in audit)** | Every observational source records the pad at 22,579,200: the live stock debugfs `[OBSERVED-HW-LIVE]` (`anaclk_1` and `ssi1/2/3_clk` all 22,579,200), the stock driver's `clk_set_rate(anaclk_1, 22579200)`, and the KB clock-tree table (root 22,579,200). The 45.1584 MHz figure is the CY2302's multiplied **MCK net for the converters** (KB mermaid), not the pad; the first-pass need claim assumed the PLL could not reach the needed SSI root rates — re-deriving the `fsl_ssi_set_bclk` search from a 22.5792 MHz root gives **exact** hits for both BCLKs (pm=31 → 256fs and pm=127 → 64fs at a 722.5344 MHz re-rated baudclk, which PLL4_AUDIO hits exactly on its fractional grid), so the pad rate is **not load-bearing** there, and only the physical value is correct to declare. `kernel/AGENTS.md` also records `anaclk_1` at 22.5792 MHz. One scope probe at HIL closes the residual pad truth (F5) |
+| `anaclk1` + SSI rates (22.5792 MHz) | **ACCURATE (F5 corrected in audit)** | Every observational source records 22,579,200 at the pad: the live stock debugfs `[OBSERVED-HW-LIVE]` (`anaclk_1`, `pll4_audio_main_clk`, and all three `ssi*_clk` at 22,579,200), the stock driver's `clk_set_rate(anaclk_1, 22579200)`, and the KB clock-tree table. The KB also says the multiplier's 45.1584 MHz `MCK` output feeds pin D7 `[OBSERVED-SCHEMATIC]` — and the **same paragraph** then states the master audio clock as **`22,579,200 Hz` `[OBSERVED-HW-LIVE]`**; `kernel/AGENTS.md` likewise records `anaclk_1` (`22.5792 MHz`). Re-deriving the `fsl_ssi_set_bclk` search from a 22.5792 MHz root gives **exact** hits for both BCLKs (pm=31 → 256fs and pm=127 → 64fs at a 722.5344 MHz re-rated baudclk, which PLL4_AUDIO hits exactly on its fractional grid), so the pad rate is **not load-bearing** there, and only the physical value is correct to declare. One scope probe at HIL closes the residual pad truth (F5) |
 | OPPs / cpufreq / cpuidle | **ACCURATE with findings** | 1200 MHz OPP removed + `pu-supply` deleted (W7 #8 live-proven); CPU_IDLE=n and CPUFREQ=n are live-proven fixes — but see F1 (thermal zone registers regardless — only passive cooling is inert) and F10 (no WFI) |
 | `ramoops@4ff00000` | **ACCURATE, with the known warm-reset caveat** | Live-proven; U-Boot relocates over the window on warm WDOG1 reset — candidate window recorded in W7 (F13) |
 | kconfig fragment | **ACCURATE** | `PREEMPT=y`, `NO_HZ_FULL=y`, ZERO-FLASH MTD absent, ATAG-DTB-compat off (W7 #7), audio/SPI/I2C/USB built-in; PREEMPT vs PREEMPT_RT noted (F12) |
@@ -120,9 +120,11 @@ to synthesize the needed root rates. **Neither holds.**
 - **Every observational source records 22,579,200 at the pad:** the live stock debugfs
   `[OBSERVED-HW-LIVE]` (`anaclk_1` = 22,579,200 and `ssi1/2/3_clk` = 22,579,200 — identical rates, so
   the stock SSI roots really are driven from the 22.5792 clock), the stock driver's own
-  `clk_set_rate(anaclk_1, 22579200)`, and the KB clock-tree table (root 22,579,200). The KB's
-  "22.5792 → 45.1584 MHz (MCK)" numbers the multiplier's **output net for the converters** (its own
-  mermaid draws `IC3502 … → MCK`; the pad entry says 22,579,200), and `kernel/AGENTS.md` likewise records
+  `clk_set_rate(anaclk_1, 22579200)`, and the KB clock-tree table (root 22,579,200). The KB also says the
+  multiplier's output is a 45.1584 MHz `MCK` "[f]eeding i.MX6Q pin D7 (`CLK1_P` / `anaclk_1`)"
+  `[OBSERVED-SCHEMATIC]` — and the **same paragraph** then states the master audio clock as
+  **`22,579,200 Hz` `[OBSERVED-HW-LIVE]`**, which is also what the live debugfs shows at `anaclk_1`,
+  `pll4_audio_main_clk`, and all three `ssi*_clk` nodes. `kernel/AGENTS.md` likewise records
   `anaclk_1` (`22.5792 MHz`).
 - **The PLL path can reach both BCLKs exactly from a 22.5792 MHz root.** Re-deriving
   `fsl_ssi_set_bclk()` (`factor = (div2 + 1) * (7 * psr + 1) * 2`, `pm >= 1`): 256fs
@@ -183,9 +185,11 @@ Stock U-Boot relocates over `0x4ff00000` on warm WDOG1 resets; the candidate win
 wave.
 
 ### F14 (INFO) — USB-B device MIDI is not served by this kernel
-The rear USB-B runs through the external Epson S1R72V27 device controller (stock `g_midi`, named in the
-DTS comment); the i.MX core is host-only here. DIN MIDI (`uart2` serial-midi, live `SerialMIDI0`) works.
-Documented as the roadmap workstream it already is.
+The rear USB-B runs through the external Epson **S2R72V27** hi-speed USB device controller (stock
+`g_midi2.ko`, 16-bit EIM bus, IRQ 381; KB `[OBSERVED-HW-LIVE]` — the earlier "S1R72V27" spelling in the
+first-pass report was wrong and is corrected here, aligning with the DTS comment's part name, modulo
+the vintage suffix letter). The i.MX core is host-only here. DIN MIDI (`uart2` serial-midi, live
+`SerialMIDI0`) works. Documented as the roadmap workstream it already is.
 
 ### F15 (RESOLVED) — core rails stay untouched
 `reg_arm`/`reg_soc`/`reg_pu` constraints include the observed 1.25 V rails and no consumer re-sets them
@@ -195,6 +199,40 @@ changes nothing at boot.
 ### F16 (RESOLVED) — SDMA firmware hygiene
 Pinned URL + commit id + SHA-256 with a hard build refusal on mismatch; ROM-script fallback documented;
 `EXTRA_FIRMWARE` embeds the blob so the initramfs carries no userspace firmware path.
+**Live-reverified (2026-12-17):** re-fetched the pinned blob from upstream at the recorded commit and
+the SHA-256 matches the pin today (`8295b3a4…`) — the pin is not stale and the manifest/download path
+works exactly as `kernel/build.sh` expects.
+
+### F17 (CORRECTED) — front USB-A invokes muxing, but so does the USB-B
+The first-pass framed the USB-B as untouched by the stick port's host role. The KB (`FACT-05-07`) shows
+the top USB-A host is driven by the i.MX6Q EHCI through the TPS2557DRB, and `USBPWR_EN` is **ball V5**
+— the CEC maps V5 to `GPIO4_IO15` (ALT5 GPIO, input/PD). So the stick port's VBUS switch enable *is*
+GPIO4_IO15 on KEY_COL5, available to the kernel; it is currently unmodeled in the DTS ("left as
+stock/U-Boot set it"). The USB-B rear port (IC4100 Epson S2R72V27, 16-bit EIM, IRQ 381) is a separate
+device controller — the i.MX's `dr_mode = "host"` does not take its role, exactly as the DTS comment
+states. The F3 action narrows to: model GPIO4_IO15 as the stick port's `vbus-supply` fixed regulator (or
+confirm the stock state still holds post-kexec).
+
+### F18 (NEW) — MIDI THRU polarity resolved; the hog's low is safe
+The KB (`FACT-05-03`, `[OBSERVED-HW-LIVE]`): IC3201 `DIN_MIDI_THRU_GATE` muxes DIN OUT between
+`UART2_TX_DATA` and post-optocoupler `MIDI_RXD` via `/proc/midi_through` (`1` = THRU, `0` = UART2),
+controlling GPIO1_IO05. Our hog drives it `output-low` = UART2 (the serial MIDI driver) — the safe
+default for this kernel, and consistent with the H-05 contract (reads float the gate). The THRU mode
+is simply not modeled here; nothing to change. (This also pins F7's `MIDI_PASS` half.)
+
+### F19 (NEW) — the only [OBSERVED-HW-LIVE] watchdog fact is a test point
+WDOG1's ball is **T2 = GPIO1_IO09** (CEC: `GPIO_9 T2 NVCC_GPIO`, ALT5 `GPIO1_IO09`; the KB's test-point
+map independently lists `T2 (GPIO1_IO09 wdog1)`). So the watchdog's B pad *is* muxable to a GPIO for
+monitoring, and the reset path can be probed without guessing. The H-05 forbidden set {5, 93, 126, 133,
+134, 159} is untouched by this (GPIO1_IO09 is not in it). F8 stands as recorded; a HIL scope on T2
+during a forced hang is the concrete verification.
+
+### F20 (NEW) — eMMC reset ball identified; slot is 8-bit at 198 MHz live
+`SD3_RST` = ball **D15 = GPIO7_IO08** (CEC: `SD3_RST D15 NVCC_SD3 GPIO ALT5 GPIO7_IO08`). Neither the
+DTS nor the esdhc properties drive a reset line (`mmc-hs400-xenon`/`reset-gpios` absent), and the live
+root is `usdhc3_clk = 198 MHz` with a clean read-only enumeration — consistent with either a hardware
+tied reset or a power-on-only flow. No action required; recorded because the pin is now named if a
+future mode ever needs a hard card reset.
 
 ---
 
@@ -219,6 +257,8 @@ mainline-source evidence. The adversarial audit corrected three findings of the 
 thermal zone registers without cpufreq (F1 — only passive cooling is inert, the critical-trip shutdown
 protects), the eMMC host cannot offer 1.8 V signaling at all (F2 — withdrawn), and the anaclk1 node now
 carries the observed 22.5792 MHz pad value (F5 — the 45.1584 figure is the converters' MCK net, and
-the re-derived divider search hits both BCLKs exactly from the 22.5792 root). The DSF topology question
+the re-derived divider search hits both BCLKs exactly from the 22.5792 root). A second KB sweep added
+F17–F20 (VBUS enable = GPIO4_IO15, MIDI_PASS low = UART2-safe, WDOG1 pad = T2/GPIO1_IO09,
+`SD3_RST` = D15/GPIO7_IO08) and live-reverified the pinned SDMA firmware (F16). The DSF topology question
 is closed by the stock audmux decode (F4, decision recorded). Remaining pre-HIL actions are the Stage 5B
-boot itself plus the VBUS-stick check (F3) and the scope confirmation in F5.
+boot itself plus the VBUS-stick check (F3/F17) and the scope confirmation in F5.
