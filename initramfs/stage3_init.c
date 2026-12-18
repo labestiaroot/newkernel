@@ -338,6 +338,12 @@ static void paint_band_if_available(enum sp16_fb_band band)
 						  (size_t)SP16_FB_SMEM_LEN,
 						  band);
 			munmap(map, (size_t)SP16_FB_SMEM_LEN);
+			/* No fbcon on 6.12: show page 0 and switch the
+			 * display on (the fbdev emulation's first modeset). */
+			vinfo.xoffset = 0U;
+			vinfo.yoffset = 0U;
+			(void)ioctl(fd, FBIOPAN_DISPLAY, &vinfo);
+			(void)ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
 		}
 	}
 
