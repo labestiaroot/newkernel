@@ -118,6 +118,22 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 #define SP16_CCM_CCGR6              0x080U
 #define SP16_CCM_CCGR6_USBOH3_MASK  (0x3U << 0)
 
+/*
+ * ANATOP PMU_REG_CORE (F38, Stage 5A pd_pu): v6.12.120 imx6qdl.dtsi
+ * anatop@20c8000, reg_pu anatop-reg-offset=0x140, vol-bit-shift=9,
+ * vol-bit-width=5. anatop-regulator.c probe reads sel; sel==0x1F
+ * (LDO_FET_FULL_ON) sets bypass=true, else vddpu defaults sel=22
+ * (1.25V regulated) which violates min_dropout on fixed SW1C 1.25V
+ * when gpc enables pd_pu. Pre-programming 0x1F<<9 here makes the
+ * 6.12 boot detect bypass. GPU power-domains stay deleted in the
+ * DTS until HIL proves the readback -- this write alone is inert
+ * while pd_pu is absent (nothing enables VDD_PU regulation).
+ */
+#define SP16_ANATOP_PHYS            0x020C8000UL
+#define SP16_ANATOP_REG1_TARG_OFF   0x140U
+#define SP16_ANATOP_REG1_TARG_SHIFT 9U
+#define SP16_ANATOP_REG1_TARG_MASK  (0x1FU << SP16_ANATOP_REG1_TARG_SHIFT)
+
 #define SP16_RAMOOPS_MARKER_OFFSET  0x000FF000U
 #define SP16_RAMOOPS_MARKER_PHYS    (SP16_RAMOOPS_START + SP16_RAMOOPS_MARKER_OFFSET)
 
@@ -1118,6 +1134,27 @@ static void sp16_quiesce_silicon_pre_mm(void)
 	/* 8. Reset CCM_CLPCR to safe RUN state so dirty 3.0.101 LPM bits do not break WFI */
 	if (g_mmio.ccm != NULL) {
 		sp16_mmio_wr32(SP16_CCM_CLPCR_SAFE_RUN, g_mmio.ccm, SP16_CCM_CLPCR);
+	}
+
+	/* 9. Pre-program PU LDO bypass (F38): REG1_TARG = 0x1F<<9 so the
+	 * 6.12 anatop probe sees LDO_FET_FULL_ON and sets bypass=true
+	 * before any pd_pu enable. RMW only the 5-bit field; fail-soft
+	 * (ioremap via g_mmio-style direct map; NULL -> warn + continue,
+	 * matching sp16_map_one_mmio). Inert while pd_pu stays deleted.
+	 */
+	{
+		void __iomem *anatop = ioremap(SP16_ANATOP_PHYS, PAGE_SIZE);
+		if (anatop == NULL) {
+			printk(KERN_WARNING
+			       "kexec_ram: ioremap ANATOP 0x%08lx failed; continuing handoff (F38 bypass not preset)\n",
+			       (unsigned long)SP16_ANATOP_PHYS);
+		} else {
+			uint32_t regval = readl(anatop + SP16_ANATOP_REG1_TARG_OFF);
+			regval &= ~SP16_ANATOP_REG1_TARG_MASK;
+			regval |= SP16_ANATOP_REG1_TARG_MASK;
+			writel(regval, anatop + SP16_ANATOP_REG1_TARG_OFF);
+			iounmap(anatop);
+		}
 	}
 
 	wmb();
