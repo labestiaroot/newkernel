@@ -18,10 +18,18 @@ defaults), a reduced component driver (DAC1 controls only), and DAC1-only
 DAPM widgets so no path can ever write above 0x10. The probe now selects
 the regmap through the per-compatible drvdata.
 
+hw_params also gains the two cases the SP-16 measured wire needs:
+width-24 (the stereo cards stock 2ch S24_LE contract; upstream returns
+-EINVAL) mapped to the datasheet 24-bit rows, and a TDM override for
+16-bit streams writing DIF_32BIT_LSB (AK4458 Table 13 Note 32; the
+stock 0x8D paired-slot reading). ak4458.h gains the
+AK4458_DIF_24BIT_MSB/LSB macros (Table 13 rows 2 and 4).
+
 Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
 ---
- sound/soc/codecs/ak4458.c | 110 ++++++++++++++++++++++++++++++++++++-
- 1 file changed, 107 insertions(+), 3 deletions(-)
+ sound/soc/codecs/ak4458.c | 143 ++++++++++++++++++++++++++++++++++-------
+ sound/soc/codecs/ak4458.h |   2 ++
+ 2 files changed, 142 insertions(+), 3 deletions(-)
 diff --git a/sound/soc/codecs/ak4458.c b/sound/soc/codecs/ak4458.c
 index 111111111111..222222222222 100644
 --- a/sound/soc/codecs/ak4458.c
@@ -68,7 +76,50 @@ index 111111111111..222222222222 100644
  /*
   * Volume control:
   * from -127 to 0 dB in 0.5 dB steps (mute instead of -127.5 dB)
-@@ -616,6 +644,24 @@ static struct snd_soc_dai_driver ak4458_dai = {
+@@ -405,9 +433,42 @@ static int ak4458_hw_params(struct snd_pcm_substream *substream,
+ 	case 16:
+ 		if (ak4458->fmt == SND_SOC_DAIFMT_I2S)
+ 			format = AK4458_DIF_24BIT_I2S;
++		else if (ak4458_get_tdm_mode(ak4458))
++			/*
++			 * AK4458 Table 13 allows only 24/32-bit formats in
++			 * TDM modes (Note 32). With 16-bit SSI words the chip
++			 * reads each 32-bit slot as a pair of words: program
++			 * DIF_32BIT_LSB, the stock 3.0.101 config (reg 0x00 =
++			 * 0x8D under CONFIG_TDM_8CH) for the 16 x 16-bit
++			 * TDM256 wire.
++			 */
++			format = AK4458_DIF_32BIT_LSB;
+ 		else
+ 			format = AK4458_DIF_16BIT_LSB;
+ 		break;
++	case 24:
++		/*
++		 * The SP-16 stereo cards run 2ch S24_LE (the stock ALSA
++		 * contract, alsa-hw-params 2026-11-19); upstream rejects
++		 * 24-bit words here (-EINVAL). Map to the datasheet's
++		 * 24-bit rows.
++		 */
++		switch (ak4458->fmt) {
++		case SND_SOC_DAIFMT_I2S:
++			format = AK4458_DIF_24BIT_I2S;
++			break;
++		case SND_SOC_DAIFMT_RIGHT_J:
++			format = AK4458_DIF_24BIT_LSB;
++			break;
++		case SND_SOC_DAIFMT_LEFT_J:
++		case SND_SOC_DAIFMT_DSP_A:
++		case SND_SOC_DAIFMT_DSP_B:
++			format = AK4458_DIF_24BIT_MSB;
++			break;
++		default:
++			return -EINVAL;
++		}
++		break;
+ 	case 32:
+ 		switch (ak4458->fmt) {
+ 		case SND_SOC_DAIFMT_I2S:
+@@ -616,6 +677,24 @@ static struct snd_soc_dai_driver ak4458_dai = {
  	.ops = &ak4458_dai_ops,
  };
  
@@ -93,7 +144,7 @@ index 111111111111..222222222222 100644
  static struct snd_soc_dai_driver ak4497_dai = {
  	.name = "ak4497-aif",
  	.playback = {
-@@ -698,6 +744,49 @@ static const struct snd_soc_component_driver soc_codec_dev_ak4458 = {
+@@ -698,6 +777,49 @@ static const struct snd_soc_component_driver soc_codec_dev_ak4458 = {
  	.endianness		= 1,
  };
  
@@ -143,7 +194,7 @@ index 111111111111..222222222222 100644
  static const struct snd_soc_component_driver soc_codec_dev_ak4497 = {
  	.controls		= ak4497_snd_controls,
  	.num_controls		= ARRAY_SIZE(ak4497_snd_controls),
-@@ -720,16 +809,40 @@ static const struct regmap_config ak4458_regmap = {
+@@ -720,16 +842,40 @@ static const struct regmap_config ak4458_regmap = {
  	.cache_type = REGCACHE_RBTREE,
  };
  
@@ -184,7 +235,7 @@ index 111111111111..222222222222 100644
  };
  
  static const struct dev_pm_ops ak4458_pm = {
-@@ -746,15 +859,15 @@ static int ak4458_i2c_probe(struct i2c_client *i2c)
+@@ -746,15 +892,15 @@ static int ak4458_i2c_probe(struct i2c_client *i2c)
  	if (!ak4458)
  		return -ENOMEM;
  
@@ -204,7 +255,7 @@ index 111111111111..222222222222 100644
  	ak4458->reset = devm_reset_control_get_optional_shared(ak4458->dev, NULL);
  	if (IS_ERR(ak4458->reset))
  		return PTR_ERR(ak4458->reset);
-@@ -798,6 +911,7 @@ static void ak4458_i2c_remove(struct i2c_client *i2c)
+@@ -798,6 +944,7 @@ static void ak4458_i2c_remove(struct i2c_client *i2c)
  
  static const struct of_device_id ak4458_of_match[] = {
  	{ .compatible = "asahi-kasei,ak4458", .data = &ak4458_drvdata},
@@ -212,3 +263,17 @@ index 111111111111..222222222222 100644
  	{ .compatible = "asahi-kasei,ak4497", .data = &ak4497_drvdata},
  	{ },
  };
+diff --git a/sound/soc/codecs/ak4458.h b/sound/soc/codecs/ak4458.h
+index 111111111111..222222222222 100644
+--- a/sound/soc/codecs/ak4458.h
++++ b/sound/soc/codecs/ak4458.h
+@@ -55,7 +55,9 @@
+ #define AK4458_DIF_MASK		GENMASK(3, 1)
+ 
+ #define AK4458_DIF_16BIT_LSB	(0 << 1)
++#define AK4458_DIF_24BIT_MSB	(2 << 1)
+ #define AK4458_DIF_24BIT_I2S	(3 << 1)
++#define AK4458_DIF_24BIT_LSB	(4 << 1)
+ #define AK4458_DIF_32BIT_LSB	(5 << 1)
+ #define AK4458_DIF_32BIT_MSB	(6 << 1)
+ #define AK4458_DIF_32BIT_I2S	(7 << 1)
