@@ -336,7 +336,7 @@
 	strip@0 {
 		compatible = "rohm,dh2228fv";
 		reg = <0>;
-		spi-max-frequency = <6000000>;
+		spi-max-frequency = <1500000>;	/* stock cdc_spi: 1.5 MHz, mode 3, 32-bit words */
 		spi-cpol;
 		spi-cpha;
 	};
