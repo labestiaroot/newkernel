@@ -2,7 +2,7 @@
 id: driver-review-report
 title: "Driver Review Report: review/driver-stability verification pass"
 type: review-report
-version: "1.6.1"
+version: "1.6.2"
 status: active
 date: "2026-12-18"
 branch: "review/driver-stability"
@@ -23,8 +23,9 @@ clean_room_policy: "INV-FW-03"
 > `sp16-rt-tune --apply`), and in **Round 8** hardened end-to-end low-latency dropout-free audio (`0011` configurable
 > SSI FIFO watermark = `<4>`, active `threadirqs`, `RCU_BOOST_DELAY=50` + RT config trims, Core-2 USB IRQ routing,
 > and Core-1 audio IRQ thread prio-90 boosting + `sched_rt_runtime_us = -1`), documenting **F46–F50**, and in
-> **Rounds 9–14** folded PR #19/#20, reconciled Tristantinus's PR #24 hardware feedback, eliminated HIGHMEM via
-> `VMSPLIT_2G`, trimmed 19 unused built-in drivers/USB console noise, and audited SoC/DMA/FEC/SPI invariants (**F51–F54**).
+> **Rounds 9–16** folded PR #19/#20, reconciled Tristantinus's PR #24 hardware feedback, eliminated HIGHMEM via
+> `VMSPLIT_2G`, switched to pure ARMv7-A (`!ARCH_MULTI_V6`) codegen/barriers/`TPIDRURO`, trimmed unused SoC/driver
+> built-ins and USB console noise, and audited SoC/DMA/FEC/SPI/audio/USB/I2C/MMC/RCU/VFP invariants (**F51–F57**).
 >
 > **Method and sources:** KB datasheet texts (AK4458/AK4452/AK5386/AD7147/DAC7811/CY2302/PFUZE100/
 > IMX6DQCEC/LAN8720A/M16C64A), stock 3.0.101 GPL (`imx-ak4458.c`, `imx-ak4452.c`, `board-mx6q_sabresd.c`,
@@ -599,9 +600,52 @@ dual-FIFO type `22`.)
    `DRM_IMX_HDMI`/`DRM_DW_HDMI_CEC`, 9 foreign PMIC regulators, 10 foreign RTCs), retaining `RTC_DRV_SNVS`,
    `REGULATOR_PFUZE100`/`ANATOP`/`FIXED_VOLTAGE`/`GPIO`, and `INPUT_TOUCHSCREEN`.
 
+### F56 (HIGH IMPACT — PURE ARMv7-A CORTEX-A9 CODEGEN, NATIVE BARRIERS, `TPIDRURO` & i.MX6Q-ONLY TRIM — Round 16)
+Verified first-hand in `v6.12.120` `arch/arm/configs/imx_v6_v7_defconfig:15-26,206-209,415-419`,
+`arch/arm/Kconfig.platforms:36-47`, `arch/arm/Kconfig:930-932`, `arch/arm/Makefile:63-128`,
+`arch/arm/include/asm/barrier.h:18-35`, and `arch/arm/include/asm/cacheflush.h:121`:
+1. Previously `CONFIG_ARCH_MULTI_V6=y` + `SOC_IMX31=y` (`select CPU_V6`) forced the entire kernel to compile
+   with `-march=armv6k -mtune=arm1136j-s -D__LINUX_ARM_ARCH__=6`, disabled `CONFIG_CURRENT_POINTER_IN_TPIDRURO`
+   (`-mtp=cp15`), emitted CP15 `mcr p15, 0, r0, c7, c10, 5/4` full-system stalls for every `dmb`/`dsb`/`isb`
+   (ignoring `ish`/`ishst`/`osh`/`oshst` domains), and forced `MULTI_CACHE`/`MULTI_TLB`/`MULTI_USER`/`MULTI_ABORT`
+   indirect vtable dispatch on every `dma_sync_*`, cache flush, TLB shootdown, and `switch_mm`.
+2. Setting `CONFIG_ARCH_MULTI_V7=y` + `# CONFIG_ARCH_MULTI_V6 is not set` in
+   [`sp16.config`](../kernel/configs/sp16.config) switches the whole kernel to `-march=armv7-a -D__LINUX_ARM_ARCH__=7`,
+   drops `-mtune=arm1136j-s`, auto-enables `CONFIG_CURRENT_POINTER_IN_TPIDRURO=y` (`-mtp=cp15`), enables
+   native domain-scoped ARMv7 barriers (`dmb ish`/`ishst`/`osh`/`oshst`, `dsb st`, `isb`), and switches
+   cache/TLB/MM operations to direct ARMv7 calls.
+3. Replaced the no-op `# CONFIG_SOC_IMX5 is not set` (hidden symbol selected by `SOC_IMX50/51/53`) with
+   `# CONFIG_SOC_IMX50/51/53`, `# CONFIG_SOC_IMX6SL/SLL/SX/UL`, `# CONFIG_SOC_IMX8M`, and
+   `# CONFIG_PINCTRL_IMX8M*`/`CLK_IMX8M*` (also dropping `ARM_GIC_V3` selected by `SOC_IMX8M`), keeping
+   `CONFIG_SOC_IMX6Q=y` (`ARM_ERRATA_764369`, `754322`, `775420`, `PL310_ERRATA_769419`, `HAVE_ARM_SCU`,
+   `HAVE_ARM_TWD`, `PINCTRL_IMX6Q`, `SRAM`).
+
+### F57 (VERIFIED CLEAN — AK5386, AUDMUX, S1R72V27 USB-B, CHIPIDEA/EHCI, I2C, eMMC, `NO_HZ_FULL`/RCU & HARD-FLOAT RT TOOLING — Round 16)
+1. `sound/soc/codecs/ak5386.c`: `.idle_bias_on = 1`, no `reset-gpio` in DTS (zero `hw_params`/`hw_free` overhead),
+   `I2S` + `S16/S24/S32`.
+2. `sound/soc/fsl/imx-audmux.c`: configures all 6 ports once at probe, zero runtime overhead.
+3. [`0012`](../kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch) (`s1r72v27_udc.c`): zero
+   `udelay`/`mdelay` inside `s1r72xxx_usbc_irq` (probe/reset only); `EPa..EPe` advertise `type_iso = true`
+   (HS 1024 B / FS 1023 B) and `imx_v6_v7_defconfig:349-366` builds `CONFIG_USB_CONFIGFS=y` +
+   `F_UAC1`/`F_UAC2`/`F_MIDI`/`F_MASS_STORAGE`/`F_NCM`/`F_ACM` as `=y` (built-in); `&usbotg`/`&usbh1` both use
+   `dr_mode = "host"`, so `ci_hdrc_gadget_init()` is skipped (`drivers/usb/chipidea/core.c:1162`) and `s1r72v27`
+   is the sole UDC.
+4. `drivers/usb/chipidea/Kconfig:26`: `CONFIG_USB_CHIPIDEA_HOST` auto-selects `CONFIG_USB_EHCI_ROOT_HUB_TT=y`
+   alongside `CONFIG_USB_EHCI_TT_NEWSCHED=y` for USB-A audio/MIDI hubs.
+5. `drivers/i2c/busses/i2c-imx.c:63`: `DMA_THRESHOLD = 16`, so 2-byte AK4458/AK4452/PFUZE100 writes stay PIO
+   and never contend with SSI SDMA.
+6. `drivers/mmc/host/sdhci-esdhc-imx.c`: i.MX6Q uSDHC3 ADMA2 with `ERR004536`/`BROKEN_AUTO_CMD23` handled
+   in-driver.
+7. `kernel/time/Kconfig:118-130` + `kernel/rcu/Kconfig:279-289`: `CONFIG_NO_HZ_FULL=y` auto-selects
+   `RCU_NOCB_CPU`, `VIRT_CPU_ACCOUNTING_GEN`, `IRQ_WORK`, `CPU_ISOLATION`; `RCU_NOCB_CPU_CB_BOOST` intentionally
+   remains `n` to prevent FIFO callback-flood stalls.
+8. [`build-initramfs.sh`](../initramfs/build-initramfs.sh): builds `/bin/sp16-rt-tune` with
+   `arm-linux-gnueabihf-gcc -static -std=c99 -Wall -Wextra -Werror -O2` (hard-float VFPv3, enabling real
+   `vmrs`/`vmsr fpscr` in `sp16_fpscr_enable_current_thread()`).
+
 ---
 
-## 3. HIL checklist (consolidated: W7 open items + Rounds 6–15)
+## 3. HIL checklist (consolidated: W7 open items + Rounds 6–16)
 
 1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; confirm `VMSPLIT_2G` (`0` HighTotal, 1 GiB DDR3 in lowmem) and
    evaluate adding `&sdma { iram = <&ocram>; };` (`"alloc bd from iram."`, **F54**) alongside dual-FIFO type `22`;
@@ -632,16 +676,16 @@ dual-FIFO type `22`.)
 
 ## 4. Bottom line
 
-Rounds 6–15 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
+Rounds 6–16 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
 all-green CI: `0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
 (preserving `0x07 = 0x03` POR), `imx-sp16` locked to 44.1 kHz with LIFO `devm` cleanup in [`0008`](../kernel/patches/0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch),
 `fsl_ssi` kexec register sanitization and pre-IRQ init in [`0009`](../kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch),
 sub-ms `uart2` DIN MIDI RX trigger (`RXTL=1`, PIO) in [`0010`](../kernel/patches/0010-serial-imx-low-latency-rx-trigger.patch),
 configurable SSI FIFO watermark (`fsl,fifo-watermark = <4>`, single-FIFO 11-word / +57% underrun margin) in [`0011`](../kernel/patches/0011-asoc-fsl-ssi-configurable-fifo-watermark.patch),
 and hardened S1R72V27 USB-B UDC with non-latching IRQ budget recovery in [`0012`](../kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch);
-`CONFIG_VMSPLIT_2G=y` / `# CONFIG_HIGHMEM is not set`, `CONFIG_KERNEL_MODE_NEON=y`, `CONFIG_HZ_1000=y`,
+`CONFIG_ARCH_MULTI_V7=y` / `# CONFIG_ARCH_MULTI_V6 is not set` pure ARMv7-A Cortex-A9 codegen (`-march=armv7-a`, `TPIDRURO`, domain barriers, direct cache/TLB calls), `CONFIG_VMSPLIT_2G=y` / `# CONFIG_HIGHMEM is not set`, `CONFIG_KERNEL_MODE_NEON=y`, `CONFIG_HZ_1000=y`,
 `CONFIG_RCU_BOOST_DELAY=50`, `!RT_GROUP_SCHED`/`!SCHED_AUTOGROUP`/`!PM_DEBUG`/`!KSM`/`!USB_ANNOUNCE_NEW_DEVICES`,
-`CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`, 41 unused built-in drivers/subsystems trimmed (`CAN`/`IIO`/`HDMI`, foreign codecs/DMA/SPI/WDT/PMIC/RTC/crypto),
+`CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`, unused SoC (`IMX50/51/53`, `IMX6SL/SLL/SX/UL`, `IMX8M*`, `VF610`, `LS1021A`) + 41 unused built-in drivers/subsystems trimmed (`CAN`/`IIO`/`HDMI`, foreign codecs/DMA/SPI/WDT/PMIC/RTC/crypto),
 built-in `S1R72V27` UDC, USB audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in [`sp16.config`](../kernel/configs/sp16.config);
 `irqaffinity=0-2 threadirqs` synced between [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) and
 [`launch-kernel.sh`](../bootmenu-app/launch-kernel.sh); stock PR #19 `pinctrl_ecspi1` panel pads, `reg_usb_otg_vbus`,
