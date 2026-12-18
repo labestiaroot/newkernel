@@ -26,7 +26,7 @@
 
 	chosen {
 		stdout-path = &uart1;
-		bootargs = "nohz_full=3 rcu_nocbs=3";
+		bootargs = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2";
 	};
 
 	memory@10000000 {
@@ -132,6 +132,18 @@
 		regulator-min-microvolt = <5000000>;
 		regulator-max-microvolt = <5000000>;
 		regulator-always-on;
+	};
+
+	reg_usb_otg_vbus: regulator-usb-otg-vbus {
+		compatible = "regulator-fixed";
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_usbotg_vbus>;
+		regulator-name = "usb-otg-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio4 15 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
 	};
 
 	/* IC5203 Input ADC (SSI2 / AUD5, ERR-02). No control port: straps only. */
@@ -762,11 +774,14 @@
  * The USB-B (computer) port is NOT this core: stock g_midi runs on an external
  * Epson S1R72V27 device controller, so forcing host here does not take a
  * device role away from USB-B.
- * VBUS: no vbus-supply on purpose. The VBUS switch enable for this port is not
- * known; it is left as stock/U-Boot set it (the pin is never touched). The
- * over-current input is not muxed to USB_OTG_OC, hence disable-over-current.
+ * VBUS: IC502 TPS2557DRB USBPWR_EN is GPIO4_IO15 (KEY_ROW4, ball V5),
+ * active-HIGH (stock board-mx6q_sabresd.c:153,1656 SABRESD_USB_OTG_PWR).
+ * Over-current input is not muxed to USB_OTG_OC, hence disable-over-current.
+ * GPIO1_IO06 (MX6_SEL_IOS) is left in its stock-initialized state pending
+ * schematic verification.
  */
 &usbotg {
+	vbus-supply = <&reg_usb_otg_vbus>;
 	dr_mode = "host";
 	disable-over-current;
 	status = "okay";
@@ -944,6 +959,13 @@
 		fsl,pins = <
 			/* GPIO4_IO14 USBPWR_OC <- IC502 TPS2557DRB over-current fault */
 			MX6QDL_PAD_KEY_COL4__GPIO4_IO14		0x1b0b0
+		>;
+	};
+
+	pinctrl_usbotg_vbus: usbotgvbusgrp {
+		fsl,pins = <
+			/* GPIO4_IO15 USBPWR_EN -> IC502 TPS2557DRB active-HIGH EN (ball V5) */
+			MX6QDL_PAD_KEY_ROW4__GPIO4_IO15		0x1b0b0
 		>;
 	};
 
