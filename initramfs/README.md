@@ -17,7 +17,8 @@ When the stock-side boot menu starts a 6.12 app, the command line carries
 
 - **`stage3_init.c`** starts **`sp16-wdog`** (`sp16_wdog/`) right after the virtual file systems: it holds
   `/dev/watchdog` (WDOG1, armed for 60 s by `kexec_ram`) and feeds it. It never writes the magic close `V`;
-  `SIGUSR2` arms a 3 s fallback restart (timeout 1 s, feeding stops). Band 4 is painted only with `sp16_dev=`.
+  `SIGUSR1` = restart now (timeout 1 s loaded first, then feeding stops; ack in `/run/sp16-wdog.ack`),
+  `SIGUSR2` = the same in 60 s at the latest (deadline). Band 4 is painted only with `sp16_dev=`.
 - **`init`** hands over to **`sp16-app-init.sh`**, which mounts the eMMC FAT (`/dev/mmcblk0p1`) or the first
   USB disk's first partition read-write on `/mnt/sp16`, shows the splash (**`sp16-splash`**, `splash/`:
   24/32-bit BMP to the fb in any 16/24/32 bpp format), brings up eth0 (DHCP via **`sp16-udhcpc.sh`**, else
@@ -26,9 +27,15 @@ When the stock-side boot menu starts a 6.12 app, the command line carries
   `apps/<id>/app.ini` and runs `exe` with the contract environment (`BOOTMENU_*`, `HOME`,
   `BOOTMENU_KERNEL=6.12`, `env=` lines).
 - 10 s after the start it writes `<session>/k612.boots` = `0`. When the app exits it writes
-  `<session>/bootmenu.next` (`menu`, or the id the app put in `/run/sp16-next`), syncs, remounts read-only and
-  restarts with `reboot -f`; if the unit is still up 3 s later the keeper lets WDOG1 expire (1 s), and at 6 s
-  `sysrq b` restarts without the device shutdown. Logs: console, `/run/sp16-init.log`, `<session>/k612-init.log` (256 KiB cap).
+  `<session>/bootmenu.next` (`menu`, or the id the app put in `/run/sp16-next`) with the keeper's 60 s deadline
+  armed, syncs, remounts read-only, flushes the volume's write cache (`sp16-wdog --flush`: `fsync()` on the block device), then
+  restarts by WDOG1 time-out: the keeper loads 1 s and stops feeding (a reset ~1 s later, no `device_shutdown()`,
+  no restart handler). Still up 3 s later: `sysrq b` (restart handler, no device shutdown); 3 s after that:
+  `reboot -f` as the last resort. `reboot -f` is not used first: its device shutdown can stall, imx2_wdt's
+  shutdown hook loads 128 s, and if the restart handler's SRS reset does not take (likely, not confirmed:
+  Stock's own software reboot hangs on this unit) the CPUs are stopped and the unit waits for that 128 s time-out. The restart steps
+  go to `/dev/kmsg` (console with kernel timestamps, ramoops). Logs: console, `/run/sp16-init.log`,
+  `<session>/k612-init.log` (256 KiB cap).
 - Parsers live in **`sp16-bootlib.sh`**; **`selftest-init612.sh`** checks them and the whole flow in
   `SP16_SANDBOX_MODE=1`; `tools/qemu-init612.sh` boots an image in QEMU with a FAT stick.
 

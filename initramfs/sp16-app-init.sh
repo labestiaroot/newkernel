@@ -8,8 +8,10 @@
 #   4 apps/<id>/app.ini
 #   5 the app, with the contract environment
 #   6 after 10 s running: k612.boots = 0
-#   7 app gone: bootmenu.next, sync, read-only, restart (reboot -f, watchdog
-#     fallback armed 3 s before)
+#   7 app gone: keeper deadline (60 s), bootmenu.next, sync, read-only, flush
+#     the volume's write cache, then the restart: the keeper's WDOG1 1 s
+#     time-out first (no device_shutdown(), no restart handler), sysrq b 3 s
+#     later, reboot -f only as the last resort (see restart_unit)
 # Never writes raw eMMC or NAND: only files inside the FAT volume it mounts.
 # Every failure ends in finish(), never in an exit of PID 1.
 #
@@ -17,7 +19,7 @@
 # opens the watchdog, runs DHCP or restarts): SP16_PROC_ROOT, SP16_SYS_ROOT,
 # SP16_RUN_DIR, SP16_MNT, SP16_FB_DEV, SP16_FB_TOOL, SP16_SPLASH_TOOL,
 # SP16_IP_CMD, SP16_DROPBEAR_BIN, SP16_DROPBEAR_KEYS, SP16_APP_GOOD_SEC,
-# SP16_REBOOT_CMD, SP16_EMMC_DEV.
+# SP16_REBOOT_CMD, SP16_EMMC_DEV, SP16_FSYNC_CMD, SP16_RESTART_STEP_SEC.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
@@ -36,7 +38,7 @@ if [ "$$" = 1 ]; then
     for v in SP16_SANDBOX_MODE SP16_PROC_ROOT SP16_SYS_ROOT SP16_RUN_DIR SP16_MNT SP16_FB_DEV \
         SP16_FB_TOOL SP16_SPLASH_TOOL SP16_WDOG_TOOL SP16_IP_CMD SP16_DROPBEAR_BIN \
         SP16_DROPBEAR_KEYS SP16_UDHCPC_SCRIPT SP16_CGI_SRC SP16_EMMC_DEV SP16_APP_GOOD_SEC \
-        SP16_BOOTLIB; do
+        SP16_BOOTLIB SP16_FSYNC_CMD SP16_RESTART_STEP_SEC; do
         unset "$v"
     done
     [ "${SP16_REBOOT_CMD:-}" = true ] || unset SP16_REBOOT_CMD
@@ -59,18 +61,24 @@ CGI_SRC=${SP16_CGI_SRC:-$SELF_DIR/sp16-status.cgi}
 EMMC_DEV=${SP16_EMMC_DEV:-/dev/mmcblk0p1}
 GOOD_SEC=${SP16_APP_GOOD_SEC:-10}
 REBOOT_CMD=${SP16_REBOOT_CMD:-reboot -f}
+FSYNC_CMD=${SP16_FSYNC_CMD:-$WDOG_TOOL --flush}
+STEP_SEC=${SP16_RESTART_STEP_SEC:-3}
+[ "$SANDBOX" = 1 ] && STEP_SEC=${SP16_RESTART_STEP_SEC:-0}
 LOG_CAP=262144
 
 INIT_LOG=$RUN/sp16-init.log
 STATUS=$RUN/sp16-status.json
 APP_LOG=$RUN/sp16-app.log
 NEXT_REQ=$RUN/sp16-next
+WDOG_PIDFILE=$RUN/sp16-wdog.pid
+WDOG_ACK=$RUN/sp16-wdog.ack
 BUILD_ID=$(cat "$SELF_DIR/sp16-build-id" 2>/dev/null || echo source)
 
 mkdir -p "$RUN" 2>/dev/null
 SESSION=""        # the session folder once mounted
 SESS_LOG=""       # <session>/k612-init.log while the storage is writable
 MOUNTED=0
+MNT_DEV=""
 PHASE=start
 APP_PID=""
 NET_DONE=0
@@ -83,6 +91,16 @@ log() {
     printf '%s\n' "$l"
     printf '%s\n' "$l" >> "$INIT_LOG" 2>/dev/null
     [ -n "$SESS_LOG" ] && printf '%s\n' "$l" >> "$SESS_LOG" 2>/dev/null
+    return 0
+}
+# restart steps: the kernel log (console with kernel timestamps, interleaved
+# with any shutdown messages; kept by ramoops across the reset) and RAM
+klog() {
+    l="[k612 $(_stamp)] $*"
+    if [ "$SANDBOX" = 1 ] || ! printf 'sp16-init: %s\n' "$l" > /dev/kmsg 2>/dev/null; then
+        printf '%s\n' "$l"
+    fi
+    printf '%s\n' "$l" >> "$INIT_LOG" 2>/dev/null
     return 0
 }
 # values read on the unit (addresses) go to the console and RAM only
@@ -135,7 +153,7 @@ stop_app() {
 }
 # kill whatever still has a file open for writing on the mount (not us, not the keeper)
 kill_holders() {
-    kh_keep=$(cat "$RUN/sp16-wdog.pid" 2>/dev/null)
+    kh_keep=$(cat "$WDOG_PIDFILE" 2>/dev/null)
     for kh_d in "$PROC_ROOT"/[0-9]*; do
         kh_p=${kh_d##*/}
         [ "$kh_p" = 1 ] || [ "$kh_p" = $$ ] || [ "$kh_p" = "$kh_keep" ] && continue
@@ -166,28 +184,84 @@ make_readonly() {
     sleep 1
     return 0
 }
+# the keeper's pid when it is running, else nothing
+keeper_pid() {
+    kp=$(cat "$WDOG_PIDFILE" 2>/dev/null)
+    [ -n "$kp" ] && kill -0 "$kp" 2>/dev/null && echo "$kp"
+}
+# flush the volume's write cache: fsync() on the block device (opened
+# read-only by sp16-wdog --flush) issues a cache flush (eMMC FLUSH_CACHE);
+# sync and remount do not, and with no device_shutdown() nothing else will
+# before the reset
+flush_volume() {
+    [ -n "$MNT_DEV" ] || return 0
+    if $FSYNC_CMD "$MNT_DEV" 2>/dev/null; then
+        klog "write cache flushed ($MNT_DEV)"
+    else
+        klog "cannot flush the write cache of $MNT_DEV (data is synced, read-only)"
+    fi
+}
+# The restart. reboot -f is NOT the first step: it runs device_shutdown()
+# (DRM, USB, MMC, ... any of which can stall), imx2_wdt's shutdown hook loads
+# the 128 s maximum, and machine_restart() stops the other CPUs before the
+# restart handler (WDOG1 SRS) runs: if that reset does not take, the unit sits
+# "System halted" until the 128 s time-out (the likely cause of the slow
+# 107-142 s restarts seen on the unit; not confirmed on hardware). So:
+#   1 keeper SIGUSR1: WDOG1 timeout 1 s, feeding stopped -> reset ~1 s later
+#     by time-out, with no kernel restart path involved
+#   2 STEP_SEC later, still here (keeper gone or the time-out did not reset):
+#     sysrq b = emergency_restart(): restart handler, no device_shutdown(), so
+#     no shutdown hook can raise the 1 s again
+#   3 STEP_SEC later, still here (sysrq unavailable): reboot -f; the keeper
+#     puts 1 s back if imx2_wdt's shutdown hook raises it
+# Everything was synced, made read-only and flushed before step 1.
 restart_unit() {
-    log "SP16_K612_RESTART: reboot -f (watchdog fallback in 3 s, sysrq b in 6 s)"
     status restarting
+    flush_volume
+    wpid=$(keeper_pid)
+    if [ -n "$wpid" ]; then
+        rm -f "$WDOG_ACK" 2>/dev/null
+        klog "SP16_K612_RESTART: watchdog reset (keeper $wpid: timeout 1 s, feeding stopped); sysrq b in $STEP_SEC s, reboot -f $STEP_SEC s later"
+        kill -USR1 "$wpid" 2>/dev/null
+        i=0
+        while [ $i -lt 10 ] && [ ! -s "$WDOG_ACK" ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        r_ack=$(cat "$WDOG_ACK" 2>/dev/null)
+        case "$r_ack" in
+            "timeout 1")
+                klog "SP16_K612_WDOG_SET: timeout 1 s loaded, feeding stopped: reset expected within ~1 s"
+                wait_s "$STEP_SEC"
+                klog "SP16_K612_SYSRQ_B: no watchdog reset after $STEP_SEC s: sysrq b (restart handler, no device shutdown)"
+                ;;
+            error*)
+                # the 1 s was not loaded: waiting gains nothing
+                klog "SP16_K612_SYSRQ_B: keeper answer '$r_ack' (not 1 s): sysrq b now (restart handler, no device shutdown)"
+                ;;
+            *)
+                # no answer yet (a slow keeper may still load 1 s): sysrq b
+                # now could halt with the counter at the last 60 s feed
+                klog "no answer from the keeper ('${r_ack:-none}'): waiting $STEP_SEC s"
+                wait_s "$STEP_SEC"
+                klog "SP16_K612_SYSRQ_B: no watchdog reset after $STEP_SEC s: sysrq b (restart handler, no device shutdown)"
+                ;;
+        esac
+    else
+        klog "SP16_K612_RESTART: no watchdog keeper"
+        klog "SP16_K612_SYSRQ_B: sysrq b now (restart handler, no device shutdown), reboot -f in $STEP_SEC s"
+    fi
+    # the sandbox never touches the host: a fake /proc and a given reboot command only
+    if [ "$SANDBOX" != 1 ] || [ "$PROC_ROOT" != /proc ]; then
+        echo b > "$PROC_ROOT/sysrq-trigger" 2>/dev/null
+    fi
+    wait_s "$STEP_SEC"
+    klog "SP16_K612_REBOOT_F: still running after sysrq b: reboot -f"
     if [ "$SANDBOX" = 1 ]; then
         [ -n "${SP16_REBOOT_CMD:-}" ] && $REBOOT_CMD
         exit 0
     fi
-    wpid=$(cat "$RUN/sp16-wdog.pid" 2>/dev/null)
-    if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
-        kill -USR2 "$wpid" 2>/dev/null
-    else
-        log "no watchdog keeper: relying on reboot -f and the kernel's watchdog"
-    fi
-    sync
-    # in the background: a driver's shutdown hook that hangs (device_shutdown
-    # runs before the restart handler) must not stop the fallbacks below
+    # in the background: a driver's shutdown hook that hangs must not stop us
     $REBOOT_CMD &
-    wait_s 6
-    log "no reset 6 s after reboot -f: emergency restart (sysrq b, no device shutdown)"
-    echo b > "$PROC_ROOT/sysrq-trigger" 2>/dev/null
-    wait_s 5
-    log "still running: waiting for the watchdog"
+    wait_s $((STEP_SEC + 2))
+    klog "still running: waiting for the watchdog"
     while :; do sleep 60; done
 }
 # finish NEXT REASON [hold]: the one way out. hold=1 on a test device keeps the
@@ -204,6 +278,12 @@ finish() {
         log "test device: holding 120 s for a look over the network before the restart"
         band err
         sleep 120
+    fi
+    # from here on a hang (sync, remount, flush) still ends in a reset
+    f_wp=$(keeper_pid)
+    if [ -n "$f_wp" ]; then
+        kill -USR2 "$f_wp" 2>/dev/null
+        log "SP16_K612_DEADLINE: keeper resets the unit in 60 s at the latest"
     fi
     if [ "$MOUNTED" = 1 ] && [ -n "$SESSION" ]; then
         if sp16_write_atomic "$SESSION/bootmenu.next" "$f_next"; then
@@ -234,6 +314,7 @@ mount_storage() {
     if [ "$SANDBOX" = 1 ]; then
         [ -d "$MNT" ] || return 1
         MOUNTED=1
+        MNT_DEV=$MNT
         log "sandbox: using $MNT as the $SRC volume"
         return 0
     fi
@@ -259,6 +340,7 @@ mount_storage() {
         if [ -n "$ms_dev" ]; then
             if mount -t vfat -o rw,noatime,umask=022 "$ms_dev" "$MNT" 2>/dev/null; then
                 MOUNTED=1
+                MNT_DEV=$ms_dev
                 log "SP16_K612_MOUNT: $ms_dev ($SRC) on $MNT read-write"
                 return 0
             fi
