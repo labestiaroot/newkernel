@@ -398,10 +398,11 @@ finish() {
     elif [ "${SPLASH_SHOWN:-0}" = 1 ]; then
         fb_black "normal finish: no splash again"
     fi
-    if [ "$f_hold" = 1 ] && [ "$IS_DEV" = 1 ] && [ "$SANDBOX" != 1 ]; then
+    if [ "$f_hold" = 1 ] && [ "$IS_DEV" = 1 ]; then
         [ "$NET_DONE" = 1 ] || net_up
+        band err    # again: net_up's ssh band 5 shares the bottom rows
         log "test device: holding 120 s for a look over the network before the restart"
-        sleep 120
+        [ "$SANDBOX" = 1 ] || sleep 120
     fi
     # from here on a hang (sync, remount, flush) still ends in a reset
     arm_deadline "finish"

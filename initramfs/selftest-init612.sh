@@ -242,6 +242,15 @@ mk_case bad-source "$(echo "$BASE" | sed 's#sp16_source=emmc#sp16_source=nand#')
 rc=$(run_case)
 check "bad-source: nothing written" "" "$(find "$C/vol" -type f)"
 
+# 4b. a failed start before the network on a test device with ssh: the hold
+# starts the network (dropbear paints the green band 5 on the same rows), then
+# the red band must be the last one painted
+mk_case nomount "$(echo "$BASE" | sed 's#sp16_folder=sp16boot#sp16_folder=nothere#') sp16_dev=ssh"
+rc=$(run_case)
+check "nomount: exit" 0 "$rc"
+check "nomount: dropbear started for the hold" yes "$(grep -q -- '-R -s -g -j -k' "$C/calls.log" && echo yes)"
+check "nomount: the last band is the red one" err "$(sed -n 's/^--band \([0-9a-z]*\) .*/\1/p' "$C/calls.log" | tail -n 1)"
+
 # 5. data=none and the <id>-data fallback, .sh run with /bin/sh (no x bit needed)
 mk_case data "$BASE"
 S=$C/vol/sp16boot
