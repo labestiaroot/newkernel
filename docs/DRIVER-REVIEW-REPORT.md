@@ -2,7 +2,7 @@
 id: driver-review-report
 title: "Driver Review Report: review/driver-stability verification pass"
 type: review-report
-version: "1.6.0"
+version: "1.6.1"
 status: active
 date: "2026-12-18"
 branch: "review/driver-stability"
@@ -584,16 +584,28 @@ First-hand check of `v6.12.120` `drivers/dma/imx-sdma.c:1388,1418,2139,2330` and
 `Documentation/devicetree/bindings/dma/fsl,imx-sdma.yaml:129-131` shows `imx-sdma` supports `iram = <&ocram>;`
 to allocate the SDMA Channel Control Block (~4.5 KiB) and all cyclic audio Buffer Descriptors inside i.MX6Q's
 256 KiB zero-wait-state on-chip OCRAM (`0x00900000`, `CONFIG_SRAM=y` already enabled), isolating DMA descriptor
-reads/writes from DDR3 refresh/graphics contention. (`imx6qdl.dtsi` puts `iram = <&ocram>;` on the `sdma`
-node; verify via compiled DTB / boot log `"alloc bd from iram."` and on-unit HIL alongside `F39` dual-FIFO
-type `22`.)
+reads/writes from DDR3 refresh/graphics contention. (`imx6qdl.dtsi` currently wires `iram = <&ocram>;` only on
+`vpu@2040000` at line 498 — disabled on SP-16 — leaving all 256 KiB of OCRAM unused and available for a future
+HIL-gated `&sdma { iram = <&ocram>; };` experiment, which would log `"alloc bd from iram."` alongside `F39`
+dual-FIFO type `22`.)
+
+### F55 (VERIFIED — `0010` UART2 `RXTL` PATH, `0009` INIT ORDER & FINAL SUBSYSTEM TRIM — Round 15)
+1. Verified first-hand in `v6.12.120` `drivers/tty/serial/imx.c` (lines 1451, 1481, 1947, 2039, 2227) that every
+   `imx_uart_setup_ufcr()` caller in PIO/serdev operation uses `sport->rxtl`, so `0010`'s
+   `fsl,rx-trigger-level = <1>` survives port startup, `set_termios`, DMA exit, and resume under `serdev`/`serial-midi`.
+2. Verified `0009` + `0011` ordering in `fsl_ssi_probe()`: `devm_regmap_init_mmio_clk("ipg")` and
+   `fsl_ssi_imx_probe()` both complete before `fsl_ssi_hw_init()`.
+3. Disabled 23 additional non-SP-16 built-ins inherited from `imx_v6_v7_defconfig` (`CAN`, `IIO`,
+   `DRM_IMX_HDMI`/`DRM_DW_HDMI_CEC`, 9 foreign PMIC regulators, 10 foreign RTCs), retaining `RTC_DRV_SNVS`,
+   `REGULATOR_PFUZE100`/`ANATOP`/`FIXED_VOLTAGE`/`GPIO`, and `INPUT_TOUCHSCREEN`.
 
 ---
 
-## 3. HIL checklist (consolidated: W7 open items + Rounds 6–14)
+## 3. HIL checklist (consolidated: W7 open items + Rounds 6–15)
 
 1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; confirm `VMSPLIT_2G` (`0` HighTotal, 1 GiB DDR3 in lowmem) and
-   check boot log for `"alloc bd from iram."` (OCRAM SDMA descriptors, **F54**); re-measure `0009` (kexec SSI sanitize),
+   evaluate adding `&sdma { iram = <&ocram>; };` (`"alloc bd from iram."`, **F54**) alongside dual-FIFO type `22`;
+   re-measure `0009` (kexec SSI sanitize),
    `0011` (`SFCSR` watermark `4` = `0x00440044`), and `threadirqs` A/B on the unit; ALSA Triple-SSI cards (`ak4458audio`,
    `ak4452audio`) match single-FIFO 44,099.86 Hz 0-xrun baseline; `/dev/spidev0.1` panel pads verified; confirm
    44.1 kHz constraint (`0008`) and AK4452 regmap (`0007`, `0x07=0x03` POR); `sp16-dsf-probe` (`ERR-11` pin 133 = 0,
@@ -620,7 +632,7 @@ type `22`.)
 
 ## 4. Bottom line
 
-Rounds 6–14 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
+Rounds 6–15 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
 all-green CI: `0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
 (preserving `0x07 = 0x03` POR), `imx-sp16` locked to 44.1 kHz with LIFO `devm` cleanup in [`0008`](../kernel/patches/0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch),
 `fsl_ssi` kexec register sanitization and pre-IRQ init in [`0009`](../kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch),
@@ -629,7 +641,7 @@ configurable SSI FIFO watermark (`fsl,fifo-watermark = <4>`, single-FIFO 11-word
 and hardened S1R72V27 USB-B UDC with non-latching IRQ budget recovery in [`0012`](../kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch);
 `CONFIG_VMSPLIT_2G=y` / `# CONFIG_HIGHMEM is not set`, `CONFIG_KERNEL_MODE_NEON=y`, `CONFIG_HZ_1000=y`,
 `CONFIG_RCU_BOOST_DELAY=50`, `!RT_GROUP_SCHED`/`!SCHED_AUTOGROUP`/`!PM_DEBUG`/`!KSM`/`!USB_ANNOUNCE_NEW_DEVICES`,
-`CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`, 18 unused built-in drivers trimmed,
+`CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`, 41 unused built-in drivers/subsystems trimmed (`CAN`/`IIO`/`HDMI`, foreign codecs/DMA/SPI/WDT/PMIC/RTC/crypto),
 built-in `S1R72V27` UDC, USB audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in [`sp16.config`](../kernel/configs/sp16.config);
 `irqaffinity=0-2 threadirqs` synced between [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) and
 [`launch-kernel.sh`](../bootmenu-app/launch-kernel.sh); stock PR #19 `pinctrl_ecspi1` panel pads, `reg_usb_otg_vbus`,
