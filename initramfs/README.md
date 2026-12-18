@@ -27,8 +27,14 @@ When the stock-side boot menu starts a 6.12 app, the command line carries
   `BOOTMENU_KERNEL=6.12`, `env=` lines).
 - 10 s after the start it writes `<session>/k612.boots` = `0`. When the app exits it writes
   `<session>/bootmenu.next` (`menu`, or the id the app put in `/run/sp16-next`), syncs, remounts read-only and
-  restarts with `reboot -f`. Logs: console, `/run/sp16-init.log`, `<session>/k612-init.log` (256 KiB cap).
+  restarts with `reboot -f`; if the unit is still up 3 s later the keeper lets WDOG1 expire (1 s), and at 6 s
+  `sysrq b` restarts without the device shutdown. Logs: console, `/run/sp16-init.log`, `<session>/k612-init.log` (256 KiB cap).
 - Parsers live in **`sp16-bootlib.sh`**; **`selftest-init612.sh`** checks them and the whole flow in
   `SP16_SANDBOX_MODE=1`; `tools/qemu-init612.sh` boots an image in QEMU with a FAT stick.
+
+The app start needs the BusyBox build input (`SP16_ARM_BUSYBOX`, with the applets listed in
+`build-initramfs.sh`: `udhcpc`, `httpd`, `telnetd`, `setsid`, `reboot`, ...); an image without a shell restarts
+back to stock 3 s after an app start instead of parking. Kernel command-line words are PID 1's environment, so the
+`SP16_*` test hooks of `sp16-app-init.sh` are ignored when it runs as PID 1 (except `SP16_REBOOT_CMD=true`).
 
 Without `sp16_app=` (hand launches, `sp16_qemu_smoke=1`) nothing above runs and the bring-up is unchanged.

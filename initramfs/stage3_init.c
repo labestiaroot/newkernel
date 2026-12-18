@@ -557,6 +557,19 @@ static int run_pid1_init(void)
 
 	fprintf(stderr, "stage3_init: /bin/sh or /etc/sp16-init.sh unavailable\n");
 	paint_band_if_available(SP16_FB_BAND_ERR);
+	if (contract_app) {
+		/* An app start cannot go on without a shell (an image built without
+		 * BusyBox). Parking here would leave the keeper feeding the watchdog
+		 * for ever: restart back to stock instead (the menu counts the
+		 * failed starts in k612.boots). */
+		struct timespec ts = { 3, 0 };
+
+		printf("SP16_K612_ERR: no shell for the app start, restarting\n");
+		fflush(stdout);
+		(void)nanosleep(&ts, NULL);
+		sync();
+		(void)reboot(LINUX_REBOOT_CMD_RESTART);
+	}
 	printf("SP16_STAGE3_INIT_READY\n");
 	fflush(stdout);
 

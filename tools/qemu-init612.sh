@@ -53,6 +53,10 @@ cat > "$T/s/sp16boot/apps/demo/run.sh" <<'EOF'
 echo "QEMU_DEMO_APP_RUNNING args=$*" > /dev/console
 { echo "args=$*"; env | grep -E '^(BOOTMENU_|HOME=|DEMO_WHERE=)' | sort; } > "$HOME/env.txt"
 sleep 12
+if grep -q 'sp16_dev=[a-z,]*http' /proc/cmdline; then
+    { echo "QEMU_DEMO_HTTP_BEGIN"; wget -q -O - http://127.0.0.1:8080/cgi-bin/status; echo; echo "QEMU_DEMO_HTTP_END"; } > /dev/console 2>&1
+    ps > /dev/console 2>&1
+fi
 echo second_app > /run/sp16-next
 echo "QEMU_DEMO_APP_EXITING" > /dev/console
 exit 0
@@ -90,6 +94,24 @@ if [ "$FALLBACK" = 1 ]; then
     need 'SP16_WDOG_ARMED'
     need 'SP16_WDOG_RESTART'
 fi
+case " $CMD " in
+    *" sp16_dev="*)
+        need 'SP16_K612_SSH: dropbear on port 22'
+        need 'SP16_K612_TELNET: port 23'
+        need 'SP16_K612_HTTP: status monitor on port 8080'
+        sed -n '/QEMU_DEMO_HTTP_BEGIN/,/QEMU_DEMO_HTTP_END/p' "$T/console.log" | sed '1d;$d' | tr -d '\r' > "$T/status.json"
+        if python3 - "$T/status.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["system"]["app"] == "demo" and d["system"]["phase"] == "running"
+PY
+        then
+            echo "ok    HTTP status JSON parses: $(cut -c1-240 "$T/status.json")"
+        else
+            echo "MISS  HTTP status JSON"; cat "$T/status.json"; fails=$((fails + 1))
+        fi
+        ;;
+esac
 if [ "$FALLBACK" = 1 ]; then
     need 'sysrq: Resetting'
 else
