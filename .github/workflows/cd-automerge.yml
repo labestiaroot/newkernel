@@ -57,16 +57,26 @@ jobs:
 
           owner = repo.split("/", 1)[0].lower()
 
-          prs = gh_json([
-              "pr", "list",
-              "--repo", repo,
-              "--state", "open",
-              "--base", "main",
-              "--json", "number,headRefOid,isDraft,labels,authorAssociation,headRepositoryOwner",
-              "--limit", "100",
+          raw_prs = gh_json([
+              "api",
+              "--paginate",
+              "--slurp",
+              "-H", "Accept: application/vnd.github+json",
+              f"repos/{repo}/pulls?state=open&base=main&per_page=100",
           ])
 
-          matches = [pr for pr in prs if pr.get("headRefOid") == head_sha]
+          if isinstance(raw_prs, list):
+              if raw_prs and isinstance(raw_prs[0], list):
+                  prs = [pr for page in raw_prs for pr in (page or [])]
+              else:
+                  prs = raw_prs
+          else:
+              prs = []
+
+          matches = []
+          for pr in prs:
+              if (pr.get("head") or {}).get("sha") == head_sha:
+                  matches.append(pr)
           if not matches:
               print(f"No open PR targeting main for head SHA {head_sha}; skipping.")
               raise SystemExit(0)
@@ -75,27 +85,25 @@ jobs:
               raise SystemExit(1)
 
           pr = matches[0]
-          pr_num = pr["number"]
+          pr_num = pr.get("number")
 
-          if pr.get("isDraft"):
+          if bool(pr.get("draft")):
               print(f"PR #{pr_num} is draft; skipping.")
               raise SystemExit(0)
 
-          labels = {
-              str(label.get("name", "")).strip().lower()
-              for label in pr.get("labels", [])
-          }
-          blocked = sorted(labels & blocked_labels)
+          labels = [lbl.get("name", "").lower() for lbl in (pr.get("labels") or [])]
+          label_set = set(labels)
+          blocked = sorted(label_set & blocked_labels)
           if blocked:
               print(f"PR #{pr_num} has blocking label(s): {', '.join(blocked)}; skipping.")
               raise SystemExit(0)
 
-          association = str(pr.get("authorAssociation", "")).upper()
+          association = (pr.get("author_association") or "").upper()
           if association not in allowed_associations:
               print(f"PR #{pr_num} authorAssociation '{association}' is not allowed; skipping.")
               raise SystemExit(0)
 
-          head_owner = str(((pr.get("headRepositoryOwner") or {}).get("login") or "")).lower()
+          head_owner = (((pr.get("head") or {}).get("repo") or {}).get("owner") or {}).get("login", "").lower()
           if head_owner != owner:
               print(f"PR #{pr_num} head repository owner '{head_owner}' does not match repository owner '{owner}'; skipping.")
               raise SystemExit(0)
