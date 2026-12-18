@@ -394,7 +394,7 @@ case "$SP16_SOURCE" in
 esac
 
 case "$APP_DEV" in
-    /dev/mt"d"*|/dev/mt"d"block*|/dev/ub"i"*|/dev/mmcblk[0])
+    /dev/mt"d"*|/dev/ub"i"*|/dev/mmcblk[0])
         printf 'SP16_APP_ERR: unsafe device\n' >&2
         exit 1
         ;;
@@ -642,7 +642,7 @@ sync 2>/dev/null || true
 
 wait $app_pid
 app_rc=$?
-
+echo "SP16_APP_EXIT: $app_rc"
 # cleanup on exit/failure
 if [ ! -f "$STICK/bootmenu.next" ]; then
     printf 'menu\n' > "$STICK/bootmenu.next" 2>/dev/null || true
@@ -650,7 +650,7 @@ fi
 sync 2>/dev/null || true
 
 # remount ro
-"$MOUNT_CMD" -o remount,ro "$APP_DEV" "$APP_MNT" 2>/dev/null || true
+"$MOUNT_CMD" -o remount,ro "$APP_DEV" "$APP_MNT" 2>/dev/null || "$UMOUNT_CMD" "$APP_MNT" 2>/dev/null || true
 
 if [ "$SANDBOX_MODE" = "1" ]; then
     exit 0
