@@ -386,19 +386,21 @@
 	pioneer,always-on;
 };
 
+/*
+ * GC2000 (3D), GC320 (2D), GC355 (VG) for etnaviv, in pd_pu (power-domains
+ * from imx6qdl.dtsi). etnaviv's 200 ms runtime autosuspend only gates their
+ * clocks: pd_pu is pioneer,always-on, so the PU rail stays up.
+ */
 &gpu_3d {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpu_2d {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpu_vg {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpio1 {
