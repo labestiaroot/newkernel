@@ -4,13 +4,14 @@
   "version": "1.0.0",
   "license": "GPL-2.0-only",
   "cleanRoomPolicy": "INV-FW-03",
-  "verifiedCommit": "e229c32b2ff8714ede894dd43b6c7277682564ad",
+  "verifiedCommit": "3e53c7c",
   "codeAtlasSummary": {
     "indexedFiles": 26,
     "indexedSymbols": 281,
     "invariants": 7,
     "docAnchors": 13,
-    "aliases": 9
+    "aliases": 9,
+    "testSuite": "109/109 executable tests (sh tests/run-all.sh)"
   },
   "atlasDocs": [
     {
@@ -98,7 +99,7 @@
       "AK4452VN IC6600 (i2c-0 0x12, SSI2/3 S24_LE)",
       "AK4452VN IC6000 (i2c-0 0x13, SSI2/3 S24_LE)"
     ],
-    "audioClock": "IC3502 CY2302SXI-1 anaclk1 22579200 Hz + GPIO7_IO12 CLK_CONT",
+    "audioClock": "IC3502 CY2302SXI-1 anaclk1 45158400 Hz (1024 fs) + GPIO7_IO12 CLK_CONT",
     "pmic": "IC800 PFUZE100 (i2c-1 0x08, LDO-bypass SW1AB=1.25V SW1C=1.25V vddpu=disabled, GPIO7_IO13 IRQ)"
   },
   "adjudicationCounts": {
@@ -133,7 +134,7 @@
       "id": "STAGE5B-IMX-SDMA",
       "severity": "P1",
       "hotfix": "Stage 5B",
-      "summary": "PR #11 live HIL proved SSH/SMP/WDOG1/DRM/PFUZE100/I2C0 codecs on physical SP-16; SSI1-3 and ECSPI1-3 defer (Failed to init PCM DMA / can't get the TX DMA channel) because CONFIG_IMX_SDMA is disabled and sdma-imx6q.bin is not bundled in initramfs. Enable IMX_SDMA + bundle sdma-imx6q.bin, then verify ALSA Triple-SSI, spidev (M1/M2 uCOM, AD7147, DAC7811), sp16-dsf-probe, and Core-3 cyclictest."
+      "summary": "MERGED on main (PR #13, 3e53c7c, 10/10 CI): CONFIG_IMX_SDMA=y + CONFIG_DMADEVICES=y, build-time SHA-256 verified fetch of sdma-imx6q.bin (v3.6, zero blobs), static /dev/console (5:1), shared ADDA_xRST (GPIO4_IO30), # CONFIG_CPU_FREQ is not set + CONFIG_IMX_THERMAL=y, USB-A front stick on &usbotg host, rear USB-B on Epson S2R72V27 EIM. Live silicon HIL verification of ALSA/SPI/cyclictest still pending."
     },
     {
       "id": "STAGE5A-PD-PU-ETNAVIV",
@@ -155,12 +156,13 @@
     }
   ],
   "resolvedHotfixes": {
-    "verifiedCommit": "e229c32b2ff8714ede894dd43b6c7277682564ad",
+    "verifiedCommit": "3e53c7c",
     "HF-01": "RESOLVED (PA-01, PA-02, PA-11, PA-12, PA-14, PA-15, PB-02, PB-03, PB-10, NEW-3a)",
     "HF-02": "RESOLVED (PA-03, PA-04, PA-05, PA-09, PA-10, PA-18, NEW-1, NEW-2)",
     "HF-03": "RESOLVED (PA-06, PA-07, PA-08, PA-13, P1-03, P1-06, NEW-3b)",
     "HF-04": "RESOLVED (PA-16, PA-17, PB-01, PB-04, PB-05, PB-06, PB-07, PB-08, PB-09, PB-11, PB-12, PB-13, P0-01 partial)",
     "Wave8": "RESOLVED (PA-03a, PA-10, PA-18, sp16-dsf-probe, Triple-SSI ASoC, ak4452 codec, DTS GPIOs)",
-    "Wave7AB": "RESOLVED (e8da542..41a3187..e229c32: 11 real-hardware silicon bugs fixed, 97/97 tests OK, 2.09s QEMU SMP smoke)"
+    "Wave7AB": "RESOLVED (e8da542..41a3187..e229c32: 11 real-hardware silicon bugs fixed, 97/97 tests OK, 2.09s QEMU SMP smoke)",
+    "Stage5B": "MERGED (PR #13, 3e53c7c: SDMA unblock, USB-A &usbotg host, Epson S2R72V27 EIM USB-B, tempmon, shared ADDA_xRST, 109/109 tests, CD Auto-Merge)"
   }
 }

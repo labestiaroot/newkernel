@@ -19,7 +19,7 @@
 | `docs/HIL-WAVE7-REPORT.md` | Wave 7A/7B real-hardware SP-16 HIL chronicle, 11 silicon fixes (`41a3187`), & collaborator handoff | Tier B `docs-architect` | [`HIL-WAVE7-REPORT.md`](./HIL-WAVE7-REPORT.md) |
 | `docs/DEV-GROUP-ROADMAP.md` | Shareable English dev-group roadmap (done/proven, claimed Stage 5B scope, parallel zero-overlap workstreams, safety guardrails) | Tier B `docs-architect` | [`DEV-GROUP-ROADMAP.md`](./DEV-GROUP-ROADMAP.md) |
 | `docs/atlas/` | Code-First Architecture Atlas (`INDEX.md`, `01..04.md`, `newkernel-atlas-index.json`) & adjudicated gap ledger | Tier B `docs-architect` | [`docs/atlas/INDEX.md`](./atlas/INDEX.md) |
-| `.github/` | SHA-pinned CI, HIL stub, and Release SBOM/provenance workflows (`ci.yml`, `hil.yml`, `release.yml`) | Governance / CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) |
+| `.github/` | SHA-pinned CI, HIL stub, Release SBOM/provenance, and CD Auto-Merge workflows (`ci.yml`, `cd-automerge.yml`, `hil.yml`, `release.yml`) | Governance / CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) · [`.github/workflows/cd-automerge.yml`](../.github/workflows/cd-automerge.yml) |
 | `docs/ROADMAP.md` | Wave 0–6 execution plan and exit gates | Tier 1 Architect | [`ROADMAP.md`](./ROADMAP.md) |
 | `docs/FILE-MAP.md` | Canonical repository map (this file) | Tier 1 Architect | [`FILE-MAP.md`](./FILE-MAP.md) |
 | `loader/` | Out-of-tree `kexec_ram.ko` kernel module (`L1` params, `L2` `/proc/kexec_ram/*`, `cpu_down`, `PL310` teardown) | `coreDirs` (Production) | [`loader/README.md`](../loader/README.md) · [`loader/AGENTS.md`](../loader/AGENTS.md) |
