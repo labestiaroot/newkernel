@@ -308,8 +308,19 @@
 	>;
 };
 
+/*
+ * Panel uCOMs on ECSPI1, pads as on stock 3.0.101 (board-mx6q_sabresd.h,
+ * GPLv2 source 1.30): SCLK/MOSI/MISO on CSI0_DAT4/5/6 (ALT2, MISO select
+ * input 3), CS0 = CSI0_DAT7 (GPIO5_IO25, uCOM1 = updater MCU), CS1 =
+ * DISP0_DAT15 (GPIO5_IO09, uCOM2 = panel MCU). Stock board data lists the
+ * same two lines as GPIO chip selects. KEY_COL0/ROW0/COL1/COL2 (the SabreSD
+ * ECSPI1 pads) are not connected on this board.
+ * CS0 has a cs-gpios entry but no child: the SPI core drives it inactive
+ * (high), so the updater MCU is never selected and /dev/spidev0.0 does not
+ * exist. Stock runs both uCOMs at 1.5 MHz. (Adopted from PR #19, F26.)
+ */
 &ecspi1 {
-	cs-gpios = <0>, <&gpio4 10 GPIO_ACTIVE_LOW>;
+	cs-gpios = <&gpio5 25 GPIO_ACTIVE_LOW>, <&gpio5 9 GPIO_ACTIVE_LOW>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_ecspi1>;
 	status = "okay";
@@ -874,10 +885,12 @@
 
 	pinctrl_ecspi1: ecspi1grp {
 		fsl,pins = <
-			MX6QDL_PAD_KEY_COL1__ECSPI1_MISO	0x100b1
-			MX6QDL_PAD_KEY_ROW0__ECSPI1_MOSI	0x100b1
-			MX6QDL_PAD_KEY_COL0__ECSPI1_SCLK	0x100b1
-			MX6QDL_PAD_KEY_COL2__GPIO4_IO10		0x1b0b0
+			MX6QDL_PAD_CSI0_DAT4__ECSPI1_SCLK	0x100b1
+			MX6QDL_PAD_CSI0_DAT5__ECSPI1_MOSI	0x100b1
+			MX6QDL_PAD_CSI0_DAT6__ECSPI1_MISO	0x100b1
+			/* CS0 uCOM1 (updater MCU, held inactive), CS1 uCOM2 (panel) */
+			MX6QDL_PAD_CSI0_DAT7__GPIO5_IO25	0x1b0b0
+			MX6QDL_PAD_DISP0_DAT15__GPIO5_IO09	0x1b0b0
 			/*
 			 * M1/M2 uCOM handshake lines (XREADY1/XREADY2):
 			 * H-05 safe input in Linux 6.12 GPIO_CDEV (no legacy gpiodrv direction flip).
