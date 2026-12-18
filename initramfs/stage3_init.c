@@ -396,42 +396,6 @@ static int run_check_cmdline_cli(const char *path, const char *flag)
 	return 1;
 }
 
-static int cmdline_has_sp16_dev(const char *cmdline)
-{
-	const char *p;
-
-	if (cmdline == NULL) {
-		return 0;
-	}
-
-	p = cmdline;
-	while (*p != '\0') {
-		const char *tok_end;
-		size_t tok_len;
-
-		while (*p != '\0' && is_space_char(*p)) {
-			p++;
-		}
-		if (*p == '\0') {
-			break;
-		}
-		tok_end = p;
-		while (*tok_end != '\0' && !is_space_char(*tok_end)) {
-			tok_end++;
-		}
-		tok_len = (size_t)(tok_end - p);
-		if (tok_len == 8U && strncmp(p, "sp16_dev", 8U) == 0) {
-			return 1;
-		}
-		if (tok_len >= 9U && strncmp(p, "sp16_dev=", 9U) == 0) {
-			return 1;
-		}
-		p = tok_end;
-	}
-
-	return 0;
-}
-
 static int run_pid1_init(void)
 {
 	static char cpus_buf[256];
@@ -439,8 +403,6 @@ static int run_pid1_init(void)
 	static char cmdline_buf[SP16_READ_BUF_CAP];
 	struct utsname u;
 	int zero_flash_bad = 0;
-	int sp16_dev = 0;
-	int qemu_smoke = 0;
 
 	mount_early_filesystems();
 
@@ -480,20 +442,10 @@ static int run_pid1_init(void)
 	printf("SP16_ZERO_FLASH_OK\n");
 	fflush(stdout);
 
-	if (read_text_file("/proc/cmdline", cmdline_buf, sizeof(cmdline_buf), NULL) == 0) {
-		if (sp16_cmdline_has_flag(cmdline_buf, "sp16_qemu_smoke=1") != 0) {
-			qemu_smoke = 1;
-		}
-		if (cmdline_has_sp16_dev(cmdline_buf) != 0) {
-			sp16_dev = 1;
-		}
-	}
+	paint_band4_if_available();
 
-	if (sp16_dev != 0 || qemu_smoke != 0) {
-		paint_band4_if_available();
-	}
-
-	if (qemu_smoke != 0) {
+	if (read_text_file("/proc/cmdline", cmdline_buf, sizeof(cmdline_buf), NULL) == 0 &&
+	    sp16_cmdline_has_flag(cmdline_buf, "sp16_qemu_smoke=1") != 0) {
 		struct timespec ts;
 
 		printf("SP16_STAGE3_INIT_READY\n");
@@ -509,22 +461,6 @@ static int run_pid1_init(void)
 		(void)reboot(LINUX_REBOOT_CMD_HALT);
 		for (;;) {
 			pause();
-		}
-	}
-
-	if (zero_flash_bad == 0) {
-		struct stat wdt_st;
-
-		if (access("/sbin/sp16-wdt-keeper", X_OK) == 0 &&
-		    stat("/dev/watchdog", &wdt_st) == 0 &&
-		    S_ISCHR(wdt_st.st_mode)) {
-			pid_t wdt_pid = fork();
-
-			if (wdt_pid == 0) {
-				(void)execl("/sbin/sp16-wdt-keeper",
-					    "sp16-wdt-keeper", (char *)NULL);
-				_exit(127);
-			}
 		}
 	}
 

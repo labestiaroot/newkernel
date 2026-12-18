@@ -88,13 +88,6 @@ chmod 0700 "$ROOTFS_DIR/root/.ssh"
     -o "$ROOTFS_DIR/init"
 chmod 0755 "$ROOTFS_DIR/init"
 
-# 1b. Compile static watchdog keeper into /sbin
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    -I"$SCRIPT_DIR" \
-    "$SCRIPT_DIR/wdt_keeper/sp16_wdt_keeper.c" \
-    -o "$ROOTFS_DIR/sbin/sp16-wdt-keeper"
-chmod 0755 "$ROOTFS_DIR/sbin/sp16-wdt-keeper"
-
 # 2. Compile static diagnostic CLI utilities into /bin
 "$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
     -I"$SCRIPT_DIR/fb_postcode" \
@@ -129,10 +122,10 @@ if [ -n "$SP16_ARM_BUSYBOX" ]; then
     verify_arm32_binary "$SP16_ARM_BUSYBOX" "SP16_ARM_BUSYBOX"
     cp "$SP16_ARM_BUSYBOX" "$ROOTFS_DIR/bin/busybox"
     chmod 0755 "$ROOTFS_DIR/bin/busybox"
-    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir sync udhcpc httpd telnetd reboot umount rm mv grep tr head tail kill dirname basename; do
+    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir sync; do
         ln -sf busybox "$ROOTFS_DIR/bin/$app"
     done
-    for sapp in ip poweroff reboot; do
+    for sapp in ip poweroff; do
         ln -sf ../bin/busybox "$ROOTFS_DIR/sbin/$sapp"
     done
 fi
