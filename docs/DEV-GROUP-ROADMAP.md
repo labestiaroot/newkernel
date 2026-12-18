@@ -2,7 +2,7 @@
 id: newkernel-dev-group-roadmap
 title: "SP-16 Mainline 6.12 (newkernel) - Dev Group Roadmap & Workstream Claims"
 type: roadmap
-version: "1.1.0"
+version: "1.2.0"
 status: active
 date: "2026-12-17"
 repository: "labestiaroot/newkernel"
@@ -18,7 +18,7 @@ clean_room_policy: "INV-FW-03"
 
 > **Purpose:** Shareable, no-ambiguity engineering roadmap for the SP-16 developer group (Tristantinus, hdslave, and contributors) so we collaborate fast without duplicating effort and so all three community apps gain the same dual-kernel hardware path.
 >
-> **Current baseline:** `main` commit `181317d` (PR #11 merged) = Wave 7A/7B silicon fixes + forensic certification (`e229c32`, `97/97` host tests) with **`10/10` CI checks green** (including Wave 4 QEMU auto-split smoke and full `out/` artifact certification).
+> **Current baseline:** `main` includes PR #11 (`181317d`) + PR #13 (`3e53c7c`, `10/10` CI green): **Stage 5B SDMA unblock merged** (`CONFIG_IMX_SDMA=y`, `sdma-imx6q.bin` v3.6 build-time fetched, static `/dev/console` (5:1), shared `ADDA_xRST`, `CONFIG_IMX_THERMAL=y`), USB-A front stick mapped to `&usbotg` host, rear USB-B mapped to Epson S2R72V27 EIM, Stage 5C audio-clock/SSI-slave/card-prereq truth reconciled. Forensic certification now **`109/109` host tests**. This PR adds CD Auto-Merge (`cd-automerge.yml`) + anchored `is_forbidden_device_path()` globs.
 >
 > **Live proof (`[OBSERVED-HW-LIVE]`, physical SP-16, PR #11 production build):** `Linux 6.12.120-sp16 #22 SMP PREEMPT armv7l` booted cleanly on a real TORAIZ SP-16 via **RAM-only** `kexec_ram.ko` from `bootmenu` (ZERO-FLASH, no internal storage writes). Cmdline: `sp16_ip=${SP16_IP}/24 nohz_full=3 rcu_nocbs=3 fec.macaddr=<SCRUBBED_MAC> sp16_fb_paddr=0x18000000`.
 
@@ -38,7 +38,7 @@ These items are verified on physical SP-16 hardware (or host/QEMU where noted). 
 | **PFUZE100 PMIC (LDO-bypass)** | DONE | I2C1 `0x08` (Full 2, Metal 1, FAB 0, FIN 0). `SW1AB/SW1C/vddarm/vddsoc=1.25V`, `vddpu` disabled at `1.25V`, `SW2=3.3V`, `SW3A/B=1.5V`, `SW4=3.15V`, `SWBST=5.0V`, `VSNVS=3.0V`, `VREFDDR=0.75V`, `VGEN1/2=1.5V`, `VGEN3=2.5V`, `VGEN4=1.8V`, `VGEN5=3.0V`, `VGEN6=3.3V`. |
 | **Storage (ZERO-FLASH intact)** | DONE | eMMC `mmcblk0` (`008G30`, `7.28 GiB`, `p1`, `boot0 8MiB`, `boot1 8MiB`, `rpmb 4MiB`) enumerated read-only/unmounted. |
 | **Core peripherals present** | DONE | CAAM Era 4 (`RNG4 SH0/SH1`, 2 job rings, `prng-caam`), SNVS RTC `rtc0`, `ramoops` `0x100000@0x4ff00000` (`ecc: 0`), USBH1 EHCI (`usb1`), `SerialMIDI0` (`/dev/snd/midiC0D0`), I2C0 codecs present (`0x10 AK4458VN`, `0x12 AK4452 #1`, `0x13 AK4452 #2`). |
-| **Host/QEMU/CI certification** | DONE | `97/97` host tests pass (`sh tests/run-all.sh`), QEMU 4-core SMP smoke `2.09 s`, PR #11 `10/10` CI checks green. |
+| **Host/QEMU/CI certification** | DONE | `109/109` host tests pass (`sh tests/run-all.sh`), QEMU 4-core SMP smoke `2.09 s`, PR #11 + PR #13 `10/10` CI checks green, CD Auto-Merge workflow added. |
 
 ---
 
@@ -121,7 +121,7 @@ This is the shared map for 100% machine control on Mainline `6.12 LTS`: what alr
 | **Display & backlight** | `imx-ipuv3` + `imx-drm` + `panel-simple` (CWX4352 `800x480` LVDS) + `ldb` + `pwm-backlight` | `card0-LVDS-1` connected `800x480`, `fb0` `imx-drmdrmfb`, `pwm-backlight` brightness `5/5` non-linear steps live, bring-up `2.07 s` | No |
 | **Ethernet** | `fec` + SMSC PHY (`LAN8720A-CP`) | Link up `100Mbps/Full`, `irq=POLL`, Dropbear SSH live in `4.47 s` at `${SP16_IP}` | No |
 | **Crypto / RNG / RTC** | `caam` Era 4 (RNG4 SH0/SH1, 2 job rings) + `snvs_rtc` | `rtc0` present; CAAM RNG/job rings live | No |
-| **Storage & USB-A host** | `sdhci-esdhc-imx` (eMMC `mmcblk0` enumerated, kept unmounted / ZERO-FLASH) + `ci_hdrc_imx` / `ehci-hcd` (USBH1) | `mmcblk0` `7.28 GiB` (`p1`, `boot0/boot1/rpmb`) enumerated read-only/unmounted; `usb1` present | No |
+| **Storage & USB-A host (front stick)** | `sdhci-esdhc-imx` (eMMC `mmcblk0`, ZERO-FLASH) + `&usbotg` (0x02184000, `dr_mode = host`, `disable-over-current`) powered via `IC502 TPS2557DRB` (`USBPWR_EN` GPIO4_IO15, `USBPWR_OC` GPIO4_IO14 pin 110) | `mmcblk0` `7.28 GiB` enumerated read-only/unmounted; front USB-A stick on `&usbotg` host (zero conflict with rear USB-B) | No |
 | **I2C bus masters** | `i2c-imx` (I2C0/I2C1) | I2C0 detects AK4458VN `0x10`, AK4452 #1 `0x12`, AK4452 #2 `0x13`; I2C1 detects PFUZE100 `0x08` | No |
 | **GPU kernel driver** | `etnaviv` in-tree for Vivante GC2000/GC320/GC355 (replaces proprietary `galcore` kernel side) | In-tree driver available for `imx-drm`/Vivante path (userspace bring-up is Track A) | No (kernel-side) |
 
@@ -129,11 +129,11 @@ This is the shared map for 100% machine control on Mainline `6.12 LTS`: what alr
 
 | Subsystem | In-tree driver(s) | What is missing now | Planned Stage 5B action / outcome |
 | :--- | :--- | :--- | :--- |
-| **DMA engine (THE blocker for all audio & SPI)** | `imx-sdma` | `CONFIG_IMX_SDMA` not enabled and `sdma-imx6q.bin` not bundled in initramfs | Enable `CONFIG_IMX_SDMA=y` + bundle `sdma-imx6q.bin` in initramfs; resolves all 6 live deferred probes in one step |
-| **SPI bus masters** | `spi-imx` (ECSPI1, ECSPI2/ECSPI3, ECSPI5) + `spidev` | Deferred solely due to missing SDMA TX DMA channel | After SDMA lands, validate `/dev/spidev*` for M1/M2 uCOM, AD7147, DAC7811 on live silicon |
-| **Audio DAIs & codecs** | `fsl-ssi-dai` (SSI1/SSI2/SSI3), `snd-soc-ak4458`, AK4452 codec support (patch already on `main`), `snd-soc-ak5386` | SSI1..3 deferred solely due to missing SDMA PCM DMA (`Failed to init PCM DMA`) | After SDMA lands, probe ALSA Triple-SSI cards and run `sp16-dsf-probe` (`ERR-11` pin 133=0, `RED-09` teardown) |
+| **DMA engine (SDMA unblock)** | `imx-sdma` | **MERGED (PR #13):** `CONFIG_DMADEVICES=y` + `CONFIG_IMX_SDMA=y` + build-time SHA-256 verified fetch of `sdma-imx6q.bin` (v3.6, zero blobs in git, `CONFIG_EXTRA_FIRMWARE`); static `/dev/console` (5:1) in initramfs | Live silicon HIL verification of ALSA/SPI/cyclictest still pending |
+| **SPI bus masters** | `spi-imx` (ECSPI1, ECSPI2/ECSPI3, ECSPI5) + `spidev` | Deferred probes resolved by SDMA landing; userspace protocol still pending | Validate `/dev/spidev*` for M1/M2 uCOM, AD7147, DAC7811 on live silicon |
+| **Audio DAIs & codecs** | `fsl-ssi-dai` (SSI1/SSI2/SSI3), `snd-soc-ak4458`, AK4452 codec support (patch on `main`), `snd-soc-ak5386` | SSI1..3 deferred probes resolved by SDMA landing; Triple-SSI card wiring still pending | Probe ALSA Triple-SSI cards and run `sp16-dsf-probe` (`ERR-11` pin 133=0, `RED-09` teardown); **SSI3/AUD6 is strictly SLAVE to SSI2/AUD5** |
 | **GPIO controller** | `gpio-mxc` exposing `/dev/gpiochip*` (`libgpiod`) | Needs safe userspace policy/wiring for SP-16 pin constraints | Use as mainline control path behind `sp16-hal` Backend B with forbidden-pin/power-pin protection |
-| **Thermal sensor** | `imx_thermal` (`anatop:tempmon`) | Deferred because CPUFREQ is disabled under fixed 996 MHz / 1.25V LDO-bypass (`failed to register cpufreq cooling device`) | Define passive thermal policy compatible with fixed-voltage/LDO-bypass mode (no unsafe OPP scaling) |
+| **Thermal sensor** | `imx_thermal` (`anatop:tempmon`) | **MERGED (PR #13):** `# CONFIG_CPU_FREQ is not set` + `CONFIG_IMX_THERMAL=y` for tempmon (passive policy, fixed 996 MHz / 1.25 V LDO-bypass) | Define passive thermal policy compatible with fixed-voltage/LDO-bypass mode (no unsafe OPP scaling) |
 
 **Stage 5B live root cause (`[OBSERVED-HW-LIVE]`, `dmesg` `t=12.66s..12.72s`):** `fsl-ssi-dai` deferred on all 3 SSIs (`SSI1 0x02028000`, `SSI2 0x0202c000`, `SSI3 0x02030000`) with `Failed to init PCM DMA`; `spi_imx` deferred on all 3 ECSPIs (`ECSPI1 0x02008000`, `ECSPI2 0x02010000`, `ECSPI3 0x02018000`) with `can't get the TX DMA channel!`.
 
@@ -147,7 +147,7 @@ Each item below is implemented clean-room and exposed behind `sp16-hal` Backend 
 | 2 | **Front Panel M1/M2 MCU Driver** (ECSPI1 CS1) | `/dev/subucom_spi0.1` proprietary 120-byte cyclic protocol | Clean-room userspace `spidev` protocol behind `sp16-hal` first (fast safe iteration), optional kernel `input/led/chardev` later; covers 16 velocity pads, RGB LEDs, buttons/encoders, DSX1128 touch, power key, standby ACK | RGB LEDs clamp `TX[1..96]` to `0..74` (`0x4A`) and `TX[110]` to `1..4`; `TX[119]=0xAA` sync; touch `RX[0x2C..0x2F]` 4-sample `12 ms` debounce, `jumpMax=48`, affine calibration; power button `RX[5] bit 4` active-LOW (`>= 50 ms` debounce); standby ACK `TX[103]=1` held `>= 12 ms` (`Trap C`); **never touch CS0** (`ZERO-FLASH`) |
 | 3 | **Capacitive Touchstrip AD7147 Driver** (ECSPI3 CS0) | `/dev/cdc_spi2.0` | Clean-room `spidev` or `IIO/input` driver with `BPW=32`, 4-byte RX @ `3 ms` interval | **Never send** `CDC_IOC_WR_RESET` `0x40017006UL` (`CDC-SPI-32`, 2000 ms blocking kernel stall) |
 | 4 | **Prophet-6 Analog Filter (DSF) DAC7811 + Relay Driver** (ECSPI5 CS0 + GPIOs) | `/dev/dac_spi4.0` + `/dev/gpiodrv` | Clean-room `spidev` + `libgpiod` driver for 12-bit DAC7811 (`[4..3276]` clamp, calibration LUT, `50 ms` slew), analog bypass/drive relays, 180-degree return phase inversion and gain calibration (`sendGain=0.5f`, `returnGain=2.1672f`) | Keep `GPIO5_IO05` pin `133 = 0` unless factory-test explicitly unlocked (`ERR-11`); enforce `DAC7811-CLAMP`; no raw `gpiodrv` reads (`H-05`) |
-| 5 | **DIN MIDI (UART2) & USB-B Gadget Stack** | `/dev/din_midi` + `/proc/midi_through` + legacy USB gadget | Clean-room mainline UART2 ALSA RawMIDI bridge + Linux ConfigFS USB-B gadget (`g_midi` + optional `mass_storage`) | Eliminate stock `0x40047000` ioctl collision with backlight and `ttymxc1` contention (`DIN-MIDI-ORDER`); **internal eMMC remains ZERO-FLASH** (no mass-storage exposure of internal firmware partitions) |
+| 5 | **DIN MIDI (UART2) & USB-B Device (Epson S2R72V27)** | `/dev/din_midi` + `/proc/midi_through` + legacy USB gadget | Clean-room mainline UART2 ALSA RawMIDI bridge + dedicated clean-room Epson `S2R72V27` USB device driver on the 16-bit EIM bus (stock driver `s1r72v27`, IRQ 381, `EIM_xINT` R22, `EIM_xDREQ` R21, `USBB_xRST` N19); **NOT** ConfigFS on i.MX OTG (`&usbotg` host has zero conflict with USB-B) | Eliminate stock `0x40047000` ioctl collision with backlight and `ttymxc1` contention (`DIN-MIDI-ORDER`); internal eMMC remains ZERO-FLASH |
 | 6 | **Safe Power, Standby & GPIO Policy Layer** | Lethal `/dev/gpiodrv` + stock shutdown path | Clean-room `libgpiod` safety policy + `sp16-hal` power/bootmenu handoff (`rc=76`) and standalone `Trap C` shutdown sequence | Protect power-off pin `93` (`GPIO3_IO29`) and forbidden read pins `{5, 93, 126, 133, 134, 159}` (`H-05`); never open `/dev/watchdog` (`INV-MS-WDG`); clean handoff: mute, drain ALSA, pan `fb0(0,0)`, `fsync()` receipt, then exit `rc=76` or hold `Trap C` timing |
 | 7 | **Open-Source GPU Userspace Layer** | Proprietary `galcore` / `libEGL-fb` | Mesa `etnaviv` + DRM/KMS/GBM/EGL on `imx-drm` (`card0-LVDS-1` `800x480`) | Lifts legacy `armel softfp <= GLIBC_2.13` lock-in and avoids `ERR-12` `mlockall(MCL_FUTURE)` `galcore` deadlock; preserve safe display handoff/blanking rules |
 
@@ -155,15 +155,23 @@ Each item below is implemented clean-room and exposed behind `sp16-hal` Backend 
 
 ## 4. Phased Execution Plan (Clear Ownership, No Overlap)
 
-### 4.1 Stage 5B (Actively Claimed by Us Next) - SDMA Unblock
+### 4.1 Stage 5B (MERGED on main, PR #13 `3e53c7c`) - SDMA / USB-A / tempmon / console unblock
 
-**Owner claim (current): `newkernel` maintainers (this repo, next PR).** Please coordinate before touching the same files.
+**Status: MERGED on `main` (`3e53c7c`, `10/10` CI green).** Live silicon HIL verification still outstanding. Tristantinus is taking or collaborating on `sound-sp16` / Triple-SSI next (Stage 5C).
+
+Landed in PR #13:
+- `CONFIG_DMADEVICES=y` + `CONFIG_IMX_SDMA=y`; build-time SHA-256 verified fetch of `sdma-imx6q.bin` (v3.6, zero blobs in git, `CONFIG_EXTRA_FIRMWARE`).
+- Static `/dev/console` (5:1) in initramfs.
+- Shared `ADDA_xRST`: GPIO4_IO30 (ball T25, pin 126), confirmed active-LOW HIGH=released by QRT1001 for all 5 converters (IC5400 AK4458VN, IC6600/IC6000 AK4452, IC5203/IC6001 AK5386VT), hogged output-high on `&gpio4`.
+- `# CONFIG_CPU_FREQ is not set` + `CONFIG_IMX_THERMAL=y` for tempmon (passive policy, fixed 996 MHz / 1.25 V LDO-bypass).
+- USB-A front stick port mapped to `&usbotg` (0x02184000, host, disable-over-current) powered via IC502 TPS2557DRB.
+- Rear USB-B mapped to Epson S2R72V27 EIM (dedicated clean-room driver, not ConfigFS on i.MX OTG).
 
 | Step | Exact action | Expected result / acceptance |
 | :--- | :--- | :--- |
-| **5B.1** | Enable `CONFIG_IMX_SDMA=y` in `kernel/configs/sp16.config` | SDMA driver built into the 6.12 kernel image |
-| **5B.2** | Bundle `sdma-imx6q.bin` in initramfs (wire staging in `kernel/build.sh` / `initramfs/`) | Firmware available at boot for `imx-sdma` probe |
-| **5B.3** | Boot physical SP-16 with the Stage 5B image (RAM-only kexec, ZERO-FLASH) | `imx-sdma` probes; SSI1..3 and ECSPI1..3 deferred-probe errors are gone |
+| **5B.1** | `CONFIG_IMX_SDMA=y` + `CONFIG_DMADEVICES=y` in `kernel/configs/sp16.config` | **DONE (PR #13)** |
+| **5B.2** | Bundle `sdma-imx6q.bin` (v3.6) via build-time SHA-256 verified fetch (`CONFIG_EXTRA_FIRMWARE`) | **DONE (PR #13)** |
+| **5B.3** | Boot physical SP-16 with Stage 5B image (RAM-only kexec, ZERO-FLASH) | `imx-sdma` probes; SSI1..3 and ECSPI1..3 deferred-probe errors gone |
 | **5B.4** | Validate raw mainline consumers on live silicon | ALSA Triple-SSI cards (`AK4458VN`, `AK4452` #1/#2) probe and play/capture; `/dev/spidev*` present for M1/M2 uCOM, AD7147, DAC7811 |
 | **5B.5** | Run hardware-safety runtime checks | Prophet-6 `sp16-dsf-probe` passes (`ERR-11` pin 133=0, `RED-09` slave-first teardown); RT Core-3 `cyclictest` latency measured on silicon (`nohz_full=3 rcu_nocbs=3`) |
 
@@ -179,7 +187,12 @@ Each item below is implemented clean-room and exposed behind `sp16-hal` Backend 
 
 ### 4.2 Stage 5C (From-Scratch Drivers + `sp16-hal` Mainline Backend) - Full Dual-Kernel Parity
 
-After Stage 5B unblocks SDMA/SPI/SSI on real silicon, implement the 7 clean-room drivers/protocol layers from Tier 3 directly behind **`sp16-hal` Backend B**.
+After Stage 5B unblocks SDMA/SPI/SSI on real silicon, implement the 7 clean-room drivers/protocol layers from Tier 3 directly behind **`sp16-hal` Backend B**. Tristantinus (Ember16 / sp16-app) is taking or collaborating on `sound-sp16` / Triple-SSI next.
+
+**Stage 5C Audio Card prerequisites (reconciled, PR #13):**
+- Audio root clock from IC3502 CY2302SXI-1 (gated by GPIO7_IO12 CLK_CONT) is **45.1584 MHz (1024 fs)**, NOT 22.5792 MHz (using 22579200 in DTS runs fsl_ssi at 88.2 kHz).
+- SSI3/AUD6 is strictly **SLAVE** to SSI2/AUD5 (fix DTS master/slave before booting audio to avoid clock contention on AUD6 TXC/TXFS).
+- `sound-sp16` simple-audio-card needs **single codec child per dai-link** + `sound-name-prefix` + AK4458/AK4452 register parity.
 
 | Stage 5C principle | Rule |
 | :--- | :--- |
@@ -197,8 +210,8 @@ These tracks are valuable and intentionally separated from the claimed Stage 5B 
 | :--- | :--- | :--- | :--- |
 | **A. Etnaviv GPU / Mesa / DRM-KMS userspace** | Bring up Etnaviv 3D/2D/VG on `imx-drm` `card0-LVDS-1` (`800x480`) and run benchmarks/userspace rendering for **SP16:LIVE**, **DriftOS**, and **Ember16 / sp16-app**. | `kernel/configs/sp16.config` (GPU options, coordinate), `kernel/dts/imx6q-toraiz-sp16.dts` (`pd_pu`/GPU nodes, coordinate), userspace/bench docs | **Depends on Stage 5A safety:** before re-enabling `power-domain@1` (`pd_pu`)/`&gpu_3d`/`&gpu_2d`/`&gpu_vg`/`&vpu`, initialize `VDD_PU` in `LDO_FET_FULL_ON` (`0x1F`) bypass at `1.25 V` fed from `PFUZE100 SW1C` (LDO-bypass board). |
 | **B. `sp16-hal` contract review & Mainline 6.12 consumer bridge** | Co-review the 12-header C11 contract and map `sp16-hal` backends to mainline `spidev`, ALSA, DRM, `pwm-backlight` (Linux 6.12 consumers) for **SP16:LIVE** (`labestiaroot/livesp16`), **DriftOS** (`hdslave/DriftOS`), and **Ember16 / sp16-app** (`Tristantinus/sp16-app`). | `sp16-hal` contract/docs (external/shared layer), bridge docs/tests, app-side adapter notes | Keep `sp16-hal` decoupled; no vendoring of upstream trees; preserve safety semantics (`O_WRONLY` gpiodrv rule, no watchdog open, backlight guard, SPI clamp, `RED-09`). |
-| **C. USB host/gadget & network userspace services** | Validate USBH1 mass storage / USB-MIDI / USB-audio, evaluate USB OTG gadget mode, improve mDNS/Link/SSH ergonomics, add RAM/USB persistence (no internal eMMC). | `initramfs/` userspace services (coordinate), docs/tests; USB gadget DTS/config only by explicit claim | Must not mount/write internal eMMC partitions; persistence must target RAM disk or external USB only. |
-| **D. Thermal / OPP policy & clean standby handoff** | Safe `tempmon`/cooling strategy compatible with fixed `996 MHz` / `1.25 V` LDO-bypass (no cpufreq OPP scaling); clean power-button standby handoff with `bootmenu`. | `kernel/configs/sp16.config` / `kernel/dts/imx6q-toraiz-sp16.dts` (coordinate), `bootmenu-app/` (coordinate), docs | Respect `CPUFREQ` disabled policy unless a reviewed LDO-bypass-safe OPP plan is agreed; power button is `RX[5] bit 4` active-LOW (`>= 50 ms` debounce). |
+| **C. USB host/gadget & network userspace services** | Validate front USB-A (`&usbotg` host) mass storage / USB-MIDI / USB-audio; rear USB-B device mode via dedicated clean-room Epson S2R72V27 EIM driver (not ConfigFS on i.MX OTG); improve mDNS/Link/SSH ergonomics, add RAM/USB persistence (no internal eMMC). | `initramfs/` userspace services (coordinate), docs/tests; USB gadget DTS/config only by explicit claim | Must not mount/write internal eMMC partitions; persistence must target RAM disk or external USB only. |
+| **D. Thermal / OPP policy & clean standby handoff** | `tempmon` landed (PR #13: `CONFIG_IMX_THERMAL=y` with `# CONFIG_CPU_FREQ is not set`, passive policy, fixed `996 MHz` / `1.25 V` LDO-bypass); clean power-button standby handoff with `bootmenu`. | `kernel/configs/sp16.config` / `kernel/dts/imx6q-toraiz-sp16.dts` (coordinate), `bootmenu-app/` (coordinate), docs | Respect `CPUFREQ` disabled policy unless a reviewed LDO-bypass-safe OPP plan is agreed; power button is `RX[5] bit 4` active-LOW (`>= 50 ms` debounce). |
 | **E. Multi-unit HIL & automated test expansion** | Test on additional SP-16 hardware revisions and expand QEMU/contract test coverage for kernel + `sp16-hal` backend behavior. | `tests/` (QA-owned), `docs/02-qa/`, `docs/HIL-WAVE7-REPORT.md` appendices | QA SoD applies: test changes in `tests/` only; no source-string-only tests; scrub all logs (no IP/MAC/serial/host paths). |
 
 ---

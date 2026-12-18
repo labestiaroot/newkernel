@@ -33,7 +33,7 @@ code_anchors:
 
 > **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`) · **Wave 7 HIL Report:** [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md)  
 > **QA Baseline:** [`WAVE6-CERTIFICATION-REPORT.md`](../02-qa/WAVE6-CERTIFICATION-REPORT.md) · [`SPEC-TO-TEST-MATRIX.md`](../00-inception/SPEC-TO-TEST-MATRIX.md) · [`THREAT-MODEL.md`](../00-inception/THREAT-MODEL.md)  
-> **Go-Public Verdict:** **`HF-04` + Wave 7B QA (`97/97 OK`, `e229c32`) RESOLVED.** PR #11 merged to `main` at `181317d` with **`10/10` CI checks green** (including Wave 4 QEMU auto-split smoke test and Full `out/` artifact certification) + **live physical SP-16 HIL pass** (SSH `4.47 s`, 4-core SMP, WDOG1 `73.15 s`, clean `imx-drm`/`pwm-backlight 5/5`, PFUZE100/I2C0 codecs, ZERO-FLASH intact). **NO-GO (`PRIVATE` retained)** on existing `origin` until `P0-01` (`refs/pull/1/head`) clean mirror lands.
+> **Go-Public Verdict:** **`HF-04` + Wave 7B/Stage 5B QA (`109/109 OK`, `3e53c7c`) RESOLVED.** PR #11 merged to `main` at `181317d` and PR #13 merged at `3e53c7c` with **`10/10` CI checks green** (including Wave 4 QEMU auto-split smoke test and Full `out/` artifact certification) + **live physical SP-16 HIL pass** (SSH `4.47 s`, 4-core SMP, WDOG1 `73.15 s`, clean `imx-drm`/`pwm-backlight 5/5`, PFUZE100/I2C0 codecs, ZERO-FLASH intact). CD Auto-Merge workflow (`cd-automerge.yml`) added in this PR. **NO-GO (`PRIVATE` retained)** on existing `origin` until `P0-01` (`refs/pull/1/head`) clean mirror lands.
 
 ---
 
@@ -49,7 +49,7 @@ code_anchors:
 - **`PB-01` (`P0`) `[RESOLVED HF-04]`:** `craftsman.config.json` upgraded to `0.5.2`; Wave 0 contract test updated to structured YAML parsing (no static string assertions).
 - **`PB-06` (`P1`) `[RESOLVED HF-04]`:** `craftsman.config.json` aligned to `0.5.2` with `opencodeOffload.enabled`; coverage threshold reconciled with measured `87.44%`.
 - **`PB-07` (`P2`) `[RESOLVED HF-04]`:** Legacy doc frontmatter statuses normalized to single-word `VALID_DOC_STATUSES`; `docs-truth-auditor.js` exits `0`.
-- **`PB-13` (`P2` Inventory Synced):** `docs/FILE-MAP.md`, `tests/README.md`, `docs/ROADMAP.md`, and `knowledge-vault/_index.md` updated to reflect Wave 7A/7B (`41a3187` / `e229c32`) and Wave 8 (`sp16-dsf-probe`, `97/97` tests).
+- **`PB-13` (`P2` Inventory Synced):** `docs/FILE-MAP.md`, `tests/README.md`, `docs/ROADMAP.md`, and `knowledge-vault/_index.md` updated to reflect Wave 7A/7B (`41a3187` / `e229c32`), Wave 8 (`sp16-dsf-probe`), Stage 5B (`3e53c7c`), and `109/109` tests.
 
 ---
 
@@ -71,6 +71,7 @@ code_anchors:
 - **Container Pinning (`2/2`):** `toolchain/stock-3.0.101/Dockerfile` and `toolchain/mainline-6.12/Dockerfile` pin `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`.
 - **Actions Pinning (`20/20`):** `.github/workflows/ci.yml` (`15`), `hil.yml` (`1`), and `release.yml` (`4`) pin all `uses:` targets to 40-char commit SHAs.
 - **CI Jobs (`ci.yml`):** `lint`, `cleanroom`, `tests`, `stock-kbuild`, `loader`, `kernel-6-12`, and `qemu-smoke` (`tests/qemu-smoke.sh` boots `sabrelite -m 1024 -smp 4` with `console=ttymxc0,115200 earlycon drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1`, verified in `2.09 s` at `e229c32`).
+- **CD Auto-Merge (`cd-automerge.yml`):** fail-closed workflow that squash-merges and deletes the branch of any non-draft co-maintainer PR (labestiaroot, Tristantinus, hdslave) once all `10/10` CI checks pass; open as Draft or apply `do-not-merge`/`hold`/`wip` to hold. `delete_branch_on_merge` enabled on the repository.
 
 ### 3.2 Critical Release, Toolchain & Go-Public Findings `[ADJUDICATED-GAP]`
 
@@ -87,11 +88,11 @@ code_anchors:
 
 ---
 
-## 4. Forensic Wave `0..8` Test Architecture (`97/97 OK` at `e229c32`) & `sp16_safety_preflight`
+## 4. Forensic Wave `0..8` Test Architecture (`109/109 OK` at `3e53c7c`) & `sp16_safety_preflight`
 
 ### 4.1 Wave `0..8` Suite Matrix (`tests/run-all.sh`) `[OBSERVED-CODE-VERIFIED]`
 
-At commit `e229c32`, `sh tests/run-all.sh` passes **`97/97` tests (`0` skipped)** across all 8 forensic test modules (`test_wave0_gates.py`, `test_wave1_stock_kbuild.py`, `test_wave2_loader.py`, `test_wave3_diagnostics.py`, `test_wave4_mainline.py`, `test_wave5_peripherals.py`, `test_wave6_release_and_security.py`, `test_wave8_silicon_audio.py`), including Wave 7B regression tests for silicon MMIO quiesce, `ACTLR`/`SCU_CTRL=0`, `VMSPLIT_2G` (`sp16_va_to_phys`), `+4 MiB` `dtb_dst` padding, `LDO-bypass` DTS (`sw1ab`/`sw1c`/`reg_pu`, `/delete-node/ power-domain@1`), `# CONFIG_CPU_IDLE is not set`, `# CONFIG_ARM_IMX6Q_CPUFREQ is not set`, `# CONFIG_ARM_ATAG_DTB_COMPAT is not set`, `ethphy1` `reset-gpios` (`PHY_POLL`), `LDB_DI0_SEL -> PLL5_VIDEO_DIV`, `0002-watchdog-imx2-wdt-ping-when-running.patch`, `fec.macaddr=` forwarding, `SP16_NET_CARRIER`, and `stage-usb.ps1 -BootmenuAppDir -CleanTarget`.
+At commit `3e53c7c`, `sh tests/run-all.sh` passes **`109/109` tests (`0` skipped)** across all forensic test modules (`test_wave0_gates.py`, `test_wave1_stock_kbuild.py`, `test_wave2_loader.py`, `test_wave3_diagnostics.py`, `test_wave4_mainline.py`, `test_wave5_peripherals.py`, `test_wave6_release_and_security.py`, `test_wave8_silicon_audio.py`, plus Stage 5B SDMA/USB-A/tempmon/console and CD Auto-Merge anchored `is_forbidden_device_path()` regression tests), including Wave 7B regression tests for silicon MMIO quiesce, `ACTLR`/`SCU_CTRL=0`, `VMSPLIT_2G` (`sp16_va_to_phys`), `+4 MiB` `dtb_dst` padding, `LDO-bypass` DTS (`sw1ab`/`sw1c`/`reg_pu`, `/delete-node/ power-domain@1`), `# CONFIG_CPU_IDLE is not set`, `# CONFIG_ARM_IMX6Q_CPUFREQ is not set`, `# CONFIG_ARM_ATAG_DTB_COMPAT is not set`, `ethphy1` `reset-gpios` (`PHY_POLL`), `LDB_DI0_SEL -> PLL5_VIDEO_DIV`, `0002-watchdog-imx2-wdt-ping-when-running.patch`, `fec.macaddr=` forwarding, `SP16_NET_CARRIER`, and `stage-usb.ps1 -BootmenuAppDir -CleanTarget`.
 
 ### 4.2 Static `sp16_safety_preflight` `14/14` Nuance `[OBSERVED-CODE-VERIFIED]`
 
