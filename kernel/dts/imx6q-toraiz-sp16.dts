@@ -816,6 +816,50 @@
 };
 
 /*
+ * USB-B (computer) port: IC4100 Epson S1R72V27 high-speed USB 2.0 device
+ * controller on the EIM bus, as on stock 3.0.101 (board-mx6q_sabresd.c,
+ * GPLv2 source 1.30):
+ *  - CS0 at 0x08000000, 1 KiB window: 16-bit data on EIM_D16..D31
+ *    (CS0GCR1.DSZ=2), byte enables EB2/EB3, address EIM_DA1..DA8; the chip
+ *    register address is shifted left by one (stock ADDR_BUS_SHIFT=y)
+ *  - CS0 timing = the stock register values, which assume eim_slow = 132 MHz
+ *    (stock refuses to set up the chip otherwise): GCR1 0x00620081
+ *    (CSEN, CREP, DSZ=2, CSREC=6), RCR1 0x0a002100 (RWSC=10, OEA=2),
+ *    WCR1 0x0a000440 (WWSC=10, WEA=2), all other words 0
+ *  - XINT on GPIO4_IO29 (DISP0_DAT8), XRST on GPIO4_IO16 (DI0_DISP_CLK),
+ *    xDREQ on GPIO4_IO31 (DISP0_DAT10, input, unused: the driver uses PIO)
+ *  - EIM_D29 is the ball of GPIO3_IO29 ("pin 93" in the stock gpiodrv
+ *    numbering, never to be read there). Stock muxes it as EIM data bit 29
+ *    for this chip (mx6q_weim_usb_pads); this node does the same. It must
+ *    never be requested as a GPIO.
+ *  - xDACK on EIM_WAIT is muxed as GPIO5_IO00 like stock (unused input)
+ *  - IRQ level LOW is an inference: stock never sets a trigger type and the
+ *    i.MX GPIO ICR reset value is low level; the chip's CPUConfig.LEV_HIGH
+ *    is left at its reset value 0 by the stock driver
+ */
+&weim {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_weim_usbb>;
+	ranges = <0 0 0x08000000 0x08000000>;
+	assigned-clocks = <&clks IMX6QDL_CLK_EIM_SLOW_SEL>,
+			  <&clks IMX6QDL_CLK_EIM_SLOW_PODF>;
+	assigned-clock-parents = <&clks IMX6QDL_CLK_AXI>;
+	assigned-clock-rates = <0>, <132000000>;
+	status = "disabled"; /* dormant until EIM HIL (F40) */
+
+	usb@0,0 {
+		compatible = "epson,s1r72v27";
+		reg = <0 0 0x400>;
+		interrupt-parent = <&gpio4>;
+		interrupts = <29 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gpio4 16 GPIO_ACTIVE_LOW>;
+		epson,xtal-frequency = <24000000>;
+		fsl,weim-cs-timing = <0x00620081 0x00000000 0x0a002100
+				      0x00000000 0x0a000440 0x00000000>;
+	};
+};
+
+/*
  * Internal 8 GB eMMC (IC3800): kept enabled as /dev/mmcblk0 for internal user
  * sample/project storage while &gpmi stays disabled to protect SLC NAND
  * firmware (ZERO-FLASH). Bring-up initramfs never auto-mounts /dev/mmcblk0.
@@ -999,6 +1043,44 @@
 		>;
 	};
 
+	pinctrl_weim_usbb: weimusbbgrp {
+		fsl,pins = <
+			MX6QDL_PAD_EIM_OE__EIM_OE_B		0xb0b1
+			MX6QDL_PAD_EIM_RW__EIM_RW		0xb0b1
+			MX6QDL_PAD_EIM_CS0__EIM_CS0_B		0xb0b1
+			MX6QDL_PAD_EIM_EB2__EIM_EB2_B		0xb0b1
+			MX6QDL_PAD_EIM_EB3__EIM_EB3_B		0xb0b1
+			MX6QDL_PAD_EIM_D16__EIM_DATA16		0x1b0b0
+			MX6QDL_PAD_EIM_D17__EIM_DATA17		0x1b0b0
+			MX6QDL_PAD_EIM_D18__EIM_DATA18		0x1b0b0
+			MX6QDL_PAD_EIM_D19__EIM_DATA19		0x1b0b0
+			MX6QDL_PAD_EIM_D20__EIM_DATA20		0x1b0b0
+			MX6QDL_PAD_EIM_D21__EIM_DATA21		0x1b0b0
+			MX6QDL_PAD_EIM_D22__EIM_DATA22		0x1b0b0
+			MX6QDL_PAD_EIM_D23__EIM_DATA23		0x1b0b0
+			MX6QDL_PAD_EIM_D24__EIM_DATA24		0x1b0b0
+			MX6QDL_PAD_EIM_D25__EIM_DATA25		0x1b0b0
+			MX6QDL_PAD_EIM_D26__EIM_DATA26		0x1b0b0
+			MX6QDL_PAD_EIM_D27__EIM_DATA27		0x1b0b0
+			MX6QDL_PAD_EIM_D28__EIM_DATA28		0x1b0b0
+			MX6QDL_PAD_EIM_D29__EIM_DATA29		0x1b0b0
+			MX6QDL_PAD_EIM_D30__EIM_DATA30		0x1b0b0
+			MX6QDL_PAD_EIM_D31__EIM_DATA31		0x1b0b0
+			MX6QDL_PAD_EIM_DA1__EIM_AD01		0xb0b1
+			MX6QDL_PAD_EIM_DA2__EIM_AD02		0xb0b1
+			MX6QDL_PAD_EIM_DA3__EIM_AD03		0xb0b1
+			MX6QDL_PAD_EIM_DA4__EIM_AD04		0xb0b1
+			MX6QDL_PAD_EIM_DA5__EIM_AD05		0xb0b1
+			MX6QDL_PAD_EIM_DA6__EIM_AD06		0xb0b1
+			MX6QDL_PAD_EIM_DA7__EIM_AD07		0xb0b1
+			MX6QDL_PAD_EIM_DA8__EIM_AD08		0xb0b1
+			/* XRST, XINT, xDREQ, xDACK */
+			MX6QDL_PAD_DI0_DISP_CLK__GPIO4_IO16	0x1b0b0
+			MX6QDL_PAD_DISP0_DAT8__GPIO4_IO29	0x1b0b0
+			MX6QDL_PAD_DISP0_DAT10__GPIO4_IO31	0x1b0b0
+			MX6QDL_PAD_EIM_WAIT__GPIO5_IO00		0x1b0b0
+		>;
+	};
 	pinctrl_usdhc3: usdhc3grp {
 		fsl,pins = <
 			/* Stock MX6Q_USDHC_PAD_CTRL_100MHZ (40-ohm, 100 MHz, fast slew) */
