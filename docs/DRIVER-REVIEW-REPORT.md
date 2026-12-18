@@ -2,7 +2,7 @@
 id: driver-review-report
 title: "Driver Review Report: review/driver-stability verification pass"
 type: review-report
-version: "1.3.0"
+version: "1.4.0"
 status: active
 date: "2026-12-18"
 branch: "review/driver-stability"
@@ -272,6 +272,11 @@ PR #14's live-silicon pass found the ECSPI1 panel pads in `main` use `KEY_COL0/R
 Tristantinus's PR #19 (`tristan/panel-pads`) corrects it; this branch's `pinctrl_ecspi1` needs the
 same correction on rebase. Recorded here because the first review verified rates/modes but never
 pad identity against stock — the pad list is now part of the checklist.
+**Round 9 update — ADOPTED:** PR #19's three hunks ported by hand onto this branch's diverged DTS
+(CSI0_DAT4/5/6 ALT2 + GPIO5 CS0/CS1, `cs-gpios = <&gpio5 25>, <&gpio5 9>`; our 1.5 MHz mode-1
+`subucom@1` and `strip@0` already matched). Verified `clang -E` + `dtc` (decompile: pinfunc
+`0x268/0x26c/0x270` ALT2, `cs-gpios <0x14 0x19 0x01 0x14 0x09 0x01>`). If PR #19 merges first, rebase
+drops the duplicate.
 
 ### F27 (NEW, round 5) — patch 0004 (fixed-baudclk) is correct and load-bearing, with one honest caveat
 Reviewing tristantinus's `pioneer,fixed-baudclk` against the pristine `fsl_ssi_set_bclk()`: forcing
@@ -338,12 +343,17 @@ Added `CONFIG_EXFAT_FS=y`, `CONFIG_NLS_UTF8=y` (modern >32 GB USB sticks), `CONF
 `CONFIG_HID_GENERIC=y` (USB keyboards/controllers), and `CONFIG_MAGIC_SYSRQ=y` (`/proc/sysrq-trigger`
 emergency reboot fallback, matching issue #22's `echo b > /proc/sysrq-trigger` design) to `sp16.config`.
 
-### F36 (RT STABILITY — FIXED + HIL NOTE in Round 6) — Core-3 `irqaffinity=0-2`, `threadirqs`, and `sp16-rt-tune`
+### F36 (RT STABILITY — FIXED + HIL NOTE in Round 6; RECONCILED in Round 9) — Core-3 `irqaffinity=0-2`, `threadirqs`, and `sp16-rt-tune`
 Added `irqaffinity=0-2` to `chosen/bootargs` so non-managed device IRQs stay off isolated DSP Core 3
-from early boot (`nohz_full=3 rcu_nocbs=3 irqaffinity=0-2`). Two remaining RT items for Stage 5B HIL:
-1. `CONFIG_IRQ_FORCED_THREADING=y` is compiled in, but remains dormant unless `threadirqs` is on the
-   kernel command line. Test `threadirqs` A/B with `cyclictest` (ensuring SDMA/SSI IRQ threads get RT
-   priority above app worker threads) before enabling it globally.
+from early boot (`nohz_full=3 rcu_nocbs=3 irqaffinity=0-2`).
+**Round 9 reconciliation (corrects the Round 6 text below):** `threadirqs` was enabled globally in
+Round 8 (F47, DTS + both `launch-kernel.sh` CMDLINE builders) *without* the A/B this finding asked
+for first. The stale "before enabling it globally" gate is therefore closed as a shipped decision,
+not as evidence: Stage 5B HIL must now run the `threadirqs` A/B (same image ±cmdline, `cyclictest`
+p99 <150 µs on Core 3, zero-xrun at 32/64-frame periods, `rt_irqs_boosted > 0`) as a *regression
+check*; a regression reverts the 3-file cmdline change. Remaining RT items for Stage 5B HIL:
+1. `CONFIG_IRQ_FORCED_THREADING=y` is compiled in and now active via `threadirqs` (F47); A/B evidence
+   pending HIL as above.
 2. `initramfs/rt_audio/sp16-rt-tune.c` now implements `--apply` (in addition to `--dry-run`) to write
    Core 0/1/2 masks into `/proc/irq/*/smp_affinity` at boot (see **F45**).
 
@@ -362,6 +372,15 @@ hang (`no network, unit stays in 6.12 until power cycle`):
    forked keeper (`sp16-wdt-keeper` writes its pidfile *after* `fork()`), `sp16_wdt_keeper.c` calls `fork()`
    without `setsid()`, and `sp16_wdt_keeper` has no `WDIOC_SETTIMEOUT` short-timeout fallback for `reboot -f`
    stalls. (Not modified on this branch because issue #22 / `tristan/init-612` owns `initramfs/init`.)
+**Round 9 update — FIXED on this branch** (the "another branch owns init" premise expired when PR #21
+merged as `6fffde3`, our base; no competing `tristan/init-612` branch exists on the remote):
+link-up-first + bounded `udhcpc -q -n -t 3 -T 2 -s /etc/udhcpc.script` (new `initramfs/udhcpc.script`,
+staged by `build-initramfs.sh`) falling through to static `NET_CIDR`; `finish_boot()` single finish
+path for all 15 post-keeper failures (stop keeper → sync → `reboot -f`); keeper `setsid()` after the
+daemon fork. Idempotency was already pidfile+`kill -0` correct. `WDIOC_SETTIMEOUT` deliberately NOT
+added: the keeper has no `NOWAYOUT` and the constitution forbids opening `/dev/watchdog` in normal
+userland (INV-MS-WDG) — SIGTERM + `close()` is the disarm path; HIL must confirm a stalled reboot
+still resets (see F8).
 
 ### F38 (CRITICAL — STAGE 5A ETNAVIV GPU / `pd_pu` ROOT CAUSE PROVEN)
 First-hand audit of Linux `v6.12.120` `drivers/regulator/anatop-regulator.c:266-287` and
@@ -377,6 +396,11 @@ First-hand audit of Linux `v6.12.120` `drivers/regulator/anatop-regulator.c:266-
 `loader/kexec_ram.c` before handoff (so `anatop_regulator_probe()` detects `sreg->bypass = true` on boot),
 or teach `anatop-regulator.c` a DT opt-in bypass property (`regulator-always-bypass` / `fsl,ldo-bypass`),
 before restoring `pd_pu` and `&gpu_3d`/`&gpu_2d`/`&gpu_vg`.
+**Round 9 update — path (a) implemented** in `loader/kexec_ram.c` step 9 of
+`sp16_quiesce_silicon_pre_mm()` (RMW `0x1F<<9` at ANATOP+0x140, fail-soft ioremap; derivation
+re-verified in v6.12.120 `imx6qdl.dtsi` + `anatop-regulator.c:266-287`). Path (b) remains the
+upstreamable follow-up. `pd_pu`/`&gpu_*` power-domains stay deleted until HIL readback proves
+`sel == 0x1F` / `bypass == true` — the write is inert while pd_pu is absent.
 
 ### F39 (PERFORMANCE — AUDIO DMA DUAL-FIFO HEADROOM)
 Upstream `imx6qdl.dtsi` configures SSI1–3 with single-FIFO `IMX_DMATYPE_SSI` (`1`, 15-word FIFO, watermark 8).
@@ -402,6 +426,13 @@ First-hand audit of `origin/tristan/usb-b` (`0007-usb-gadget-udc-add-epson-s1r72
    `spin_lock_irqsave` or `timer_delete_sync()` after `devm_request_irq()` has already registered the handler.
 4. **Confirmed safe:** `v6.12.120` `drivers/bus/imx-weim.c:285` uses `devm_clk_get_enabled(&pdev->dev, NULL)`,
    so `eim_slow` stays enabled cleanly at the DTS-assigned 132 MHz rate.
+**Round 9 update — ADOPTED as patch `0012` with hardening** (renumbered from PR #20's `0007`, which
+collides with this branch's AK4452 cap): items 1–3 fixed (`=y`; 64-pass IRQ budget +
+`dev_err_ratelimited` + mask-and-break; locked `err_quiet` + `timer_delete_sync` ×3). §2.5 IRQ-name
+claim settled first-hand: `devm_request_irq(..., DEVICE_NAME="s1r72v27")` (patch:6066), so
+`sp16_rt_guard.c` core2 substring `"s1r72"` already matches — no guard change. DTS `&weim` node lands
+`status = "disabled"` (dormant): nothing probes the chip until EIM HIL proves CS0 timing on silicon.
+Full series `0001–0012` verified `--fuzz=0` clean vs pristine v6.12.120.
 
 ### F41 (VERIFIED — STOCK `NB_IF` vs `NB_NF` + FULL PAD TABLE AUDIT)
 1. **No L/R swap in I2S:** First-hand comparison of stock `imx-ssi.c:113-146` vs mainline `fsl_ssi.c:948-988`
@@ -528,11 +559,11 @@ First-hand inspection of `v6.12.120` audio/DMA sources confirms three load-beari
 6. Thermal (F1/F12): confirm `anatop:tempmon` zone registers and critical trip reads cleanly.
 7. DSF link & pin 133 (F4/F7/F18): confirm SSI3-slaved-to-SSI2 DSF loop and `tristan/dsf-pins` release;
    `LMT_xOFF` (`GPIO5_IO06`) and `MIDI_PASS` (`GPIO1_IO05`) verified.
-8. Wave 9 init hang (F29/F37): fix `udhcpc` invocation in `initramfs/init` (`-q -n -t -T -s` after link up)
-   and verify clean boot + `reboot -f` / WDOG fallback.
-9. Stage 5A (`etnaviv` / `pd_pu`, F38) & PR #20 USB-B (`s1r72v27`, F40): apply `REG1_TARG = 0x1F` bypass
-   fix before re-enabling `pd_pu`; harden `s1r72xxx_usbc_irq()` loop bound and resolve `=m` packaging before
-   hardware run.
+8. Wave 9 init hang (F29/F37): bounded `udhcpc` + link-up-first + `finish_boot()` funnel landed in
+   Round 9; verify clean boot with no cable attached + `reboot -f` / WDOG fallback on hardware.
+9. Stage 5A (`etnaviv` / `pd_pu`, F38) & PR #20 USB-B (`s1r72v27`, F40): loader `REG1_TARG=0x1F` preset +
+   hardened dormant `0012` landed in Round 9; prove EIM CS0 + bypass readback (`sel==0x1F`) on hardware
+   before enabling `&weim` or restoring `pd_pu`/`&gpu_*`. `threadirqs` A/B (F36/F47) rides this session.
 
 ## 4. Bottom line
 
