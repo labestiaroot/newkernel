@@ -35,9 +35,9 @@ clean_room_policy: "INV-FW-03"
 
 | Surface | Verdict | Basis |
 | :--- | :--- | :--- |
-| `dai-link@0` (AK4458 TDM256) | **ACCURATE (slot mask fixed in round 3, F21)** | `fsl_ssi.h` `DC(x)=(x-1)<<8` → 16-word frame = stock's field 15; BCLK search exact at pm=31 from the 22.5792 MHz pad (baudclk re-rated to 722.5344 MHz via PLL4_AUDIO - exact on the AV PLL's fractional grid); chip regs = stock `0x8D`/`0x8D`; patch 0001 writes `DIF_32BIT_LSB` when TDM (Table 13 Note 32); even-slot pairing matches the atlas's slot map; slot masks now `0xffff0000`-equivalent (F21) |
+| `dai-link@0` (AK4458 TDM256) | **ACCURATE (slot mask fixed in round 3, F21)** | `fsl_ssi.h` `DC(x)=(x-1)<<8` → 16-word frame = stock's field 15; BCLK search exact at pm=1 from the 45.1584 MHz pad (stock's live STCCR `0xEF01`); chip regs = stock `0x8D`/`0x8D`; patch 0001 writes `DIF_32BIT_LSB` when TDM (Table 13 Note 32); even-slot pairing matches the atlas's slot map; slot masks now `0xffff0000`-equivalent (F21) |
 | `dai-link@1` (stereo I/O) | **ACCURATE** | `DC(2)` → 2-word frame = stock; `WL(24)` field 11 = stock; forced-32 I2S-master rule → BCLK 64fs; chip `DIF_24BIT_I2S` = stock `0x87`; 2ch S24_LE contract preserved (upstream would `-EINVAL` it) |
-| `dai-link@2` (DSF) | **ACCURATE, with a documented stock-parity path** | Stock runs the AK4452 as clock master (`CBM_CFM`); mainline `ak4458.c` refuses `CBP_CFP` (no provider mode), so SSI3-master is the mainline-native equivalent — same 22.5792 MHz root, same 64fs rate, return loop-synced on SSI3's own BICK. Stock's audmux values recorded verbatim (F4) |
+| `dai-link@2` (DSF) | **PENDING REBASE onto PR #14 (F4)** | Stock runs the AK4452 as clock master (`CBM_CFM`); mainline `ak4458.c` refuses `CBP_CFP` (no provider mode), so this DTS keeps SSI3 as the clock master (the same 45.1584 MHz root, same 64fs rate) — but the merged `imx-sp16` machine driver (PR #14, hardware-verified) makes SSI3 + codecs consumers slaved to SSI2, which supersedes this arrangement on rebase. Stock's audmux values recorded verbatim (F4) |
 | patch 0001 (AK4452 + hw_params) | **ACCURATE** | Regmap capped at 0x10 (Note 34), stock cache shape, DAC1-only controls; `ak4458.c` accepts `CBC_CFC` for all three links |
 | ECSPI1/3/5 (`subucom@1`, `strip@0`, `dac@0`) | **ACCURATE** | Stock speeds/modes; AD7147 Table 4; spidev binds: `{ .compatible = "rohm,dh2228fv" }` present in v6.12 `spidev.c` line 740; `cs-gpios = <0>, ...` native-CS pattern leaves CS0 unmapped (ZERO-FLASH-friendly) |
 | `sp16-dsf-probe` | **ACCURATE** | Preflight PASS ×2; stock chardev default preserved; `--msb-first` for spidev |
@@ -50,7 +50,7 @@ clean_room_policy: "INV-FW-03"
 | GPIO hogs | **ACCURATE** | GPIO5_IO05=0 (ERR-11), GPIO7_IO12=1 (ERR-07 clock enable), GPIO4_IO30 HIGH (shared ADDA reset, protected from codec runtime-suspend and userspace), GPIO1_IO05 low — all consistent with the H-05/ERR-11 runtime contract |
 | `uart1`/`uart2` | **ACCURATE** | uart1 = stdout-path console; uart2 = 31250 DIN MIDI (`serial-midi` child; live `SerialMIDI0`); the ZERO-FLASH `/dev/ttymxc1` rule is a runtime-script rule, not a DTA conflict |
 | SDMA (Stage 5B) | **ACCURATE** | `CONFIG_IMX_SDMA=y`; firmware fetched at a pinned commit with SHA-256 check and a hard refusal on mismatch; ROM-script fallback documented (SSI uses ROM scripts; ECSPI TX needs the RAM script, PIO fallback otherwise); SSI/ECSPI `dmas`/`dma-names` inherited from `imx6qdl.dtsi` |
-| `anaclk1` + SSI rates (22.5792 MHz) | **ACCURATE (F5 corrected in audit)** | Every observational source records 22,579,200 at the pad: the live stock debugfs `[OBSERVED-HW-LIVE]` (`anaclk_1`, `pll4_audio_main_clk`, and all three `ssi*_clk` at 22,579,200), the stock driver's `clk_set_rate(anaclk_1, 22579200)`, and the KB clock-tree table. The KB also says the multiplier's 45.1584 MHz `MCK` output feeds pin D7 `[OBSERVED-SCHEMATIC]` — and the **same paragraph** then states the master audio clock as **`22,579,200 Hz` `[OBSERVED-HW-LIVE]`**; `kernel/AGENTS.md` likewise records `anaclk_1` (`22.5792 MHz`). Re-deriving the `fsl_ssi_set_bclk` search from a 22.5792 MHz root gives **exact** hits for both BCLKs (pm=31 → 256fs and pm=127 → 64fs at a 722.5344 MHz re-rated baudclk, which PLL4_AUDIO hits exactly on its fractional grid), so the pad rate is **not load-bearing** there, and only the physical value is correct to declare. One scope probe at HIL closes the residual pad truth (F5) |
+| `anaclk1` + SSI rates (45.1584 MHz) | **ACCURATE (F5 settled by live hardware measurement)** | tristantinus's live register dump ([issue #23](./REVIEW-RESPONSE-ISSUE23.md)): `ANADIG_PLL_AUDIO = 0x00117006` (PLL4 powered down, BYPASSED from CLK1), SSI roots fed by the bypassed pad clock undivided, `STCCR SSI1 = 0xEF01` (PM=1, DC=15, WL=7), SSI2/3 `0x16107` (PM=7, DC=1, WL=11) → root = 11.2896 × 4 = 2.8224 × 16 = **45.1584 MHz** from either divider; 44,099.87 Hz measured on all three SSIs with 0 xruns. The KB says the multiplier's 45.1584 MHz `MCK` output feeds pin D7 `[OBSERVED-SCHEMATIC]` — and the **same paragraph** then states the master audio clock as **`22,579,200 Hz` `[OBSERVED-HW-LIVE]`** (which is also what the live debugfs shows at `anaclk_1`, `pll4_audio_main_clk`, and all three `ssi*_clk`); `kernel/AGENTS.md` likewise records `anaclk_1` (`22.5792 MHz`). The debugfs value is the rate stock's framework *was told* (`clk_set_rate` in the board file); with PLL4 in bypass nothing measures the pad, so the framework reports the configured value. The register dump and the measured sample rate are the ground truth — **anaclk1 = 45158400**, PLL4 bypassed from CLK1 as stock runs it. (Synthesizing the SSI clocks from PLL4's 24 MHz reference would free-run LRCK against the codecs' board-oscillator MCLK — CLKO is off per `CCM_CCOSR` — and hand the AK4458/AK4452 a slipping MCLK/LRCK ratio. Not done here.) One scope probe at HIL closes the residual pad truth (F5) |
 | OPPs / cpufreq / cpuidle | **ACCURATE with findings** | 1200 MHz OPP removed + `pu-supply` deleted (W7 #8 live-proven); CPU_IDLE=n and CPUFREQ=n are live-proven fixes — but see F1 (thermal zone registers regardless — only passive cooling is inert) and F10 (no WFI) |
 | `ramoops@4ff00000` | **ACCURATE, with the known warm-reset caveat** | Live-proven; U-Boot relocates over the window on warm WDOG1 reset — candidate window recorded in W7 (F13) |
 | kconfig fragment | **ACCURATE** | `PREEMPT=y`, `NO_HZ_FULL=y`, ZERO-FLASH MTD absent, ATAG-DTB-compat off (W7 #7), audio/SPI/I2C/USB built-in; PREEMPT vs PREEMPT_RT noted (F12) |
@@ -113,37 +113,32 @@ DTS comment for the HIL to invoke if the DSF path misbehaves. The KB mermaid's
 "SSI2 → bit-clock/frame-sync master → SSI3" matches stock's audmux fields once the 0-based decoding is
 applied; the DT macros are 0-based (`MX51_AUDMUX_PORT1_SSI0 = 0`).
 
-### F5 (CORRECTED in audit — the pad value is 22.5792 MHz; the first-pass "load-bearing" claim was wrong) — the 45.1584 MHz anaclk1 decision does not survive re-derivation
-The first pass argued mainline's BCLK search *requires* a 45.1584 MHz pad: the live debugfs
-`anaclk_1 = 22,579,200` was dismissed as stock's software bookkeeping, and the PLL path was assumed unable
-to synthesize the needed root rates. **Neither holds.**
-- **Every observational source records 22,579,200 at the pad:** the live stock debugfs
-  `[OBSERVED-HW-LIVE]` (`anaclk_1` = 22,579,200 and `ssi1/2/3_clk` = 22,579,200 — identical rates, so
-  the stock SSI roots really are driven from the 22.5792 clock), the stock driver's own
-  `clk_set_rate(anaclk_1, 22579200)`, and the KB clock-tree table (root 22,579,200). The KB also says the
-  multiplier's output is a 45.1584 MHz `MCK` "[f]eeding i.MX6Q pin D7 (`CLK1_P` / `anaclk_1`)"
-  `[OBSERVED-SCHEMATIC]` — and the **same paragraph** then states the master audio clock as
-  **`22,579,200 Hz` `[OBSERVED-HW-LIVE]`**, which is also what the live debugfs shows at `anaclk_1`,
-  `pll4_audio_main_clk`, and all three `ssi*_clk` nodes. `kernel/AGENTS.md` likewise records
-  `anaclk_1` (`22.5792 MHz`).
-- **The PLL path can reach both BCLKs exactly from a 22.5792 MHz root.** Re-deriving
-  `fsl_ssi_set_bclk()` (`factor = (div2 + 1) * (7 * psr + 1) * 2`, `pm >= 1`): 256fs
-  (bitclk 11.2896 MHz at 44.1 kHz) hits at **pm = 31** with the baudclk re-rated to **722.5344 MHz**, and
-  64fs (bitclk 2.8224 MHz) at **pm = 127** at the same re-rated baudclk. `PLL4_AUDIO` hits 722.5344 MHz
-  exactly on its fractional grid (parent 24 MHz × div 30 with a fractional numerator; the AV PLL's
-  `round_rate` clamps to min 27×/max 54× parent = 648–1296 MHz, and 722.5344 is a multiple of the
-  24 MHz reference, so it is exactly representable). The earlier ÷8 post-div + 650 MHz-floor objection
-  was wrong on both numbers (post-div table max is ÷4; the AV PLL floor is 27×24 MHz = 648 MHz).
-  The beat-frequency drift between dependent counters does not apply: every counter here derives from
-  the same clock tree, the only shared-clock risk is the *Prophet-6 loop* (item F4, already decided).
-- **Stock's own words still hold:** "BCLK = 22.5792 MHz / 2 = 256fs" with the stock PM=1 is the
-  3.0.101 driver's model in its own comment; on mainline the same physical BICK is reproduced
-  (pm = 31 here), so the wire matches stock **without** relabeling the pad.
-**Correction applied to the DTS:** `anaclk1` node and the three SSI `assigned-clock-rates` back to
-22579200, with the corrected derivation documented in place. **Action:** one scope probe on the
-CY2302 output at HIL closes the residual pad truth; with the node now honest either way, a wrong guess
-would only mis-rate the boot default (the search re-rates at hw_params) — but the observed value is not
-in doubt.
+### F5 (SETTLED by live hardware measurement; the 22.5792 "correction" was wrong) — the anaclk1 pad is 45.1584 MHz, PLL4 bypassed
+**Settled by tristantinus's live-unit measurement ([issue #23](./REVIEW-RESPONSE-ISSUE23.md)), which
+supersedes both earlier static derivations.** Stock's live registers while streaming:
+`ANADIG_PLL_AUDIO = 0x00117006` (PLL4 powered down and BYPASSED from CLK1/LVDS1 pad),
+`CCM_CSCMR1` SSI selects = PLL4 (the bypassed pad clock), `CCM_CS1CDR/CS2CDR` SSI dividers /1/1,
+`CCM_CCOSR` CLKO off. Stock `STCCR` reads SSI1 `0xEF01` (PM=1, DC=15, WL=7) and SSI2/3 `0x16107`
+(PM=7, DC=1, WL=11), and the measured rates are 44,104 Hz (stock, external reference) and
+44,099.87 Hz on all three SSIs under 6.12 with identical CCM/STCCR values. Root from either
+divider: 11.2896 MHz × 4 = 2.8224 MHz × 16 = **45.1584 MHz** — both agree, and at a 22.5792 MHz
+root those stock dividers give 22.05 kHz. The debugfs `anaclk_1 = 22,579,200` is the rate the
+stock framework *was told* (`clk_set_rate` in the board file); with PLL4 in bypass nothing
+measures the pad, so the framework reports the configured value. The register dump and the
+measured sample rate are the ground truth: **anaclk1 = 45158400**, PLL4 bypassed from CLK1 as
+stock runs it.
+The KB passage holds both figures: the multiplier's 45.1584 MHz `MCK` "[f]eeding i.MX6Q pin D7
+(`CLK1_P` / `anaclk_1`)" `[OBSERVED-SCHEMATIC]`, and the same paragraph's "master audio clock
+**22,579,200 Hz** `[OBSERVED-HW-LIVE]`" — the latter is the debugfs software rate, the former the
+physical pad. My round-2 "correction" to 22579200 (and its pm=31/127 re-derivation via PLL4 at
+722.5344 MHz) was arithmetically sound but describes an arrangement the hardware does not
+implement; it is withdrawn. The drift argument also stands: with CLKO off, the codecs take MCLK
+from the board oscillator, so synthesizing SSI clocks from PLL4's 24 MHz reference would free-run
+LRCK against MCLK (slipping MCLK/LRCK ratio, ACKS re-detection clicks) — PLL4 stays bypassed.
+**Correction applied to the DTS:** `anaclk1` and the three SSI `assigned-clock-rates` are 45158400,
+with the hardware measurement documented in place. One scope probe on the CY2302 output at an
+audio HIL confirms the pad rate directly; with the node now matching the measured hardware it is
+expected, not load-bearing.
 
 ### F6 (MINOR) — panel mapping documented two ways
 `panel_cwx4352` declares `data-mapping = "jeida-18"` while `&ldb`'s channel declares
@@ -294,9 +289,11 @@ pad identity against stock — the pad list is now part of the checklist.
 1. Stage 5B: SSI1..3 / ECSPI1..3 DMA probes clear; ALSA Triple-SSI cards; `/dev/spidev*`;
    `sp16-dsf-probe` (`ERR-11` pin 133 = 0, `RED-09` teardown); `sp16-rt-tune` Core-1 affinity;
    `cyclictest p99 < 150 µs` on Core 3.
-2. Audio wire truth (F5/F21): scope the CY2302 output (22.5792 expected at the pad; the 45.1584 MHz
-   figure is the converters' MCK net), then SSI1 BICK (11.2896 = 256fs) and SSI2/3 BICK (2.8224 = 64fs);
-   confirm SSI1's STMSK reads `0xffff0000` (slots 0–15 active) before the first tone.
+2. Audio wire truth (F5/F21): scope the CY2302 output (timed against an external reference:
+   44,099.87 Hz measured on all three SSIs in PR #14's hardware run, stock at 44,104 Hz — the pad
+   rate is settled at 45.1584 MHz, PLL4 bypassed), then SSI1 BICK (11.2896 = 256fs) and
+   SSI2/3 BICK (2.8224 = 64fs); confirm SSI1's STMSK reads `0xffff0000` (slots 0–15 active)
+   before the first tone.
 3. eMMC negotiated mode at enumeration (F2, residual only): which 3.3 V mode the card took.
 4. Front USB-A stick re-enumeration post-kexec (F3) and the VBUS switch line.
 5. Thermal (F1, downgraded): confirm the zone registers and trips read correctly; the optional
@@ -309,9 +306,10 @@ pad identity against stock — the pad list is now part of the checklist.
 Every committed fix on `review/driver-stability` re-verified against datasheet, stock-GPL and
 mainline-source evidence. The adversarial audit corrected three findings of the first pass: the
 thermal zone registers without cpufreq (F1 — only passive cooling is inert, the critical-trip shutdown
-protects), the eMMC host cannot offer 1.8 V signaling at all (F2 — withdrawn), and the anaclk1 node now
-carries the observed 22.5792 MHz pad value (F5 — the 45.1584 figure is the converters' MCK net, and
-the re-derived divider search hits both BCLKs exactly from the 22.5792 root). A second KB sweep added
+protects), the eMMC host cannot offer 1.8 V signaling at all (F2 — withdrawn), and the anaclk1 node
+carried the observed 22.5792 MHz pad value in round 2 — **reversed in round 4 by tristantinus's live
+register dump** (F5: the pad is 45.1584 MHz, PLL4 bypassed; the debugfs is the configured software
+rate). A second KB sweep added
 F17–F20 (VBUS enable = GPIO4_IO15, MIDI_PASS low = UART2-safe, WDOG1 pad = T2/GPIO1_IO09,
 `SD3_RST` = D15/GPIO7_IO08) and live-reverified the pinned SDMA firmware (F16). The DSF topology question
 is closed by the stock audmux decode (F4, decision recorded). Remaining pre-HIL actions are the Stage 5B
