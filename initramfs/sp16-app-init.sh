@@ -24,9 +24,23 @@ export PATH
 umask 022
 
 SELF_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
-LIB=${SP16_BOOTLIB:-$SELF_DIR/sp16-bootlib.sh}
+LIB=$SELF_DIR/sp16-bootlib.sh
+[ "$$" != 1 ] && [ -n "${SP16_BOOTLIB:-}" ] && LIB=$SP16_BOOTLIB
 # shellcheck source=sp16-bootlib.sh
-. "$LIB" || { echo "SP16_K612_ERR: cannot load $LIB"; while :; do sleep 3600; done; }
+. "$LIB" || { echo "SP16_K612_ERR: cannot load $LIB, restarting"; sync; sleep 3; reboot -f; while :; do sleep 3600; done; }
+
+# Kernel command-line words like NAME=value become PID 1's environment, so an
+# app.ini cmdline= could set the test hooks below. As PID 1 they are ignored,
+# except SP16_REBOOT_CMD=true (tools/qemu-init612.sh --fallback).
+if [ "$$" = 1 ]; then
+    for v in SP16_SANDBOX_MODE SP16_PROC_ROOT SP16_SYS_ROOT SP16_RUN_DIR SP16_MNT SP16_FB_DEV \
+        SP16_FB_TOOL SP16_SPLASH_TOOL SP16_WDOG_TOOL SP16_IP_CMD SP16_DROPBEAR_BIN \
+        SP16_DROPBEAR_KEYS SP16_UDHCPC_SCRIPT SP16_CGI_SRC SP16_EMMC_DEV SP16_APP_GOOD_SEC \
+        SP16_BOOTLIB; do
+        unset "$v"
+    done
+    [ "${SP16_REBOOT_CMD:-}" = true ] || unset SP16_REBOOT_CMD
+fi
 
 SANDBOX=${SP16_SANDBOX_MODE:-0}
 PROC_ROOT=${SP16_PROC_ROOT:-/proc}
@@ -207,12 +221,11 @@ finish() {
 }
 
 # ---- 2. storage -------------------------------------------------------------
-find_usb_part() {   # first partition of the first USB disk (or the disk itself)
+find_usb_disk() {   # the first USB disk's name (sda, ...)
     for fu_b in "$SYS_ROOT"/block/sd*; do
         [ -e "$fu_b" ] || continue
         case "$(readlink -f "$fu_b" 2>/dev/null)" in */usb*) ;; *) continue ;; esac
-        fu_n=${fu_b##*/}
-        if [ -e "$fu_b/${fu_n}1" ]; then echo "/dev/${fu_n}1"; else echo "/dev/$fu_n"; fi
+        echo "${fu_b##*/}"
         return 0
     done
     return 1
@@ -224,27 +237,37 @@ mount_storage() {
         log "sandbox: using $MNT as the $SRC volume"
         return 0
     fi
-    ms_dev=""
-    ms_i=0
-    while [ $ms_i -lt 150 ]; do      # 15 s: the eMMC is fast, a stick needs USB enumeration
+    mkdir -p "$MNT"
+    # 15 s: the eMMC is there at once, a stick needs USB enumeration. A USB
+    # disk shows up before its partition table is read: the whole disk is only
+    # tried when no partition 1 has appeared 3 s after the disk.
+    ms_end=$(( $(now_s) + 15 ))
+    ms_disk_at=""
+    ms_last=""
+    while :; do
+        ms_dev=""
         if [ "$SRC" = emmc ]; then
             [ -b "$EMMC_DEV" ] && ms_dev=$EMMC_DEV
-        else
-            ms_dev=$(find_usb_part) || ms_dev=""
-            [ -n "$ms_dev" ] && [ ! -b "$ms_dev" ] && ms_dev=""
+        elif ms_n=$(find_usb_disk); then
+            [ -n "$ms_disk_at" ] || ms_disk_at=$(now_s)
+            if [ -e "$SYS_ROOT/block/$ms_n/${ms_n}1" ] && [ -b "/dev/${ms_n}1" ]; then
+                ms_dev=/dev/${ms_n}1
+            elif [ $(( $(now_s) - ms_disk_at )) -ge 3 ] && [ -b "/dev/$ms_n" ]; then
+                ms_dev=/dev/$ms_n
+            fi
         fi
-        [ -n "$ms_dev" ] && break
-        sleep 0.1 2>/dev/null || sleep 1
-        ms_i=$((ms_i + 1))
+        if [ -n "$ms_dev" ]; then
+            if mount -t vfat -o rw,noatime,umask=022 "$ms_dev" "$MNT" 2>/dev/null; then
+                MOUNTED=1
+                log "SP16_K612_MOUNT: $ms_dev ($SRC) on $MNT read-write"
+                return 0
+            fi
+            ms_last=$ms_dev
+        fi
+        [ "$(now_s)" -lt "$ms_end" ] || break
+        sleep 0.2 2>/dev/null || sleep 1
     done
-    [ -n "$ms_dev" ] || { log "no $SRC volume appeared"; return 1; }
-    mkdir -p "$MNT"
-    if mount -t vfat -o rw,noatime,umask=022 "$ms_dev" "$MNT" 2>/dev/null; then
-        MOUNTED=1
-        log "SP16_K612_MOUNT: $ms_dev ($SRC) on $MNT read-write"
-        return 0
-    fi
-    log "cannot mount $ms_dev as vfat"
+    if [ -n "$ms_last" ]; then log "cannot mount $ms_last as vfat"; else log "no $SRC volume appeared"; fi
     return 1
 }
 open_session_log() {
@@ -276,7 +299,8 @@ net_up() {
     done
     nu_how=""
     if [ "$nu_c" = 1 ] && command -v udhcpc >/dev/null 2>&1 && [ -x "$UDHCPC_SCRIPT" ]; then
-        if udhcpc -i eth0 -f -q -n -t 3 -T 2 -s "$UDHCPC_SCRIPT" >> "$INIT_LOG" 2>&1; then
+        # -n: give up after 3 tries; with a lease it goes to the background and renews
+        if udhcpc -i eth0 -n -t 3 -T 2 -p "$RUN/udhcpc.pid" -s "$UDHCPC_SCRIPT" >> "$INIT_LOG" 2>&1; then
             nu_how=dhcp
         fi
     fi
@@ -495,6 +519,11 @@ while alive "$APP_PID"; do
         else
             log "cannot write k612.boots"
         fi
+    fi
+    # the app's output is in RAM: keep it under 1 MiB (contract 7: logs capped)
+    if [ "$(wc -c < "$APP_LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+        tail -n 2000 "$APP_LOG" > "$APP_LOG.tmp" 2>/dev/null && cat "$APP_LOG.tmp" > "$APP_LOG"
+        rm -f "$APP_LOG.tmp"
     fi
     sleep 1
 done

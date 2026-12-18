@@ -176,7 +176,9 @@ chmod 0644 "$ROOTFS_DIR/etc/sp16-bootlib.sh"
 mkdir -p "$ROOTFS_DIR/mnt"
 # build id: the init scripts' content hash (printed at start, to tell images apart)
 cat "$SCRIPT_DIR/init" "$SCRIPT_DIR/sp16-app-init.sh" "$SCRIPT_DIR/sp16-bootlib.sh" \
-    "$SCRIPT_DIR/stage3_init.c" | sha256sum | cut -c1-12 > "$ROOTFS_DIR/etc/sp16-build-id"
+    "$SCRIPT_DIR/sp16-udhcpc.sh" "$SCRIPT_DIR/sp16-status.cgi" "$SCRIPT_DIR/stage3_init.c" \
+    "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" "$SCRIPT_DIR/splash/sp16-splash.c" \
+    | sha256sum | cut -c1-12 > "$ROOTFS_DIR/etc/sp16-build-id"
 
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOTFS_DIR/etc/passwd"
 printf 'root:x:0:\n' > "$ROOTFS_DIR/etc/group"
