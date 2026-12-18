@@ -122,7 +122,7 @@ static int write_irq_affinity(const char *irq_dir, const char *irq_str, uint32_t
 		return -EINVAL;
 	}
 
-	fd = open(aff_path, O_WRONLY | O_CLOEXEC);
+	fd = open(aff_path, O_WRONLY | O_TRUNC | O_CLOEXEC);
 	if (fd < 0) {
 		if (errno == ENOENT || errno == EACCES || errno == EPERM ||
 		    errno == EROFS) {
@@ -251,7 +251,7 @@ static int disable_rt_throttling(const char *rt_runtime_file, int *applied_out)
 		return -EINVAL;
 	}
 
-	fd = open(rt_runtime_file, O_WRONLY | O_CLOEXEC);
+	fd = open(rt_runtime_file, O_WRONLY | O_TRUNC | O_CLOEXEC);
 	if (fd < 0) {
 		if (errno == ENOENT || errno == EACCES || errno == EPERM ||
 		    errno == EROFS) {
