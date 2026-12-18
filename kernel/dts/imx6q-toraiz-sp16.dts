@@ -39,9 +39,12 @@
 		#size-cells = <1>;
 		ranges;
 
-		ramoops@4ff00000 {
+		/* Round 10 (F13): relocated below stock U-Boot's
+		 * warm-reset relocation 0x4ff00000 so crash logs survive
+		 * a WDOG1 reset. Candidate window above stock MemTotal. */
+		ramoops@4f000000 {
 			compatible = "ramoops";
-			reg = <0x4ff00000 0x00100000>;
+			reg = <0x4f000000 0x00100000>;
 			record-size = <0x20000>;
 			console-size = <0x40000>;
 			ftrace-size = <0x20000>;

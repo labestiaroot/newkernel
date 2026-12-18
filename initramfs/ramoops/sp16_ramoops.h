@@ -2,7 +2,7 @@
 /*
  * sp16_ramoops.h - SP-16 DDR3 upper-RAM ramoops probe record ABI & bounds
  *
- * Shared 32-byte little-endian record layout at 0x4FF00000..0x4FFFFFFF (1 MiB)
+ * Shared 32-byte little-endian record layout at 0x4F000000..0x4F0FFFFF (1 MiB)
  * for Zero-UART post-reset crash/boot stage telemetry.
  */
 
@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define SP16_RAMOOPS_PHYS_BASE    0x4FF00000U
+#define SP16_RAMOOPS_PHYS_BASE    0x4F000000U
 #define SP16_RAMOOPS_SIZE         0x00100000U
 #define SP16_RAMOOPS_PROBE_MAGIC  0x53503136U
 #define SP16_RAMOOPS_VERSION      1U

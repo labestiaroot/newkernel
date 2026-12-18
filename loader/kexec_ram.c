@@ -196,7 +196,7 @@ MODULE_PARM_DESC(wdt_timeout_sec, "Optional pre-jump WDOG1 MMIO timeout in secon
 static unsigned int ramoops_probe = 0U;
 #ifndef SP16_HOST_TEST
 module_param(ramoops_probe, uint, 0444);
-MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FFFF000 (0|1)");
+MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4F0FF000 (0|1)");
 #endif
 
 typedef void (*sp16_setup_mm_fn_t)(char mode);
