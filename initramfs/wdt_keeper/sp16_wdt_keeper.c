@@ -150,7 +150,10 @@ int main(int argc, char **argv)
 			char buf[64];
 			int len = snprintf(buf, sizeof(buf), "%ld\n", (long)getpid());
 			if (len > 0) {
-				(void)write(pfd, buf, (size_t)len);
+				ssize_t w = write(pfd, buf, (size_t)len);
+				if (w < 0) {
+					/* handle or ignore explicitly */
+				}
 			}
 			close(pfd);
 		}
@@ -161,7 +164,10 @@ int main(int argc, char **argv)
 		if (sp16_wdt_stop != 0) {
 			break;
 		}
-		(void)write(fd, "1", 1);
+		ssize_t w = write(fd, "1", 1);
+		if (w < 0) {
+			/* handle or ignore explicitly */
+		}
 		if (sp16_wdt_stop != 0) {
 			break;
 		}
