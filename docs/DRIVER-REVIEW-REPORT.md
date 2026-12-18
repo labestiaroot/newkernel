@@ -2,9 +2,9 @@
 id: driver-review-report
 title: "Driver Review Report: review/driver-stability verification pass"
 type: review-report
-version: "1.2.0"
+version: "1.3.0"
 status: active
-date: "2026-12-17"
+date: "2026-12-18"
 branch: "review/driver-stability"
 base_commit: "6fffde3"
 clean_room_policy: "INV-FW-03"
@@ -19,7 +19,10 @@ clean_room_policy: "INV-FW-03"
 > surface the first pass did not cover, and in **Round 6** resolved the rebase patch conflict (`0001`/`0003`),
 > isolated the AK4452 Note-34 regmap cap (`0007`), constrained `imx-sp16` to 44.1 kHz with OF-node cleanup (`0008`),
 > upgraded `sp16.config`/DTS for 1 kHz RT tick, USB audio/MIDI, exFAT/HID/SysRq, Core-3 `irqaffinity`, and the
-> front USB-A VBUS regulator, and added deep-audit findings **F31–F41**.
+> front USB-A VBUS regulator, added **Round 7** (`0009`–`0010`, `RXTL=1` PIO MIDI, stock `I2C1`/`LDB-WVGA`/`uSDHC3`,
+> `sp16-rt-tune --apply`), and in **Round 8** hardened end-to-end low-latency dropout-free audio (`0011` configurable
+> SSI FIFO watermark = `<4>`, active `threadirqs`, `RCU_BOOST_DELAY=50` + RT config trims, Core-2 USB IRQ routing,
+> and Core-1 audio IRQ thread prio-90 boosting + `sched_rt_runtime_us = -1`), documenting **F46–F50**.
 >
 > **Method and sources:** KB datasheet texts (AK4458/AK4452/AK5386/AD7147/DAC7811/CY2302/PFUZE100/
 > IMX6DQCEC/LAN8720A/M16C64A), stock 3.0.101 GPL (`imx-ak4458.c`, `imx-ak4452.c`, `board-mx6q_sabresd.c`,
@@ -449,15 +452,70 @@ Added `--apply [--proc-interrupts <file>] [--irq-dir <dir>]` to [`initramfs/rt_a
 so userspace can apply `sp16_irq_affinity_mask_for_name()` (Core 0/1/2, keeping Core 3 0-IRQ) directly to
 `/proc/irq/<N>/smp_affinity` at boot while cleanly skipping non-migratable per-CPU/IPI IRQs.
 
+### F46 (AUDIO STABILITY — FIXED in Round 8, `0011` + DTS) — Configurable `fsl_ssi` FIFO watermark (`<4>`)
+On i.MX6Q SSI 15-word FIFOs, `SFCSR.TFWM0` requests TX DMA when `>= wm` slots are empty and `SFCSR.RFWM0`
+requests RX DMA when `>= wm` words are present. Stock mainline `fsl_ssi.c:1587` hardcodes `fifo_watermark = 8` and
+`dma_maxburst = 8`, leaving only `15 - 8 = 7` words (`9.9 µs` on `SSI1` 16ch × 16-bit TDM256 @ 44.1 kHz) of hardware
+FIFO headroom before underrun (`TUE0`), and sets ALSA `period_bytes_min = maxburst × 8 = 64` bytes.
+**Fix:** [`kernel/patches/0011-asoc-fsl-ssi-configurable-fifo-watermark.patch`](../kernel/patches/0011-asoc-fsl-ssi-configurable-fifo-watermark.patch)
+adds optional DT property `fsl,fifo-watermark` (validated `1 .. fifo_depth - 2`), and `&ssi1..3` in
+[`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) set `fsl,fifo-watermark = <4>;`:
+- Increases TX underrun and RX overrun margin from 7 to **11 words** (`15.6 µs` on `SSI1`, `124.7 µs` on `SSI2/3`, **+57% headroom**);
+- Uses power-of-2 4-word bursts dividing 16ch TDM evenly and halves `period_bytes_min` to 32 bytes;
+- Preserves single-FIFO ROM-script SDMA compatibility.
+
+### F47 (RT LATENCY — FIXED in Round 8, DTS + `launch-kernel.sh`) — Active `threadirqs` & kexec cmdline parity
+1. Although `CONFIG_IRQ_FORCED_THREADING=y` was enabled in `sp16.config`, Linux `6.12.120` `kernel/irq/manage.c:28-36`
+   leaves `force_irqthreads_key` disabled at runtime unless `threadirqs` is on the kernel command line. Without it,
+   FEC Ethernet, IPU DRM display, USB EHCI, eMMC SDHCI, SPI, and I2C handlers run in hard-IRQ context and preempt
+   `SCHED_FIFO` audio threads on Cores 0–2.
+2. When [`bootmenu-app/launch-kernel.sh`](../bootmenu-app/launch-kernel.sh) constructs a fallback `CMDLINE` for
+   `sp16_fb_paddr=` or `fec.macaddr=`, `kexec_ram.ko` overrides DTB `chosen/bootargs`, which previously dropped
+   `irqaffinity=0-2`.
+**Fix:** Added `threadirqs` to `chosen/bootargs` (`"nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs"`) and
+aligned both fallback `CMDLINE` paths in `launch-kernel.sh` to preserve `irqaffinity=0-2 threadirqs`.
+
+### F48 (RT KERNEL CONFIG — FIXED in Round 8, `sp16.config`) — RCU boost delay, RT cgroups, PM debug, and KSM
+Verified against pristine `v6.12.120` Kconfig and `imx_v6_v7_defconfig`:
+- `CONFIG_RCU_BOOST_DELAY=50`: lowers RCU priority-boost delay from 500 ms (`kernel/rcu/Kconfig:215`) to 50 ms
+  for 10× faster recovery of preempted RCU readers under heavy RT audio load;
+- `# CONFIG_RT_GROUP_SCHED is not set`: prevents cgroup RT bandwidth blocks for userspace `SCHED_FIFO` audio apps;
+- `# CONFIG_SCHED_AUTOGROUP is not set`: removes desktop TTY session grouping scheduling variance;
+- `# CONFIG_PM_DEBUG is not set`: overrides `imx_v6_v7_defconfig` `PM_DEBUG`/`PM_TEST_SUSPEND` debug overhead;
+- `# CONFIG_KSM is not set`: eliminates periodic Kernel Samepage Merging scan/page-fault jitter.
+
+### F49 (RT ISOLATION — FIXED in Round 8, `sp16_rt_guard.c` + `sp16-rt-tune.c`) — Core-2 USB IRQs, prio-90 DMA/SSI IRQ threads, RT unthrottling
+1. Verified in `v6.12.120` `drivers/usb/chipidea/ci_hdrc_imx.c:350` that ChipIdea registers IRQ names via
+   `dev_name(&pdev->dev)` (`2184000.usb` / `2184200.usb`), which missed `core2_names[]` (`ehci`, `ci_hdrc`) and fell
+   through to Core 0. Added `"2184000"`, `"2184200"`, and PR #20's `"s1r72"` to `core2_names[]` in
+   [`sp16_rt_guard.c`](../initramfs/rt_audio/sp16_rt_guard.c).
+2. Under `threadirqs`, all threaded IRQs default to `SCHED_FIFO` priority 50 (`kernel/irq/manage.c:1315`), allowing
+   user RT threads or sibling IRQ threads on Core 1 to preempt `sdma`/`ssi` completion and stall cyclic `BD_DONE` refill
+   (`imx-sdma.c:914`). Additionally, Linux's default `sched_rt_runtime_us = 950000` imposes a 50 ms/s RT throttling blackout.
+   Upgraded `sp16-rt-tune --apply` (with optional `--proc-root <dir>` and `--rt-runtime-file <path>`) to boost
+   Core-1 `irq/*-sdma*` and `irq/*-ssi*` kernel threads to `SCHED_FIFO` priority 90 (`sched_setscheduler` under
+   `#ifdef __linux__`) and write `-1` to `/proc/sys/kernel/sched_rt_runtime_us`.
+
+### F50 (VERIFIED AUDIO DMA/CODEC INVARIANTS — Round 8 audit)
+First-hand inspection of `v6.12.120` audio/DMA sources confirms three load-bearing dropout protections already hold:
+1. `include/linux/dma/imx-dma.h:47-51` defines `DMA_PRIO_HIGH = 0`, `DMA_PRIO_MEDIUM = 1`, `DMA_PRIO_LOW = 2`,
+   and `imx6qdl.dtsi` already configures `ssi1`–`ssi3` at priority `0` (highest SDMA hardware priority `3`), above
+   `ecspi1`/`ecspi3` (`1`/`2` -> hardware priority `2`/`1`).
+2. `drivers/dma/imx-sdma.c:893-901` invokes cyclic PCM callbacks (`snd_pcm_period_elapsed()`) directly from
+   interrupt context with byte-accurate `residue` (`sdma_tx_status()`), avoiding tasklet deferral and `SNDRV_PCM_INFO_BATCH`.
+3. `sound/soc/codecs/ak4458.c:696,811,825` keeps `idle_bias_on = 1` on `ak4458`/`ak4452`, preventing costly I2C
+   runtime-suspend regcache resync stalls between streams (in addition to `0003`'s `NOPM` DAC widgets and soft-mute bypass).
+
 ---
 
-## 3. HIL checklist (consolidated: W7 open items + Rounds 6–7)
+## 3. HIL checklist (consolidated: W7 open items + Rounds 6–8)
 
-1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; verify `0009` leaves clean SSI masks across kexec;
-   ALSA Triple-SSI cards (`ak4458audio`, `ak4452audio`); `/dev/spidev*` (after PR #19 panel pads);
-   confirm 44.1 kHz constraint (`0008`) and AK4452 regmap (`0007`, `0x07=0x03` POR); `sp16-dsf-probe`
-   (`ERR-11` pin 133 = 0, `RED-09` teardown); run `sp16-rt-tune --apply` + `irqaffinity=0-2`;
-   measure Core-3 `cyclictest p99 < 150 µs` (plus A/B `threadirqs`).
+1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; verify `0009` leaves clean SSI masks across kexec and `0011` programs
+   `SFCSR` watermarks to `4` (`0x00440044` on SSI1–3); ALSA Triple-SSI cards (`ak4458audio`, `ak4452audio`); `/dev/spidev*`
+   (after PR #19 panel pads); confirm 44.1 kHz constraint (`0008`) and AK4452 regmap (`0007`, `0x07=0x03` POR);
+   `sp16-dsf-probe` (`ERR-11` pin 133 = 0, `RED-09` teardown); verify `irqaffinity=0-2 threadirqs` is active, run
+   `sp16-rt-tune --apply` (confirm `rt_irqs_boosted > 0`, `rt_runtime=unthrottled`, `2184000.usb` -> Core 2 `0x4`), and
+   measure zero-xrun playback/capture at 32/64-frame periods plus Core-3 `cyclictest p99 < 150 µs`.
 2. Audio wire truth (F5/F21/F39): scope CY2302 output (45.1584 MHz, PLL4 bypassed), SSI1 BICK
    (11.2896 MHz = 256fs), SSI2/3 BICK (2.8224 MHz = 64fs); confirm SSI1 STMSK reads `0xffff0000` and
    SSI2/3 STMSK/SRMSK read `0` (`0009`); later evaluate `IMX_DMATYPE_SSI_DUAL` (`10`) once SDMA RAM
@@ -478,12 +536,15 @@ so userspace can apply `sp16_irq_affinity_mask_for_name()` (Core 0/1/2, keeping 
 
 ## 4. Bottom line
 
-Rounds 6–7 brought the patch queue, config, DTS, and RT tooling to full spec and performance parity:
-`0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
+Rounds 6–8 brought the patch queue, config, DTS, loader, and RT tooling to spec parity and hard real-time dropout
+resilience: `0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
 (preserving `0x07 = 0x03` POR), `imx-sp16` locked to 44.1 kHz with LIFO `devm` cleanup in [`0008`](../kernel/patches/0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch),
 `fsl_ssi` kexec register sanitization and pre-IRQ init in [`0009`](../kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch),
 sub-ms `uart2` DIN MIDI RX trigger (`RXTL=1`, PIO) in [`0010`](../kernel/patches/0010-serial-imx-low-latency-rx-trigger.patch),
-`CONFIG_HZ_1000`, built-in USB audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in
-[`sp16.config`](../kernel/configs/sp16.config), `irqaffinity=0-2`, `reg_usb_otg_vbus`, 300 kHz `i2c1`, stock
-`LDB-WVGA` timings, and 100 MHz `usdhc3` drive in [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts),
-and live `--apply` HAL-04 IRQ partitioning in [`sp16-rt-tune.c`](../initramfs/rt_audio/sp16-rt-tune.c).
+configurable SSI FIFO watermark (`fsl,fifo-watermark = <4>`, +57% underrun margin) in [`0011`](../kernel/patches/0011-asoc-fsl-ssi-configurable-fifo-watermark.patch),
+`CONFIG_HZ_1000`, `CONFIG_RCU_BOOST_DELAY=50`, `!RT_GROUP_SCHED`/`!SCHED_AUTOGROUP`/`!PM_DEBUG`/`!KSM`, built-in USB
+audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in [`sp16.config`](../kernel/configs/sp16.config),
+`irqaffinity=0-2 threadirqs` synced between [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) and
+[`launch-kernel.sh`](../bootmenu-app/launch-kernel.sh), `reg_usb_otg_vbus`, 300 kHz `i2c1`, stock `LDB-WVGA` timings, and
+100 MHz `usdhc3` drive in the DTS, and Core-2 USB IRQ routing plus Core-1 prio-90 audio IRQ boosting and RT
+unthrottling in [`sp16_rt_guard.c`](../initramfs/rt_audio/sp16_rt_guard.c) / [`sp16-rt-tune.c`](../initramfs/rt_audio/sp16-rt-tune.c).
