@@ -6,3 +6,5 @@
 0004-asoc-fsl-ssi-fixed-baudclk.patch
 0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
+0007-asoc-ak4458-cap-ak4452-regmap.patch
+0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
