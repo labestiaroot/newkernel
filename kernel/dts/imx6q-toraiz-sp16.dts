@@ -193,6 +193,16 @@
 	};
 };
 
+/* Unused on SP-16: ASRC audio converter (CONFIG_SND_SOC_FSL_ASRC disabled) */
+&asrc {
+	status = "disabled";
+};
+
+/* Unused on SP-16: APBH DMA serves only raw NAND (&gpmi disabled, ZERO-FLASH) */
+&dma_apbh {
+	status = "disabled";
+};
+
 &audmux {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_audmux>;
@@ -666,6 +676,15 @@
 			};
 		};
 	};
+};
+
+/*
+ * SP-16 drives a single 800x480 LVDS panel via IPU1 DI0 only. Disable IPU2 so
+ * imx-ipuv3-core does not power/clock the second IPU or register an unused CRTC
+ * (drm_of_component_probe skips unavailable ports cleanly).
+ */
+&ipu2 {
+	status = "disabled";
 };
 
 &ldb {

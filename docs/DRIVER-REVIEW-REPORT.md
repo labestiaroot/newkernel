@@ -2,7 +2,7 @@
 id: driver-review-report
 title: "Driver Review Report: review/driver-stability verification pass"
 type: review-report
-version: "1.6.2"
+version: "1.6.3"
 status: active
 date: "2026-12-18"
 branch: "review/driver-stability"
@@ -23,9 +23,11 @@ clean_room_policy: "INV-FW-03"
 > `sp16-rt-tune --apply`), and in **Round 8** hardened end-to-end low-latency dropout-free audio (`0011` configurable
 > SSI FIFO watermark = `<4>`, active `threadirqs`, `RCU_BOOST_DELAY=50` + RT config trims, Core-2 USB IRQ routing,
 > and Core-1 audio IRQ thread prio-90 boosting + `sched_rt_runtime_us = -1`), documenting **F46–F50**, and in
-> **Rounds 9–16** folded PR #19/#20, reconciled Tristantinus's PR #24 hardware feedback, eliminated HIGHMEM via
+> **Rounds 9–17** folded PR #19/#20, reconciled Tristantinus's PR #24 hardware feedback, eliminated HIGHMEM via
 > `VMSPLIT_2G`, switched to pure ARMv7-A (`!ARCH_MULTI_V6`) codegen/barriers/`TPIDRURO`, trimmed unused SoC/driver
-> built-ins and USB console noise, and audited SoC/DMA/FEC/SPI/audio/USB/I2C/MMC/RCU/VFP invariants (**F51–F57**).
+> built-ins and USB console noise, audited SoC/DMA/FEC/SPI/audio/USB/I2C/MMC/RCU/VFP invariants (**F51–F57**),
+> fixed the `0012` S1R72V27 hunk-header truncation bug (**F58**), and tuned hot-path/thermal headroom toward
+> 40–45 °C (**F59–F60**).
 >
 > **Method and sources:** KB datasheet texts (AK4458/AK4452/AK5386/AD7147/DAC7811/CY2302/PFUZE100/
 > IMX6DQCEC/LAN8720A/M16C64A), stock 3.0.101 GPL (`imx-ak4458.c`, `imx-ak4452.c`, `board-mx6q_sabresd.c`,
@@ -643,9 +645,51 @@ Verified first-hand in `v6.12.120` `arch/arm/configs/imx_v6_v7_defconfig:15-26,2
    `arm-linux-gnueabihf-gcc -static -std=c99 -Wall -Wextra -Werror -O2` (hard-float VFPv3, enabling real
    `vmrs`/`vmsr fpscr` in `sp16_fpscr_enable_current_thread()`).
 
+### F58 (CRITICAL BUG FIX — `0012` `s1r72v27_udc.c` HUNK-HEADER TRUNCATION — Round 17)
+1. CI Wave 4 compilation of `bf5650b` revealed 3 `-Wunused-function` warnings in `s1r72v27_udc.c`
+   (`s1r72xxx_usbc_probe`, `s1r72xxx_usbc_remove`, `s1r72xxx_usbc_shutdown`).
+2. Root cause: Round 9's F40 hardening added 18 lines to `s1r72v27_udc.c` in
+   [`0012`](../kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch) without updating `@@ -0,0 +1,5356 @@`
+   (actual 5374 lines), causing `patch -p1` to stop at line 5356 and silently drop `s1r72xxx_usbcd_driver`,
+   `module_platform_driver(s1r72xxx_usbcd_driver)`, and `MODULE_LICENSE("GPL")` so USB-B never registered.
+3. Fixed the hunk header to `@@ -0,0 +1,5374 @@`; verified `usbc_lsi_init()` returns `-ENODEV` in <= 30 µs on
+   unpopulated QEMU `sabrelite`.
+
+### F59 (THERMAL 40–45 °C & LOW-LATENCY HOT-PATH TUNING — Round 17)
+1. `CONFIG_HZ_1000=y` -> `CONFIG_HZ_250=y` in [`sp16.config`](../kernel/configs/sp16.config): first-hand audit of
+   `v6.12.120` `kernel/time/tick-sched.c:1200-1208` shows `nohz_full=3` causes `can_stop_idle_tick(0, ts)` to
+   always return `false` on `CPU 0` (`tick_do_timer_cpu`). Switching to `250 Hz` cuts mandatory Core-0
+   `WFI`/PL310 standby wakeups and Core-1/2 tick interruptions 4× with zero audio/MIDI latency penalty (SDMA
+   IRQ-driven PCM, sub-µs `HIGH_RES_TIMERS` + `SND_SEQ_HRTIMER_DEFAULT`, `PREEMPT`).
+2. Disabled unused silicon blocks defaulting to `status = "okay"` in `imx6q.dtsi`/`imx6qdl.dtsi` in
+   [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts): `&ipu2` (second IPU; `drm_of_component_probe()`
+   at `drivers/gpu/drm/drm_of.c:133` skips unavailable ports cleanly), `&asrc` (`CONFIG_SND_SOC_FSL_ASRC` off),
+   and `&dma_apbh` (serves only raw NAND; `&gpmi` disabled).
+3. Disabled Cortex-A9 `# CONFIG_HARDEN_BRANCH_PREDICTOR is not set` (`BPIALL` on every `switch_mm`,
+   `arch/arm/mm/proc-v7.S:613`) and `# CONFIG_HARDEN_BRANCH_HISTORY is not set` for this dedicated single-user
+   hardware audio sampler.
+4. Disabled unused hot-path runtime hooks/subsystems: `NETFILTER`, `BPF_SYSCALL`, `CGROUP_BPF`, `KPROBES`,
+   `QUOTA`, `TEE`, `OPTEE`, `RC_CORE`, `USB_CHIPIDEA_UDC` (`&usbotg`/`&usbh1` host-only), `SCSI_LOGGING`.
+
+### F60 (40–45 °C THERMAL ARCHITECTURE & HIL-GATED FALLBACK LEVERS — Round 17)
+1. Verified active baseline power-saving features: `cpu_v7_do_idle()` (`arch/arm/mm/proc-v7.S:78`) executes
+   `dsb; wfi` (gating idle Cortex-A9 core clocks), `arch/arm/mm/cache-l2x0.c:1280` enables
+   `L310_DYNAMIC_CLK_GATING_EN | L310_STNDBY_MODE_EN` by default, `clk_disable_unused()` gates unused IP blocks,
+   and `imx_thermal` (`drivers/thermal/imx_thermal.c:575,658`) probes cleanly with `CONFIG_CPU_FREQ` off (exposing
+   `/sys/class/thermal/thermal_zone0/temp` and arming critical thermal shutdown).
+2. Stock `3.0.101` runs `39–42 °C` at `996 MHz / 1.25 V` because its BSP idle enters `WAIT_UNCLOCKED` when all
+   cores are idle, whereas mainline pins `# CONFIG_CPU_IDLE is not set` (Wave 7 `FEC_OPEN_1` freeze + `ERR006687`
+   + `test_wave4_mainline.py:682`) and `# CONFIG_CPU_FREQ is not set` (`test_wave8_silicon_audio.py:832`).
+3. If live hardware `thermal_zone0/temp` still exceeds `45 °C`, two HIL-gated fallback levers exist:
+   - **Fixed `792 MHz` OPP** (~20% lower dynamic ARM power at `1.25 V`, or ~33% lower at `1.15 V` on `PFUZE100 SW1AB`,
+     with zero dynamic DVFS audio dropout jitter — preferred over `ondemand` scaling).
+   - **Safe `cpuidle-imx6q` `WAIT_UNCLOCKED` when `eth0` is down** (~0.3–0.5 W / ~3–6 °C idle reduction; requires
+     proving `CCM_CLPCR=0x79` prevents Wave 7 freeze, noting `fec_main.c` `ERR006687` disables `WAIT_UNCLOCKED`
+     while `eth0` is up, plus coordinated `test_wave4_mainline.py` update).
+
 ---
 
-## 3. HIL checklist (consolidated: W7 open items + Rounds 6–16)
+## 3. HIL checklist (consolidated: W7 open items + Rounds 6–17)
 
 1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; confirm `VMSPLIT_2G` (`0` HighTotal, 1 GiB DDR3 in lowmem) and
    evaluate adding `&sdma { iram = <&ocram>; };` (`"alloc bd from iram."`, **F54**) alongside dual-FIFO type `22`;
@@ -664,7 +708,9 @@ Verified first-hand in `v6.12.120` `arch/arm/configs/imx_v6_v7_defconfig:15-26,2
 4. Front USB-A stick re-enumeration post-kexec (F3/F17): verify `reg_usb_otg_vbus` (`GPIO4_IO15`
    active-HIGH) eliminates error `-71`; verify USB audio/MIDI + exFAT + HID devices enumerate cleanly.
 5. eMMC negotiated 3.3 V mode (HS52 vs DDR52) with `0x170b1` drive (F2/F44) and `LDB-WVGA` display (F44).
-6. Thermal (F1/F12): confirm `anatop:tempmon` zone registers and critical trip reads cleanly.
+6. Thermal (F1/F12/F59/F60): confirm `anatop:tempmon` zone registers and critical trip reads cleanly, and measure
+   `/sys/class/thermal/thermal_zone0/temp` at idle and under 64-frame audio load against the `40–45 °C` target
+   (evaluating fixed `792 MHz` OPP or `eth0`-down `cpuidle` if needed).
 7. DSF link & pin 133 (F4/F7/F18): confirm SSI3-slaved-to-SSI2 DSF loop and `tristan/dsf-pins` release;
    `LMT_xOFF` (`GPIO5_IO06`) and `MIDI_PASS` (`GPIO1_IO05`) verified.
 8. Wave 9 init hang (F29/F37): initramfs `init` restored to `origin/main` pending Tristantinus's hardware-proven
@@ -676,20 +722,20 @@ Verified first-hand in `v6.12.120` `arch/arm/configs/imx_v6_v7_defconfig:15-26,2
 
 ## 4. Bottom line
 
-Rounds 6–16 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
+Rounds 6–17 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
 all-green CI: `0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
 (preserving `0x07 = 0x03` POR), `imx-sp16` locked to 44.1 kHz with LIFO `devm` cleanup in [`0008`](../kernel/patches/0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch),
 `fsl_ssi` kexec register sanitization and pre-IRQ init in [`0009`](../kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch),
 sub-ms `uart2` DIN MIDI RX trigger (`RXTL=1`, PIO) in [`0010`](../kernel/patches/0010-serial-imx-low-latency-rx-trigger.patch),
 configurable SSI FIFO watermark (`fsl,fifo-watermark = <4>`, single-FIFO 11-word / +57% underrun margin) in [`0011`](../kernel/patches/0011-asoc-fsl-ssi-configurable-fifo-watermark.patch),
-and hardened S1R72V27 USB-B UDC with non-latching IRQ budget recovery in [`0012`](../kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch);
-`CONFIG_ARCH_MULTI_V7=y` / `# CONFIG_ARCH_MULTI_V6 is not set` pure ARMv7-A Cortex-A9 codegen (`-march=armv7-a`, `TPIDRURO`, domain barriers, direct cache/TLB calls), `CONFIG_VMSPLIT_2G=y` / `# CONFIG_HIGHMEM is not set`, `CONFIG_KERNEL_MODE_NEON=y`, `CONFIG_HZ_1000=y`,
+and hardened S1R72V27 USB-B UDC with fixed full hunk registration and non-latching IRQ budget recovery in [`0012`](../kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch);
+`CONFIG_ARCH_MULTI_V7=y` / `# CONFIG_ARCH_MULTI_V6 is not set` pure ARMv7-A Cortex-A9 codegen (`-march=armv7-a`, `TPIDRURO`, domain barriers, direct cache/TLB calls), `!HARDEN_BRANCH_PREDICTOR`/`!HARDEN_BRANCH_HISTORY`, `CONFIG_VMSPLIT_2G=y` / `# CONFIG_HIGHMEM is not set`, `CONFIG_KERNEL_MODE_NEON=y`, `CONFIG_HZ_250=y`,
 `CONFIG_RCU_BOOST_DELAY=50`, `!RT_GROUP_SCHED`/`!SCHED_AUTOGROUP`/`!PM_DEBUG`/`!KSM`/`!USB_ANNOUNCE_NEW_DEVICES`,
-`CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`, unused SoC (`IMX50/51/53`, `IMX6SL/SLL/SX/UL`, `IMX8M*`, `VF610`, `LS1021A`) + 41 unused built-in drivers/subsystems trimmed (`CAN`/`IIO`/`HDMI`, foreign codecs/DMA/SPI/WDT/PMIC/RTC/crypto),
+`CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`, unused SoC (`IMX50/51/53`, `IMX6SL/SLL/SX/UL`, `IMX8M*`, `VF610`, `LS1021A`), hot-path hook (`NETFILTER`/`BPF`/`KPROBES`/`QUOTA`/`OPTEE`/`CHIPIDEA_UDC`), and 41 unused built-in drivers/subsystems trimmed (`CAN`/`IIO`/`HDMI`, foreign codecs/DMA/SPI/WDT/PMIC/RTC/crypto),
 built-in `S1R72V27` UDC, USB audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in [`sp16.config`](../kernel/configs/sp16.config);
 `irqaffinity=0-2 threadirqs` synced between [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) and
 [`launch-kernel.sh`](../bootmenu-app/launch-kernel.sh); stock PR #19 `pinctrl_ecspi1` panel pads, `reg_usb_otg_vbus`,
-`&reg_pu regulator-always-on;` with pre-mapped loader `ANATOP` bypass preset, enabled `&weim` S1R72V27, 300 kHz `i2c1`,
+`&reg_pu regulator-always-on;` with pre-mapped loader `ANATOP` bypass preset, enabled `&weim` S1R72V27, disabled unused `&ipu2`/`&asrc`/`&dma_apbh`, 300 kHz `i2c1`,
 stock `LDB-WVGA` timings + sync polarities, and 100 MHz `usdhc3` drive in the DTS; and precision ECSPI1/3/5 + USB
 Core-2 IRQ routing, prio-90 audio + prio-80 MIDI/SPI IRQ boosting, and opt-in `--unthrottle-rt` in
 [`sp16_rt_guard.c`](../initramfs/rt_audio/sp16_rt_guard.c) / [`sp16-rt-tune.c`](../initramfs/rt_audio/sp16-rt-tune.c).

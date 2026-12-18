@@ -787,7 +787,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +
 --- /dev/null
 +++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
-@@ -0,0 +1,5356 @@
+@@ -0,0 +1,5374 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Epson S1R72V27 USB 2.0 high-speed device controller (16-bit CPU bus)
