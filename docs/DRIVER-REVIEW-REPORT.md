@@ -2,7 +2,7 @@
 id: driver-review-report
 title: "Driver Review Report: review/driver-stability verification pass"
 type: review-report
-version: "1.4.0"
+version: "1.5.0"
 status: active
 date: "2026-12-18"
 branch: "review/driver-stability"
@@ -184,10 +184,10 @@ Stock U-Boot relocates over `0x4ff00000` on warm WDOG1 resets; the candidate win
 `0x4f000000..0x4fefffff` (above stock MemTotal, below U-Boot relocation) is recorded in W7 for a future
 wave.
 
-**Round 10 update — relocated:** window moved to `0x4F000000..0x4F0FFFFF` in lockstep (DTS node,
-loader `SP16_RAMOOPS_START/END` + marker, initramfs probe header/`PHYS_END`). Collision-free:
-loader `SP16_DDR3_MAX_LOAD_ADDR=0x4BEFFFFF` already excludes it. Warm-reset survival still needs
-HIL proof (power-loss: RAM logs do not survive by definition).
+**Round 10 update — relocated / Round 13 reverted:** Round 10 moved the window to `0x4F000000..0x4F0FFFFF`
+below stock U-Boot relocation, which broke existing Wave 3/Wave 4/QEMU-smoke `0x4FF00000` test contracts
+without touching `tests/` (SoD `INV-13`). Round 13 restores `0x4FF00000..0x4FFFFFFF` in lockstep across
+DTS, loader, and probe until QA updates the Wave 3/4 assertions alongside warm-reset HIL proof.
 
 ### F14 (INFO) — USB-B device MIDI is not served by this kernel
 The rear USB-B runs through the external Epson **S1R72V27** hi-speed USB device controller (stock
@@ -377,22 +377,14 @@ hang (`no network, unit stays in 6.12 until power cycle`):
    forked keeper (`sp16-wdt-keeper` writes its pidfile *after* `fork()`), `sp16_wdt_keeper.c` calls `fork()`
    without `setsid()`, and `sp16_wdt_keeper` has no `WDIOC_SETTIMEOUT` short-timeout fallback for `reboot -f`
    stalls. (Not modified on this branch because issue #22 / `tristan/init-612` owns `initramfs/init`.)
-**Round 9 update — FIXED on this branch** (the "another branch owns init" premise expired when PR #21
-merged as `6fffde3`, our base; no competing `tristan/init-612` branch exists on the remote):
-link-up-first + bounded `udhcpc -q -n -t 3 -T 2 -s /etc/udhcpc.script` (new `initramfs/udhcpc.script`,
-staged by `build-initramfs.sh`) falling through to static `NET_CIDR`; `finish_boot()` single finish
-path for all 15 post-keeper failures (stop keeper → sync → `reboot -f`); keeper `setsid()` after the
-daemon fork. Idempotency was already pidfile+`kill -0` correct. `WDIOC_SETTIMEOUT` deliberately NOT
-added: the keeper has no `NOWAYOUT` and the constitution forbids opening `/dev/watchdog` in normal
-userland (INV-MS-WDG) — SIGTERM + `close()` is the disarm path; HIL must confirm a stalled reboot
-still resets (see F8).
-
-**Round 10 update — remaining #22 problems 1-4/6/8/9 closed** (`b144f06`): k612.boots resets only
-after 10 s uptime with the app alive (sandbox keeps 0.2 s), `HOME` is the app data dir with
-`<id>-data` legacy fallback, `.sh` exes run via `/bin/sh`, `run_from=ram` stages the whole app dir,
-`/run/sp16-next` becomes `bootmenu.next`, and `finish_boot()` escalates (background `reboot -f`,
-SysRq-`b` at 3 s). Problem 5 (splash) remains open — no BMP splash tooling exists in the initramfs
-yet; tracked in the HIL checklist.
+**Round 9 update — ADOPTED, then Round 13 yielded back to PR #24 review:** Round 9–11 added bounded
+`udhcpc`, `initramfs/udhcpc.script`, Contract 0.2 path changes, `escalating_restart()`, and keeper `setsid()`.
+PR #24 review caught three regressions in the shell script (`udhcpc.script` never ran `ip addr add`,
+`sp16_folder` is the session root with `<session>/apps/<id>`, and `reboot -f`-first hits the 107–142 s
+WDOG hook timeout instead of the proven 25–39 s 1 s WDOG expiry sequence). Round 13 restores
+`initramfs/init` and `initramfs/build-initramfs.sh` to `origin/main` (dropping `udhcpc.script`) so
+Tristantinus can contribute his hardware-proven init separately, while retaining `setsid()` in
+[`sp16_wdt_keeper.c`](../initramfs/wdt_keeper/sp16_wdt_keeper.c).
 
 ### F38 (CRITICAL — STAGE 5A ETNAVIV GPU / `pd_pu` ROOT CAUSE PROVEN)
 First-hand audit of Linux `v6.12.120` `drivers/regulator/anatop-regulator.c:266-287` and
@@ -408,26 +400,21 @@ First-hand audit of Linux `v6.12.120` `drivers/regulator/anatop-regulator.c:266-
 `loader/kexec_ram.c` before handoff (so `anatop_regulator_probe()` detects `sreg->bypass = true` on boot),
 or teach `anatop-regulator.c` a DT opt-in bypass property (`regulator-always-bypass` / `fsl,ldo-bypass`),
 before restoring `pd_pu` and `&gpu_3d`/`&gpu_2d`/`&gpu_vg`.
-**Round 9 update — path (a) implemented** in `loader/kexec_ram.c` step 9 of
-`sp16_quiesce_silicon_pre_mm()` (RMW `0x1F<<9` at ANATOP+0x140, fail-soft ioremap; derivation
-re-verified in v6.12.120 `imx6qdl.dtsi` + `anatop-regulator.c:266-287`). Path (b) remains the
-upstreamable follow-up. `pd_pu`/`&gpu_*` power-domains stay deleted until HIL readback proves
-`sel == 0x1F` / `bypass == true` — the write is inert while pd_pu is absent.
+**Round 9/13 update — path (a) implemented and hardened:** Round 9 added RMW `0x1F<<9` at ANATOP+0x140
+inside `sp16_quiesce_silicon_pre_mm()`. PR #24 review flagged that calling `ioremap()` after
+`local_irq_disable()` is illegal and that `&reg_pu` lacked `regulator-always-on;` (causing late cleanup
+to reset `REG1_TARG` to `0x00` ~30 s post-boot). Round 13 pre-maps `g_mmio.anatop` inside
+`sp16_map_quiesce_mmio()` before `local_irq_disable()` and adds `regulator-always-on;` to `&reg_pu`
+while keeping `pd_pu` and `&gpu_*` power-domains deleted until GPU/Etnaviv HIL.
 
-### F39 (PERFORMANCE — AUDIO DMA DUAL-FIFO HEADROOM; IMPLEMENTED in Round 10)
+### F39 (PERFORMANCE — AUDIO DMA DUAL-FIFO HEADROOM; DEFERRED UNTIL HIL)
 Upstream `imx6qdl.dtsi` configures SSI1–3 with single-FIFO `IMX_DMATYPE_SSI` (`1`, 15-word FIFO, watermark 8).
 On SSI1 16ch TDM256 (`16 × 44,100 = 705.6 ksamples/s`), 8-word bursts fire SDMA every 11.3 µs with only
-7 words (9.9 µs) of FIFO underrun margin. Because `kernel/build.sh` now guarantees `sdma-imx6q.bin` v3.6
-via `CONFIG_EXTRA_FIRMWARE`, switching SSI1–3 to `IMX_DMATYPE_SSI_DUAL` (`10`) in a future audio-perf wave
-doubles effective FIFO depth to 30 words and halves SDMA interrupt/DMA rate (matching stock's dual-FIFO setup).
-*(Note: keep `0006` in place so single-FIFO fallback never breaks.)*
-**Round 10 update — implemented** (`2bbc806`): SSI1-3 now `dmas` type 10 (`IMX_DMATYPE_SSI_DUAL`,
-channels 37/38, 41/42, 45/46), watermark stays `<4>` per FIFO, and `kernel/build.sh` makes
-`sdma-imx6q.bin` mandatory (`SP16_SDMA_FW=none` refused; missing/mismatched blob is a hard build
-error). Verified first-hand in v6.12.120: `fsl_ssi.c` sets `use_dual_fifo` from `dmas[2]==10`,
-programs `TFWM1/RFWM1`, caps bursts even (4 stays 4), adds the period-size step-2 constraint;
-patch `0006`'s else-branch leaves dual bits set only when dual is genuinely used. HIL gate
-unchanged: scope BICK + `STMSK` readback + 32/64-frame zero-xrun before calling it proven.
+7 words (9.9 µs) of FIFO underrun margin. In `v6.12.120` `include/linux/dma/imx-dma.h`, `IMX_DMATYPE_SSI_DUAL`
+is **22** (not 10, which is `IMX_DMATYPE_ATA`). Round 10 mistakenly configured `dmas` type `10` and made
+`sdma-imx6q.bin` mandatory; Round 13 drops that override (inheriting single-FIFO `1` from `imx6qdl.dtsi`,
+hardware-proven at 44,099.86 Hz with 0 xruns alongside `0006`) and restores optional SDMA firmware handling
+in `kernel/build.sh`. Future dual-FIFO evaluation must use type `22` after HIL verification.
 
 ### F40 (STABILITY/FEATURE — PR #20 EPSON S1R72V27 UDC AUDIT)
 First-hand audit of `origin/tristan/usb-b` (`0007-usb-gadget-udc-add-epson-s1r72v27.patch` + `sp16.config` + DTS):
@@ -442,13 +429,12 @@ First-hand audit of `origin/tristan/usb-b` (`0007-usb-gadget-udc-add-epson-s1r72
    `spin_lock_irqsave` or `timer_delete_sync()` after `devm_request_irq()` has already registered the handler.
 4. **Confirmed safe:** `v6.12.120` `drivers/bus/imx-weim.c:285` uses `devm_clk_get_enabled(&pdev->dev, NULL)`,
    so `eim_slow` stays enabled cleanly at the DTS-assigned 132 MHz rate.
-**Round 9 update — ADOPTED as patch `0012` with hardening** (renumbered from PR #20's `0007`, which
-collides with this branch's AK4452 cap): items 1–3 fixed (`=y`; 64-pass IRQ budget +
-`dev_err_ratelimited` + mask-and-break; locked `err_quiet` + `timer_delete_sync` ×3). §2.5 IRQ-name
-claim settled first-hand: `devm_request_irq(..., DEVICE_NAME="s1r72v27")` (patch:6066), so
-`sp16_rt_guard.c` core2 substring `"s1r72"` already matches — no guard change. DTS `&weim` node lands
-`status = "disabled"` (dormant): nothing probes the chip until EIM HIL proves CS0 timing on silicon.
-Full series `0001–0012` verified `--fuzz=0` clean vs pristine v6.12.120.
+**Round 9/13 update — ADOPTED as patch `0012` with hardening and enabled in DTS:** (renumbered from
+PR #20's `0007`, which collides with this branch's AK4452 cap): items 1–3 fixed (`=y`; 64-pass IRQ
+budget + `dev_warn_ratelimited` that yields without permanently masking `rcMainIntEnb` per PR #24 review;
+locked `err_quiet` + `timer_delete_sync` ×3). `&weim` is enabled (`status = "okay";`) to bring up the
+hardware-proven USB-B port (`sp16_rt_guard.c` core2 substring `"s1r72"` matches `"s1r72v27"`). Full
+series `0001–0012` verified `--fuzz=0` clean vs pristine v6.12.120.
 
 ### F41 (VERIFIED — STOCK `NB_IF` vs `NB_NF` + FULL PAD TABLE AUDIT)
 1. **No L/R swap in I2S:** First-hand comparison of stock `imx-ssi.c:113-146` vs mainline `fsl_ssi.c:948-988`
@@ -488,7 +474,8 @@ adds `fsl,rx-trigger-level` DT support (`1..32`), and `&uart2` deletes `dmas`/`d
 1. **`&i2c1`:** raised `clock-frequency` from `100000` to stock `300000` (`board-mx6q_sabresd.c:1293`,
    within AK4458/AK4452 400 kHz Fast-Mode spec) for 3× faster codec control/sync (`&i2c2` PMIC stays 100 kHz).
 2. **`panel_cwx4352`:** replaced generic SabreSD `CLAA-WVGA` porches/sync with stock `LDB-WVGA` timings
-   (`drivers/video/mxc/ldb.c:106-120`: `16/210/30` H, `10/22/13` V, `33 MHz`, `1056 × 525` = 59.52 Hz).
+   (`drivers/video/mxc/ldb.c:106-120`: `16/210/30` H, `10/22/13` V, `33 MHz`, `1056 × 525` = 59.52 Hz) plus
+   stock polarities (`hsync-active = <0>`, `vsync-active = <0>`, `de-active = <1>` added in Round 13).
 3. **`pinctrl_usdhc3`:** updated pad control to stock `MX6Q_USDHC_PAD_CTRL_100MHZ` (`0x170b1` / `0x100b1`:
    100 MHz, 40-ohm drive, fast slew) for stronger DDR52/HS52 eMMC signal integrity.
 4. **Network checks:** verified `CONFIG_NET_RX_BUSY_POLL=y` and `CONFIG_PTP_1588_CLOCK=y` are already
@@ -509,11 +496,7 @@ adds optional DT property `fsl,fifo-watermark` (validated `1 .. fifo_depth - 2`)
 [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) set `fsl,fifo-watermark = <4>;`:
 - Increases TX underrun and RX overrun margin from 7 to **11 words** (`15.6 µs` on `SSI1`, `124.7 µs` on `SSI2/3`, **+57% headroom**);
 - Uses power-of-2 4-word bursts dividing 16ch TDM evenly and halves `period_bytes_min` to 32 bytes;
-- With Round 10 dual-FIFO (F39) the same `<4>` watermark programs both FIFOs
-  (`TFWM0/TFWM1`): effective headroom is 2×11 = 22 words before underrun
-  (`31.2 µs` on SSI1 TDM256, `249 µs` on SSI2/3) at half the SDMA request rate.
-  (Supersedes the single-FIFO compatibility note: ROM-script fallback is now
-  explicitly refused in `kernel/build.sh`.)
+- Preserves single-FIFO ROM-script SDMA compatibility.
 
 ### F47 (RT LATENCY — FIXED in Round 8, DTS + `launch-kernel.sh`) — Active `threadirqs` & kexec cmdline parity
 1. Although `CONFIG_IRQ_FORCED_THREADING=y` was enabled in `sp16.config`, Linux `6.12.120` `kernel/irq/manage.c:28-36`
@@ -535,17 +518,19 @@ Verified against pristine `v6.12.120` Kconfig and `imx_v6_v7_defconfig`:
 - `# CONFIG_PM_DEBUG is not set`: overrides `imx_v6_v7_defconfig` `PM_DEBUG`/`PM_TEST_SUSPEND` debug overhead;
 - `# CONFIG_KSM is not set`: eliminates periodic Kernel Samepage Merging scan/page-fault jitter.
 
-### F49 (RT ISOLATION — FIXED in Round 8, `sp16_rt_guard.c` + `sp16-rt-tune.c`) — Core-2 USB IRQs, prio-90 DMA/SSI IRQ threads, RT unthrottling
+### F49 (RT ISOLATION — FIXED in Round 8 / 12 / 13, `sp16_rt_guard.c` + `sp16-rt-tune.c`) — Core-2 USB IRQs, prio-90/80 IRQ threads, opt-in RT unthrottling
 1. Verified in `v6.12.120` `drivers/usb/chipidea/ci_hdrc_imx.c:350` that ChipIdea registers IRQ names via
    `dev_name(&pdev->dev)` (`2184000.usb` / `2184200.usb`), which missed `core2_names[]` (`ehci`, `ci_hdrc`) and fell
    through to Core 0. Added `"2184000"`, `"2184200"`, and PR #20's `"s1r72"` to `core2_names[]` in
-   [`sp16_rt_guard.c`](../initramfs/rt_audio/sp16_rt_guard.c).
-2. Under `threadirqs`, all threaded IRQs default to `SCHED_FIFO` priority 50 (`kernel/irq/manage.c:1315`), allowing
-   user RT threads or sibling IRQ threads on Core 1 to preempt `sdma`/`ssi` completion and stall cyclic `BD_DONE` refill
-   (`imx-sdma.c:914`). Additionally, Linux's default `sched_rt_runtime_us = 950000` imposes a 50 ms/s RT throttling blackout.
-   Upgraded `sp16-rt-tune --apply` (with optional `--proc-root <dir>` and `--rt-runtime-file <path>`) to boost
-   Core-1 `irq/*-sdma*` and `irq/*-ssi*` kernel threads to `SCHED_FIFO` priority 90 (`sched_setscheduler` under
-   `#ifdef __linux__`) and write `-1` to `/proc/sys/kernel/sched_rt_runtime_us`.
+   [`sp16_rt_guard.c`](../initramfs/rt_audio/sp16_rt_guard.c), and replaced bare `"spi"` with explicit ECSPI
+   addresses (`2008000`, `2010000`, `2018000`).
+2. Under `threadirqs`, all threaded IRQs default to `SCHED_FIFO` priority 50 (`kernel/sched/syscalls.c:847`),
+   allowing user RT threads or sibling IRQ threads on Core 1 to preempt `sdma`/`ssi` completion and stall cyclic
+   `BD_DONE` refill (`imx-sdma.c:914`), while leaving MIDI UART2 and panel SPI threads below user RT threads.
+   `sp16-rt-tune --apply` (with optional `--proc-root <dir>`, `--rt-runtime-file <path>`, and `--unthrottle-rt`)
+   boosts Core-1 `irq/*-sdma*` / `irq/*-ssi*` threads to `SCHED_FIFO` **90** and Core-2 MIDI/SPI I/O IRQ
+   threads (`uart2`/`21e8000`, `ecspi`/`2008000`/`2010000`/`2018000`) to `SCHED_FIFO` **80** (`#ifdef __linux__`),
+   while leaving Linux's 950 ms/s RT-throttle safety net enabled by default unless `--unthrottle-rt` is passed.
 
 ### F50 (VERIFIED AUDIO DMA/CODEC INVARIANTS — Round 8 audit)
 First-hand inspection of `v6.12.120` audio/DMA sources confirms three load-bearing dropout protections already hold:
@@ -561,16 +546,16 @@ First-hand inspection of `v6.12.120` audio/DMA sources confirms three load-beari
 
 ## 3. HIL checklist (consolidated: W7 open items + Rounds 6–8)
 
-1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; verify `0009` leaves clean SSI masks across kexec and `0011` programs
-   `SFCSR` watermarks to `4` (`0x00440044` on SSI1–3); ALSA Triple-SSI cards (`ak4458audio`, `ak4452audio`); `/dev/spidev*`
-   (after PR #19 panel pads); confirm 44.1 kHz constraint (`0008`) and AK4452 regmap (`0007`, `0x07=0x03` POR);
-   `sp16-dsf-probe` (`ERR-11` pin 133 = 0, `RED-09` teardown); verify `irqaffinity=0-2 threadirqs` is active, run
-   `sp16-rt-tune --apply` (confirm `rt_irqs_boosted > 0`, `rt_runtime=unthrottled`, `2184000.usb` -> Core 2 `0x4`), and
-   measure zero-xrun playback/capture at 32/64-frame periods plus Core-3 `cyclictest p99 < 150 µs`.
+1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; re-measure `0009` (kexec SSI sanitize), `0011` (`SFCSR`
+   watermark `4` = `0x00440044`), and `threadirqs` A/B on the unit; ALSA Triple-SSI cards (`ak4458audio`,
+   `ak4452audio`) match single-FIFO 44,099.86 Hz 0-xrun baseline; `/dev/spidev0.1` panel pads verified; confirm
+   44.1 kHz constraint (`0008`) and AK4452 regmap (`0007`, `0x07=0x03` POR); `sp16-dsf-probe` (`ERR-11` pin 133 = 0,
+   `RED-09` teardown); run `sp16-rt-tune --apply` (confirm `rt_irqs_boosted > 0` for Core-1 audio prio 90 +
+   Core-2 MIDI/SPI prio 80, `rt_runtime=unchanged` by default, `2184000.usb` -> Core 2 `0x4`) and measure
+   32/64-frame zero-xrun playback/capture + Core-3 `cyclictest p99 < 150 µs` (tracers `PSI`/`timerlat`/`osnoise` ready).
 2. Audio wire truth (F5/F21/F39): scope CY2302 output (45.1584 MHz, PLL4 bypassed), SSI1 BICK
    (11.2896 MHz = 256fs), SSI2/3 BICK (2.8224 MHz = 64fs); confirm SSI1 STMSK reads `0xffff0000` and
-   SSI2/3 STMSK/SRMSK read `0` (`0009`); later evaluate `IMX_DMATYPE_SSI_DUAL` (`10`) once SDMA RAM
-   firmware is unconditional.
+   SSI2/3 STMSK/SRMSK read `0` (`0009`); later evaluate `IMX_DMATYPE_SSI_DUAL` (**`22`**, not `10`).
 3. DIN MIDI (`&uart2`, F43): confirm PIO `RXTL=1` (`0010`) delivers single-byte `0xF8`/Note-On events
    without 2.56 ms aging delay.
 4. Front USB-A stick re-enumeration post-kexec (F3/F17): verify `reg_usb_otg_vbus` (`GPIO4_IO15`
@@ -579,23 +564,27 @@ First-hand inspection of `v6.12.120` audio/DMA sources confirms three load-beari
 6. Thermal (F1/F12): confirm `anatop:tempmon` zone registers and critical trip reads cleanly.
 7. DSF link & pin 133 (F4/F7/F18): confirm SSI3-slaved-to-SSI2 DSF loop and `tristan/dsf-pins` release;
    `LMT_xOFF` (`GPIO5_IO06`) and `MIDI_PASS` (`GPIO1_IO05`) verified.
-8. Wave 9 init hang (F29/F37): bounded `udhcpc` + link-up-first + `finish_boot()` funnel landed in
-   Round 9; verify clean boot with no cable attached + `reboot -f` / WDOG fallback on hardware.
-9. Stage 5A (`etnaviv` / `pd_pu`, F38) & PR #20 USB-B (`s1r72v27`, F40): loader `REG1_TARG=0x1F` preset +
-   hardened dormant `0012` landed in Round 9; prove EIM CS0 + bypass readback (`sel==0x1F`) on hardware
-   before enabling `&weim` or restoring `pd_pu`/`&gpu_*`. `threadirqs` A/B (F36/F47) rides this session.
+8. Wave 9 init hang (F29/F37): initramfs `init` restored to `origin/main` pending Tristantinus's hardware-proven
+   init PR (keeper `setsid()` retained).
+9. Stage 5A (`etnaviv` / `pd_pu`, F38) & PR #20 USB-B (`s1r72v27`, F40): pre-mapped loader `g_mmio.anatop`
+   `REG1_TARG=0x1F` preset + `&reg_pu regulator-always-on;` + enabled `&weim` S1R72V27 (`0012` yielding IRQ budget)
+   all landed; confirm `sel==0x1F` / USB-B gadget bind on hardware before restoring `pd_pu`/`&gpu_*`. `threadirqs`
+   A/B (F36/F47) rides this session.
 
 ## 4. Bottom line
 
-Rounds 6–8 brought the patch queue, config, DTS, loader, and RT tooling to spec parity and hard real-time dropout
-resilience: `0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
+Rounds 6–13 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
+all-green CI: `0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
 (preserving `0x07 = 0x03` POR), `imx-sp16` locked to 44.1 kHz with LIFO `devm` cleanup in [`0008`](../kernel/patches/0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch),
 `fsl_ssi` kexec register sanitization and pre-IRQ init in [`0009`](../kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch),
 sub-ms `uart2` DIN MIDI RX trigger (`RXTL=1`, PIO) in [`0010`](../kernel/patches/0010-serial-imx-low-latency-rx-trigger.patch),
-configurable SSI FIFO watermark (`fsl,fifo-watermark = <4>`, +57% underrun margin) in [`0011`](../kernel/patches/0011-asoc-fsl-ssi-configurable-fifo-watermark.patch),
-`CONFIG_HZ_1000`, `CONFIG_RCU_BOOST_DELAY=50`, `!RT_GROUP_SCHED`/`!SCHED_AUTOGROUP`/`!PM_DEBUG`/`!KSM`, built-in USB
-audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in [`sp16.config`](../kernel/configs/sp16.config),
+configurable SSI FIFO watermark (`fsl,fifo-watermark = <4>`, single-FIFO 11-word / +57% underrun margin) in [`0011`](../kernel/patches/0011-asoc-fsl-ssi-configurable-fifo-watermark.patch),
+and hardened S1R72V27 USB-B UDC with non-latching IRQ budget recovery in [`0012`](../kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch);
+`CONFIG_HZ_1000`, `CONFIG_RCU_BOOST_DELAY=50`, `!RT_GROUP_SCHED`/`!SCHED_AUTOGROUP`/`!PM_DEBUG`/`!KSM`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`,
+built-in `S1R72V27` UDC, USB audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in [`sp16.config`](../kernel/configs/sp16.config);
 `irqaffinity=0-2 threadirqs` synced between [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) and
-[`launch-kernel.sh`](../bootmenu-app/launch-kernel.sh), `reg_usb_otg_vbus`, 300 kHz `i2c1`, stock `LDB-WVGA` timings, and
-100 MHz `usdhc3` drive in the DTS, and Core-2 USB IRQ routing plus Core-1 prio-90 audio IRQ boosting and RT
-unthrottling in [`sp16_rt_guard.c`](../initramfs/rt_audio/sp16_rt_guard.c) / [`sp16-rt-tune.c`](../initramfs/rt_audio/sp16-rt-tune.c).
+[`launch-kernel.sh`](../bootmenu-app/launch-kernel.sh); stock PR #19 `pinctrl_ecspi1` panel pads, `reg_usb_otg_vbus`,
+`&reg_pu regulator-always-on;` with pre-mapped loader `ANATOP` bypass preset, enabled `&weim` S1R72V27, 300 kHz `i2c1`,
+stock `LDB-WVGA` timings + sync polarities, and 100 MHz `usdhc3` drive in the DTS; and precision ECSPI1/3/5 + USB
+Core-2 IRQ routing, prio-90 audio + prio-80 MIDI/SPI IRQ boosting, and opt-in `--unthrottle-rt` in
+[`sp16_rt_guard.c`](../initramfs/rt_audio/sp16_rt_guard.c) / [`sp16-rt-tune.c`](../initramfs/rt_audio/sp16-rt-tune.c).
