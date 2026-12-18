@@ -35,14 +35,14 @@ clean_room_policy: "INV-FW-03"
 
 | Surface | Verdict | Basis |
 | :--- | :--- | :--- |
-| `dai-link@0` (AK4458 TDM256) | **ACCURATE** | `fsl_ssi.h` `DC(x)=(x-1)<<8` → 16-word frame = stock's field 15; BCLK search exact at pm=1 from 45.1584 MHz; chip regs = stock `0x8D`/`0x8D`; patch 0001 writes `DIF_32BIT_LSB` when TDM (Table 13 Note 32); even-slot pairing matches the atlas's slot map |
+| `dai-link@0` (AK4458 TDM256) | **ACCURATE** | `fsl_ssi.h` `DC(x)=(x-1)<<8` → 16-word frame = stock's field 15; BCLK search exact at pm=31 from the 22.5792 MHz pad (baudclk re-rated to 722.5344 MHz via PLL4_AUDIO - exact on the AV PLL's fractional grid); chip regs = stock `0x8D`/`0x8D`; patch 0001 writes `DIF_32BIT_LSB` when TDM (Table 13 Note 32); even-slot pairing matches the atlas's slot map |
 | `dai-link@1` (stereo I/O) | **ACCURATE** | `DC(2)` → 2-word frame = stock; `WL(24)` field 11 = stock; forced-32 I2S-master rule → BCLK 64fs; chip `DIF_24BIT_I2S` = stock `0x87`; 2ch S24_LE contract preserved (upstream would `-EINVAL` it) |
-| `dai-link@2` (DSF) | **ACCURATE, with a documented stock-parity path** | Stock runs the AK4452 as clock master (`CBM_CFM`); mainline `ak4458.c` refuses `CBP_CFP` (no provider mode), so SSI3-master is the mainline-native equivalent — same 45.1584 root, same 64fs rate, return loop-synced on SSI3's own BICK. Stock's audmux values recorded verbatim (F4) |
+| `dai-link@2` (DSF) | **ACCURATE, with a documented stock-parity path** | Stock runs the AK4452 as clock master (`CBM_CFM`); mainline `ak4458.c` refuses `CBP_CFP` (no provider mode), so SSI3-master is the mainline-native equivalent — same 22.5792 MHz root, same 64fs rate, return loop-synced on SSI3's own BICK. Stock's audmux values recorded verbatim (F4) |
 | patch 0001 (AK4452 + hw_params) | **ACCURATE** | Regmap capped at 0x10 (Note 34), stock cache shape, DAC1-only controls; `ak4458.c` accepts `CBC_CFC` for all three links |
 | ECSPI1/3/5 (`subucom@1`, `strip@0`, `dac@0`) | **ACCURATE** | Stock speeds/modes; AD7147 Table 4; spidev binds: `{ .compatible = "rohm,dh2228fv" }` present in v6.12 `spidev.c` line 740; `cs-gpios = <0>, ...` native-CS pattern leaves CS0 unmapped (ZERO-FLASH-friendly) |
 | `sp16-dsf-probe` | **ACCURATE** | Preflight PASS ×2; stock chardev default preserved; `--msb-first` for spidev |
 | FEC + `ethphy1` (LAN8720A) | **ACCURATE** | RMII; `GPIO_16` refclk pad `0x4001b0a8` (SION) + `ENET_REF` = 50 MHz (matches live `enet_clk 50 MHz useCount=2`); PHYAD=1 = W7's `PHYAD=1`; PHY_POLL = stock `irq=-1`; 10 ms/1 ms reset; `smsc,disable-energy-detect` = no power-save link bounce; live-proven at W7 (`FEC_OPEN_1` fixed via CPU_IDLE=n + CLPCR=0x79) |
-| `usdhc3` (eMMC) | **ACCURATE with one open pin (F2)** | 8-bit, non-removable, 3.3 V fixed; live-proven enumeration read-only; **signaling not pinned** — see F2 |
+| `usdhc3` (eMMC) | **ACCURATE (F2 corrected in audit)** | 8-bit, non-removable, 3.3 V fixed; the imx6q devdata carries no `ESDHC_FLAG_HS200`, `mmc_of_parse_voltage` masks OCR to 3.3 V, and 1.8 V caps additionally need `MMC_CAP_1_8V_DDR` (never granted here) — HS200/1.8 V is unreachable, no `no-1-8-v` needed; live-proven enumeration read-only (F2 corrected) |
 | `usbh1` / `usbotg` | **ACCURATE with one open pin (F3)** | Stick on the OTG core (stock-verified address); OC not muxed → `disable-over-current` documented; `GPIO4_IO14` (IC502 TPS2557 OC) kept as GPIO; `CONFIG_USB_CHIPIDEA*` + `USB_MXS_PHY` (phy-mxs-usb covers `fsl,imx6q-usbphy`) |
 | PFUZE100 PMIC | **ACCURATE** | On `&i2c2` = the alias `i2c1` = the W7 "I2C1 0x08" bus; every observed live rail sits inside its DTS range so nothing is disturbed; SW1AB/SW1C fixed 1.25 V = W7's LDO-bypass rails; `reg_arm` default range (0.725–1.45 V) includes 1.25 V and nothing sets it (CPUFREQ off) |
 | `wdog1` + patch 0002 | **ACCURATE** | 73.15 s soak, zero reset, live-proven; `timeout-sec = 60`; the reset *path itself* never fired in tests (F8) |
@@ -50,8 +50,8 @@ clean_room_policy: "INV-FW-03"
 | GPIO hogs | **ACCURATE** | GPIO5_IO05=0 (ERR-11), GPIO7_IO12=1 (ERR-07 clock enable), GPIO4_IO30 HIGH (shared ADDA reset, protected from codec runtime-suspend and userspace), GPIO1_IO05 low — all consistent with the H-05/ERR-11 runtime contract |
 | `uart1`/`uart2` | **ACCURATE** | uart1 = stdout-path console; uart2 = 31250 DIN MIDI (`serial-midi` child; live `SerialMIDI0`); the ZERO-FLASH `/dev/ttymxc1` rule is a runtime-script rule, not a DTA conflict |
 | SDMA (Stage 5B) | **ACCURATE** | `CONFIG_IMX_SDMA=y`; firmware fetched at a pinned commit with SHA-256 check and a hard refusal on mismatch; ROM-script fallback documented (SSI uses ROM scripts; ECSPI TX needs the RAM script, PIO fallback otherwise); SSI/ECSPI `dmas`/`dma-names` inherited from `imx6qdl.dtsi` |
-| `anaclk1` + SSI rates (45.1584 MHz) | **ACCURATE** | KB `[OBSERVED-SCHEMATIC]`: CY2302SXI-1 is a 22.5792 → 45.1584 MHz multiplier feeding the `anaclk_1` pad; the live debugfs `anaclk_1 = 22,579,200` is stock's *software-registered* rate (my DTS comment documents exactly this); mainline's divider model (`÷2×(PM+1)`) reconciles stock's own "BCLK = 22.5792/2 = 256fs" comment only at a 45.1584 MHz pad — and the PLL path cannot synthesize it (post-div max ÷4, AV PLL floor 650 MHz), making the 45.1584 pad **required**. One scope probe at HIL closes it (F5) |
-| OPPs / cpufreq / cpuidle | **ACCURATE with findings** | 1200 MHz OPP removed + `pu-supply` deleted (W7 #8 live-proven); CPU_IDLE=n and CPUFREQ=n are live-proven fixes — but see F1 (no thermal monitoring) and F10 (no WFI) |
+| `anaclk1` + SSI rates (22.5792 MHz) | **ACCURATE (F5 corrected in audit)** | Every observational source records the pad at 22,579,200: the live stock debugfs `[OBSERVED-HW-LIVE]` (`anaclk_1` and `ssi1/2/3_clk` all 22,579,200), the stock driver's `clk_set_rate(anaclk_1, 22579200)`, and the KB clock-tree table (root 22,579,200). The 45.1584 MHz figure is the CY2302's multiplied **MCK net for the converters** (KB mermaid), not the pad; the first-pass need claim assumed the PLL could not reach the needed SSI root rates — re-deriving the `fsl_ssi_set_bclk` search from a 22.5792 MHz root gives **exact** hits for both BCLKs (pm=31 → 256fs and pm=127 → 64fs at a 722.5344 MHz re-rated baudclk, which PLL4_AUDIO hits exactly on its fractional grid), so the pad rate is **not load-bearing** there, and only the physical value is correct to declare. `kernel/AGENTS.md` also records `anaclk_1` at 22.5792 MHz. One scope probe at HIL closes the residual pad truth (F5) |
+| OPPs / cpufreq / cpuidle | **ACCURATE with findings** | 1200 MHz OPP removed + `pu-supply` deleted (W7 #8 live-proven); CPU_IDLE=n and CPUFREQ=n are live-proven fixes — but see F1 (thermal zone registers regardless — only passive cooling is inert) and F10 (no WFI) |
 | `ramoops@4ff00000` | **ACCURATE, with the known warm-reset caveat** | Live-proven; U-Boot relocates over the window on warm WDOG1 reset — candidate window recorded in W7 (F13) |
 | kconfig fragment | **ACCURATE** | `PREEMPT=y`, `NO_HZ_FULL=y`, ZERO-FLASH MTD absent, ATAG-DTB-compat off (W7 #7), audio/SPI/I2C/USB built-in; PREEMPT vs PREEMPT_RT noted (F12) |
 
@@ -59,23 +59,36 @@ clean_room_policy: "INV-FW-03"
 
 ## 2. Findings
 
-### F1 (MAJOR, stability) — no thermal monitoring while CPUFREQ is disabled
-`CONFIG_IMX_THERMAL=y` with `# CONFIG_ARM_IMX6Q_CPUFREQ is not set` leaves `anatop:tempmon` deferred
-(W7 dmesg: `failed to register cpufreq cooling device`) — **the unit runs with no thermal zone, no
-passive cooling and no critical-trip shutdown**. Stock 3.0.101 monitors the die.
-**Recommended fix (next PR on this branch):** enable `CONFIG_ARM_IMX6Q_CPUFREQ=y` *and* reduce the
-`&cpu0` OPP table to the single 996 MHz entry — the policy registers (giving `imx_thermal` its cooling
-device) while frequency scaling is impossible. Note the current table also lists 852/792/396 MHz with
-`fsl,soc-operating-points` values that the fixed SW1C rail cannot honor; a single-OPP table makes that
-moot. Until then the failure mode is "runs unmonitored", matching neither stock nor intent.
+### F1 (LOW after audit, was MAJOR) — thermal zone registers; only passive cooling is inert
+**Corrected in the adversarial audit:** the first-pass claim "no thermal zone, no shutdown protection",
+inferred from the deferred-probe line (`failed to register cpufreq cooling device`), does not survive
+the v6.12 `imx_thermal.c` source. The `#else` stub for `# CONFIG_CPU_FREQ` makes
+`imx_thermal_register_legacy_cooling()` return 0 immediately (no policy lookup, no defer), the sensor
+clocks on, and `thermal_zone_device_register_with_trips()` registers the zone with the driver's own
+passive + critical trips (`thermal_zone_device_register_with_trips`, trips defined in-driver at
+`IMX_TRIP_PASSIVE`/`IMX_TRIP_CRITICAL`). Only passive *cooling* is inert: there is no cooling device to
+bind, so the critical trip's emergency action (thermal shutdown) is what protects the unit, with no
+throttling stage below it. `grep -n thermal` on the DTS finds no `thermal-zones` node — the driver
+supplies the trips itself, so nothing is missing.
+**Revised action:** none required for monitoring. Optional hardening for a later wave: if a passive stage
+is ever wanted, enable `CONFIG_ARM_IMX6Q_CPUFREQ=y` with a single 996 MHz OPP entry (the current table
+in `&cpu0` must be trimmed first — the 852/792/396 MHz entries and their fixed-rail-invalid voltages
+must go, since enabling cpufreq would otherwise attempt illegal OPPs/pu-supply scaling per W7 #8).
+Stock 3.0.101 does monitor the die — and so does this build.
 
-### F2 (MEDIUM, HIL) — eMMC signaling is not pinned
-`&usdhc3` has no `no-1-8-v` and no `vqmmc-supply`. In v6.12 the imx6q usdhc entry carries
-`ESDHC_FLAG_HS200` and `sdhci-esdhc-imx.c:1641` honors `no-1-8-v`, so the host **offers 1.8 V signaling
-(HS200) against an unverified VCCQ rail**. W7 proved enumeration works, not which speed was chosen.
-**Action:** at the next HIL read the live dmesg (`new HS200 MMC card` vs high-speed), or check
-QRT1001 for IC3800's VCCQ rail; pin `no-1-8-v` (3.3 V-only rail) or `vqmmc-supply` accordingly. Read-only
-usage bounds the blast radius; a wrong-signaling attempt can still hang the card enumeration.
+### F2 (RESOLVED in audit — withdrawn) — eMMC signaling is NOT offered at 1.8 V
+**The first-pass claim does not survive the v6.12 source.** `usdhc_imx6q_data.flags =
+ESDHC_FLAG_USDHC | ESDHC_FLAG_MAN_TUNING | ESDHC_FLAG_BROKEN_AUTO_CMD23` (`sdhci-esdhc-imx.c:259`) —
+**no `ESDHC_FLAG_HS200`** (the flag appears only on the imx6sl/sll/sx/ull/7d/8 entries). The HS200 caps
+grant (`host->mmc->caps |= MMC_CAP_2_0_HIGHSPEED | MMC_CAP_1_8V_DDR | ...` at line 1735 only runs for
+flag-bearers), and independently `mmc_of_parse_voltage()` masks the OCR window to 3.3 V (no
+`vqmmc-supply`, no `mmc-hs200-1_8v`): the `no-1-8-v` property at line 1641 only adds
+`SDHCI_QUIRK2_NO_1_8_V` (an ERR010450 clock cap), which is moot here since that errata flag is also not
+set on imx6q. **The host cannot offer 1.8 V signaling at all; no property needs pinning.** (The
+`ESDHC_FLAG_ERR004536` entry at line 267 belonged to the imx6sl data, not imx6q — the earlier reading
+conflated the table.) Read-only usage bounds the rest; W7's clean enumeration at the default speed is
+the expected outcome. What remains genuinely unknown is only which 3.3 V mode was negotiated (DDR52 vs
+HS52) — a performance footnote for a later HIL, not a stability risk.
 
 ### F3 (MEDIUM, HIL) — front USB-A stick VBUS switch is unknown
 `&usbotg` deliberately carries no `vbus-supply` ("left as stock/U-Boot set it"). If the VBUS switch for
@@ -94,27 +107,49 @@ in `imx-ak452.c`), SSI3 as a slave, and these audmux ports (0-based field values
 Mainline `ak4458.c` **rejects `SND_SOC_DAIFMT_CBP_CFP`** (`set_dai_fmt` "Provider Mode is not
 supported"), so stock's codec-master arrangement is not reproducible without a codec-patch addition.
 **Decision (this branch):** keep SSI3 as the clock master — mainline-native, internally consistent with
-the master-pattern audmux, same 45.1584 MHz root, same 64fs rate, Prophet-6 return loop-synced on SSI3's
+the master-pattern audmux, same 22.5792 MHz root, same 64fs rate, Prophet-6 return loop-synced on SSI3's
 own BICK. The stock-parity path (accept `CBP_CFP` + stock's audmux values verbatim) is recorded in the
 DTS comment for the HIL to invoke if the DSF path misbehaves. The KB mermaid's
 "SSI2 → bit-clock/frame-sync master → SSI3" matches stock's audmux fields once the 0-based decoding is
 applied; the DT macros are 0-based (`MX51_AUDMUX_PORT1_SSI0 = 0`).
 
-### F5 (VERIFIED, one probe pending) — the 45.1584 MHz anaclk1 decision survived a real audit
-The live debugfs shows `anaclk_1 = 22,579,200`, which briefly contradicted the committed 45.1584 MHz
-fixed-clock. Resolution: that is stock's *software-registered* rate (the crystal), while the KB's
-`[OBSERVED-SCHEMATIC]` entry documents the CY2302SXI-1 as a 22.5792 → 45.1584 MHz multiplier feeding the
-pad. The decisive cross-check: mainline's BCLK divider model (`bitclk = sysclk / (2×(PM+1)×(7PSR+1)×(DIV2+1))`)
-plus stock's own "BCLK = 22.5792/2 = 256fs" comment can only both be true at a 45.1584 MHz pad
-(pm=1 for 256fs, pm=7 for 64fs — both from stock's PM register values), and the PLL path cannot
-synthesize 45.1584 MHz (post-div table max ÷4, AV PLL floor 650 MHz), so the pad rate is load-bearing.
-**Action:** one scope probe on the CY2302 output at HIL confirms; if the pad is actually 22.5792 MHz,
-ALSA fails to open loudly (the `-EINVAL` path), which is the safe failure mode.
+### F5 (CORRECTED in audit — the pad value is 22.5792 MHz; the first-pass "load-bearing" claim was wrong) — the 45.1584 MHz anaclk1 decision does not survive re-derivation
+The first pass argued mainline's BCLK search *requires* a 45.1584 MHz pad: the live debugfs
+`anaclk_1 = 22,579,200` was dismissed as stock's software bookkeeping, and the PLL path was assumed unable
+to synthesize the needed root rates. **Neither holds.**
+- **Every observational source records 22,579,200 at the pad:** the live stock debugfs
+  `[OBSERVED-HW-LIVE]` (`anaclk_1` = 22,579,200 and `ssi1/2/3_clk` = 22,579,200 — identical rates, so
+  the stock SSI roots really are driven from the 22.5792 clock), the stock driver's own
+  `clk_set_rate(anaclk_1, 22579200)`, and the KB clock-tree table (root 22,579,200). The KB's
+  "22.5792 → 45.1584 MHz (MCK)" numbers the multiplier's **output net for the converters** (its own
+  mermaid draws `IC3502 … → MCK`; the pad entry says 22,579,200), and `kernel/AGENTS.md` likewise records
+  `anaclk_1` (`22.5792 MHz`).
+- **The PLL path can reach both BCLKs exactly from a 22.5792 MHz root.** Re-deriving
+  `fsl_ssi_set_bclk()` (`factor = (div2 + 1) * (7 * psr + 1) * 2`, `pm >= 1`): 256fs
+  (bitclk 11.2896 MHz at 44.1 kHz) hits at **pm = 31** with the baudclk re-rated to **722.5344 MHz**, and
+  64fs (bitclk 2.8224 MHz) at **pm = 127** at the same re-rated baudclk. `PLL4_AUDIO` hits 722.5344 MHz
+  exactly on its fractional grid (parent 24 MHz × div 30 with a fractional numerator; the AV PLL's
+  `round_rate` clamps to min 27×/max 54× parent = 648–1296 MHz, and 722.5344 is a multiple of the
+  24 MHz reference, so it is exactly representable). The earlier ÷8 post-div + 650 MHz-floor objection
+  was wrong on both numbers (post-div table max is ÷4; the AV PLL floor is 27×24 MHz = 648 MHz).
+  The beat-frequency drift between dependent counters does not apply: every counter here derives from
+  the same clock tree, the only shared-clock risk is the *Prophet-6 loop* (item F4, already decided).
+- **Stock's own words still hold:** "BCLK = 22.5792 MHz / 2 = 256fs" with the stock PM=1 is the
+  3.0.101 driver's model in its own comment; on mainline the same physical BICK is reproduced
+  (pm = 31 here), so the wire matches stock **without** relabeling the pad.
+**Correction applied to the DTS:** `anaclk1` node and the three SSI `assigned-clock-rates` back to
+22579200, with the corrected derivation documented in place. **Action:** one scope probe on the
+CY2302 output at HIL closes the residual pad truth; with the node now honest either way, a wrong guess
+would only mis-rate the boot default (the search re-rates at hw_params) — but the observed value is not
+in doubt.
 
 ### F6 (MINOR) — panel mapping documented two ways
-`panel_cwx4352` declares `data-mapping = "jeida-18"` (the value `panel-lvds.c` validates) while
-`&ldb`'s channel declares `fsl,data-mapping = "spwg"` (the hardware truth). Display is live-proven;
-do not "fix" either side blindly — the strings serve different parsers.
+`panel_cwx4352` declares `data-mapping = "jeida-18"` while `&ldb`'s channel declares
+`fsl,data-mapping = "spwg"`. Contrary to the first-pass reading, `panel-lvds.c` does not validate the
+string against an allowlist: `drm_of_lvds_get_data_mapping()` parses it and a negative return would fail
+probe — but `jeida-18` parses fine, so the panel binds and this is cosmetic. Display is live-proven;
+do not "fix" either side blindly — the strings serve different parsers, and if the panel's true bit
+order were ever in doubt the LDB's `spwg` is the field that programs the encoder.
 
 ### F7 (MINOR) — two GPIO semantics unpinned
 `LMT_xOFF` (GPIO5_IO06, T24) is not hogged and its boot state is unverified; `MIDI_PASS`
@@ -134,8 +169,9 @@ cost is constant power/heat on four cores at 996 MHz. Revisit only with cyclicte
 5B HIL.
 
 ### F11 (NOTE) — DAC7811 SPI runs at 1.5 MHz with large headroom
-The DAC7811 tolerates up to 50 MHz; stock-parity 1.5 MHz is kept. If the DSF slew simulation ever needs
-faster settles, raising this one node is a safe, isolated change.
+The DAC7811's clock tolerance was not confirmed against KB datasheet text during this pass; stock-parity
+1.5 MHz is kept regardless. If the DSF slew simulation ever needs faster settles, raising this one node
+is the isolated change — but confirm the datasheet limit first.
 
 ### F12 (NOTE) — PREEMPT=y, not PREEMPT_RT
 The cyclictest p99 < 150 µs target on Core 3 is plausible with PREEMPT + `nohz_full=3 rcu_nocbs=3` but
@@ -147,9 +183,9 @@ Stock U-Boot relocates over `0x4ff00000` on warm WDOG1 resets; the candidate win
 wave.
 
 ### F14 (INFO) — USB-B device MIDI is not served by this kernel
-The rear USB-B runs through the external Epson S2R72V27 device controller (stock `g_midi`); the i.MX
-core is host-only here. DIN MIDI (`uart2` serial-midi, live `SerialMIDI0`) works. Documented as the
-roadmap workstream it already is.
+The rear USB-B runs through the external Epson S1R72V27 device controller (stock `g_midi`, named in the
+DTS comment); the i.MX core is host-only here. DIN MIDI (`uart2` serial-midi, live `SerialMIDI0`) works.
+Documented as the roadmap workstream it already is.
 
 ### F15 (RESOLVED) — core rails stay untouched
 `reg_arm`/`reg_soc`/`reg_pu` constraints include the observed 1.25 V rails and no consumer re-sets them
@@ -167,19 +203,22 @@ Pinned URL + commit id + SHA-256 with a hard build refusal on mismatch; ROM-scri
 1. Stage 5B: SSI1..3 / ECSPI1..3 DMA probes clear; ALSA Triple-SSI cards; `/dev/spidev*`;
    `sp16-dsf-probe` (`ERR-11` pin 133 = 0, `RED-09` teardown); `sp16-rt-tune` Core-1 affinity;
    `cyclictest p99 < 150 µs` on Core 3.
-2. Audio wire truth (F5): scope the CY2302 output (45.1584 expected), then SSI1 BICK (11.2896 = 256fs)
-   and SSI2/3 BICK (2.8224 = 64fs).
-3. eMMC speed at enumeration (F2) and the VCCQ rail.
+2. Audio wire truth (F5): scope the CY2302 output (22.5792 expected at the pad; the 45.1584 MHz
+   figure is the converters' MCK net), then SSI1 BICK (11.2896 = 256fs) and SSI2/3 BICK (2.8224 = 64fs).
+3. eMMC negotiated mode at enumeration (F2, residual only): which 3.3 V mode the card took.
 4. Front USB-A stick re-enumeration post-kexec (F3) and the VBUS switch line.
-5. Thermal policy decision (F1) before or with the Stage 5B boot.
+5. Thermal (F1, downgraded): confirm the zone registers and trips read correctly; the optional
+   single-OPP cpufreq hardening is a later wave, not a pre-HIL blocker.
 6. DSF link behavior (F4): if anything is off, apply the stock-parity path recorded in the DTS comment.
 7. `LMT_xOFF` / `MIDI_PASS` boot states (F7) against QRT1001.
 
 ## 4. Bottom line
 
-Every committed fix on `review/driver-stability` re-verified as accurate against datasheet, stock-GPL and
-mainline-source evidence, with two surfaces (thermal monitoring, eMMC signaling) promoted to concrete
-pre-HIL actions and the DSF topology question closed by the stock audmux decode. The audio clocking
-conclusion survived a genuine adversarial audit (the debugfs-vs-schematic contradiction) because the
-committed value is the only one that satisfies mainline's divider model, stock's own register values, and
-the schematic observation simultaneously.
+Every committed fix on `review/driver-stability` re-verified against datasheet, stock-GPL and
+mainline-source evidence. The adversarial audit corrected three findings of the first pass: the
+thermal zone registers without cpufreq (F1 — only passive cooling is inert, the critical-trip shutdown
+protects), the eMMC host cannot offer 1.8 V signaling at all (F2 — withdrawn), and the anaclk1 node now
+carries the observed 22.5792 MHz pad value (F5 — the 45.1584 figure is the converters' MCK net, and
+the re-derived divider search hits both BCLKs exactly from the 22.5792 root). The DSF topology question
+is closed by the stock audmux decode (F4, decision recorded). Remaining pre-HIL actions are the Stage 5B
+boot itself plus the VBUS-stick check (F3) and the scope confirmation in F5.

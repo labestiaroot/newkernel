@@ -465,7 +465,7 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_audio_clk_hog>;
 
-	/* Enables IC3500 NJM2831F33 (V+3R3D_CLK) + IC3502 CY2302SXI-1 -> anaclk1 45.1584 MHz (ERR-07) */
+	/* Enables IC3500 NJM2831F33 (V+3R3D_CLK) + IC3502 CY2302SXI-1 -> anaclk1 22.5792 MHz (ERR-07) */
 	audio-clk-gate-hog {
 		gpio-hog;
 		gpios = <12 GPIO_ACTIVE_HIGH>;
@@ -700,6 +700,8 @@
  * (SSI1 PM=1, SSI2 PM=7).
  */
 &ssi1 {
+	/* Root at the pad's 512fs rate; fsl_ssi_set_bclk() re-rates the
+	 * baudclk to 722.5344 MHz for both exact BCLKs (pm = 31 / 127). */
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI1>;
 	assigned-clock-rates = <45158400>;
 	pioneer,fixed-baudclk;
