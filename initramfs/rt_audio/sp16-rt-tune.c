@@ -21,9 +21,10 @@
 enum rt_cli_mode {
 	RT_MODE_NONE = 0,
 	RT_MODE_DRY_RUN = 1,
-	RT_MODE_CHECK_P99 = 2,
-	RT_MODE_CHECK_NO_GALCORE = 3,
-	RT_MODE_VERIFY_FPSCR = 4
+	RT_MODE_APPLY = 2,
+	RT_MODE_CHECK_P99 = 3,
+	RT_MODE_CHECK_NO_GALCORE = 4,
+	RT_MODE_VERIFY_FPSCR = 5
 };
 
 static int is_ascii_space(char ch)
@@ -95,10 +96,69 @@ static int read_text_file(const char *path, char *buf, size_t cap)
 	return 0;
 }
 
-static int run_dry_run_interrupts(const char *path)
+static int write_irq_affinity(const char *irq_dir, const char *irq_str, uint32_t mask,
+			      int *skipped_out)
+{
+	char aff_path[256];
+	char mask_buf[32];
+	int path_len;
+	int mask_len;
+	int fd;
+	ssize_t wr;
+
+	path_len = snprintf(aff_path, sizeof(aff_path), "%s/%s/smp_affinity",
+			    irq_dir, irq_str);
+	if (path_len < 0 || (size_t)path_len >= sizeof(aff_path)) {
+		return -ENAMETOOLONG;
+	}
+
+	mask_len = snprintf(mask_buf, sizeof(mask_buf), "%x\n", mask);
+	if (mask_len <= 0 || (size_t)mask_len >= sizeof(mask_buf)) {
+		return -EINVAL;
+	}
+
+	fd = open(aff_path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0) {
+		if (errno == ENOENT || errno == EACCES || errno == EPERM ||
+		    errno == EROFS) {
+			*skipped_out = 1;
+			return 0;
+		}
+		return -errno;
+	}
+
+	wr = write(fd, mask_buf, (size_t)mask_len);
+	if (wr < 0) {
+		int err = errno;
+		close(fd);
+		if (err == EIO || err == EINVAL || err == EACCES ||
+		    err == EPERM || err == EROFS) {
+			*skipped_out = 1;
+			return 0;
+		}
+		return -err;
+	}
+	close(fd);
+	if (wr != mask_len) {
+		return -EIO;
+	}
+	*skipped_out = 0;
+	return 0;
+}
+
+static int run_interrupts_affinity(const char *path, int apply_mode,
+				   const char *irq_dir)
 {
 	static char buf[SP16_RT_READ_CAP];
 	const char *p;
+	unsigned int applied = 0U;
+	unsigned int skipped = 0U;
+
+	if (apply_mode != 0 && (irq_dir == NULL || irq_dir[0] == '\0' ||
+				strstr(irq_dir, "..") != NULL)) {
+		fprintf(stderr, "error: invalid --irq-dir\n");
+		return 1;
+	}
 
 	if (read_text_file(path, buf, sizeof(buf)) != 0) {
 		fprintf(stderr, "error: cannot read '%s': %s\n", path, strerror(errno));
@@ -176,11 +236,32 @@ static int run_dry_run_interrupts(const char *path)
 				}
 
 				mask = sp16_irq_affinity_mask_for_name(name_str);
-				printf("%s %s -> mask=0x%x\n", irq_str, name_str, mask);
+				if (apply_mode != 0) {
+					int was_skipped = 0;
+					int rc = write_irq_affinity(irq_dir, irq_str,
+								    mask, &was_skipped);
+					if (rc != 0) {
+						fprintf(stderr,
+							"error: irq %s (%s) -> mask=0x%x: %s\n",
+							irq_str, name_str, mask, strerror(-rc));
+						return 1;
+					}
+					if (was_skipped != 0) {
+						skipped++;
+					} else {
+						applied++;
+					}
+				} else {
+					printf("%s %s -> mask=0x%x\n", irq_str, name_str, mask);
+				}
 			}
 		}
 
 		p = (*line_end == '\n') ? (line_end + 1) : line_end;
+	}
+
+	if (apply_mode != 0) {
+		printf("IRQ_AFFINITY_APPLIED %u skipped=%u\n", applied, skipped);
 	}
 
 	return 0;
@@ -209,16 +290,18 @@ static void print_usage(const char *prog)
 	fprintf(stderr,
 		"Usage:\n"
 		"  %s --dry-run --proc-interrupts <file>\n"
+		"  %s --apply [--proc-interrupts <file>] [--irq-dir <dir>]\n"
 		"  %s --check-p99 <us>\n"
 		"  %s --check-no-galcore <proc_modules_file>\n"
 		"  %s --verify-fpscr\n",
-		prog, prog, prog, prog);
+		prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv)
 {
 	enum rt_cli_mode mode = RT_MODE_NONE;
 	const char *irq_file = NULL;
+	const char *irq_dir = "/proc/irq";
 	const char *modules_file = NULL;
 	const char *p99_arg = NULL;
 	uint32_t p99_us = 0U;
@@ -232,12 +315,24 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			mode = RT_MODE_DRY_RUN;
+		} else if (strcmp(argv[i], "--apply") == 0) {
+			if (mode != RT_MODE_NONE && mode != RT_MODE_APPLY) {
+				print_usage(argv[0]);
+				return 1;
+			}
+			mode = RT_MODE_APPLY;
 		} else if (strcmp(argv[i], "--proc-interrupts") == 0) {
 			if ((i + 1) >= argc) {
 				print_usage(argv[0]);
 				return 1;
 			}
 			irq_file = argv[++i];
+		} else if (strcmp(argv[i], "--irq-dir") == 0) {
+			if ((i + 1) >= argc) {
+				print_usage(argv[0]);
+				return 1;
+			}
+			irq_dir = argv[++i];
 		} else if (strcmp(argv[i], "--check-p99") == 0) {
 			if (mode != RT_MODE_NONE || (i + 1) >= argc) {
 				print_usage(argv[0]);
@@ -274,7 +369,12 @@ int main(int argc, char **argv)
 			fprintf(stderr, "error: --dry-run requires --proc-interrupts <file>\n");
 			return 1;
 		}
-		return run_dry_run_interrupts(irq_file);
+		return run_interrupts_affinity(irq_file, 0, NULL);
+	case RT_MODE_APPLY:
+		if (irq_file == NULL) {
+			irq_file = "/proc/interrupts";
+		}
+		return run_interrupts_affinity(irq_file, 1, irq_dir);
 	case RT_MODE_CHECK_P99:
 		if (parse_u32_decimal(p99_arg, &p99_us) != 0) {
 			fprintf(stderr, "error: invalid --check-p99 value '%s'\n", p99_arg);
