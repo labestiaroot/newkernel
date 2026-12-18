@@ -1,0 +1,35 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] ASoC: fsl_ssi: clear stale dual FIFO bits in single FIFO mode
+
+After a kexec from the stock 3.0.101 kernel the SSIs keep its dual FIFO
+setup (STCR TFEN1, SRCR RFEN1, SCR TCH_EN). fsl_ssi only ever sets these
+bits, so with single-FIFO DMA the SSI alternates FIFO0/FIFO1 while DMA
+feeds FIFO0 alone: measured on hardware, every stream ran at 22050 Hz
+instead of 44100 Hz. Clear the bits at hw_init when dual FIFO is not used.
+
+---
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -1307,9 +1307,21 @@
+ 		     SSI_SFCSR_TFWM1(wm) | SSI_SFCSR_RFWM1(wm));
+ 
+ 	/* Enable Dual FIFO mode */
+-	if (ssi->use_dual_fifo)
++	if (ssi->use_dual_fifo) {
+ 		regmap_update_bits(ssi->regs, REG_SSI_SCR,
+ 				   SSI_SCR_TCH_EN, SSI_SCR_TCH_EN);
++	} else {
++		/*
++		 * Single FIFO: clear dual FIFO bits a previous kernel may have
++		 * left set (kexec does not reset the SSI). The rest of this
++		 * driver only sets these bits, so a stale TFEN1/TCH_EN makes the
++		 * SSI alternate between FIFO0 and an FIFO1 that DMA never fills,
++		 * and the stream drains at half the frame rate.
++		 */
++		regmap_update_bits(ssi->regs, REG_SSI_SCR, SSI_SCR_TCH_EN, 0);
++		regmap_update_bits(ssi->regs, REG_SSI_STCR, SSI_STCR_TFEN1, 0);
++		regmap_update_bits(ssi->regs, REG_SSI_SRCR, SSI_SRCR_RFEN1, 0);
++	}
+ 
+ 	/* AC97 should start earlier to communicate with CODECs */
+ 	if (fsl_ssi_is_ac97(ssi)) {
