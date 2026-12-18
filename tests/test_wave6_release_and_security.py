@@ -216,6 +216,28 @@ def extract_yaml_uses_targets(yml_text: str) -> list[str]:
     return targets
 
 
+def assert_workflow_uses_pinned(
+    case: unittest.TestCase, wf_name: str, uses_targets: list[str]
+) -> None:
+    """Enforce 40-hex SHA pinning for every ``uses:`` entry in one workflow.
+
+    ``cd-automerge.yml`` intentionally declares zero third-party actions (the
+    most secure case), while ``ci.yml`` and ``release.yml`` must keep at least
+    one pinned action so the gate cannot silently pass on an empty file.
+    """
+    for target in uses_targets:
+        with case.subTest(workflow=wf_name, uses=target):
+            case.assertRegex(
+                target,
+                PINNED_ACTION_RE,
+                f"Unpinned action in {wf_name}: {target!r}",
+            )
+    if wf_name == "cd-automerge.yml":
+        case.assertEqual(uses_targets, [], "cd-automerge.yml must not use third-party actions")
+    elif wf_name in {"ci.yml", "release.yml"}:
+        case.assertGreater(len(uses_targets), 0, f"{wf_name} must declare at least one uses: action")
+
+
 def extract_dockerfile_from_lines(dockerfile_text: str) -> list[str]:
     """Extract all ``FROM ...`` directives from a Dockerfile."""
     from_lines: list[str] = []
@@ -288,14 +310,7 @@ class TestWave6WorkflowAndContainerPinning(unittest.TestCase):
         for wf_path in wf_paths:
             wf_name = wf_path.name
             uses_targets = extract_yaml_uses_targets(wf_path.read_text(encoding="utf-8"))
-            # No third-party actions (e.g. cd-automerge.yml) means nothing to pin.
-            for target in uses_targets:
-                with self.subTest(workflow=wf_name, uses=target):
-                    self.assertRegex(
-                        target,
-                        PINNED_ACTION_RE,
-                        f"Unpinned action in {wf_name}: {target!r}",
-                    )
+            assert_workflow_uses_pinned(self, wf_name, uses_targets)
 
     def test_all_toolchain_dockerfiles_pinned_by_sha256_digest(self) -> None:
         for tc_name in ("stock-3.0.101", "mainline-6.12"):
@@ -420,10 +435,7 @@ class TestWave6ReleaseWorkflowContract(unittest.TestCase):
         # all uses: across ALL workflows remain 40-char SHA pinned
         for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
             uses_targets = extract_yaml_uses_targets(wf_path.read_text(encoding="utf-8"))
-            # No third-party actions (e.g. cd-automerge.yml) means nothing to pin.
-            for target in uses_targets:
-                with self.subTest(workflow=wf_path.name, uses=target):
-                    self.assertRegex(target, PINNED_ACTION_RE)
+            assert_workflow_uses_pinned(self, wf_path.name, uses_targets)
 
 
 class TestWave6VersionAndChangelogCertification(unittest.TestCase):
@@ -458,7 +470,7 @@ class TestWave6VersionAndChangelogCertification(unittest.TestCase):
         self.assertTrue(notes_proc.stdout.strip())
 
 
-class TestWave6CDAutoMergeWorkflow(unittest.TestCase):
+class TestWave6CdAutoMergeWorkflow(unittest.TestCase):
     """Executable forensic QA for cd-automerge.yml: YAML contract + live decision execution."""
 
     WORKFLOW = WORKFLOWS_DIR / "cd-automerge.yml"
