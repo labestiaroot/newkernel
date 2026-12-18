@@ -1525,6 +1525,60 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
             self.assertEqual(trav_proc.returncode, 1, msg=trav_proc.stdout + trav_proc.stderr)
             self.assertEqual(before_app, snapshot_tree(paths["app"]))
 
+    def test_benign_paths_containing_ubi_or_mtd_substrings_pass_preflight(self) -> None:
+        """Benign ubi/mtd substrings in directory names must not trip the anchored guard."""
+        for name in ("sp16_wave2_gfoubibe", "sp16_wave2_abcmtdxy", "cubic"):
+            with self.subTest(dir_name=name):
+                with robust_tempdir() as tmpdir:
+                    paths = self._create_sandbox(Path(tmpdir) / name)
+                    self.assertIn(name, POSIX.to_posix(paths["app"]))
+                    before_app = snapshot_tree(paths["app"])
+
+                    proc, calls = self._run_launch(paths, args=["--preflight-only"])
+
+                    self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                    self.assertIn("preflight OK", proc.stdout)
+                    self.assertFalse(any(c.startswith(("mount ", "killall ", "insmod ")) for c in calls))
+                    self.assertFalse(paths["stage"].exists())
+                    self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    def test_anchored_forbidden_device_paths_still_rejected(self) -> None:
+        """Real/obfuscated forbidden device paths must be rejected by the guard."""
+        forbidden_paths = [
+            "/dev/mtd0",
+            "/./dev/mtd0",
+            "/dev/mtdblock0",
+            "/dev/ubi0_0",
+            "/dev/ubi_ctrl",
+            "ubi0:rootfs",
+            "/dev/subucom_spi0.0",
+            "/dev/mmcblk0p1",
+            "/dev/gpiodrv",
+            "/dev/ttymxc1",
+        ]
+        for bad in forbidden_paths:
+            with self.subTest(forbidden=bad):
+                with robust_tempdir() as tmpdir:
+                    paths = self._create_sandbox(Path(tmpdir))
+                    before_app = snapshot_tree(paths["app"])
+
+                    proc, calls = self._run_launch(
+                        paths, app_dir_override=bad, args=["--preflight-only"]
+                    )
+
+                    # LOADER-ABI-CONTRACT §1: a ZERO-FLASH/H-05 guard trip is EXIT_UNIT_GUARD (1).
+                    self.assertEqual(
+                        proc.returncode,
+                        1,
+                        msg=f"expected guard rejection for {bad!r}\n"
+                        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+                    )
+                    self.assertIn("forbidden or traversal path rejected", proc.stdout + proc.stderr)
+                    self.assertFalse(any(c.startswith(("mount ", "insmod ", "killall ")) for c in calls))
+                    self.assertFalse(paths["stage"].exists())
+                    self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+
 class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
     """Compiled ABI checks for stub/kexec_trampoline_abi.h and out/kexec_ram.ko."""
 

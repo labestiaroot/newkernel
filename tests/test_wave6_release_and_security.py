@@ -6,9 +6,14 @@ release readiness without external Python dependencies or sibling repo assumptio
 """
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -44,6 +49,8 @@ def _parse_scalar(value: str):
         if not inner:
             return []
         return [_parse_scalar(x.strip()) for x in inner.split(",")]
+    if value == "{}":
+        return {}
     try:
         return int(value)
     except ValueError:
@@ -209,6 +216,28 @@ def extract_yaml_uses_targets(yml_text: str) -> list[str]:
     return targets
 
 
+def assert_workflow_uses_pinned(
+    case: unittest.TestCase, wf_name: str, uses_targets: list[str]
+) -> None:
+    """Enforce 40-hex SHA pinning for every ``uses:`` entry in one workflow.
+
+    ``cd-automerge.yml`` intentionally declares zero third-party actions (the
+    most secure case), while ``ci.yml`` and ``release.yml`` must keep at least
+    one pinned action so the gate cannot silently pass on an empty file.
+    """
+    for target in uses_targets:
+        with case.subTest(workflow=wf_name, uses=target):
+            case.assertRegex(
+                target,
+                PINNED_ACTION_RE,
+                f"Unpinned action in {wf_name}: {target!r}",
+            )
+    if wf_name == "cd-automerge.yml":
+        case.assertEqual(uses_targets, [], "cd-automerge.yml must not use third-party actions")
+    elif wf_name in {"ci.yml", "release.yml"}:
+        case.assertGreater(len(uses_targets), 0, f"{wf_name} must declare at least one uses: action")
+
+
 def extract_dockerfile_from_lines(dockerfile_text: str) -> list[str]:
     """Extract all ``FROM ...`` directives from a Dockerfile."""
     from_lines: list[str] = []
@@ -221,6 +250,57 @@ def extract_dockerfile_from_lines(dockerfile_text: str) -> list[str]:
     return from_lines
 
 
+class _PosixRunner:
+    """Run POSIX commands natively, or through WSL on Windows.
+
+    The CD auto-merge logic shells out to ``gh``. On Windows a ``gh.cmd`` shim
+    is never resolved by ``CreateProcess`` (it only appends ``.exe``), so a
+    native run would invoke a real ``gh.exe`` from PATH. Executing the logic in
+    a POSIX environment guarantees the temp shim is the ``gh`` that runs.
+    """
+
+    def __init__(self) -> None:
+        self.wsl_exe: str | None = None
+        if os.name == "nt":
+            self.wsl_exe = shutil.which("wsl.exe") or shutil.which("wsl")
+
+    @property
+    def available(self) -> bool:
+        return os.name != "nt" or bool(self.wsl_exe)
+
+    def to_posix(self, path: Path) -> str:
+        resolved = Path(path).resolve()
+        if os.name != "nt":
+            return str(resolved)
+        text = str(resolved)
+        if self.wsl_exe:
+            proc = subprocess.run(
+                [self.wsl_exe, "--exec", "wslpath", "-u", text],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        return "/mnt/" + text[0].lower() + text[2:].replace("\\", "/")
+
+    def run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if os.name == "nt":
+            assert self.wsl_exe is not None
+            argv = [self.wsl_exe, "--exec", *argv]
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+
+_POSIX = _PosixRunner()
+
+
 class TestWave6WorkflowAndContainerPinning(unittest.TestCase):
     """Supply-chain pinning gates for GitHub Actions and toolchain Dockerfiles."""
 
@@ -230,14 +310,7 @@ class TestWave6WorkflowAndContainerPinning(unittest.TestCase):
         for wf_path in wf_paths:
             wf_name = wf_path.name
             uses_targets = extract_yaml_uses_targets(wf_path.read_text(encoding="utf-8"))
-            self.assertGreater(len(uses_targets), 0, f"No uses: entries in {wf_name}")
-            for target in uses_targets:
-                with self.subTest(workflow=wf_name, uses=target):
-                    self.assertRegex(
-                        target,
-                        PINNED_ACTION_RE,
-                        f"Unpinned action in {wf_name}: {target!r}",
-                    )
+            assert_workflow_uses_pinned(self, wf_name, uses_targets)
 
     def test_all_toolchain_dockerfiles_pinned_by_sha256_digest(self) -> None:
         for tc_name in ("stock-3.0.101", "mainline-6.12"):
@@ -362,10 +435,7 @@ class TestWave6ReleaseWorkflowContract(unittest.TestCase):
         # all uses: across ALL workflows remain 40-char SHA pinned
         for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
             uses_targets = extract_yaml_uses_targets(wf_path.read_text(encoding="utf-8"))
-            self.assertGreater(len(uses_targets), 0, f"No uses: entries in {wf_path.name}")
-            for target in uses_targets:
-                with self.subTest(workflow=wf_path.name, uses=target):
-                    self.assertRegex(target, PINNED_ACTION_RE)
+            assert_workflow_uses_pinned(self, wf_path.name, uses_targets)
 
 
 class TestWave6VersionAndChangelogCertification(unittest.TestCase):
@@ -398,6 +468,326 @@ class TestWave6VersionAndChangelogCertification(unittest.TestCase):
         )
         self.assertEqual(notes_proc.returncode, 0, msg=notes_proc.stdout + notes_proc.stderr)
         self.assertTrue(notes_proc.stdout.strip())
+
+
+class TestWave6CdAutoMergeWorkflow(unittest.TestCase):
+    """Executable forensic QA for cd-automerge.yml: YAML contract + live decision execution."""
+
+    WORKFLOW = WORKFLOWS_DIR / "cd-automerge.yml"
+
+    FAKE_GH_SHIM = '''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+log = os.environ.get("FAKE_GH_LOG")
+fixture_path = os.environ.get("FAKE_GH_FIXTURE")
+argv = sys.argv[1:]
+if log:
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(argv))
+        fh.write(chr(10))
+fixture = {}
+if fixture_path:
+    with open(fixture_path, "r", encoding="utf-8") as fh:
+        fixture = json.load(fh)
+
+if argv[:2] == ["pr", "list"]:
+    print(json.dumps(fixture.get("prs", [])))
+    raise SystemExit(0)
+if argv[:1] == ["api"]:
+    print(json.dumps(fixture.get("check_runs", {"total_count": 0, "check_runs": []})))
+    raise SystemExit(0)
+if argv[:2] == ["pr", "merge"]:
+    merge = fixture.get("merge", {"stdout": "merged", "stderr": "", "rc": 0})
+    sys.stdout.write(merge.get("stdout", ""))
+    sys.stderr.write(merge.get("stderr", ""))
+    raise SystemExit(int(merge.get("rc", 0)))
+
+sys.stderr.write("unexpected gh invocation: " + repr(argv))
+raise SystemExit(2)
+'''
+
+    # Runs inside the POSIX environment (native Linux or WSL): puts the temp
+    # shim first on PATH, proves it wins over any real gh, then executes the
+    # decision script taken verbatim from the workflow.
+    DRIVER_SH = '''#!/bin/sh
+set -eu
+SANDBOX="$1"
+FIXTURE="$2"
+LOG="$3"
+REPO_ARG="$4"
+HEAD_SHA_ARG="$5"
+cd "$SANDBOX"
+chmod +x bin/gh
+PATH="$SANDBOX/bin:$PATH"
+export PATH
+FAKE_GH_FIXTURE="$FIXTURE"
+FAKE_GH_LOG="$LOG"
+REPO="$REPO_ARG"
+HEAD_SHA="$HEAD_SHA_ARG"
+export FAKE_GH_FIXTURE FAKE_GH_LOG REPO HEAD_SHA
+resolved=$(command -v gh)
+if [ "$resolved" != "$SANDBOX/bin/gh" ]; then
+    echo "fake gh is not first on PATH: $resolved" >&2
+    exit 99
+fi
+if command -v python3 >/dev/null 2>&1; then
+    PYTHON=python3
+else
+    PYTHON=python
+fi
+exec "$PYTHON" decision.py
+'''
+
+    @staticmethod
+    def _robust_rmtree(path: Path) -> None:
+        for attempt in range(10):
+            try:
+                shutil.rmtree(path)
+                return
+            except OSError:
+                if attempt == 9:
+                    shutil.rmtree(path, ignore_errors=True)
+                    return
+                time.sleep(0.05)
+
+    def _load(self) -> dict:
+        self.assertTrue(self.WORKFLOW.is_file(), f"Missing {self.WORKFLOW}")
+        doc = _load_workflow(self.WORKFLOW)
+        self.assertIsInstance(doc, dict)
+        return doc
+
+    def _extract_inline_python(self, doc: dict) -> str:
+        jobs = doc.get("jobs", {})
+        self.assertIn("auto-merge", jobs)
+        steps = jobs["auto-merge"].get("steps", [])
+        self.assertIsInstance(steps, list)
+        run_blocks = [s.get("run", "") for s in steps if isinstance(s, dict) and "run" in s]
+        self.assertTrue(run_blocks, "auto-merge job must contain a run step")
+        run_block = run_blocks[0]
+        self.assertIn("set -euo pipefail", run_block)
+        marker = "python3 - <<'PY'"
+        self.assertIn(marker, run_block)
+        after = run_block.split(marker, 1)[1]
+        # The heredoc body ends at a line that is exactly "PY" (possibly indented).
+        lines = after.splitlines()
+        body_lines = []
+        found_end = False
+        for line in lines:
+            if line.strip() == "PY":
+                found_end = True
+                break
+            body_lines.append(line)
+        self.assertTrue(found_end, "Inline python heredoc terminator PY not found")
+        non_empty = [l for l in body_lines if l.strip()]
+        self.assertTrue(non_empty, "Inline python heredoc body is empty")
+        min_indent = min(len(l) - len(l.lstrip(" ")) for l in non_empty)
+        stripped = [l[min_indent:] if len(l) >= min_indent else l for l in body_lines]
+        script = "\n".join(stripped).rstrip() + "\n"
+        # Sanity: must be the real decision script, not a placeholder.
+        compile(script, "<cd-automerge-inline>", "exec")
+        return script
+
+    def _run_decision(self, script: str, *, fixture: dict, repo: str, head_sha: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        if not _POSIX.available:
+            self.skipTest("POSIX shell (or WSL on Windows) is required to execute the auto-merge logic")
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_cdmerge_"))
+        try:
+            bin_dir = sandbox / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "gh").write_text(self.FAKE_GH_SHIM, encoding="utf-8", newline="\n")
+            fixture_path = sandbox / "fixture.json"
+            fixture_path.write_text(json.dumps(fixture), encoding="utf-8", newline="\n")
+            log_path = sandbox / "gh_calls.jsonl"
+            script_path = sandbox / "decision.py"
+            script_path.write_text(script, encoding="utf-8", newline="\n")
+            driver_path = sandbox / "driver.sh"
+            driver_path.write_text(self.DRIVER_SH, encoding="utf-8", newline="\n")
+
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(driver_path),
+                    _POSIX.to_posix(sandbox),
+                    _POSIX.to_posix(fixture_path),
+                    _POSIX.to_posix(log_path),
+                    repo,
+                    head_sha,
+                ]
+            )
+            calls: list[list[str]] = []
+            if log_path.is_file():
+                for line in log_path.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        calls.append(json.loads(line))
+            return proc, calls
+        finally:
+            self._robust_rmtree(sandbox)
+
+    def _pr(self, *, number: int = 42, head_sha: str = "a" * 40, draft: bool = False,
+            labels: list[str] | None = None, association: str = "OWNER",
+            head_owner: str = "octo") -> dict:
+        return {
+            "number": number,
+            "headRefOid": head_sha,
+            "isDraft": draft,
+            "labels": [{"name": name} for name in (labels or [])],
+            "authorAssociation": association,
+            "headRepositoryOwner": {"login": head_owner},
+        }
+
+    def _check_runs(self, runs: list[dict]) -> dict:
+        return {"total_count": len(runs), "check_runs": runs}
+
+    def test_yaml_contract_triggers_permissions_and_injection_guards(self) -> None:
+        doc = self._load()
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+
+        # Triggers on workflow_run for CI completed.
+        triggers = _triggers(doc)
+        self.assertIsInstance(triggers, dict)
+        wf_run = triggers.get("workflow_run")
+        self.assertIsInstance(wf_run, dict)
+        self.assertEqual(wf_run.get("workflows"), ["CI"])
+        self.assertEqual(wf_run.get("types"), ["completed"])
+
+        # Job-level least-privilege permissions.
+        job = doc.get("jobs", {}).get("auto-merge")
+        self.assertIsInstance(job, dict)
+        self.assertEqual(
+            job.get("permissions"),
+            {"contents": "write", "pull-requests": "write", "checks": "read"},
+        )
+        # Top-level permissions must stay empty (least privilege).
+        self.assertEqual(doc.get("permissions"), {})
+
+        # Zero unpinned third-party actions.
+        uses_targets = extract_yaml_uses_targets(text)
+        for target in uses_targets:
+            self.assertRegex(target, PINNED_ACTION_RE, f"Unpinned action: {target!r}")
+        self.assertEqual(uses_targets, [], "cd-automerge.yml should not use third-party actions")
+
+        # Zero ${{ ... }} interpolation inside any run: block (CWE-78 guard).
+        run_blocks = [
+            step["run"]
+            for step in job.get("steps", [])
+            if isinstance(step, dict) and isinstance(step.get("run"), str)
+        ]
+        self.assertTrue(run_blocks, "auto-merge job must contain a run step")
+        for run_block in run_blocks:
+            self.assertNotIn("${{", run_block, "run: blocks must never interpolate GitHub Actions expressions (CWE-78)")
+            self.assertNotIn("}}", run_block)
+
+        # Untrusted context reaches the script through env: only.
+        step = job["steps"][0]
+        self.assertEqual(step.get("env", {}).get("REPO"), "${{ github.repository }}")
+        self.assertEqual(step.get("env", {}).get("HEAD_SHA"), "${{ github.event.workflow_run.head_sha }}")
+
+    def test_happy_path_merges_trusted_pr(self) -> None:
+        doc = self._load()
+        script = self._extract_inline_python(doc)
+        head_sha = "b" * 40
+        for association in ("OWNER", "COLLABORATOR"):
+            with self.subTest(author_association=association):
+                fixture = {
+                    "prs": [self._pr(number=77, head_sha=head_sha, association=association)],
+                    "check_runs": self._check_runs([
+                        {"name": "lint", "status": "completed", "conclusion": "success"},
+                        {"name": "tests", "status": "completed", "conclusion": "success"},
+                        # This workflow's own check is excluded from the merge gate.
+                        {"name": "CD Auto-Merge / Auto-merge qualifying PR", "status": "in_progress", "conclusion": None},
+                    ]),
+                    "merge": {"stdout": "merged", "stderr": "", "rc": 0},
+                }
+                proc, calls = self._run_decision(script, fixture=fixture, repo="octo/demo", head_sha=head_sha)
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertEqual(
+                    [c for c in calls if c[:2] == ["pr", "merge"]],
+                    [["pr", "merge", "77", "--repo", "octo/demo", "--squash", "--delete-branch"]],
+                    f"Unexpected gh calls: {calls}",
+                )
+                pr_list = next(c for c in calls if c[:2] == ["pr", "list"])
+                self.assertEqual(pr_list[pr_list.index("--base") + 1], "main")
+                self.assertEqual(pr_list[pr_list.index("--state") + 1], "open")
+                api_call = next(c for c in calls if c[:1] == ["api"])
+                self.assertTrue(any(head_sha in arg for arg in api_call), api_call)
+                self.assertTrue(any("per_page=100" in arg for arg in api_call), api_call)
+                self.assertIn("merged successfully", proc.stdout.lower())
+
+    def test_draft_pr_skips_without_merge(self) -> None:
+        doc = self._load()
+        script = self._extract_inline_python(doc)
+        head_sha = "c" * 40
+        fixture = {
+            "prs": [self._pr(number=12, head_sha=head_sha, draft=True)],
+            "check_runs": self._check_runs([{"name": "lint", "status": "completed", "conclusion": "success"}]),
+        }
+        proc, calls = self._run_decision(script, fixture=fixture, repo="octo/demo", head_sha=head_sha)
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], f"Draft PR must not merge: {calls}")
+        self.assertIn("draft", proc.stdout.lower())
+
+    def test_blocking_label_skips_without_merge(self) -> None:
+        doc = self._load()
+        script = self._extract_inline_python(doc)
+        head_sha = "d" * 40
+        # All blocking labels must match case-insensitively.
+        for label in ("do-not-merge", "hold", "wip", "Do-Not-Merge", "HOLD", "WIP"):
+            with self.subTest(label=label):
+                fixture = {
+                    "prs": [self._pr(number=13, head_sha=head_sha, labels=[label])],
+                    "check_runs": self._check_runs([{"name": "lint", "status": "completed", "conclusion": "success"}]),
+                }
+                proc, calls = self._run_decision(script, fixture=fixture, repo="octo/demo", head_sha=head_sha)
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], f"Blocking label {label} must not merge: {calls}")
+                self.assertIn("blocking label", proc.stdout.lower())
+
+    def test_untrusted_author_or_fork_owner_skips_without_merge(self) -> None:
+        doc = self._load()
+        script = self._extract_inline_python(doc)
+        head_sha = "e" * 40
+
+        for association in ("CONTRIBUTOR", "NONE", "FIRST_TIME_CONTRIBUTOR"):
+            with self.subTest(author_association=association):
+                fixture = {
+                    "prs": [self._pr(number=14, head_sha=head_sha, association=association)],
+                    "check_runs": self._check_runs([{"name": "lint", "status": "completed", "conclusion": "success"}]),
+                }
+                proc, calls = self._run_decision(script, fixture=fixture, repo="octo/demo", head_sha=head_sha)
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], f"Untrusted author must not merge: {calls}")
+                self.assertIn("not allowed", proc.stdout.lower())
+
+        with self.subTest(head_repository_owner="someone-else"):
+            fixture = {
+                "prs": [self._pr(number=15, head_sha=head_sha, head_owner="someone-else")],
+                "check_runs": self._check_runs([{"name": "lint", "status": "completed", "conclusion": "success"}]),
+            }
+            proc, calls = self._run_decision(script, fixture=fixture, repo="octo/demo", head_sha=head_sha)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], f"Fork owner mismatch must not merge: {calls}")
+            self.assertIn("does not match", proc.stdout.lower())
+
+    def test_failed_or_in_progress_check_run_refuses_merge(self) -> None:
+        doc = self._load()
+        script = self._extract_inline_python(doc)
+        head_sha = "f" * 40
+        for status, conclusion in (("completed", "failure"), ("in_progress", None), ("queued", None)):
+            with self.subTest(status=status, conclusion=conclusion):
+                fixture = {
+                    "prs": [self._pr(number=16, head_sha=head_sha)],
+                    "check_runs": self._check_runs([
+                        {"name": "lint", "status": "completed", "conclusion": "success"},
+                        {"name": "tests", "status": status, "conclusion": conclusion},
+                    ]),
+                }
+                proc, calls = self._run_decision(script, fixture=fixture, repo="octo/demo", head_sha=head_sha)
+                # The workflow is fail-closed: it refuses to merge and exits 1.
+                self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], f"Unsuccessful check must not merge: {calls}")
+                self.assertIn("refusing to merge", (proc.stdout + proc.stderr).lower())
 
 
 if __name__ == "__main__":

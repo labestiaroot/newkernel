@@ -233,7 +233,14 @@ has_traversal() {
 is_forbidden_device_path() {
     # shellcheck disable=SC2026
     case "$1" in
-        *subucom_spi0.0*|*mtd*|*ubi*|*mmcblk0*|*watch''dog*|*gpiodrv*|*ttymxc1*|*/sys/class/back''light/back''light*)
+        */subucom_spi0.0*|subucom_spi0.0*|\
+        */dev/mtd*|*/mtd[0-9]*|mtd[0-9]*|*/mtdblock*|mtdblock*|\
+        */dev/ubi*|*/ubi[0-9]*|ubi[0-9]*|*/ubi_ctrl*|ubi_ctrl*|\
+        */mmcblk0*|mmcblk0*|\
+        */watch''dog*|watch''dog*|\
+        */gpiodrv*|gpiodrv*|\
+        */ttymxc1*|ttymxc1*|\
+        */sys/class/back''light/back''light*)
             return 0
             ;;
     esac
