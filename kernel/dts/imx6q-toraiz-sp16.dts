@@ -84,15 +84,16 @@
 		data-mapping = "jeida-18";
 
 		panel-timing {
+			/* Stock LDB-WVGA timings (drivers/video/mxc/ldb.c:106-120) */
 			clock-frequency = <33000000>;
 			hactive = <800>;
 			vactive = <480>;
-			hback-porch = <88>;
-			hfront-porch = <40>;
-			vback-porch = <33>;
-			vfront-porch = <10>;
-			hsync-len = <128>;
-			vsync-len = <2>;
+			hback-porch = <16>;
+			hfront-porch = <210>;
+			vback-porch = <10>;
+			vfront-porch = <22>;
+			hsync-len = <30>;
+			vsync-len = <13>;
 		};
 
 		port {
@@ -495,7 +496,8 @@
 };
 
 &i2c1 {
-	clock-frequency = <100000>;
+	/* Stock DAC I2C bitrate (board-mx6q_sabresd.c:1293, within AK4458/AK4452 400 kHz max) */
+	clock-frequency = <300000>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_i2c1>;
 	status = "okay";
@@ -744,6 +746,15 @@
 &uart2 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_uart2>;
+	/*
+	 * 31250-baud DIN MIDI: force low-latency PIO with RX FIFO trigger = 1
+	 * byte (kernel/patches/0010) instead of SDMA + 8-byte aging timer
+	 * (which adds ~2.56 ms jitter to 1-byte MIDI clocks and Note-Ons) and
+	 * frees two SDMA channels for audio/SPI.
+	 */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	fsl,rx-trigger-level = <1>;
 	status = "okay";
 
 	midi {
@@ -971,16 +982,17 @@
 
 	pinctrl_usdhc3: usdhc3grp {
 		fsl,pins = <
-			MX6QDL_PAD_SD3_CMD__SD3_CMD		0x17059
-			MX6QDL_PAD_SD3_CLK__SD3_CLK		0x10059
-			MX6QDL_PAD_SD3_DAT0__SD3_DATA0		0x17059
-			MX6QDL_PAD_SD3_DAT1__SD3_DATA1		0x17059
-			MX6QDL_PAD_SD3_DAT2__SD3_DATA2		0x17059
-			MX6QDL_PAD_SD3_DAT3__SD3_DATA3		0x17059
-			MX6QDL_PAD_SD3_DAT4__SD3_DATA4		0x17059
-			MX6QDL_PAD_SD3_DAT5__SD3_DATA5		0x17059
-			MX6QDL_PAD_SD3_DAT6__SD3_DATA6		0x17059
-			MX6QDL_PAD_SD3_DAT7__SD3_DATA7		0x17059
+			/* Stock MX6Q_USDHC_PAD_CTRL_100MHZ (40-ohm, 100 MHz, fast slew) */
+			MX6QDL_PAD_SD3_CMD__SD3_CMD		0x170b1
+			MX6QDL_PAD_SD3_CLK__SD3_CLK		0x100b1
+			MX6QDL_PAD_SD3_DAT0__SD3_DATA0		0x170b1
+			MX6QDL_PAD_SD3_DAT1__SD3_DATA1		0x170b1
+			MX6QDL_PAD_SD3_DAT2__SD3_DATA2		0x170b1
+			MX6QDL_PAD_SD3_DAT3__SD3_DATA3		0x170b1
+			MX6QDL_PAD_SD3_DAT4__SD3_DATA4		0x170b1
+			MX6QDL_PAD_SD3_DAT5__SD3_DATA5		0x170b1
+			MX6QDL_PAD_SD3_DAT6__SD3_DATA6		0x170b1
+			MX6QDL_PAD_SD3_DAT7__SD3_DATA7		0x170b1
 		>;
 	};
 };
