@@ -87,7 +87,8 @@ uint32_t sp16_irq_affinity_mask_for_name(const char *irq_name)
 		"ssi", "audmux", "audio", "ak4458", "sdma"
 	};
 	static const char *const core2_names[] = {
-		"ecspi", "spi", "uart2", "21e8000", "ehci", "ci_hdrc"
+		"ecspi", "spi", "uart2", "21e8000", "ehci", "ci_hdrc",
+		"2184000", "2184200", "s1r72"
 	};
 	static const char *const core0_names[] = {
 		"fec", "enet", "ipu", "ldb", "drm", "etnaviv"
