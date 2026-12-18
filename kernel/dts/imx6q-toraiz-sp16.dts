@@ -317,6 +317,13 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_ecspi1>;
 	status = "okay";
+	/*
+	 * PIO, as stock's subucom driver: with SDMA the 128-byte panel frame (one transfer per frame, SS per
+	 * word in hardware) shares the SDMA engine with the SSI audio streams and caused audio xruns on the unit
+	 * (2026-12-18 A/B: DMA on 7 and 4 xruns / 30 s, DMA off 0). PIO costs ~6 % of a core in the reader.
+	 */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
 
 	/* Expose only CS1 front-panel MCU concentrator; leave CS0 updater unmapped */
 	subucom@1 {
