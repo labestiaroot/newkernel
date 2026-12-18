@@ -492,10 +492,12 @@ if fixture_path:
     with open(fixture_path, "r", encoding="utf-8") as fh:
         fixture = json.load(fh)
 
-if argv[:2] == ["pr", "list"]:
-    print(json.dumps(fixture.get("prs", [])))
-    raise SystemExit(0)
 if argv[:1] == ["api"]:
+    joined = " ".join(str(x) for x in argv)
+    if "pulls" in joined:
+        # REST pulls endpoint under --paginate --slurp returns an array of pages.
+        print(json.dumps([fixture.get("prs", [])]))
+        raise SystemExit(0)
     print(json.dumps(fixture.get("check_runs", {"total_count": 0, "check_runs": []})))
     raise SystemExit(0)
 if argv[:2] == ["pr", "merge"]:
@@ -630,11 +632,10 @@ exec "$PYTHON" decision.py
             head_owner: str = "octo") -> dict:
         return {
             "number": number,
-            "headRefOid": head_sha,
-            "isDraft": draft,
+            "draft": draft,
             "labels": [{"name": name} for name in (labels or [])],
-            "authorAssociation": association,
-            "headRepositoryOwner": {"login": head_owner},
+            "author_association": association,
+            "head": {"sha": head_sha, "repo": {"owner": {"login": head_owner}}},
         }
 
     def _check_runs(self, runs: list[dict]) -> dict:
@@ -707,13 +708,22 @@ exec "$PYTHON" decision.py
                     [["pr", "merge", "77", "--repo", "octo/demo", "--squash", "--delete-branch"]],
                     f"Unexpected gh calls: {calls}",
                 )
-                pr_list = next(c for c in calls if c[:2] == ["pr", "list"])
-                self.assertEqual(pr_list[pr_list.index("--base") + 1], "main")
-                self.assertEqual(pr_list[pr_list.index("--state") + 1], "open")
-                api_call = next(c for c in calls if c[:1] == ["api"])
-                self.assertTrue(any(head_sha in arg for arg in api_call), api_call)
-                self.assertTrue(any("per_page=100" in arg for arg in api_call), api_call)
+                api_calls = [c for c in calls if c[:1] == ["api"]]
+                pulls_call = next(c for c in api_calls if any("pulls" in str(arg) for arg in c))
+                self.assertIn("--paginate", pulls_call, pulls_call)
+                self.assertIn("--slurp", pulls_call, pulls_call)
+                self.assertTrue(any("state=open" in str(arg) for arg in pulls_call), pulls_call)
+                self.assertTrue(any("base=main" in str(arg) for arg in pulls_call), pulls_call)
+                self.assertTrue(any("per_page=100" in str(arg) for arg in pulls_call), pulls_call)
+                check_call = next(c for c in api_calls if any("check-runs" in str(arg) for arg in c))
+                self.assertTrue(any(head_sha in str(arg) for arg in check_call), check_call)
                 self.assertIn("merged successfully", proc.stdout.lower())
+                # The workflow must never use the broken gh pr list --json authorAssociation path.
+                bad_calls = [
+                    c for c in calls
+                    if c[:2] == ["pr", "list"] and any("authorAssociation" in str(x) for x in c)
+                ]
+                self.assertEqual(bad_calls, [], f"Unexpected gh pr list --json authorAssociation calls: {calls}")
 
     def test_draft_pr_skips_without_merge(self) -> None:
         doc = self._load()
