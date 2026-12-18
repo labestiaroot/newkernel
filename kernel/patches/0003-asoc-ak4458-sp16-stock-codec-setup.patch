@@ -1,0 +1,270 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] ASoC: ak4458: stock TORAIZ SP-16 codec setup, AK4452 fixes
+
+Make the AK4458 and the two AK4452 nodes on the Pioneer DJ TORAIZ SP-16
+end up with the register values of the Pioneer stock 3.0.101 kernel.
+
+Always:
+- The Digital Filter Setting control starts at item 2, Short delay Sharp
+  Roll-Off, which is what the chip holds after reset (SD = 1). It used to
+  report item 0 (Sharp), so an alsactl store/restore cycle cleared SD.
+- AK4452 (asahi-kasei,ak4452): own component driver. Only the DAC1
+  controls (0x0F-0x14 and the DAC2-4 fields are reserved on this chip),
+  DAC widgets without power bits (0x0A D3 and 0x0B D2/D3 are fixed 1).
+  In I2S mode the DIF follows the sample width: S16/S20/S24 use mode 3
+  (24-bit I2S), S32 uses 32-bit I2S. Stock writes Control 1 = 0x87.
+
+With the board property "pioneer,stock-codec-setup":
+- Control 5 SYNCE = 0 (0x07 = 0x02) on every hw_params, as stock does.
+- No soft mute ramp on stream start/stop (stock never soft-mutes; the
+  ramp is a 4080/fs ~ 92 ms busy wait at 44.1 kHz).
+- AK4458: DAC1-4 stay powered (no DAPM PW1-PW4 writes) and the DAI takes
+  up to 16 channels: 16 x 16-bit CPU slots in one TDM256 frame, which
+  keeps DCHAIN = 0.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+--- a/sound/soc/codecs/ak4458.c
++++ b/sound/soc/codecs/ak4458.c
+@@ -22,6 +22,9 @@
+ 
+ #include "ak4458.h"
+ 
++/* Control 5 (0x07) D0: output-phase SYNC mode enable (chip default 1) */
++#define AK4458_SYNCE_MASK	BIT(0)
++
+ #define AK4458_NUM_SUPPLIES 2
+ static const char *ak4458_supply_names[AK4458_NUM_SUPPLIES] = {
+ 	"DVDD",
+@@ -31,6 +34,7 @@
+ enum ak4458_type {
+ 	AK4458 = 0,
+ 	AK4497 = 1,
++	AK4452 = 2,
+ };
+ 
+ struct ak4458_drvdata {
+@@ -53,6 +57,7 @@
+ 	int slots;
+ 	int slot_width;
+ 	u32 dsd_path;    /* For ak4497 */
++	bool stock_setup; /* "pioneer,stock-codec-setup" */
+ };
+ 
+ static const struct reg_default ak4458_reg_defaults[] = {
+@@ -277,8 +282,61 @@
+ 
+ 	{"AK4458 DAC4",		NULL,	"AK4458 SDTI"},
+ 	{"AK4458 AOUTD",	NULL,	"AK4458 DAC4"},
++};
++
++/*
++ * ak4452 controls: the AK4452 has one DAC (DAC1, registers 0x03/0x04). On it,
++ * registers 0x0F-0x14 (the AK4458 DAC2-4 attenuators) and the DAC2-4
++ * de-emphasis fields are reserved, so they get no controls here.
++ */
++static const struct snd_kcontrol_new ak4452_snd_controls[] = {
++	SOC_DOUBLE_R_TLV("DAC1 Playback Volume", AK4458_03_LCHATT,
++			 AK4458_04_RCHATT, 0, 0xFF, 0, dac_tlv),
++	SOC_ENUM("AK4452 De-emphasis Response DAC1", ak4458_dac1_dem_enum),
++	SOC_ENUM_EXT("AK4452 Digital Filter Setting", ak4458_digfil_enum,
++		     get_digfil, set_digfil),
++	SOC_ENUM("AK4452 Inverting Enable of DZFB", ak4458_dzfb_enum),
++	SOC_ENUM("AK4452 Sound Mode", ak4458_sm_enum),
++	SOC_ENUM("AK4452 FIR Filter Mode Setting", ak4458_fir_enum),
++	/* shorter than the AK4458 name: fits 44 bytes with a name prefix */
++	SOC_ENUM("AK4452 ATT Transition Time", ak4458_ats_enum),
+ };
+ 
++/*
++ * Widgets without power bits (SND_SOC_NOPM).
++ *
++ * ak4452: PW1 (0x0A D2) is the only power bit; 0x0A D3 and 0x0B D2/D3 are
++ * fixed "1" bits on this chip and must not be written as 0.
++ * "pioneer,stock-codec-setup": the DACs stay powered (PW1-PW4 = 1, the chip
++ * reset value), as on the Pioneer TORAIZ SP-16 stock kernel, instead of DAPM
++ * powering them down whenever no stream is open.
++ */
++static const struct snd_soc_dapm_widget ak4452_dapm_widgets[] = {
++	SND_SOC_DAPM_DAC("AK4452 DAC1", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_AIF_IN("AK4452 SDTI", "Playback", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUTPUT("AK4452 AOUT"),
++};
++
++static const struct snd_soc_dapm_route ak4452_intercon[] = {
++	{"AK4452 DAC1",		NULL,	"AK4452 SDTI"},
++	{"AK4452 AOUT",		NULL,	"AK4452 DAC1"},
++};
++
++static const struct snd_soc_dapm_widget ak4458_fixed_dapm_widgets[] = {
++	SND_SOC_DAPM_DAC("AK4458 DAC1", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_AIF_IN("AK4458 SDTI", "Playback", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUTPUT("AK4458 AOUTA"),
++
++	SND_SOC_DAPM_DAC("AK4458 DAC2", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUTPUT("AK4458 AOUTB"),
++
++	SND_SOC_DAPM_DAC("AK4458 DAC3", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUTPUT("AK4458 AOUTC"),
++
++	SND_SOC_DAPM_DAC("AK4458 DAC4", NULL, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_OUTPUT("AK4458 AOUTD"),
++};
++
+ /* ak4497 controls */
+ static const struct snd_kcontrol_new ak4497_snd_controls[] = {
+ 	SOC_DOUBLE_R_TLV("DAC Playback Volume", AK4458_03_LCHATT,
+@@ -401,6 +459,16 @@
+ 	/* Master Clock Frequency Auto Setting Mode Enable */
+ 	snd_soc_component_update_bits(component, AK4458_00_CONTROL1, 0x80, 0x80);
+ 
++	/*
++	 * AK4452: in I2S mode the DIF follows the sample width, not the
++	 * 32-bit slot. S16/S20/S24 samples use mode 3 (24-bit I2S, BICK >= 48fs),
++	 * which is what the Pioneer TORAIZ SP-16 stock driver programs
++	 * (Control 1 = 0x87); only S32_LE uses 32-bit I2S.
++	 */
++	if (ak4458->drvdata->type == AK4452 &&
++	    ak4458->fmt == SND_SOC_DAIFMT_I2S && params_width(params) <= 24)
++		pcm_width = 16;
++
+ 	switch (pcm_width) {
+ 	case 16:
+ 		if (ak4458->fmt == SND_SOC_DAIFMT_I2S)
+@@ -447,6 +515,11 @@
+ 	snd_soc_component_update_bits(component, AK4458_0B_CONTROL7,
+ 				      AK4458_DCHAIN_MASK, dchn);
+ 
++	/* Stock setup: output-phase SYNC mode off (Control 5 SYNCE = 0) */
++	if (ak4458->stock_setup)
++		snd_soc_component_update_bits(component, AK4458_07_CONTROL5,
++					      AK4458_SYNCE_MASK, 0);
++
+ 	if (ak4458->drvdata->type == AK4497) {
+ 		ret = snd_soc_component_update_bits(component, AK4458_09_DSD2,
+ 						    0x4, (ak4458->dsd_path << 2));
+@@ -522,6 +595,13 @@
+ 	int nfs, ndt, reg;
+ 	int ats;
+ 
++	/*
++	 * Stock setup: the stock driver never soft-mutes, so there is no
++	 * 4080/fs (~92 ms) SMUTE ramp and busy wait at every start and stop.
++	 */
++	if (ak4458->stock_setup)
++		return 0;
++
+ 	nfs = ak4458->fs;
+ 
+ 	reg = snd_soc_component_read(component, AK4458_0B_CONTROL7);
+@@ -634,6 +714,23 @@
+ 	.ops = &ak4458_dai_ops,
+ };
+ 
++/*
++ * "pioneer,stock-codec-setup" on an AK4458: the CPU side sends 16 x 16-bit
++ * slots into the TDM256 frame (8 x 32-bit slots, DIF=110), so a frame carries
++ * 16 ALSA channels. channels_max = 16 also keeps DCHAIN = 0.
++ */
++static struct snd_soc_dai_driver ak4458_tdm16_dai = {
++	.name = "ak4458-aif",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 16,
++		.rates = SNDRV_PCM_RATE_KNOT,
++		.formats = AK4458_FORMATS,
++	},
++	.ops = &ak4458_dai_ops,
++};
++
+ static struct snd_soc_dai_driver ak4497_dai = {
+ 	.name = "ak4497-aif",
+ 	.playback = {
+@@ -716,6 +813,30 @@
+ 	.endianness		= 1,
+ };
+ 
++static const struct snd_soc_component_driver soc_codec_dev_ak4458_fixed = {
++	.controls		= ak4458_snd_controls,
++	.num_controls		= ARRAY_SIZE(ak4458_snd_controls),
++	.dapm_widgets		= ak4458_fixed_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(ak4458_fixed_dapm_widgets),
++	.dapm_routes		= ak4458_intercon,
++	.num_dapm_routes	= ARRAY_SIZE(ak4458_intercon),
++	.idle_bias_on		= 1,
++	.use_pmdown_time	= 1,
++	.endianness		= 1,
++};
++
++static const struct snd_soc_component_driver soc_codec_dev_ak4452 = {
++	.controls		= ak4452_snd_controls,
++	.num_controls		= ARRAY_SIZE(ak4452_snd_controls),
++	.dapm_widgets		= ak4452_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(ak4452_dapm_widgets),
++	.dapm_routes		= ak4452_intercon,
++	.num_dapm_routes	= ARRAY_SIZE(ak4452_intercon),
++	.idle_bias_on		= 1,
++	.use_pmdown_time	= 1,
++	.endianness		= 1,
++};
++
+ static const struct snd_soc_component_driver soc_codec_dev_ak4497 = {
+ 	.controls		= ak4497_snd_controls,
+ 	.num_controls		= ARRAY_SIZE(ak4497_snd_controls),
+@@ -746,8 +867,8 @@
+ 
+ static const struct ak4458_drvdata ak4452_drvdata = {
+ 	.dai_drv = &ak4452_dai,
+-	.comp_drv = &soc_codec_dev_ak4458,
+-	.type = AK4458,
++	.comp_drv = &soc_codec_dev_ak4452,
++	.type = AK4452,
+ };
+ 
+ static const struct ak4458_drvdata ak4497_drvdata = {
+@@ -763,6 +884,8 @@
+ 
+ static int ak4458_i2c_probe(struct i2c_client *i2c)
+ {
++	const struct snd_soc_component_driver *comp_drv;
++	struct snd_soc_dai_driver *dai_drv;
+ 	struct ak4458_priv *ak4458;
+ 	int ret, i;
+ 
+@@ -779,6 +902,21 @@
+ 
+ 	ak4458->drvdata = of_device_get_match_data(&i2c->dev);
+ 
++	/*
++	 * The chip resets with SD = 1 (Control 2 = 0x22): "Short delay Sharp
++	 * Roll-Off Filter", item 2 of the Digital Filter Setting enum.
++	 */
++	ak4458->digfil = 2;
++
++	ak4458->stock_setup = of_property_read_bool(i2c->dev.of_node,
++						    "pioneer,stock-codec-setup");
++	comp_drv = ak4458->drvdata->comp_drv;
++	dai_drv = ak4458->drvdata->dai_drv;
++	if (ak4458->stock_setup && ak4458->drvdata->type == AK4458) {
++		comp_drv = &soc_codec_dev_ak4458_fixed;
++		dai_drv = &ak4458_tdm16_dai;
++	}
++
+ 	ak4458->reset = devm_reset_control_get_optional_shared(ak4458->dev, NULL);
+ 	if (IS_ERR(ak4458->reset))
+ 		return PTR_ERR(ak4458->reset);
+@@ -801,9 +939,8 @@
+ 		return ret;
+ 	}
+ 
+-	ret = devm_snd_soc_register_component(ak4458->dev,
+-					      ak4458->drvdata->comp_drv,
+-					      ak4458->drvdata->dai_drv, 1);
++	ret = devm_snd_soc_register_component(ak4458->dev, comp_drv,
++					      dai_drv, 1);
+ 	if (ret < 0) {
+ 		dev_err(ak4458->dev, "Failed to register CODEC: %d\n", ret);
+ 		return ret;
+-- 
+2.43.0

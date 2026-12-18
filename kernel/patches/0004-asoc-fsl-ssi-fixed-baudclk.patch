@@ -1,0 +1,61 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] ASoC: fsl_ssi: optional fixed baud clock (pioneer,fixed-baudclk)
+
+On the Pioneer DJ TORAIZ SP-16 all three SSIs run from one external
+45.1584 MHz clock (PLL4 bypass, ssi_sel = pll4_audio_div, dividers /1).
+fsl_ssi_set_bclk() normally asks the clock framework for a lower baud
+clock rate: for SSI2 (I2S master, 64 fs) it would pick PM = 1 and change
+the CS2CDR dividers to /4. The stock kernel keeps the SSI clock at
+45.1584 MHz and divides with PM only (SSI1 PM = 1, SSI2 PM = 7).
+
+With "pioneer,fixed-baudclk" on an SSI node, the baud clock is handled
+like one already in use by the other stream: its current rate is used
+and never changed, and PM alone makes the bit clock.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -224,6 +224,7 @@
+  * @clk: Clock source to access register
+  * @baudclk: Clock source to generate bit and frame-sync clocks
+  * @baudclk_streams: Active streams that are using baudclk
++ * @baudclk_fixed: Never change the baudclk rate, divide it with PM only
+  * @regcache_sfcsr: Cache sfcsr register value during suspend and resume
+  * @regcache_sacnt: Cache sacnt register value during suspend and resume
+  * @dma_params_tx: DMA transmit parameters
+@@ -268,6 +269,7 @@
+ 	struct clk *clk;
+ 	struct clk *baudclk;
+ 	unsigned int baudclk_streams;
++	bool baudclk_fixed;
+ 
+ 	u32 regcache_sfcsr;
+ 	u32 regcache_sacnt;
+@@ -720,7 +722,13 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	baudclk_is_used = ssi->baudclk_streams & ~(BIT(substream->stream));
++	/*
++	 * A fixed baudclk is treated like one already in use by the other
++	 * stream: its current rate is used as is and never changed, so the
++	 * bit clock comes from the SxCCR dividers alone.
++	 */
++	baudclk_is_used = ssi->baudclk_fixed ||
++			  (ssi->baudclk_streams & ~(BIT(substream->stream)));
+ 
+ 	/* It should be already enough to divide clock by setting pm alone */
+ 	psr = 0;
+@@ -1464,6 +1472,9 @@
+ 	/* Select DMA or FIQ */
+ 	ssi->use_dma = !of_property_read_bool(np, "fsl,fiq-stream-filter");
+ 
++	/* Keep the baud clock rate set up by the board, divide with PM only */
++	ssi->baudclk_fixed = of_property_read_bool(np, "pioneer,fixed-baudclk");
++
+ 	/* Fetch FIFO depth; Set to 8 for older DT without this property */
+ 	iprop = of_get_property(np, "fsl,fifo-depth", NULL);
+ 	if (iprop)
+-- 
+2.43.0

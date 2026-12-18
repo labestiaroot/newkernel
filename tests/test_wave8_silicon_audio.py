@@ -466,6 +466,69 @@ class TestWave8PatchesConfig(unittest.TestCase):
                     before_upstream_sha,
                 )
 
+    def test_config_pins_imx_sp16_machine_driver(self) -> None:
+        config: dict[str, str | None] = {}
+        for raw in CONFIG_PATH.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            m = re.match(r"#\s*(CONFIG_[A-Za-z0-9_]*)\s+is not set", line)
+            if m:
+                config[m.group(1)] = None
+                continue
+            if line.startswith("#"):
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                config[k.strip()] = v.strip()
+        self.assertEqual(
+            config.get("CONFIG_SND_SOC_IMX_SP16"), "y",
+            "CONFIG_SND_SOC_IMX_SP16 must be pinned to y",
+        )
+
+    def test_patches_0003_through_0006_registered_and_valid(self) -> None:
+        series_path = PATCHES_DIR / "series"
+        self.assertTrue(series_path.is_file(), f"Missing {series_path}")
+        entries = []
+        for raw in series_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            entries.append(line)
+
+        expected_names = (
+            "0003-asoc-ak4458-sp16-stock-codec-setup.patch",
+            "0004-asoc-fsl-ssi-fixed-baudclk.patch",
+            "0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch",
+            "0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch",
+        )
+        for name in expected_names:
+            self.assertIn(name, entries, f"{name} not registered in series")
+            self.assertTrue((PATCHES_DIR / name).is_file(), f"Missing {name}")
+
+        # Apply order.
+        indices = [entries.index(name) for name in expected_names]
+        self.assertEqual(indices, sorted(indices))
+
+        expected_paths = {
+            expected_names[0]: ["sound/soc/codecs/ak4458.c"],
+            expected_names[1]: ["sound/soc/fsl/fsl_ssi.c"],
+            expected_names[2]: ["sound/soc/fsl/imx-sp16.c",
+                                "sound/soc/fsl/Kconfig",
+                                "sound/soc/fsl/Makefile"],
+            expected_names[3]: ["sound/soc/fsl/fsl_ssi.c"],
+        }
+        hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", re.MULTILINE)
+        for name, paths in expected_paths.items():
+            text = (PATCHES_DIR / name).read_text(encoding="utf-8")
+            self.assertTrue(hunk_re.search(text), f"No valid hunks in {name}")
+            for p in paths:
+                self.assertIn(f"+++ b/{p}", text, f"{name} does not target {p}")
+                self.assertTrue(
+                    (f"--- a/{p}" in text) or ("--- /dev/null" in text),
+                    f"{name} missing unified-diff header for {p}",
+                )
+
     def test_config_kv_audio_and_zero_flash(self) -> None:
         self.assertTrue(CONFIG_PATH.is_file(), f"Missing {CONFIG_PATH}")
         config: dict[str, str | None] = {}
@@ -486,6 +549,7 @@ class TestWave8PatchesConfig(unittest.TestCase):
         required_y = [
             "CONFIG_SND_SOC_AK5386",
             "CONFIG_SND_SOC_AK4458",
+            "CONFIG_SND_SOC_IMX_SP16",
             "CONFIG_SND_SIMPLE_CARD",
             "CONFIG_SND_SOC_FSL_SSI",
             "CONFIG_SND_SOC_IMX_AUDMUX",
@@ -533,15 +597,44 @@ class TestWave8DtsAudio(unittest.TestCase):
         self.assertEqual(audmux_block.count("fsl,port-config"), 6)
 
     def test_sound_sp16_node(self) -> None:
-        sound_block = extract_dts_block(self.dts_text, "sound-sp16 {")
-        self.assertIn('compatible = "simple-audio-card";', sound_block)
-        self.assertEqual(sound_block.count("simple-audio-card,dai-link@"), 3)
-        link0 = extract_dts_block(sound_block, "simple-audio-card,dai-link@0 {")
-        self.assertIn("dai-tdm-slot-num = <16>", link0)
-        link1 = extract_dts_block(sound_block, "simple-audio-card,dai-link@1 {")
-        self.assertIn("ak4452-io", link1)
-        link2 = extract_dts_block(sound_block, "simple-audio-card,dai-link@2 {")
-        self.assertIn("ak4452-dsf", link2)
+        sound_ak4458 = extract_dts_block(self.dts_text, "sound-ak4458 {")
+        self.assertIn('compatible = "pioneer,toraiz-sp16-main-audio";', sound_ak4458)
+        self.assertIn('model = "ak4458audio";', sound_ak4458)
+
+        sound_ak4452 = extract_dts_block(self.dts_text, "sound-ak4452 {")
+        self.assertIn('compatible = "pioneer,toraiz-sp16-io-audio";', sound_ak4452)
+        self.assertIn('model = "ak4452audio";', sound_ak4452)
+
+        # imx-sp16 machine driver fixes the SSI clocks (pioneer,fixed-baudclk).
+        self.assertGreaterEqual(self.dts_text.count("pioneer,fixed-baudclk;"), 3)
+
+        # Stock codec setup on all three AK445x codecs.
+        i2c1_block = extract_dts_block(self.dts_text, "&i2c1 {")
+        for header in ("dac@10 {", "dac@12 {", "dac@13 {"):
+            codec_node = extract_dts_block(i2c1_block, header)
+            self.assertIn("pioneer,stock-codec-setup;", codec_node)
+
+        # sound-name-prefix present on the codecs / ADCs.
+        for prefix in ('sound-name-prefix = "Headphone";',
+                       'sound-name-prefix = "Send";',
+                       'sound-name-prefix = "In";',
+                       'sound-name-prefix = "Return";'):
+            self.assertIn(prefix, self.dts_text)
+
+        # Audio master clock is 45.1584 MHz (1024 fs).
+        anaclk1_block = extract_dts_block(self.dts_text, "anaclk1 {")
+        freq_line = next(
+            ln for ln in anaclk1_block.splitlines() if "clock-frequency =" in ln
+        )
+        self.assertEqual(parse_dts_cells(freq_line), [45158400])
+
+        # SSI3/AUD6 are clock consumers of SSI2/AUD5.
+        audmux_block = extract_dts_block(self.dts_text, "&audmux {")
+        mux_ssi3 = extract_dts_block(audmux_block, "mux-ssi3 {")
+        mux_aud6 = extract_dts_block(audmux_block, "mux-aud6 {")
+        self.assertIn("fsl,audmux-port", mux_ssi3)
+        self.assertIn("fsl,audmux-port", mux_aud6)
+        self.assertIn("IMX_AUDMUX_V2_PTCR_SYN", mux_aud6)
 
     def test_usbh1_uart2_gpmi_usdhc3_backlight_dsf(self) -> None:
         usbh1_block = extract_dts_block(self.dts_text, "&usbh1 {")
@@ -579,13 +672,45 @@ class TestWave8DtsAudio(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
         dts = proc.stdout
-        required_tokens = ("dac@12", "dac@13", "codec-ak5386-in", "codec-ak5386-dsf", "sound-sp16")
-        # A stale/outdated DTB artifact (predating Wave 8 audio nodes) cannot
-        # be meaningfully asserted against; only enforce on a current artifact.
+        required_tokens = ("dac@12", "dac@13", "codec-ak5386-in", "codec-ak5386-dsf",
+                           "sound-ak4458", "sound-ak4452")
+        # A stale/outdated DTB artifact (predating the imx-sp16 machine driver)
+        # cannot be meaningfully asserted against; only enforce on a current artifact.
         if not all(tok in dts for tok in required_tokens):
             return
         for token in required_tokens:
             self.assertIn(token, dts)
+
+        # anaclk1 = 45.1584 MHz.
+        anaclk1_block = extract_dts_block(dts, "anaclk1 {")
+        freq_line = next(
+            ln for ln in anaclk1_block.splitlines() if "clock-frequency =" in ln
+        )
+        self.assertEqual(parse_dts_cells(freq_line), [45158400])
+
+        # imx-sp16 machine driver nodes.
+        sound_ak4458_block = extract_dts_block(dts, "sound-ak4458 {")
+        self.assertIn('compatible = "pioneer,toraiz-sp16-main-audio";', sound_ak4458_block)
+        sound_ak4452_block = extract_dts_block(dts, "sound-ak4452 {")
+        self.assertIn('compatible = "pioneer,toraiz-sp16-io-audio";', sound_ak4452_block)
+
+        # pioneer,fixed-baudclk and pioneer,stock-codec-setup survive compilation.
+        self.assertGreaterEqual(dts.count("pioneer,fixed-baudclk;"), 3)
+        self.assertGreaterEqual(dts.count("pioneer,stock-codec-setup;"), 3)
+
+        # SSI3/AUD6 slave AUDMUX PTCR values matching the DTS.
+        audmux_block = extract_dts_block(dts, "audmux@21d8000 {")
+        mux_ssi3 = extract_dts_block(audmux_block, "mux-ssi3 {")
+        mux_aud6 = extract_dts_block(audmux_block, "mux-aud6 {")
+        ssi3_ptcr = next(
+            ln for ln in mux_ssi3.splitlines() if "fsl,port-config =" in ln
+        )
+        aud6_ptcr = next(
+            ln for ln in mux_aud6.splitlines() if "fsl,port-config =" in ln
+        )
+        self.assertEqual(parse_dts_cells(ssi3_ptcr)[0], 0x8C400800)
+        self.assertEqual(parse_dts_cells(aud6_ptcr)[0], 0x800)
+
         self.assertEqual(hashlib.sha256(dtb_path.read_bytes()).hexdigest(), before_sha)
 
 
