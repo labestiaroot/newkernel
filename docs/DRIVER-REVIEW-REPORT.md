@@ -35,7 +35,7 @@ clean_room_policy: "INV-FW-03"
 
 | Surface | Verdict | Basis |
 | :--- | :--- | :--- |
-| `dai-link@0` (AK4458 TDM256) | **ACCURATE** | `fsl_ssi.h` `DC(x)=(x-1)<<8` → 16-word frame = stock's field 15; BCLK search exact at pm=31 from the 22.5792 MHz pad (baudclk re-rated to 722.5344 MHz via PLL4_AUDIO - exact on the AV PLL's fractional grid); chip regs = stock `0x8D`/`0x8D`; patch 0001 writes `DIF_32BIT_LSB` when TDM (Table 13 Note 32); even-slot pairing matches the atlas's slot map |
+| `dai-link@0` (AK4458 TDM256) | **ACCURATE (slot mask fixed in round 3, F21)** | `fsl_ssi.h` `DC(x)=(x-1)<<8` → 16-word frame = stock's field 15; BCLK search exact at pm=31 from the 22.5792 MHz pad (baudclk re-rated to 722.5344 MHz via PLL4_AUDIO - exact on the AV PLL's fractional grid); chip regs = stock `0x8D`/`0x8D`; patch 0001 writes `DIF_32BIT_LSB` when TDM (Table 13 Note 32); even-slot pairing matches the atlas's slot map; slot masks now `0xffff0000`-equivalent (F21) |
 | `dai-link@1` (stereo I/O) | **ACCURATE** | `DC(2)` → 2-word frame = stock; `WL(24)` field 11 = stock; forced-32 I2S-master rule → BCLK 64fs; chip `DIF_24BIT_I2S` = stock `0x87`; 2ch S24_LE contract preserved (upstream would `-EINVAL` it) |
 | `dai-link@2` (DSF) | **ACCURATE, with a documented stock-parity path** | Stock runs the AK4452 as clock master (`CBM_CFM`); mainline `ak4458.c` refuses `CBP_CFP` (no provider mode), so SSI3-master is the mainline-native equivalent — same 22.5792 MHz root, same 64fs rate, return loop-synced on SSI3's own BICK. Stock's audmux values recorded verbatim (F4) |
 | patch 0001 (AK4452 + hw_params) | **ACCURATE** | Regmap capped at 0x10 (Note 34), stock cache shape, DAC1-only controls; `ak4458.c` accepts `CBC_CFC` for all three links |
@@ -234,6 +234,27 @@ root is `usdhc3_clk = 198 MHz` with a clean read-only enumeration — consistent
 tied reset or a power-on-only flow. No action required; recorded because the pin is now named if a
 future mode ever needs a hard card reset.
 
+### F21 (FIXED this pass — would have been silent) — TDM256 slot mask missing: every slot masked
+**New in round 3.** Stock's machine driver calls
+`snd_soc_dai_set_tdm_slot(cpu_dai, 0xffff0000, 0xffff0000, 16, 16)` (`imx-ak4458.c:95`) and the stock
+driver writes that value **verbatim** to `SSI_STMSK` (`imx-ssi.c:94` `writel(tx_mask, …)`). Stock's
+hardware plays with the register at `0xffff0000` on a DC = 15 (16-word) frame — the low 16 slots
+active, the high 16 silent. That pins the register polarity empirically: **bit 1 = slot masked**.
+Mainline `fsl_ssi_set_dai_tdm_slot()` writes `~tx_mask` (`fsl_ssi.c` STMSK write), so the same register
+is reproduced by passing `tx_mask = 0xffff0000` — but simple-card defaults both masks to 0 when the DT
+carries no mask properties, which writes `STMSK = 0xFFFFFFFF`: **all 32 slots masked, a silent link
+with no error anywhere**. Our DTS carried no mask properties, so `dai-link@0` would have been silent
+at the first audio HIL under an otherwise-perfect configuration.
+**Fix (this commit):** `dai-tdm-slot-tx-mask`/`rx-mask = <0xff 0xff 0x00 0x00>` on the CPU node
+(little-endian cell mask — `snd_soc_of_get_slot_mask` sets bit *i* for each non-zero cell; cells 0–15
+set gives `tx_mask = 0xffff0000`, which mainline inverts to the stock register value `0xffff0000`).
+Codec-side masks are stored-and-ignored by `ak4458_set_tdm_slot()` (it keeps slots/width only), so
+the CPU node alone carries them. The stereo links call no `set_tdm_slot` on mainline (plain I2S, no
+`dai-tdm-slot-num`) and keep stock's inert `0xfffffffc` intent by never entering the masked path.
+Note the first-pass report's claim "simple-card writes the codec's TDM bits from BOTH nodes" was
+imprecise here: `simple_util_init_dai()` runs per DAI, and the mask now lives on the CPU DAI where it
+is consumed; slot num/width stay on both nodes as before.
+
 ---
 
 ## 3. HIL checklist (consolidated: W7 open items + this pass)
@@ -241,8 +262,9 @@ future mode ever needs a hard card reset.
 1. Stage 5B: SSI1..3 / ECSPI1..3 DMA probes clear; ALSA Triple-SSI cards; `/dev/spidev*`;
    `sp16-dsf-probe` (`ERR-11` pin 133 = 0, `RED-09` teardown); `sp16-rt-tune` Core-1 affinity;
    `cyclictest p99 < 150 µs` on Core 3.
-2. Audio wire truth (F5): scope the CY2302 output (22.5792 expected at the pad; the 45.1584 MHz
-   figure is the converters' MCK net), then SSI1 BICK (11.2896 = 256fs) and SSI2/3 BICK (2.8224 = 64fs).
+2. Audio wire truth (F5/F21): scope the CY2302 output (22.5792 expected at the pad; the 45.1584 MHz
+   figure is the converters' MCK net), then SSI1 BICK (11.2896 = 256fs) and SSI2/3 BICK (2.8224 = 64fs);
+   confirm SSI1's STMSK reads `0xffff0000` (slots 0–15 active) before the first tone.
 3. eMMC negotiated mode at enumeration (F2, residual only): which 3.3 V mode the card took.
 4. Front USB-A stick re-enumeration post-kexec (F3) and the VBUS switch line.
 5. Thermal (F1, downgraded): confirm the zone registers and trips read correctly; the optional
