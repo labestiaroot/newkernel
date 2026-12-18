@@ -14,7 +14,11 @@
 # contract environment, k612.boots reset after 10 s, the app's /run/sp16-next
 # turned into bootmenu.next, the volume made read-only and the restart.
 # --fallback: the restart command is replaced by "true" (an init environment
-# word on the command line), so only the watchdog fallback can reset the unit.
+# word on the command line), so only the fallbacks (WDOG 1 s timeout, then
+# sysrq b) can reset the unit.
+# QEMU_EXTRA: more command-line words (e.g. drm_kms_helper.fbdev_emulation=0:
+# QEMU has no display, so DRM commits time out and stall reboot -f's shutdown).
+# QEMU_TIMEOUT: seconds before qemu is stopped (default 150).
 set -eu
 FALLBACK=0
 if [ "${1:-}" = "--fallback" ]; then FALLBACK=1; shift; fi
@@ -60,8 +64,9 @@ mcopy $M "$T/s/sp16boot/k612.boots" ::/sp16boot/
 
 CMD="console=ttymxc0,115200 earlycon panic=10 nohz_full=3 rcu_nocbs=3 sp16_ip=192.0.2.16/24 sp16_app=demo sp16_source=usb sp16_folder=sp16boot sp16_contract=0.2"
 [ "$FALLBACK" = 1 ] && CMD="$CMD SP16_REBOOT_CMD=true"
+CMD="$CMD ${QEMU_EXTRA:-}"
 START=$(date +%s)
-timeout 150 qemu-system-arm -M sabrelite -m 1024 -smp 4 -kernel "$T/zImage" -dtb "$T/sp16.dtb" \
+timeout "${QEMU_TIMEOUT:-150}" qemu-system-arm -M sabrelite -m 1024 -smp 4 -kernel "$T/zImage" -dtb "$T/sp16.dtb" \
     -append "$CMD" -drive if=none,id=stick,file="$T/stick.img",format=raw \
     -device usb-storage,drive=stick,bus=usb-bus.0 \
     -nographic -no-reboot -monitor none -serial stdio > "$T/console.log" 2>&1 || QRC=$?
@@ -82,10 +87,18 @@ need 'SP16_K612_NEXT: bootmenu.next = second_app'
 need 'read-only'
 need 'SP16_K612_RESTART'
 if [ "$FALLBACK" = 1 ]; then
-    need 'reboot -f returned'
     need 'SP16_WDOG_ARMED'
     need 'SP16_WDOG_RESTART'
 fi
+if [ "$FALLBACK" = 1 ]; then
+    need 'sysrq: Resetting'
+else
+    need 'reboot: Restarting system'
+fi
+# QEMU's i.MX watchdog model does not reset once Linux has opened /dev/watchdog
+# (neither the timeout nor the restart handler's WDE/SRS write; the kernel
+# prints "Reboot failed"), so the reset itself is reported, not required.
+if [ -n "${QRC:-}" ]; then echo "note  no reset in QEMU (watchdog model limit): the real unit must show it"; else echo "ok    the unit reset itself (qemu -no-reboot exit)"; fi
 echo "--- the stick afterwards"
 got() { mtype $M "::/sp16boot/$1" 2>/dev/null | tr -d '\r'; }
 echo "bootmenu.next: $(got bootmenu.next)"

@@ -89,6 +89,14 @@ band() {
     fi
 }
 
+# whole seconds since boot from the real /proc/uptime (a loop count runs slow
+# on a busy unit, and a signal can end a sleep early)
+now_s() { ns=$(cut -d. -f1 /proc/uptime 2>/dev/null); echo "${ns:-0}"; }
+wait_s() {
+    ws_end=$(( $(now_s) + $1 ))
+    while [ "$(now_s)" -lt "$ws_end" ]; do sleep 1; done
+}
+
 # alive PID: running and not a zombie (kill -0 succeeds on zombies; PID 1 only
 # reaps them in wait). Always the real /proc.
 alive() {
@@ -145,7 +153,7 @@ make_readonly() {
     return 0
 }
 restart_unit() {
-    log "SP16_K612_RESTART: reboot -f (watchdog fallback armed: 3 s)"
+    log "SP16_K612_RESTART: reboot -f (watchdog fallback in 3 s, sysrq b in 6 s)"
     status restarting
     if [ "$SANDBOX" = 1 ]; then
         [ -n "${SP16_REBOOT_CMD:-}" ] && $REBOOT_CMD
@@ -158,8 +166,14 @@ restart_unit() {
         log "no watchdog keeper: relying on reboot -f and the kernel's watchdog"
     fi
     sync
-    $REBOOT_CMD
-    log "reboot -f returned ($?): waiting for the watchdog"
+    # in the background: a driver's shutdown hook that hangs (device_shutdown
+    # runs before the restart handler) must not stop the fallbacks below
+    $REBOOT_CMD &
+    wait_s 6
+    log "no reset 6 s after reboot -f: emergency restart (sysrq b, no device shutdown)"
+    echo b > "$PROC_ROOT/sysrq-trigger" 2>/dev/null
+    wait_s 5
+    log "still running: waiting for the watchdog"
     while :; do sleep 60; done
 }
 # finish NEXT REASON [hold]: the one way out. hold=1 on a test device keeps the
@@ -468,9 +482,11 @@ log "SP16_K612_APP_START: $APP_ID pid $APP_PID (HOME $APP_HOME)"
 status running
 
 # ---- 6. running well after GOOD_SEC: k612.boots = 0 ---------------------------
+T0=$(now_s)
 t=0
 CONFIRMED=0
 while alive "$APP_PID"; do
+    t=$(( $(now_s) - T0 ))
     if [ "$CONFIRMED" = 0 ] && [ $t -ge "$GOOD_SEC" ]; then
         CONFIRMED=1
         if sp16_write_atomic "$SESSION/k612.boots" 0; then
@@ -481,8 +497,8 @@ while alive "$APP_PID"; do
         fi
     fi
     sleep 1
-    t=$((t + 1))
 done
+t=$(( $(now_s) - T0 ))
 wait "$APP_PID"
 APP_RC=$?
 log "SP16_K612_APP_EXIT: rc $APP_RC after about ${t} s"
