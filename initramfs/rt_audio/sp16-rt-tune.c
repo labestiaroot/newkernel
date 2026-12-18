@@ -22,6 +22,7 @@
 
 #define SP16_RT_READ_CAP 65536U
 #define SP16_RT_AUDIO_IRQ_PRIO 90
+#define SP16_RT_IO_IRQ_PRIO 80
 
 enum rt_cli_mode {
 	RT_MODE_NONE = 0,
@@ -151,7 +152,69 @@ static int write_irq_affinity(const char *irq_dir, const char *irq_str, uint32_t
 	return 0;
 }
 
-static int boost_audio_irq_threads(const char *proc_root, unsigned int *boosted_out)
+static char ascii_tolower_local(char ch)
+{
+	if (ch >= 'A' && ch <= 'Z') {
+		return (char)(ch + ('a' - 'A'));
+	}
+	return ch;
+}
+
+static int contains_icase_local(const char *haystack, const char *needle)
+{
+	size_t h_len;
+	size_t n_len;
+	size_t i;
+
+	if (haystack == NULL || needle == NULL) {
+		return 0;
+	}
+	n_len = strlen(needle);
+	if (n_len == 0U) {
+		return 1;
+	}
+	h_len = strlen(haystack);
+	if (h_len < n_len) {
+		return 0;
+	}
+
+	for (i = 0U; i <= (h_len - n_len); i++) {
+		size_t j;
+		int matched = 1;
+		for (j = 0U; j < n_len; j++) {
+			if (ascii_tolower_local(haystack[i + j]) !=
+			    ascii_tolower_local(needle[j])) {
+				matched = 0;
+				break;
+			}
+		}
+		if (matched != 0) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+static int rt_irq_target_prio_for_name(const char *irq_name)
+{
+	static const char *const io_rt_names[] = {
+		"uart2", "21e8000", "ecspi", "2008000", "2010000", "2018000"
+	};
+	size_t i;
+
+	if (sp16_irq_affinity_mask_for_name(irq_name) == SP16_IRQ_MASK_CORE1) {
+		return SP16_RT_AUDIO_IRQ_PRIO;
+	}
+	for (i = 0U; i < sizeof(io_rt_names) / sizeof(io_rt_names[0]); i++) {
+		if (contains_icase_local(irq_name, io_rt_names[i]) != 0) {
+			return SP16_RT_IO_IRQ_PRIO;
+		}
+	}
+	return 0;
+}
+
+static int boost_rt_irq_threads(const char *proc_root, unsigned int *boosted_out)
 {
 	DIR *dir;
 	struct dirent *ent;
@@ -176,6 +239,7 @@ static int boost_audio_irq_threads(const char *proc_root, unsigned int *boosted_
 		size_t i;
 		size_t comm_len;
 		int path_len;
+		int target_prio;
 		uint32_t pid_u32 = 0U;
 
 		if (ent->d_name[0] == '\0') {
@@ -208,7 +272,8 @@ static int boost_audio_irq_threads(const char *proc_root, unsigned int *boosted_
 		if (strncmp(comm, "irq/", 4U) != 0) {
 			continue;
 		}
-		if (sp16_irq_affinity_mask_for_name(comm + 4U) != SP16_IRQ_MASK_CORE1) {
+		target_prio = rt_irq_target_prio_for_name(comm + 4U);
+		if (target_prio <= 0) {
 			continue;
 		}
 		if (parse_u32_decimal(ent->d_name, &pid_u32) != 0 || pid_u32 == 0U) {
@@ -220,7 +285,7 @@ static int boost_audio_irq_threads(const char *proc_root, unsigned int *boosted_
 			struct sched_param sp;
 
 			memset(&sp, 0, sizeof(sp));
-			sp.sched_priority = SP16_RT_AUDIO_IRQ_PRIO;
+			sp.sched_priority = target_prio;
 			if (sched_setscheduler((pid_t)pid_u32, SCHED_FIFO, &sp) == 0) {
 				boosted++;
 			} else if (errno != ESRCH && errno != EPERM && errno != EACCES) {
@@ -231,6 +296,7 @@ static int boost_audio_irq_threads(const char *proc_root, unsigned int *boosted_
 		}
 #else
 		(void)pid_u32;
+		(void)target_prio;
 #endif
 	}
 
@@ -280,7 +346,8 @@ static int disable_rt_throttling(const char *rt_runtime_file, int *applied_out)
 
 static int run_interrupts_affinity(const char *path, int apply_mode,
 				   const char *irq_dir, const char *proc_root,
-				   const char *rt_runtime_file)
+				   const char *rt_runtime_file,
+				   int unthrottle_rt)
 {
 	static char buf[SP16_RT_READ_CAP];
 	const char *p;
@@ -395,26 +462,28 @@ static int run_interrupts_affinity(const char *path, int apply_mode,
 
 	if (apply_mode != 0) {
 		unsigned int boosted = 0U;
-		int rt_unthrottled = 0;
+		const char *rt_runtime_status = "unchanged";
 		int boost_rc;
-		int rt_rc;
 
-		boost_rc = boost_audio_irq_threads(proc_root, &boosted);
+		boost_rc = boost_rt_irq_threads(proc_root, &boosted);
 		if (boost_rc != 0) {
-			fprintf(stderr, "error: boost audio IRQ threads (%s): %s\n",
+			fprintf(stderr, "error: boost RT IRQ threads (%s): %s\n",
 				proc_root, strerror(-boost_rc));
 			return 1;
 		}
-		rt_rc = disable_rt_throttling(rt_runtime_file, &rt_unthrottled);
-		if (rt_rc != 0) {
-			fprintf(stderr, "error: disable RT throttling (%s): %s\n",
-				rt_runtime_file, strerror(-rt_rc));
-			return 1;
+		if (unthrottle_rt != 0) {
+			int rt_unthrottled = 0;
+			int rt_rc = disable_rt_throttling(rt_runtime_file, &rt_unthrottled);
+			if (rt_rc != 0) {
+				fprintf(stderr, "error: disable RT throttling (%s): %s\n",
+					rt_runtime_file, strerror(-rt_rc));
+				return 1;
+			}
+			rt_runtime_status = (rt_unthrottled != 0) ? "unthrottled" : "skipped";
 		}
 
 		printf("IRQ_AFFINITY_APPLIED %u skipped=%u rt_irqs_boosted=%u rt_runtime=%s\n",
-		       applied, skipped, boosted,
-		       rt_unthrottled != 0 ? "unthrottled" : "skipped");
+		       applied, skipped, boosted, rt_runtime_status);
 	}
 
 	return 0;
@@ -443,7 +512,7 @@ static void print_usage(const char *prog)
 	fprintf(stderr,
 		"Usage:\n"
 		"  %s --dry-run --proc-interrupts <file>\n"
-		"  %s --apply [--proc-interrupts <file>] [--irq-dir <dir>] [--proc-root <dir>] [--rt-runtime-file <path>]\n"
+		"  %s --apply [--proc-interrupts <file>] [--irq-dir <dir>] [--proc-root <dir>] [--rt-runtime-file <path>] [--unthrottle-rt]\n"
 		"  %s --check-p99 <us>\n"
 		"  %s --check-no-galcore <proc_modules_file>\n"
 		"  %s --verify-fpscr\n",
@@ -457,6 +526,7 @@ int main(int argc, char **argv)
 	const char *irq_dir = "/proc/irq";
 	const char *proc_root = "/proc";
 	const char *rt_runtime_file = "/proc/sys/kernel/sched_rt_runtime_us";
+	int unthrottle_rt = 0;
 	const char *modules_file = NULL;
 	const char *p99_arg = NULL;
 	uint32_t p99_us = 0U;
@@ -500,6 +570,8 @@ int main(int argc, char **argv)
 				return 1;
 			}
 			rt_runtime_file = argv[++i];
+		} else if (strcmp(argv[i], "--unthrottle-rt") == 0) {
+			unthrottle_rt = 1;
 		} else if (strcmp(argv[i], "--check-p99") == 0) {
 			if (mode != RT_MODE_NONE || (i + 1) >= argc) {
 				print_usage(argv[0]);
@@ -536,13 +608,13 @@ int main(int argc, char **argv)
 			fprintf(stderr, "error: --dry-run requires --proc-interrupts <file>\n");
 			return 1;
 		}
-		return run_interrupts_affinity(irq_file, 0, NULL, NULL, NULL);
+		return run_interrupts_affinity(irq_file, 0, NULL, NULL, NULL, 0);
 	case RT_MODE_APPLY:
 		if (irq_file == NULL) {
 			irq_file = "/proc/interrupts";
 		}
 		return run_interrupts_affinity(irq_file, 1, irq_dir, proc_root,
-					       rt_runtime_file);
+					       rt_runtime_file, unthrottle_rt);
 	case RT_MODE_CHECK_P99:
 		if (parse_u32_decimal(p99_arg, &p99_us) != 0) {
 			fprintf(stderr, "error: invalid --check-p99 value '%s'\n", p99_arg);
