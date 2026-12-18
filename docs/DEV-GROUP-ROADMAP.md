@@ -2,7 +2,7 @@
 id: newkernel-dev-group-roadmap
 title: "SP-16 Mainline 6.12 (newkernel) - Dev Group Roadmap & Workstream Claims"
 type: roadmap
-version: "1.2.0"
+version: "1.3.0"
 status: active
 date: "2026-12-17"
 repository: "labestiaroot/newkernel"
@@ -16,7 +16,7 @@ clean_room_policy: "INV-FW-03"
 
 # SP-16 Mainline 6.12 (`newkernel`) - Dev Group Roadmap & Workstream Claims
 
-> **Purpose:** Shareable, no-ambiguity engineering roadmap for the SP-16 developer group (Tristantinus, hdslave, and contributors) so we collaborate fast without duplicating effort and so all three community apps gain the same dual-kernel hardware path.
+> **Purpose:** Shareable, no-ambiguity engineering roadmap for the SP-16 developer group (Tristantinus, hdslave, and contributors) so we collaborate fast without duplicating effort. Stock-kernel apps (Ember16, current SP16:LIVE, current DriftOS) keep running directly under Stock Linux `3.0.101` from the boot menu as today; 6.12 apps gain a clean Mainline Linux `6.12` path through `sp16boot` + `kexec_ram.ko` and a Mainline-6.12-only shared userspace layer.
 >
 > **Current baseline:** `main` includes PR #11 (`181317d`) + PR #13 (`3e53c7c`, `10/10` CI green): **Stage 5B SDMA unblock merged** (`CONFIG_IMX_SDMA=y`, `sdma-imx6q.bin` v3.6 build-time fetched, static `/dev/console` (5:1), shared `ADDA_xRST`, `CONFIG_IMX_THERMAL=y`), USB-A front stick mapped to `&usbotg` host, rear USB-B mapped to Epson S2R72V27 EIM, Stage 5C audio-clock/SSI-slave/card-prereq truth reconciled. Forensic certification now **`109/109` host tests**. This PR adds CD Auto-Merge (`cd-automerge.yml`) + anchored `is_forbidden_device_path()` globs.
 >
@@ -42,9 +42,11 @@ These items are verified on physical SP-16 hardware (or host/QEMU where noted). 
 
 ---
 
-## 2. Pillar 1 - Shared Universal `sp16-hal` Dual-Kernel Architecture (Stock 3.0.101 + Mainline 6.12 LTS for All 3 Apps)
+## 2. Pillar 1 - Mainline 6.12-Only Shared Userspace Layer + sp16boot Multi-App Boot Architecture
 
-This pillar defines the shared hardware contract that lets **SP16:LIVE**, **DriftOS**, and **Ember16 / sp16-app** run on **both** Stock Linux `3.0.101` and Mainline Linux `6.12 LTS` without duplicating hardware logic or safety rules.
+**We are explicitly NOT pursuing dual-kernel (Stock `3.0.101` + Mainline `6.12`) compatibility inside `sp16-hal`.** Stock-kernel apps (Ember16, the current SP16:LIVE, and the current DriftOS) already boot and run directly under Stock Linux `3.0.101` from the boot menu exactly as they do today. Only 6.12 apps are launched into a pure Mainline Linux `6.12` environment through `kexec_ram.ko`. Therefore the shared layer is a **Mainline 6.12-only** userspace library: it targets Mainline Linux `6.12` APIs exclusively and contains **zero** legacy Pioneer ioctl emulation.
+
+This pillar defines (A) that shared Mainline-6.12-only userspace layer that lets **SP16:LIVE**, **DriftOS**, and **Ember16 / sp16-app** consume SP-16 hardware on Mainline `6.12` without duplicating hardware code, and (B) the `sp16boot` Zero-Flash multi-app boot chain that selects between stock-kernel apps and 6.12 apps.
 
 ### 2.1 Authoritative `sp16-hal` Architecture (Pure `-std=c11` Static Library)
 
@@ -53,20 +55,21 @@ This pillar defines the shared hardware contract that lets **SP16:LIVE**, **Drif
 | **Core library** | Pure `-std=c11` static library **`libsp16_hal.a`** |
 | **API surface** | **`12`** hardware subsystems, **`144`** C11 functions, **`17`** ioctls, **`27`** device contracts |
 | **Concurrency / ownership** | `flock` multi-process ownership locks (safe shared access across cooperating processes) |
-| **Transport model** | Injectable **`sp16_io_ops_t`** transport (backend swap without changing app logic) |
+| **Transport model** | Injectable **`sp16_io_ops_t`** transport (test/mocking seam; production backend is Mainline `6.12` only) |
 | **RT behavior** | **Zero RT heap allocations** in the hot path |
 | **Optional C++ layer** | **`10`** header-only C++20 RAII wrappers (`sp16::hal::*`) for C++ consumers |
 | **Dependency rule** | **Zero upstream dependencies** on any single app (`sp16-hal` is the shared layer, not an app fork) |
+| **Kernel target** | **Mainline Linux `6.12` ONLY** (no Stock `3.0.101` backend, no dual-kernel compatibility) |
 
 ### 2.2 Why Pure C11 Matters for All 3 Codebases
 
-| App (canonical name) | Codebase reality | How it consumes `sp16-hal` |
+| App (canonical name) | Codebase reality | How it consumes `sp16-hal` on Mainline `6.12` |
 | :--- | :--- | :--- |
 | **SP16:LIVE** (`labestiaroot/livesp16`) | C++20 standalone multi-rack performance OS, DSP & CLAP host (`0% JUCE`) | Links `libsp16_hal.a` directly and uses optional `sp16::hal::*` C++20 RAII wrappers where ergonomic |
 | **DriftOS** (`hdslave/DriftOS`) | Modular C++ open-source sampler & groovebox with `src/hal/` + `src/platform/` (plus `hdslave/sp16plugins` CLAP standard & `hdslave/DriftNet`) | Backs its `src/hal/` / `src/platform/` layer with `libsp16_hal.a` or the `sp16::hal::*` C++20 wrappers |
 | **Ember16 / sp16-app** (`Tristantinus/sp16-app`) | Ultra-lean pure-C application (`src/audio.c`, `panel.c`, `touchcal.c`, `gpufb.c`, `gles.c`, `midi_in.c`, `midi_out.c`, `threads.c`) | Links `libsp16_hal.a` directly with **zero C++ runtime overhead** and keeps a pure-C build |
 
-**Result:** one hardware contract, one safety policy, three apps, two kernel targets.
+**Result:** one hardware contract, one safety policy, three apps, one kernel target (Mainline Linux `6.12`).
 
 ### 2.3 The 12 Subsystem Headers (Canonical Contract Surface)
 
@@ -85,25 +88,72 @@ This pillar defines the shared hardware contract that lets **SP16:LIVE**, **Drif
 | `sp16_hal_storage.h` | Storage identity/mount policy helpers with ZERO-FLASH enforcement |
 | `sp16_hal_board.h` | Board identity, revision/capability probes, and platform constants |
 
-### 2.4 Dual-Backend Design (Write Once Against `sp16-hal`, Run on Stock 3.0.101 AND Mainline 6.12 LTS)
+### 2.4 Mainline 6.12-Only Backend (Zero Legacy Pioneer ioctl Emulation)
 
-The application-facing API stays stable. Only the transport/backend changes under `sp16_io_ops_t`.
+The application-facing API stays stable. The single backend targets Mainline Linux `6.12` APIs directly; there is no Stock `3.0.101` backend and no `sp16_io_ops_t` backend swap to a legacy path.
 
-| Backend | Target kernel | Transport / device binding | Safety enforcement (centralized in HAL) |
-| :--- | :--- | :--- | :--- |
-| **Backend A (Stock)** | Stock Linux `3.0.101` | Wraps Pioneer proprietary chardevs and stock interfaces: `/dev/subucom_spi0.1`, `/dev/cdc_spi2.0`, `/dev/dac_spi4.0`, `/dev/gpiodrv` (`O_WRONLY` only), `/dev/backlight` (`156:0`), `/dev/din_midi` (`155:0`), `/dev/fb0` + `libEGL-fb`/`galcore`, stock ALSA `hw:ak4458audio,0` and `hw:ak4452audio,{0,1}` | Enforces `H-05`, `ERR-11`, `ERR-12`, `INV-MS-BL`, `INV-MS-WDG`, `CDC-SPI-32`, `RED-09`, `ZERO-FLASH`, `SPI-LED-CLAMP`, `DAC7811-CLAMP`, `DIN-MIDI-ORDER` |
-| **Backend B (Mainline)** | Mainline Linux `6.12 LTS` | Swaps transport to standard Linux + clean-room SP-16 drivers: `spidev` or kernel SPI drivers, `libgpiod` `/dev/gpiochip*` with pin-safety policy, `pwm-backlight` sysfs, `imx-drm` + Mesa `etnaviv`, mainline ALSA `fsl-ssi` + `imx-sdma` + `ak4458`/`ak4452`/`ak5386`, mainline UART2 RawMIDI + ConfigFS USB-B gadget | Preserves the same hardware invariants and safety semantics while removing proprietary chardev/ioctl traps |
+| `sp16-hal` surface | Mainline `6.12` API / device | Notes |
+| :--- | :--- | :--- |
+| Audio (AK4458 / AK4452) | Standard ALSA open-by-ID: `hw:ak4458audio,0`, `hw:ak4452audio,0`, `hw:ak4452audio,1` | Triple-SSI via `fsl-ssi` + `imx-sdma` + codec drivers; `RED-09` slave-first teardown |
+| Front panel (M1/M2 uCOM + DSX1128 touch) | `/dev/spidev0.1` | ECSPI1 CS1, 120-byte cyclic protocol; touch `RX[0x2C..0x2F]` |
+| Capacitive touchstrip (AD7147) | `/dev/spidev2.0` | ECSPI3 CS0; `BPW=32`, 4-byte RX @ `3 ms`; never `CDC_IOC_WR_RESET` |
+| Prophet-6 analog filter (DAC7811) | `/dev/spidev4.0` | ECSPI5 CS0; DAC7811 `[4..3276]` clamp, `50 ms` slew |
+| GPIO / pins | `libgpiod` on `/dev/gpiochip*` | Pin-safety policy; forbidden pins `{5, 93, 126, 133, 134, 159}` never read; pin `93` cuts power |
+| Backlight | `/sys/class/backlight/pwm-backlight` | Calibrated steps `{0x13, 0x2c, 0x5b, 0x9e, 0xf8}`; never `/sys/class/backlight/backlight*` |
+| Display / GPU | `imx-drm` + Mesa `etnaviv` EGL/GLES2 on `card0-LVDS-1` (`800x480`) | Replaces proprietary `galcore`/`libEGL-fb`; `FBIOPAN_DISPLAY(0,0)` on exit |
+| DIN MIDI | ALSA RawMIDI (UART2) | Eliminates `0x40047000` ioctl collision with backlight |
+| Network | Standard `eth0` (`fec` + LAN8720A-CP, 100Base-TX) | IPv4; `${SP16_IP}` placeholder only |
+| Power / standby | `sp16-hal` power handoff primitives | `rc=76` bootmenu contract or standalone Trap C shutdown |
 
-**Portability contract:** app code targets `sp16-hal` only; backend selection is a build/runtime platform choice, not an application rewrite.
+**Portability contract:** app code targets `sp16-hal` only; the single Mainline `6.12` backend is selected at build time. No legacy Pioneer chardev/ioctl emulation is exposed to apps.
 
-### 2.5 Explicit Collaboration Callout (Tristantinus / hdslave / labestiaroot)
+### 2.5 How SP16:LIVE, DriftOS, and Ember16 / sp16-app Consume the Clean 6.12-Only Layer
+
+All three apps link the same `libsp16_hal.a` (and optionally the `sp16::hal::*` C++20 wrappers) and call only the 12-header C11 contract. Hardware-specific knowledge (device paths, ioctl numbers, pin maps, teardown order, safety invariants) lives **once** inside the `sp16-hal` Mainline `6.12` backend. An app never opens `/dev/spidev*`, `/dev/gpiochip*`, or ALSA devices directly, and never re-implements `RED-09`, `H-05`, `ERR-11`, `CDC-SPI-32`, `INV-MS-BL`, or `Trap C`. Adding a new 6.12 capability means extending `sp16-hal` once; all three apps inherit it on their next link. Ember16 keeps a pure-C build (zero C++ runtime), SP16:LIVE and DriftOS use the C++20 wrappers ergonomically, but all three share identical hardware semantics.
+
+### 2.6 Explicit Collaboration Callout (Tristantinus / hdslave / labestiaroot)
 
 **Invitation:** Tristantinus (**Ember16 / sp16-app**, `Tristantinus/sp16-app`) and hdslave (**DriftOS**, `hdslave/DriftOS`) are invited to review and co-shape the 12-header `sp16-hal` C11 contract with the **SP16:LIVE** (`labestiaroot/livesp16`) and `newkernel` maintainers.
 
-- **Goal:** one shared hardware layer for all three apps, with dual-kernel portability (`3.0.101` + `6.12 LTS`) gained automatically.
+- **Goal:** one shared hardware layer for all three apps on Mainline Linux `6.12`, with stock-kernel apps continuing to run from the boot menu as today.
 - **Review focus:** header names/ABI stability, struct/enum packing, error codes, ownership/locking rules, RT constraints, and backend-neutral device semantics.
 - **Safety focus:** confirm the contract makes the critical invariants unbreakable by construction (`H-05`, `ERR-11`, `CDC-SPI-32`, `INV-MS-BL`, `INV-MS-WDG`, `RED-09`, `ZERO-FLASH`).
 - **Suggested first review pass:** `sp16_hal_audio.h`, `sp16_hal_panel.h`, `sp16_hal_touch.h`, `sp16_hal_dsf.h`, `sp16_hal_gpio.h`, and `sp16_hal_power.h` (highest hardware-risk surfaces).
+
+### 2.7 sp16boot Zero-Flash Multi-App Boot Chain (Agreed with the Team)
+
+`sp16boot` is the Zero-Flash multi-app launcher. It runs from `/mnt/emmc/sp16boot` (or a USB stick) and lets the user pick which app to run, without ever writing to NAND or internal storage.
+
+**Boot chain:**
+
+1. Power on -> Stock U-Boot -> Stock Linux `3.0.101` kernel from NAND (untouched).
+2. Stock `apl_start` hook (or USB `autoexec.bin`) -> `sp16boot` menu from `/mnt/emmc/sp16boot` (or USB stick).
+3. Menu lists apps: **EMBER16**, **SP16:LIVE**, **DriftOS**, plus **Stock**.
+4. Stock-kernel apps (kernel = stock) launch immediately, exactly as Ember16 does today.
+5. 6.12 apps (kernel = `6.12`) -> menu stops the running app, runs `sync`, remounts eMMC + USB read-only, offlines secondary CPUs and brings `eth0` down, runs `insmod kexec_ram.ko image_path=... cmdline='... sp16_app=<id>' wdt_timeout_sec=60`; then the Mainline `6.12` `/init` mounts app storage and starts the app from its folder.
+
+**App-per-folder manifest model (`app.ini`, key=value):**
+
+```ini
+name = DriftOS
+kernel = 6.12
+start = bin/driftos
+image = kernel/zImage-sp16-dtb
+```
+
+(`kernel = stock` apps omit `image`.) Updating an app or its kernel is a plain file copy: no NAND flash, no UPD, no cross-app folder collisions.
+
+**Fallback and safety:** a power cycle returns to Stock + menu. A fail counter tracks bad starts; after 3 bad starts the unit boots plain Stock via `bootfail`.
+
+**Why NAND/U-Boot direct boot is parked for later:** zero flash writes for users, Stock software reboot (`reboot -f`) hangs in Stock `3.0.101`, and a watchdog reset clears the SNVS register (while a WDOG reset works cleanly as a restart). Hence `sp16boot` + `kexec_ram.ko` from the Stock kernel is the chosen path.
+
+### 2.8 Integration Contract Checklist (Align Before Implementing 6.12 `/init` App Dispatch)
+
+Three contracts to agree across **SP16:LIVE**, **DriftOS**, and **Ember16 / sp16-app** before implementing Mainline `6.12` `/init` app dispatch:
+
+1. **Contract 1 - Manifest filename and cmdline keys:** exact manifest filename `app.ini`; cmdline keys `sp16_app=<id>`; storage origin resolution USB-first, then `/mnt/emmc/sp16boot/apps/<id>`, or explicit `sp16_root=emmc|usb`.
+2. **Contract 2 - Shared pre-kexec handoff parity:** `bootmenu` `runner.sh` and `bootmenu-app/launch-kernel.sh` must agree on `sync`, `MS_REMOUNT | MS_RDONLY` on FAT32 eMMC + USB, offline CPUs 1..3, `eth0` down, audio mute, and Trap C safety.
+3. **Contract 3 - 6.12 watchdog handoff:** `wdt_timeout_sec=60` -> the Mainline `6.12` `/init` starts the `imx2_wdt` keeper before launching the target app, so the unit does not reset at 60 s.
 
 ---
 
@@ -132,14 +182,14 @@ This is the shared map for 100% machine control on Mainline `6.12 LTS`: what alr
 | **DMA engine (SDMA unblock)** | `imx-sdma` | **MERGED (PR #13):** `CONFIG_DMADEVICES=y` + `CONFIG_IMX_SDMA=y` + build-time SHA-256 verified fetch of `sdma-imx6q.bin` (v3.6, zero blobs in git, `CONFIG_EXTRA_FIRMWARE`); static `/dev/console` (5:1) in initramfs | Live silicon HIL verification of ALSA/SPI/cyclictest still pending |
 | **SPI bus masters** | `spi-imx` (ECSPI1, ECSPI2/ECSPI3, ECSPI5) + `spidev` | Deferred probes resolved by SDMA landing; userspace protocol still pending | Validate `/dev/spidev*` for M1/M2 uCOM, AD7147, DAC7811 on live silicon |
 | **Audio DAIs & codecs** | `fsl-ssi-dai` (SSI1/SSI2/SSI3), `snd-soc-ak4458`, AK4452 codec support (patch on `main`), `snd-soc-ak5386` | SSI1..3 deferred probes resolved by SDMA landing; Triple-SSI card wiring still pending | Probe ALSA Triple-SSI cards and run `sp16-dsf-probe` (`ERR-11` pin 133=0, `RED-09` teardown); **SSI3/AUD6 is strictly SLAVE to SSI2/AUD5** |
-| **GPIO controller** | `gpio-mxc` exposing `/dev/gpiochip*` (`libgpiod`) | Needs safe userspace policy/wiring for SP-16 pin constraints | Use as mainline control path behind `sp16-hal` Backend B with forbidden-pin/power-pin protection |
+| **GPIO controller** | `gpio-mxc` exposing `/dev/gpiochip*` (`libgpiod`) | Needs safe userspace policy/wiring for SP-16 pin constraints | Use as mainline control path behind the `sp16-hal` Mainline `6.12` backend with forbidden-pin/power-pin protection |
 | **Thermal sensor** | `imx_thermal` (`anatop:tempmon`) | **MERGED (PR #13):** `# CONFIG_CPU_FREQ is not set` + `CONFIG_IMX_THERMAL=y` for tempmon (passive policy, fixed 996 MHz / 1.25 V LDO-bypass) | Define passive thermal policy compatible with fixed-voltage/LDO-bypass mode (no unsafe OPP scaling) |
 
 **Stage 5B live root cause (`[OBSERVED-HW-LIVE]`, `dmesg` `t=12.66s..12.72s`):** `fsl-ssi-dai` deferred on all 3 SSIs (`SSI1 0x02028000`, `SSI2 0x0202c000`, `SSI3 0x02030000`) with `Failed to init PCM DMA`; `spi_imx` deferred on all 3 ECSPIs (`ECSPI1 0x02008000`, `ECSPI2 0x02010000`, `ECSPI3 0x02018000`) with `can't get the TX DMA channel!`.
 
 ### 3.3 Tier 3 - Clean-Room Drivers & Protocol Layers To Build From Scratch (Stage 5C - Full 100% Machine Control on 6.12)
 
-Each item below is implemented clean-room and exposed behind `sp16-hal` Backend B so **SP16:LIVE**, **DriftOS**, and **Ember16 / sp16-app** gain the same capability.
+Each item below is implemented clean-room and exposed behind the `sp16-hal` Mainline `6.12` backend so **SP16:LIVE**, **DriftOS**, and **Ember16 / sp16-app** gain the same capability.
 
 | # | Driver / protocol layer | Stock 3.0.101 interface (reference) | Mainline 6.12 clean-room implementation path | Mandatory hardware safety invariants |
 | :---: | :--- | :--- | :--- | :--- |
@@ -185,9 +235,9 @@ Landed in PR #13:
 
 **If you want to work on Stage 5B, please ping in the group first** so we do not duplicate patches.
 
-### 4.2 Stage 5C (From-Scratch Drivers + `sp16-hal` Mainline Backend) - Full Dual-Kernel Parity
+### 4.2 Stage 5C (From-Scratch Drivers + `sp16-hal` Mainline 6.12 Backend) - Full Mainline 6.12 Parity
 
-After Stage 5B unblocks SDMA/SPI/SSI on real silicon, implement the 7 clean-room drivers/protocol layers from Tier 3 directly behind **`sp16-hal` Backend B**. Tristantinus (Ember16 / sp16-app) is taking or collaborating on `sound-sp16` / Triple-SSI next.
+After Stage 5B unblocks SDMA/SPI/SSI on real silicon, implement the 7 clean-room drivers/protocol layers from Tier 3 directly behind the **`sp16-hal` Mainline `6.12` backend**. Tristantinus (Ember16 / sp16-app) is taking or collaborating on `sound-sp16` / Triple-SSI next.
 
 **Stage 5C Audio Card prerequisites (reconciled, PR #13):**
 - Audio root clock from IC3502 CY2302SXI-1 (gated by GPIO7_IO12 CLK_CONT) is **45.1584 MHz (1024 fs)**, NOT 22.5792 MHz (using 22579200 in DTS runs fsl_ssi at 88.2 kHz).
@@ -199,7 +249,7 @@ After Stage 5B unblocks SDMA/SPI/SSI on real silicon, implement the 7 clean-room
 | **Userspace-first** | Prefer `spidev`/`libgpiod`/ALSA userspace implementations behind `sp16-hal` for fast, safe iteration |
 | **Kernel driver only when required** | Move to kernel drivers only when RT/IRQ latency, scheduling, or kernel subsystem integration requires it |
 | **One contract, three apps** | Every Stage 5C driver lands behind the same `sp16-hal` C11 contract so **SP16:LIVE**, **DriftOS**, and **Ember16 / sp16-app** gain Mainline 6.12 support simultaneously |
-| **Safety by construction** | Backend B must preserve all invariants from Section 5 (no raw lethal paths exposed to apps) |
+| **Safety by construction** | Mainline `6.12` backend must preserve all invariants from Section 5 (no raw lethal paths exposed to apps) |
 | **Evidence required** | Every driver claim needs scrubbed `[OBSERVED-HW-LIVE]` logs, `sp16_safety_preflight` PASS, and deterministic tests |
 
 ### 4.3 Parallel Zero-Overlap Tracks for Tristantinus, hdslave & Contributors
