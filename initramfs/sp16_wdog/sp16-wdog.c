@@ -15,7 +15,8 @@
  * Signals:
  *   SIGUSR1  restart now: timeout 1 s, one last ping, stop feeding.
  *   SIGUSR2  arm the fallback: same as SIGUSR1, 3 s from now (sent just before
- *            reboot -f, so a restart handler that does not reset still resets).
+ *            reboot -f, so a restart that hangs still resets). After that the
+ *            timeout is kept at 1 s even if the kernel's shutdown hook raises it.
  *   SIGTERM, SIGINT, SIGHUP, SIGQUIT  ignored (a stray kill must not stop it).
  *
  * Usage: sp16-wdog [--dev PATH] [--interval S] [--pidfile PATH] [--foreground]
@@ -128,7 +129,18 @@ static void restart_by_watchdog(int fd)
 	}
 	feed(fd); /* load the 1 s value into the running counter */
 	for (;;) {
-		pause(); /* keep the fd open: closing must not be a clean stop */
+		struct timespec ts = { 0, 200000000L };
+		int cur = 0;
+
+		/* keep the fd open: closing must not be a clean stop. The kernel's
+		 * imx2_wdt shutdown hook (run by a reboot that hangs in another
+		 * driver's shutdown) sets 128 s and pings: put 1 s back. */
+		(void)nanosleep(&ts, NULL);
+		if (ioctl(fd, WDIOC_GETTIMEOUT, &cur) == 0 && cur != 1) {
+			t = 1;
+			(void)ioctl(fd, WDIOC_SETTIMEOUT, &t);
+			fprintf(stderr, "SP16_WDOG_RESTART: timeout was %d s, 1 s again\n", cur);
+		}
 	}
 }
 
