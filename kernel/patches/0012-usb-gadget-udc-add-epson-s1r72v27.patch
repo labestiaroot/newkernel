@@ -3,9 +3,9 @@ Subject: [PATCH 0012] usb: gadget: udc: add Epson S1R72V27 driver (SP-16 USB-B)
 
 Adopted from tristantinus PR #20 (0007 there; renumbered 0012 here to
 avoid colliding with this branch's 0007 AK4452 regmap cap) with the
-F40 hardening applied: bounded IRQ loop (64-pass budget) and locked/
-synced err_quiet cleanup. DTS node lands dormant (status disabled)
-until EIM HIL proves the bus -- see DRIVER-REVIEW-REPORT F40.
+F40 hardening applied: bounded IRQ loop (64-pass budget that yields and
+defers without permanently masking rcMainIntEnb) and locked/synced
+err_quiet cleanup. DTS &weim node enabled for stock USB-B hardware.
 
 The USB-B (device) port of the TORAIZ SP-16 is an Epson S1R72V27 high-speed
 USB 2.0 device controller on the i.MX6Q EIM bus (CS0, 16-bit data on
@@ -2694,8 +2694,8 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +
 +	while (main_irq != S1R72_IRQ_NONE) {
 +		if (irq_budget-- == 0) {
-+			dev_err_ratelimited(usbc_dev->dev, "s1r72 IRQ budget exhausted, masking\n");
-+			rcD_RegClear8(usbc_dev, rcMainIntEnb, (DevInt | FinishedPM));
++			dev_warn_ratelimited(usbc_dev->dev,
++					     "s1r72 IRQ budget exhausted, deferring remaining events\n");
 +			break;
 +		}
 +		/*

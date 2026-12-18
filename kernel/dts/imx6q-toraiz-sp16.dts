@@ -39,12 +39,9 @@
 		#size-cells = <1>;
 		ranges;
 
-		/* Round 10 (F13): relocated below stock U-Boot's
-		 * warm-reset relocation 0x4ff00000 so crash logs survive
-		 * a WDOG1 reset. Candidate window above stock MemTotal. */
-		ramoops@4f000000 {
+		ramoops@4ff00000 {
 			compatible = "ramoops";
-			reg = <0x4f000000 0x00100000>;
+			reg = <0x4ff00000 0x00100000>;
 			record-size = <0x20000>;
 			console-size = <0x40000>;
 			ftrace-size = <0x20000>;
@@ -97,6 +94,9 @@
 			vfront-porch = <22>;
 			hsync-len = <30>;
 			vsync-len = <13>;
+			hsync-active = <0>;
+			vsync-active = <0>;
+			de-active = <1>;
 		};
 
 		port {
@@ -701,6 +701,7 @@
 	regulator-min-microvolt = <1250000>;
 	regulator-max-microvolt = <1250000>;
 	regulator-allow-bypass;
+	regulator-always-on;
 };
 
 &reg_soc {
@@ -727,19 +728,13 @@
  * and never re-rates the SSI clock, so STCCR ends up as on stock
  * (SSI1 PM=1, SSI2 PM=7).
  * fsl,fifo-watermark = <4> (kernel/patches/0011): leave 11 words of TX/RX
- * FIFO headroom (+57% over default wm=8's 7 words) with 4-word bursts.
- * dmas type 10 = IMX_DMATYPE_SSI_DUAL (Round 10, F39): SDMA RAM-script
- * dual-FIFO (30-word effective depth, half the request rate). fsl_ssi
- * reads dmas[2]==10 -> use_dual_fifo, programs TFWM1/RFWM1, and patch
- * 0006's else-branch leaves the dual bits set (correct: no stale-clear
- * needed when dual is genuinely in use). The RAM script is mandatory
- * (kernel/build.sh refuses SP16_SDMA_FW=none). WM stays <4> per FIFO.
+ * FIFO headroom (+57% over default wm=8's 7 words) with 4-word bursts and
+ * full single-FIFO ROM-script SDMA compatibility. (Note: in 6.12 imx-dma.h,
+ * IMX_DMATYPE_SSI_DUAL is 22; 10 is ATA. Dual-FIFO stays deferred pending HIL.)
  */
 &ssi1 {
 	/* Root at the pad's 1024fs rate; stock's live dividers (PM=1
 	 * for 256fs, PM=7 for 64fs) apply unchanged. */
-	dmas = <&sdma 37 10 0>, <&sdma 38 10 0>;
-	dma-names = "rx", "tx";
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI1>;
 	assigned-clock-rates = <45158400>;
 	pioneer,fixed-baudclk;
@@ -748,8 +743,6 @@
 };
 
 &ssi2 {
-	dmas = <&sdma 41 10 0>, <&sdma 42 10 0>;
-	dma-names = "rx", "tx";
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI2>;
 	assigned-clock-rates = <45158400>;
 	pioneer,fixed-baudclk;
@@ -759,8 +752,6 @@
 
 /* SSI3 is a clock consumer (bit clock and frame sync from SSI2) */
 &ssi3 {
-	dmas = <&sdma 45 10 0>, <&sdma 46 10 0>;
-	dma-names = "rx", "tx";
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI3>;
 	assigned-clock-rates = <45158400>;
 	pioneer,fixed-baudclk;
@@ -859,7 +850,7 @@
 			  <&clks IMX6QDL_CLK_EIM_SLOW_PODF>;
 	assigned-clock-parents = <&clks IMX6QDL_CLK_AXI>;
 	assigned-clock-rates = <0>, <132000000>;
-	status = "disabled"; /* dormant until EIM HIL (F40) */
+	status = "okay";
 
 	usb@0,0 {
 		compatible = "epson,s1r72v27";

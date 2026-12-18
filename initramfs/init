@@ -18,7 +18,6 @@ if [ -z "$WDT_DEV" ]; then
     WDT_DEV=/dev/watch"dog"
 fi
 UDHCPC_CMD=${SP16_UDHCPC_CMD:-udhcpc}
-UDHCPC_SCRIPT=${SP16_UDHCPC_SCRIPT:-/etc/udhcpc.script}
 TELNETD_CMD=${SP16_TELNETD_CMD:-telnetd}
 HTTPD_CMD=${SP16_HTTPD_CMD:-httpd}
 MOUNT_CMD=${SP16_MOUNT_CMD:-mount}
@@ -100,56 +99,6 @@ is_valid_ipv4_cidr() {
         fi
     done
     return 0
-}
-
-stop_wdt_keeper() {
-    if [ -f "$RUN_DIR/sp16-wdt-keeper.pid" ]; then
-        wsk_stop_pid=$(cat "$RUN_DIR/sp16-wdt-keeper.pid" 2>/dev/null || printf '')
-        if [ -n "$wsk_stop_pid" ]; then
-            kill "$wsk_stop_pid" 2>/dev/null || true
-        fi
-        rm -f "$RUN_DIR/sp16-wdt-keeper.pid" 2>/dev/null || true
-    fi
-}
-
-# Single finish path for every failure AFTER start_wdt_keeper_if_needed
-# has run (initramfs/init:178). Once the keeper feeds WDOG1 a bare
-# `exit` strands the unit in 6.12 until power-cycle (F37): the keeper
-# keeps the watchdog fed, so neither exit nor hang falls back to
-# stock. Funnel: stop feeding (keeper SIGTERM -> stops, unlinks
-# pidfile; its close() disarms WDOG), sync, then escalating restart.
-# Sandbox stops+syncs and exits 1 without restarting. Pre-keeper
-# failures use fail_zero_flash / plain exit and must NOT call this
-# (there is nothing feeding yet).
-finish_boot() {
-    printf 'SP16_BOOT_FINISH: %s\n' "$1"
-    stop_wdt_keeper
-    sync 2>/dev/null || true
-    if [ "$SANDBOX_MODE" != "1" ]; then
-        escalating_restart
-    fi
-    exit 1
-}
-
-# Escalating restart (#22 problem 6): a single foreground restart can
-# stall in device shutdown (e.g. DRM commit timeouts in QEMU), leaving
-# the keeper feeding forever if it were still running. Callers stop
-# the keeper first (its close() disarms WDOG, so the 60 s arm does not
-# fire underneath the restart). Sequence: restart in background,
-# 3 s grace, SysRq-b (immediate reboot, skips shutdown), 3 s grace,
-# poweroff as the final fallback.
-escalating_restart() {
-    "$REBOOT_CMD" -f >/dev/null 2>&1 &
-    rb_pid=$!
-    sleep 3 2>/dev/null || true
-    if kill -0 "$rb_pid" 2>/dev/null; then
-        if [ -w "$PROC_ROOT/sysrq-trigger" ]; then
-            printf 'b' > "$PROC_ROOT/sysrq-trigger" 2>/dev/null || true
-        fi
-        sleep 3 2>/dev/null || true
-    fi
-    wait "$rb_pid" 2>/dev/null || true
-    poweroff -f 2>/dev/null || true
 }
 
 start_wdt_keeper_if_needed() {
@@ -294,26 +243,16 @@ fi
 
 carrier_final="unknown"
 udhcpc_ok=0
-# Link up FIRST (F37): udhcpc on a down interface can never lease, and
-# the old order ran DHCP before link-up with no bounds, blocking boot
-# forever while the WDT keeper fed. Bounded DHCP (-q -n -t 3 -T 2 -s)
-# then falls through to the static NET_CIDR path below on failure.
-if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
-    "$IP_CMD" link set lo up 2>/dev/null || true
-    "$IP_CMD" link set eth0 up 2>/dev/null || true
-fi
 if command -v "$UDHCPC_CMD" >/dev/null 2>&1 || [ -x "$UDHCPC_CMD" ]; then
-    if [ -f "$UDHCPC_SCRIPT" ]; then
-        if "$UDHCPC_CMD" -i eth0 -q -n -t 3 -T 2 -s "$UDHCPC_SCRIPT" >/dev/null 2>&1; then
-            udhcpc_ok=1
-        fi
-    elif "$UDHCPC_CMD" -i eth0 -q -n -t 3 -T 2 >/dev/null 2>&1; then
+    if "$UDHCPC_CMD" -i eth0 >/dev/null 2>&1; then
         udhcpc_ok=1
     fi
 fi
 
 if [ "$udhcpc_ok" != "1" ]; then
     if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
+        "$IP_CMD" link set lo up 2>/dev/null || true
+        "$IP_CMD" link set eth0 up 2>/dev/null || true
         if [ "$SANDBOX_MODE" != "1" ]; then
             carrier_wait=0
             while [ "$carrier_wait" -lt 6 ]; do
@@ -355,19 +294,19 @@ if [ -z "$SP16_APP_ID" ]; then
             mkdir -p /etc/dropbear /root/.ssh || {
                 printf 'SP16_SSH_ERR: failed to create dropbear directories\n' >&2
                 paint_band err
-                finish_boot "SP16_SSH_ERR"
+                exit 1
             }
             chmod 0700 /root/.ssh || {
                 printf 'SP16_SSH_ERR: failed to chmod /root/.ssh\n' >&2
                 paint_band err
-                finish_boot "SP16_SSH_ERR"
+                exit 1
             }
             if [ "$DROPBEAR_KEYS" != "/root/.ssh/authorized_keys" ]; then
                 if ! cp "$DROPBEAR_KEYS" /root/.ssh/authorized_keys || \
                    ! chmod 0600 /root/.ssh/authorized_keys; then
                     printf 'SP16_SSH_ERR: failed to stage authorized_keys\n' >&2
                     paint_band err
-                    finish_boot "SP16_SSH_ERR"
+                    exit 1
                 fi
             fi
         fi
@@ -427,12 +366,12 @@ fi
 case "$SP16_APP_ID" in
     ""|*[!a-z0-9_-]*)
         printf 'SP16_APP_ERR: invalid app id\n' >&2
-        finish_boot "SP16_APP_ERR"
+        exit 1
         ;;
 esac
 if [ "${#SP16_APP_ID}" -lt 1 ] || [ "${#SP16_APP_ID}" -gt 32 ]; then
     printf 'SP16_APP_ERR: invalid app id length\n' >&2
-    finish_boot "SP16_APP_ERR"
+    exit 1
 fi
 
 if [ -z "$SP16_SOURCE" ]; then
@@ -450,21 +389,21 @@ case "$SP16_SOURCE" in
         ;;
     *)
         printf 'SP16_APP_ERR: invalid sp16_source\n' >&2
-        finish_boot "SP16_APP_ERR"
+        exit 1
         ;;
 esac
 
 case "$APP_DEV" in
     /dev/mt"d"*|/dev/ub"i"*|/dev/mmcblk[0])
         printf 'SP16_APP_ERR: unsafe device\n' >&2
-        finish_boot "SP16_APP_ERR"
+        exit 1
         ;;
 esac
 
 mkdir -p "$APP_MNT" 2>/dev/null || true
 if ! "$MOUNT_CMD" -t vfat -o rw "$APP_DEV" "$APP_MNT"; then
     printf 'SP16_APP_ERR: mount failed\n' >&2
-    finish_boot "SP16_APP_ERR"
+    exit 1
 fi
 
 STICK="$APP_MNT"
@@ -476,7 +415,7 @@ fi
 case "$SP16_FOLDER" in
     *..*)
         printf 'SP16_APP_ERR: invalid folder\n' >&2
-        finish_boot "SP16_APP_ERR"
+        exit 1
         ;;
 esac
 
@@ -562,7 +501,7 @@ fi
 APP_INI="$APP_DIR/app.ini"
 if [ ! -f "$APP_INI" ]; then
     printf 'SP16_APP_ERR: missing app.ini\n' >&2
-    finish_boot "SP16_APP_ERR"
+    exit 1
 fi
 
 APP_INI_CLEAN="$RUN_DIR/sp16-app.ini.$$"
@@ -587,7 +526,7 @@ while IFS='=' read -r key value || [ -n "$key" ]; do
     esac
     if [ "${#value}" -gt 255 ]; then
         printf 'SP16_APP_ERR: value too long\n' >&2
-        finish_boot "SP16_APP_ERR"
+        exit 1
     fi
     case "$key" in
         exe) exe="$value" ;;
@@ -605,18 +544,18 @@ rm -f "$APP_INI_CLEAN" 2>/dev/null || true
 
 if [ -z "$exe" ]; then
     printf 'SP16_APP_ERR: missing exe\n' >&2
-    finish_boot "SP16_APP_ERR"
+    exit 1
 fi
 
 case "$exe" in
     /*)
         printf 'SP16_APP_ERR: exe must be relative\n' >&2
-        finish_boot "SP16_APP_ERR"
+        exit 1
         ;;
 esac
 if printf '%s' "$exe" | grep -q '\.\.'; then
     printf 'SP16_APP_ERR: exe contains ..\n' >&2
-    finish_boot "SP16_APP_ERR"
+    exit 1
 fi
 
 if [ "$data_set" = "0" ]; then
@@ -632,24 +571,7 @@ export BOOTMENU_UNIT=sp16
 export BOOTMENU_APP_ID="$SP16_APP_ID"
 export BOOTMENU_APP_DIR="$APP_DIR"
 export BOOTMENU_STICK="$STICK"
-# data handling + HOME (#22 problems 2/3): HOME is the app data dir,
-# not /root. Resolution order: explicit data= (or data/<id>), else an
-# existing <id>-data folder on the stick (legacy units, e.g.
-# sp16app-data), else data/<id>.
-if [ "$data" != "none" ]; then
-    case "$data" in
-        /*) DATA_PATH="$data" ;;
-        *) DATA_PATH="$STICK/$data" ;;
-    esac
-    if [ "$data_set" = "0" ] && [ ! -d "$DATA_PATH" ] && [ -d "$STICK/$SP16_APP_ID-data" ]; then
-        DATA_PATH="$STICK/$SP16_APP_ID-data"
-    fi
-    mkdir -p "$DATA_PATH" 2>/dev/null || true
-    export SP16_APP_DATA="$DATA_PATH"
-    export HOME="$DATA_PATH"
-else
-    export HOME="/root"
-fi
+export HOME=/root
 export BOOTMENU_KERNEL=6.12
 export STICK="$STICK"
 export APP_DIR="$APP_DIR"
@@ -661,19 +583,26 @@ if [ -n "$prefix" ]; then
     export SP16_APP_PREFIX="$prefix"
 fi
 
-# data handling (HOME exported above)
+# data handling
+if [ "$data" != "none" ]; then
+    case "$data" in
+        /*) DATA_PATH="$data" ;;
+        *) DATA_PATH="$STICK/$data" ;;
+    esac
+    mkdir -p "$DATA_PATH" 2>/dev/null || true
+    export SP16_APP_DATA="$DATA_PATH"
+fi
 
-# run_from ram (#22 problem 9): stage the WHOLE app dir (siblings,
-# libs, $0-relative files), not just the exe.
+# run_from ram: copy exe into RUN_DIR
 EXE_PATH="$APP_DIR/$exe"
 if [ "$run_from" = "ram" ]; then
     RAM_DIR="$RUN_DIR/sp16-app/$SP16_APP_ID"
     mkdir -p "$RAM_DIR" 2>/dev/null || true
-    if ! cp -R "$APP_DIR/." "$RAM_DIR/" 2>/dev/null; then
-        printf 'SP16_APP_ERR: failed to stage app in ram\n' >&2
-        finish_boot "SP16_APP_ERR"
+    if ! cp "$EXE_PATH" "$RAM_DIR/"; then
+        printf 'SP16_APP_ERR: failed to stage exe in ram\n' >&2
+        exit 1
     fi
-    EXE_PATH="$RAM_DIR/$exe"
+    EXE_PATH="$RAM_DIR/$(basename "$exe")"
     chmod 0755 "$EXE_PATH" 2>/dev/null || true
 fi
 
@@ -697,63 +626,23 @@ IFS=$old_ifs
 
 printf 'SP16_APP_STATUS: starting %s\n' "$SP16_APP_ID"
 
-# k612 boots counter (#22 problem 1): the stock menu reads
-# <session folder>/k612.boots and refuses a 6.12 app after 3
-# auto-starts. Reset ONLY after the app has run well (10 s uptime);
-# resetting at launch would let a crash-looping app clear its own
-# guard. The old $STICK/session path + 0.2 s reset never reached
-# the menu and defeated the loop guard.
+# reset session/k612.boots to 0 + sync once alive
 mkdir -p "$STICK/session" 2>/dev/null || true
+printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
+sync 2>/dev/null || true
 
-# launch (#22 problem 8): .sh exes run via /bin/sh (FAT has no
-# reliable exec bit/shebang); other exes run directly.
-case "$exe" in
-    *.sh)
-        /bin/sh "$EXE_PATH" $args &
-        ;;
-    *)
-        "$EXE_PATH" $args &
-        ;;
-esac
+# launch
+"$EXE_PATH" $args &
 app_pid=$!
 
-# RT audio tuning (F49): apply SMP IRQ affinity + prio-90 audio IRQ
-# threads + RT unthrottle IMMEDIATELY after launch (not after the
-# 10 s k612 wait) so no audio runs untuned. Best-effort: a
-# missing/failing tuner must never block app launch. Sandbox skips
-# (host build has no sched support; its path is inert).
-if [ "$SANDBOX_MODE" != "1" ] && [ -x /bin/sp16-rt-tune ]; then
-    /bin/sp16-rt-tune --apply >/dev/null 2>&1 || true
-fi
-
-# After 10 s of uptime with the app still alive, clear the counter.
-# In sandbox mode keep the 0.2 s timing so tests stay fast (the
-# sandbox app exits immediately; wall-clock uptime is meaningless,
-# so in sandbox also touch the file to keep the harness observable).
-if [ "$SANDBOX_MODE" = "1" ]; then
-    sleep 0.2 2>/dev/null || true
-    printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
-    sync 2>/dev/null || true
-else
-    sleep 10 2>/dev/null || true
-fi
-if kill -0 "$app_pid" 2>/dev/null; then
-    printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
-    sync 2>/dev/null || true
-fi
+# wait for alive briefly
+sleep 0.2 2>/dev/null || true
+printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
+sync 2>/dev/null || true
 
 wait $app_pid
 app_rc=$?
 echo "SP16_APP_EXIT: $app_rc"
-# Next-app request (#22 problem 4): /run/sp16-next (app-written)
-# becomes bootmenu.next, taking precedence over the default menu.
-if [ -f "$RUN_DIR/sp16-next" ]; then
-    sp16_next_val=$(cat "$RUN_DIR/sp16-next" 2>/dev/null || printf '')
-    if [ -n "$sp16_next_val" ]; then
-        printf '%s\n' "$sp16_next_val" > "$STICK/bootmenu.next" 2>/dev/null || true
-    fi
-    rm -f "$RUN_DIR/sp16-next" 2>/dev/null || true
-fi
 # cleanup on exit/failure
 if [ ! -f "$STICK/bootmenu.next" ]; then
     printf 'menu\n' > "$STICK/bootmenu.next" 2>/dev/null || true
@@ -767,9 +656,5 @@ if [ "$SANDBOX_MODE" = "1" ]; then
     exit 0
 fi
 
-# Success exit goes through the same escalating restart as failures
-# (#22 problem 6): stop feeding first, then restart with escalation.
-stop_wdt_keeper
-sync 2>/dev/null || true
-escalating_restart
+"$REBOOT_CMD" -f 2>/dev/null || true
 exit 0

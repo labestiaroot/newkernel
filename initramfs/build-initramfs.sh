@@ -157,13 +157,6 @@ fi
 cp "$SCRIPT_DIR/init" "$ROOTFS_DIR/etc/sp16-init.sh"
 chmod 0755 "$ROOTFS_DIR/etc/sp16-init.sh"
 
-# 4b. Stage the bounded-DHCP lease script (F37: init runs udhcpc with
-# -s /etc/udhcpc.script and -t/-T bounds so a dead network can never
-# block boot forever with the WDT keeper feeding).
-mkdir -p "$ROOTFS_DIR/etc"
-cp "$SCRIPT_DIR/udhcpc.script" "$ROOTFS_DIR/etc/udhcpc.script"
-chmod 0755 "$ROOTFS_DIR/etc/udhcpc.script"
-
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOTFS_DIR/etc/passwd"
 printf 'root:x:0:\n' > "$ROOTFS_DIR/etc/group"
 chmod 0644 "$ROOTFS_DIR/etc/passwd" "$ROOTFS_DIR/etc/group"

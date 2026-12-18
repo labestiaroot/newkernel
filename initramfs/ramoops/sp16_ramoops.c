@@ -10,7 +10,7 @@
 
 #define SP16_RAMOOPS_CRC32_POLY    0xEDB88320U
 #define SP16_RAMOOPS_HDR_CRC_BYTES 28U
-#define SP16_RAMOOPS_PHYS_END      0x4F0FFFFFU
+#define SP16_RAMOOPS_PHYS_END      0x4FFFFFFFU
 #define SP16_RAMOOPS_MIN_REGION    4096U
 
 static void write_le16(uint8_t *dst, uint16_t v)

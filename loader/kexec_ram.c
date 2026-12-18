@@ -196,7 +196,7 @@ MODULE_PARM_DESC(wdt_timeout_sec, "Optional pre-jump WDOG1 MMIO timeout in secon
 static unsigned int ramoops_probe = 0U;
 #ifndef SP16_HOST_TEST
 module_param(ramoops_probe, uint, 0444);
-MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4F0FF000 (0|1)");
+MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FFFF000 (0|1)");
 #endif
 
 typedef void (*sp16_setup_mm_fn_t)(char mode);
@@ -256,6 +256,7 @@ struct sp16_quiesce_mmio {
 	void __iomem *pl310;
 	void __iomem *src;
 	void __iomem *ccm;
+	void __iomem *anatop;
 };
 
 static struct sp16_quiesce_mmio g_mmio;
@@ -974,8 +975,9 @@ static void sp16_map_quiesce_mmio(void)
 	sp16_map_one_mmio(&g_mmio.gpt1,  SP16_GPT1_PHYS,     "GPT1");
 	sp16_map_one_mmio(&g_mmio.scu,   SP16_SCU_PHYS,      "SCU/GICC");
 	sp16_map_one_mmio(&g_mmio.gicd,  SP16_GIC_DIST_PHYS, "GICD");
-	sp16_map_one_mmio(&g_mmio.pl310, SP16_PL310_PHYS,    "PL310");
-	sp16_map_one_mmio(&g_mmio.src,   SP16_SRC_PHYS,      "SRC");
+	sp16_map_one_mmio(&g_mmio.pl310,  SP16_PL310_PHYS,    "PL310");
+	sp16_map_one_mmio(&g_mmio.src,    SP16_SRC_PHYS,      "SRC");
+	sp16_map_one_mmio(&g_mmio.anatop, SP16_ANATOP_PHYS,   "ANATOP");
 }
 
 static void sp16_unmap_one_mmio(void __iomem **slot)
@@ -988,6 +990,7 @@ static void sp16_unmap_one_mmio(void __iomem **slot)
 
 static void sp16_unmap_quiesce_mmio(void)
 {
+	sp16_unmap_one_mmio(&g_mmio.anatop);
 	sp16_unmap_one_mmio(&g_mmio.src);
 	sp16_unmap_one_mmio(&g_mmio.pl310);
 	sp16_unmap_one_mmio(&g_mmio.gicd);
@@ -1138,23 +1141,16 @@ static void sp16_quiesce_silicon_pre_mm(void)
 
 	/* 9. Pre-program PU LDO bypass (F38): REG1_TARG = 0x1F<<9 so the
 	 * 6.12 anatop probe sees LDO_FET_FULL_ON and sets bypass=true
-	 * before any pd_pu enable. RMW only the 5-bit field; fail-soft
-	 * (ioremap via g_mmio-style direct map; NULL -> warn + continue,
-	 * matching sp16_map_one_mmio). Inert while pd_pu stays deleted.
+	 * before any pd_pu enable. Uses g_mmio.anatop pre-mapped before
+	 * local_irq_disable().
 	 */
-	{
-		void __iomem *anatop = ioremap(SP16_ANATOP_PHYS, PAGE_SIZE);
-		if (anatop == NULL) {
-			printk(KERN_WARNING
-			       "kexec_ram: ioremap ANATOP 0x%08lx failed; continuing handoff (F38 bypass not preset)\n",
-			       (unsigned long)SP16_ANATOP_PHYS);
-		} else {
-			uint32_t regval = readl(anatop + SP16_ANATOP_REG1_TARG_OFF);
-			regval &= ~SP16_ANATOP_REG1_TARG_MASK;
-			regval |= SP16_ANATOP_REG1_TARG_MASK;
-			writel(regval, anatop + SP16_ANATOP_REG1_TARG_OFF);
-			iounmap(anatop);
-		}
+	if (g_mmio.anatop != NULL) {
+		uint32_t regval = sp16_mmio_rd32(g_mmio.anatop,
+						 SP16_ANATOP_REG1_TARG_OFF);
+		regval &= ~SP16_ANATOP_REG1_TARG_MASK;
+		regval |= SP16_ANATOP_REG1_TARG_MASK;
+		sp16_mmio_wr32(regval, g_mmio.anatop,
+			       SP16_ANATOP_REG1_TARG_OFF);
 	}
 
 	wmb();
