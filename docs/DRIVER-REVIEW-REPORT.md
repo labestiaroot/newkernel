@@ -170,10 +170,10 @@ Live-proven fix for the `FEC_OPEN_1` freeze and required for deterministic NO_HZ
 cost is constant power/heat on four cores at 996 MHz. Revisit only with cyclictest data from the Stage
 5B HIL.
 
-### F11 (NOTE) — DAC7811 SPI runs at 1.5 MHz with large headroom
-The DAC7811's clock tolerance was not confirmed against KB datasheet text during this pass; stock-parity
-1.5 MHz is kept regardless. If the DSF slew simulation ever needs faster settles, raising this one node
-is the isolated change — but confirm the datasheet limit first.
+### F11 (VERIFIED this pass) — DAC7811 SPI runs at 1.5 MHz with large headroom
+Datasheet-confirmed (DAC7811 text): "The serial clock frequency can be as high as 50MHz" — the 1.5 MHz
+stock-parity rate sits 33x below the ceiling. Raising the one node remains an isolated change if the
+DSF slew simulation ever needs faster settles.
 
 ### F12 (NOTE) — PREEMPT=y, not PREEMPT_RT
 The cyclictest p99 < 150 µs target on Core 3 is plausible with PREEMPT + `nohz_full=3 rcu_nocbs=3` but
@@ -254,6 +254,38 @@ the CPU node alone carries them. The stereo links call no `set_tdm_slot` on main
 Note the first-pass report's claim "simple-card writes the codec's TDM bits from BOTH nodes" was
 imprecise here: `simple_util_init_dai()` runs per DAI, and the mask now lives on the CPU DAI where it
 is consumed; slot num/width stay on both nodes as before.
+
+### F22 (NEW, round 4) — LAN8720A reset timing is satisfied with 100x margin
+Datasheet Table 5-8 (LAN8720A §5.5.3): `trstia` (nRST assertion) **minimum 100 µs**, `tpurstd`
+(power-at-80% to deassertion) minimum **25 ms**. Our DTS asserts 10000 µs / deasserts after 1000 µs of
+the assert window — both inside spec with margin. Context for the F3/VBUS reading: the PHY's own
+power-up reset is handled by the driver sequence; the board's existing flow (W7 live) is unchanged.
+
+### F23 (NEW, round 4) — AK4452 reserved-register defaults confirm the regmap cap is exactly right
+Datasheet register map (AK4452): 0DH Reserved `00H`, 0EH Reserved `50H`, 0FH Reserved `FFH`, 10H
+Reserved `FFH` — matching stock's cache values (`0x0E = 0x50`, `0x0F/0x10 = 0xFF` from the 3.0.101
+codec driver) and patch 0001's `ak4452_reg_defaults`. The map confirms 11H is the hard wall (Note 34),
+so `max_register = 0x10` in patch 0001 is the largest legal value and cannot write into the forbidden
+range. No change needed; recorded as the datasheet-side confirmation of the cap.
+
+### F24 (NEW, round 4) — TPS2557 current limit: the 500 mA board limit is resistor-set, driver-agnostic
+Datasheet headline: "Adjustable Current Limit, 500 mA to 5 A (Typical)" through an external resistor.
+The board's `5 V / 500 mA` figure is that resistor's value, not a driver setting — nothing in software
+can change it, which is consistent with `disable-over-current` being the only relevant DTS property.
+No action.
+
+### F25 (NEW, round 4) — M16C64A panel MCU clock ceiling is 32 MHz; the 1.5 MHz rate is 21x under it
+Datasheet text (M16C64A-HW): "Low-power mode f(BCLK) = 32 MHz" — the uCOM's bus clock ceiling. Our
+`subucom@1` rate (1.5 MHz, stock parity) sits ~21x below it; mode 1 (CPHA) is datasheet-legal for the
+CSI slave. The earlier "max external clock unestablished" note is now bounded: even the MCU's own
+system clock caps at 32 MHz, so no plausible SPI rate approaches a risk from this side.
+
+### F26 (from tristantinus's PR #14 hardware run) — panel SPI pads are wrong in `main`
+PR #14's live-silicon pass found the ECSPI1 panel pads in `main` use `KEY_COL0/ROW0/COL1`
+(select 2) — NC on the SP-16 — while stock routes ECSPI1 via `CSI0_DAT4-7` (select-input 3).
+Tristantinus's PR #19 (`tristan/panel-pads`) corrects it; this branch's `pinctrl_ecspi1` needs the
+same correction on rebase. Recorded here because the first review verified rates/modes but never
+pad identity against stock — the pad list is now part of the checklist.
 
 ---
 
