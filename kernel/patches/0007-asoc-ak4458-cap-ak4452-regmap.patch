@@ -4,7 +4,9 @@ Subject: [PATCH] ASoC: ak4458: cap AK4452 regmap at 0x10 per datasheet Note 34
 AK4452 silicon diverges from the AK4458 above 0x10: the datasheet register
 map marks 0x0D-0x10 reserved (POR defaults 0x00/0x50/0xFF/0xFF matching the
 stock 3.0.101 cache) and Note 34 forbids writes to 0x11-0x1F, while
-ak4458_regmap sets max_register = 0x14 (DAC2-4 attenuators).
+ak4458_regmap sets max_register = 0x14 (DAC2-4 attenuators). Note that
+0x07 (Control 5) keeps its datasheet p. 77 POR default 0x03 (SYNCE = 1)
+so 0003's SYNCE = 0 update_bits write is never elided by REGCACHE_RBTREE.
 
 Give AK4452 its own regmap_config capped at 0x10 and select the regmap
 through ak4458_drvdata in ak4458_i2c_probe() after resolving match data.
@@ -43,7 +45,7 @@ diff --git a/sound/soc/codecs/ak4458.c b/sound/soc/codecs/ak4458.c
 +	{ 0x04, 0xFF },	/*	0x04	AK4452_04_R1CH_ATT	*/
 +	{ 0x05, 0x00 },	/*	0x05	AK4452_05_CONTROL4	*/
 +	{ 0x06, 0x00 },	/*	0x06	AK4452_06_DSD1		*/
-+	{ 0x07, 0x02 },	/*	0x07	AK4452_07_CONTROL5	*/
++	{ 0x07, 0x03 },	/*	0x07	AK4452_07_CONTROL5	*/
 +	{ 0x08, 0x00 },	/*	0x08	AK4452_08_SOUND_CONTROL	*/
 +	{ 0x09, 0x00 },	/*	0x09	AK4452_09_DSD2		*/
 +	{ 0x0A, 0x0D },	/*	0x0A	AK4452_0A_CONTROL6	*/

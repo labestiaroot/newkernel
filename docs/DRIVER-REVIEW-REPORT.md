@@ -305,7 +305,7 @@ failed (`1/13 hunks failed`) and duplicated four static symbols (`ak4452_snd_con
 `max_register = 0x10` regmap cap (`ak4458_regmap` has `max_register = 0x14`, risking forbidden writes to
 `0x11–0x1F`).
 **Fix:** restored `0001` to `origin/main`'s clean 25-line patch and isolated the AK4452 Note-34 regmap cap
-and `ak4452_reg_defaults` (`0x00..0x10`) into [`kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch).
+and `ak4452_reg_defaults` (`0x00..0x10`, keeping `0x07` POR default `0x03` with `SYNCE=1` per datasheet p. 77 so `0003`'s `SYNCE=0` write is never elided by `REGCACHE_RBTREE`) into [`kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch).
 All patches `0001–0008` apply with `--fuzz=0` and zero rejects against pristine `v6.12.120`.
 
 ### F32 (HIGH — FIXED in Round 6) — `imx-sp16` missing 44.1 kHz rate constraint & `of_node` unbind cleanup (`0008`)
@@ -326,8 +326,8 @@ paths and UI/SPI loops. Added `CONFIG_HZ_1000=y` to [`kernel/configs/sp16.config
 
 ### F34 (FEATURE/PERF — FIXED in Round 6) — USB-A Audio/MIDI (`CONFIG_SND_USB_AUDIO=y`) & ALSA HRTimer Sequencer
 `imx_v6_v7_defconfig` sets `CONFIG_SND_USB_AUDIO=m`, which is unusable in this module-less `zImage`
-initramfs build. Added `CONFIG_SND_USB_AUDIO=y`, `CONFIG_SND_HRTIMER=y`, `CONFIG_SND_SEQ=y`,
-`CONFIG_SND_SEQ_MIDI=y`, and `CONFIG_SND_SEQ_HRTIMER_DEFAULT=y` so USB class-compliant audio/MIDI
+initramfs build. Added `CONFIG_SND_USB_AUDIO=y`, `CONFIG_SND_HRTIMER=y`, `CONFIG_SND_SEQUENCER=y`
+(which auto-enables `CONFIG_SND_SEQ_MIDI=y` via `def_tristate SND_RAWMIDI`), and `CONFIG_SND_SEQ_HRTIMER_DEFAULT=y` so USB class-compliant audio/MIDI
 controllers on `&usbotg` and high-resolution ALSA sequencer timing work out of the box.
 
 ### F35 (FEATURE/STABILITY — FIXED in Round 6) — exFAT, UTF-8, USB HID & SysRq recovery
