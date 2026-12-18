@@ -654,11 +654,22 @@
 	vin-supply = <&sw1a_reg>;
 };
 
+/*
+ * VDDPU = SW1C through the PU LDO held in bypass (FET full on, 0x1f), the
+ * only "on" value the stock 3.0.101 kernel ever writes on this board
+ * (mx6_anatop_regulator.c pu_enable(): PU target = SOC target = 0x1f).
+ * pioneer,force-ldo-bypass (kernel/patches/0007) keeps that true even when
+ * stock left the LDO power-gated at kexec (galcore idle). always-on: the
+ * regulator core must never cut VDDPU on its own; without a consumer it
+ * would do so 30 s after boot, with no GPC isolation of the PU domain.
+ */
 &reg_pu {
 	vin-supply = <&sw1c_reg>;
 	regulator-min-microvolt = <1250000>;
 	regulator-max-microvolt = <1250000>;
 	regulator-allow-bypass;
+	regulator-always-on;
+	pioneer,force-ldo-bypass;
 };
 
 &reg_soc {
