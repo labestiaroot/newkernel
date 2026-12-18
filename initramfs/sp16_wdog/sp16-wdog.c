@@ -13,13 +13,24 @@
  * restart fallback below would never fire.
  *
  * Signals:
- *   SIGUSR1  restart now: timeout 1 s, one last ping, stop feeding.
- *   SIGUSR2  arm the fallback: same as SIGUSR1, 3 s from now (sent just before
- *            reboot -f, so a restart that hangs still resets). After that the
- *            timeout is kept at 1 s even if the kernel's shutdown hook raises it.
+ *   SIGUSR1  restart now: timeout 1 s, one last ping, stop feeding. This is
+ *            the app start's PRIMARY restart (a WDOG1 time-out reset, the one
+ *            reset proven on the unit): it needs no kernel restart path, no
+ *            device_shutdown() and no restart handler. The ack file is written
+ *            only after the 1 s value is loaded; messages come after the ioctls
+ *            so a console that blocks cannot delay them. Afterwards the timeout
+ *            is kept at 1 s even if the kernel's shutdown hook raises it to 128 s.
+ *   SIGUSR2  deadline: the same, SP16_WDOG_DEADLINE_S from now (CLOCK_MONOTONIC)
+ *            unless SIGUSR1 comes first. Sent when the app is gone and before
+ *            sync / read-only, so a sync or remount that hangs still resets.
  *   SIGTERM, SIGINT, SIGHUP, SIGQUIT  ignored (a stray kill must not stop it).
  *
- * Usage: sp16-wdog [--dev PATH] [--interval S] [--pidfile PATH] [--foreground]
+ * Usage: sp16-wdog [--dev PATH] [--interval S] [--pidfile PATH] [--ackfile PATH]
+ *                  [--foreground]
+ *        sp16-wdog --flush BLOCKDEV
+ *   --flush: one shot, no watchdog: fsync() on BLOCKDEV opened read-only, which
+ *   makes the kernel send a cache flush (eMMC FLUSH_CACHE) before a restart
+ *   that skips device_shutdown(). Exit 0 when the flush succeeded.
  */
 
 #define _XOPEN_SOURCE 700
@@ -37,7 +48,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SP16_WDOG_FALLBACK_DELAY_S 3
+#define SP16_WDOG_DEADLINE_S 60
 
 static volatile sig_atomic_t g_restart_now;
 static volatile sig_atomic_t g_restart_armed;
@@ -49,6 +60,16 @@ static void on_signal(int sig)
 	} else if (sig == SIGUSR2) {
 		g_restart_armed = 1;
 	}
+}
+
+static long mono_s(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return (long)time(NULL);
+	}
+	return (long)ts.tv_sec;
 }
 
 static void sleep_s(unsigned int s)
@@ -119,22 +140,64 @@ static void write_pidfile(const char *path)
 	(void)unlink(tmp);
 }
 
-static void restart_by_watchdog(int fd)
+/* write "timeout N" to PATH (tmp + rename): the init's proof that 1 s is loaded */
+static void write_ack(const char *path, int rc, int cur)
+{
+	char buf[64];
+	char tmp[256];
+	int fd;
+	int n;
+
+	if (path == NULL || path[0] == '\0') {
+		return;
+	}
+	if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
+		return;
+	}
+	if (rc == 0) {
+		n = snprintf(buf, sizeof(buf), "timeout %d\n", cur);
+	} else {
+		n = snprintf(buf, sizeof(buf), "error %d\n", rc);
+	}
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	if (n > 0 && write(fd, buf, (size_t)n) == (ssize_t)n) {
+		close(fd);
+		(void)rename(tmp, path);
+		return;
+	}
+	close(fd);
+	(void)unlink(tmp);
+}
+
+static void restart_by_watchdog(int fd, const char *ackfile)
 {
 	int t = 1;
+	int rc = 0;
+	int cur = 0;
 
-	fprintf(stderr, "SP16_WDOG_RESTART: timeout 1 s, feeding stopped\n");
+	/* the ioctls first, any output after: stderr is the console, and a
+	 * console write must never stand between us and the 1 s load */
 	if (ioctl(fd, WDIOC_SETTIMEOUT, &t) != 0) {
-		fprintf(stderr, "sp16-wdog: WDIOC_SETTIMEOUT: %s\n", strerror(errno));
+		rc = errno;
 	}
-	feed(fd); /* load the 1 s value into the running counter */
+	feed(fd); /* load the 1 s value into the running counter (SETTIMEOUT pings too) */
+	if (ioctl(fd, WDIOC_GETTIMEOUT, &cur) != 0) {
+		cur = t;
+	}
+	write_ack(ackfile, rc, cur);
+	if (rc != 0) {
+		fprintf(stderr, "sp16-wdog: WDIOC_SETTIMEOUT: %s\n", strerror(rc));
+	}
+	fprintf(stderr, "SP16_WDOG_RESTART: timeout %d s, feeding stopped\n", cur);
 	for (;;) {
 		struct timespec ts = { 0, 200000000L };
-		int cur = 0;
 
 		/* keep the fd open: closing must not be a clean stop. The kernel's
-		 * imx2_wdt shutdown hook (run by a reboot that hangs in another
-		 * driver's shutdown) sets 128 s and pings: put 1 s back. */
+		 * imx2_wdt shutdown hook (run by a reboot -f fallback that hangs in
+		 * another driver's shutdown) sets 128 s and pings: put 1 s back. */
 		(void)nanosleep(&ts, NULL);
 		if (ioctl(fd, WDIOC_GETTIMEOUT, &cur) == 0 && cur != 1) {
 			t = 1;
@@ -144,23 +207,46 @@ static void restart_by_watchdog(int fd)
 	}
 }
 
+static int flush_blockdev(const char *path)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	int rc;
+
+	if (fd < 0) {
+		fprintf(stderr, "sp16-wdog: --flush %s: %s\n", path, strerror(errno));
+		return 1;
+	}
+	rc = fsync(fd);
+	if (rc != 0) {
+		fprintf(stderr, "sp16-wdog: --flush %s: fsync: %s\n", path, strerror(errno));
+	}
+	close(fd);
+	return rc == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	const char *dev = "/dev/watchdog";
 	const char *pidfile = "/run/sp16-wdog.pid";
+	const char *ackfile = "/run/sp16-wdog.ack";
 	unsigned int interval = 5U;
 	int foreground = 0;
 	int timeout = 0;
 	int fd;
 	int i;
 	struct sigaction sa;
-	time_t armed_at = 0;
+	long armed_at = -1;
 
+	if (argc == 3 && strcmp(argv[1], "--flush") == 0) {
+		return flush_blockdev(argv[2]);
+	}
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
 			dev = argv[++i];
 		} else if (strcmp(argv[i], "--pidfile") == 0 && i + 1 < argc) {
 			pidfile = argv[++i];
+		} else if (strcmp(argv[i], "--ackfile") == 0 && i + 1 < argc) {
+			ackfile = argv[++i];
 		} else if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
 			long v = strtol(argv[++i], NULL, 10);
 			if (v < 1 || v > 30) {
@@ -172,8 +258,9 @@ int main(int argc, char **argv)
 			foreground = 1;
 		} else {
 			fprintf(stderr,
-				"Usage: %s [--dev PATH] [--interval S] [--pidfile PATH] [--foreground]\n",
-				argv[0]);
+				"Usage: %s [--dev PATH] [--interval S] [--pidfile PATH] [--ackfile PATH] [--foreground]\n"
+				"       %s --flush BLOCKDEV\n",
+				argv[0], argv[0]);
 			return 2;
 		}
 	}
@@ -219,16 +306,16 @@ int main(int argc, char **argv)
 
 	for (;;) {
 		if (g_restart_now) {
-			restart_by_watchdog(fd);
+			restart_by_watchdog(fd, ackfile);
 		}
-		if (g_restart_armed && armed_at == 0) {
-			armed_at = time(NULL);
-			fprintf(stderr, "SP16_WDOG_ARMED: restart in %d s unless the unit resets first\n",
-				SP16_WDOG_FALLBACK_DELAY_S);
+		if (g_restart_armed && armed_at < 0) {
+			armed_at = mono_s();
+			fprintf(stderr, "SP16_WDOG_DEADLINE: restart in %d s unless told sooner\n",
+				SP16_WDOG_DEADLINE_S);
 		}
-		if (armed_at != 0) {
-			if (time(NULL) - armed_at >= SP16_WDOG_FALLBACK_DELAY_S) {
-				restart_by_watchdog(fd);
+		if (armed_at >= 0) {
+			if (mono_s() - armed_at >= SP16_WDOG_DEADLINE_S) {
+				restart_by_watchdog(fd, ackfile);
 			}
 			feed(fd);
 			sleep_s(1U);

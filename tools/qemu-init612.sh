@@ -12,10 +12,13 @@
 #
 # Proves: watchdog keeper started, app.ini parsed, the app started with the
 # contract environment, k612.boots reset after 10 s, the app's /run/sp16-next
-# turned into bootmenu.next, the volume made read-only and the restart.
-# --fallback: the restart command is replaced by "true" (an init environment
-# word on the command line), so only the fallbacks (WDOG 1 s timeout, then
-# sysrq b) can reset the unit.
+# turned into bootmenu.next, the volume made read-only and the restart order:
+# keeper deadline, keeper 1 s time-out (SIGUSR1) and only then sysrq b, with
+# no device shutdown ("reboot: Restarting system") before it. QEMU's watchdog
+# model does not reset, so the run ends in "Reboot failed -- System halted"
+# after sysrq b (all CPUs stopped: reboot -f, the last resort, never runs).
+# --fallback: reboot -f is replaced by "true" (an init environment word on the
+# command line); with sysrq b ahead of it the result is the same here.
 # QEMU_EXTRA: more command-line words (e.g. drm_kms_helper.fbdev_emulation=0:
 # QEMU has no display, so DRM commits time out and stall reboot -f's shutdown).
 # QEMU_TIMEOUT: seconds before qemu is stopped (default 150).
@@ -89,10 +92,23 @@ need 'SP16_K612_BOOTS_RESET'
 need 'SP16_K612_APP_EXIT: rc 0'
 need 'SP16_K612_NEXT: bootmenu.next = second_app'
 need 'read-only'
-need 'SP16_K612_RESTART'
-if [ "$FALLBACK" = 1 ]; then
-    need 'SP16_WDOG_ARMED'
-    need 'SP16_WDOG_RESTART'
+need 'SP16_K612_DEADLINE'
+need 'write cache flushed (/dev/sda1)'
+need 'SP16_WDOG_DEADLINE'
+need 'SP16_K612_RESTART: watchdog reset'
+need 'SP16_WDOG_RESTART: timeout 1 s'
+need 'SP16_K612_WDOG_SET: timeout 1 s loaded'
+need 'SP16_K612_SYSRQ_B'
+need 'sysrq: Resetting'
+# order: keeper 1 s before sysrq b, and no device shutdown before sysrq b
+lno() { grep -n "$1" "$T/console.log" | head -n 1 | cut -d: -f1; }
+l_rs=$(lno 'SP16_K612_RESTART: watchdog reset'); l_wd=$(lno 'SP16_WDOG_RESTART: timeout 1 s')
+l_sb=$(lno 'sysrq: Resetting'); l_rb=$(lno 'reboot: Restarting system')
+if [ -n "$l_rs" ] && [ -n "$l_wd" ] && [ -n "$l_sb" ] && [ "$l_rs" -lt "$l_wd" ] && [ "$l_wd" -lt "$l_sb" ] \
+    && { [ -z "$l_rb" ] || [ "$l_rb" -gt "$l_sb" ]; }; then
+    echo "ok    order: keeper 1 s (line $l_wd) before sysrq b (line $l_sb), no device shutdown before it"
+else
+    echo "MISS  order: restart $l_rs, keeper 1 s $l_wd, sysrq b $l_sb, reboot -f ${l_rb:-none}"; fails=$((fails + 1))
 fi
 case " $CMD " in
     *" sp16_dev="*)
@@ -112,11 +128,6 @@ PY
         fi
         ;;
 esac
-if [ "$FALLBACK" = 1 ]; then
-    need 'sysrq: Resetting'
-else
-    need 'reboot: Restarting system'
-fi
 # QEMU's i.MX watchdog model does not reset once Linux has opened /dev/watchdog
 # (neither the timeout nor the restart handler's WDE/SRS write; the kernel
 # prints "Reboot failed"), so the reset itself is reported, not required.

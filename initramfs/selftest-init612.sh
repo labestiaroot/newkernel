@@ -108,12 +108,15 @@ mk_case() {
     chmod 755 "$C/bin/shim"
     printf '#!/bin/sh\necho reboot >> "%s/calls.log"\n' "$C" > "$C/bin/reboot"
     chmod 755 "$C/bin/reboot"
+    printf '#!/bin/sh\necho "fsync $*" >> "%s/calls.log"\n' "$C" > "$C/bin/fsync"
+    chmod 755 "$C/bin/fsync"
 }
 run_case() {
     env -i PATH="/usr/sbin:/usr/bin:/sbin:/bin" SP16_SANDBOX_MODE=1 SP16_PROC_ROOT="$C/proc" \
         SP16_SYS_ROOT="$C/sys" SP16_RUN_DIR="$C/run" SP16_MNT="$C/vol" SP16_FB_DEV="$C/fb0" \
         SP16_FB_TOOL="$C/bin/shim" SP16_SPLASH_TOOL="$C/bin/shim" SP16_IP_CMD="$C/bin/shim" \
         SP16_DROPBEAR_BIN="$C/bin/shim" SP16_APP_GOOD_SEC=1 SP16_REBOOT_CMD="$C/bin/reboot" \
+        SP16_FSYNC_CMD="$C/bin/fsync" ${RUN_EXTRA:-} \
         sh "$APPINIT" > "$C/out.log" 2>&1
     echo $?
 }
@@ -152,7 +155,9 @@ check "happy: session log" yes "$(grep -q SP16_K612_APP_EXIT "$S/k612-init.log" 
 check "happy: no address in the session log" no "$(grep -q '192\.0\.2\|SP16_NET_UP' "$S/k612-init.log" && echo yes || echo no)"
 check "happy: http cgi staged" yes "$([ -x "$C/run/www/cgi-bin/status" ] && echo yes)"
 check "happy: no tmp files left" "" "$(find "$C/vol" -name '*.tmp')"
-for m in SP16_K612_INIT SP16_K612_APPINI SP16_K612_APP_START SP16_K612_BOOTS_RESET SP16_K612_APP_EXIT SP16_K612_NEXT SP16_K612_RESTART; do
+check "happy: sysrq b written (fake /proc)" b "$(cat "$C/proc/sysrq-trigger" 2>/dev/null)"
+check "happy: cache flush before the restart" "fsync $C/vol|reboot" "$(grep -E '^(fsync|reboot)' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
+for m in SP16_K612_INIT SP16_K612_APPINI SP16_K612_APP_START SP16_K612_BOOTS_RESET SP16_K612_APP_EXIT SP16_K612_NEXT SP16_K612_RESTART SP16_K612_SYSRQ_B SP16_K612_REBOOT_F; do
     grep -q "$m" "$C/out.log" && ok || bad "happy: marker $m missing"
 done
 
@@ -255,7 +260,7 @@ PY
     fi
     if [ -x "$T/wdog" ]; then
         : > "$T/wd"
-        "$T/wdog" --dev "$T/wd" --interval 1 --pidfile "$T/wd.pid" --foreground > "$T/wd.out" 2>&1 &
+        "$T/wdog" --dev "$T/wd" --interval 1 --pidfile "$T/wd.pid" --ackfile "$T/wd.ack" --foreground > "$T/wd.out" 2>&1 &
         wp=$!
         sleep 2
         kill -TERM "$wp" 2>/dev/null; sleep 1
@@ -265,6 +270,44 @@ PY
         check "wdog: never wrote V" 0 "$(tr -cd 'V' < "$T/wd" | wc -c | tr -d ' ')"
         kill -USR1 "$wp"; sleep 1
         check "wdog: restart path" yes "$(grep -q SP16_WDOG_RESTART "$T/wd.out" && echo yes)"
+        check "wdog: ack written (plain file: the ioctl error)" yes "$(grep -qE '^(timeout|error) [0-9]+$' "$T/wd.ack" 2>/dev/null && echo yes)"
+        kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+        : > "$T/flushme"
+        "$T/wdog" --flush "$T/flushme" 2>/dev/null; check "wdog: --flush ok" 0 $?
+        "$T/wdog" --flush "$T/nothere" 2>/dev/null; check "wdog: --flush missing -> 1" 1 $?
+
+        # the restart order with a running keeper (sandbox, real sequence,
+        # 1 s steps): deadline before sync/read-only, cache flush, keeper
+        # 1 s (USR1) before sysrq b, reboot -f last
+        mk_case order "$BASE"
+        printf 'name=D\nexe=app\nkernel=6.12\n' > "$C/vol/sp16boot/apps/demo/app.ini"
+        printf '#!/bin/sh\nexit 0\n' > "$C/vol/sp16boot/apps/demo/app"; chmod 755 "$C/vol/sp16boot/apps/demo/app"
+        : > "$C/wd"
+        "$T/wdog" --dev "$C/wd" --interval 1 --pidfile "$C/run/sp16-wdog.pid" \
+            --ackfile "$C/run/sp16-wdog.ack" --foreground > "$C/wd.out" 2>&1 &
+        wp=$!
+        i=0; while [ $i -lt 50 ] && [ ! -s "$C/run/sp16-wdog.pid" ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        rc=$(RUN_EXTRA=SP16_RESTART_STEP_SEC=1 run_case)
+        sleep 1
+        check "order: exit" 0 "$rc"
+        # line number of the first line matching $1 in $2 (0 = none)
+        ln_of() { grep -n -- "$1" "$2" 2>/dev/null | head -n 1 | cut -d: -f1 | grep . || echo 0; }
+        o_dl=$(ln_of SP16_K612_DEADLINE "$C/out.log")
+        o_nx=$(ln_of SP16_K612_NEXT "$C/out.log")
+        o_ro=$(ln_of "would remount" "$C/out.log")
+        o_fl=$(ln_of "write cache flushed" "$C/out.log")
+        o_rs=$(ln_of "SP16_K612_RESTART: watchdog reset (keeper $wp" "$C/out.log")
+        o_sb=$(ln_of SP16_K612_SYSRQ_B "$C/out.log")
+        o_rf=$(ln_of SP16_K612_REBOOT_F "$C/out.log")
+        check "order: deadline, next, read-only, flush, keeper 1 s, sysrq b, reboot -f" yes \
+            "$([ "$o_dl" -gt 0 ] && [ "$o_dl" -lt "$o_nx" ] && [ "$o_nx" -lt "$o_ro" ] && [ "$o_ro" -lt "$o_fl" ] \
+                && [ "$o_fl" -lt "$o_rs" ] && [ "$o_rs" -lt "$o_sb" ] && [ "$o_sb" -lt "$o_rf" ] && echo yes)"
+        check "order: keeper got the deadline before the restart" yes \
+            "$([ "$(ln_of SP16_WDOG_DEADLINE "$C/wd.out")" -gt 0 ] && [ "$(ln_of SP16_WDOG_DEADLINE "$C/wd.out")" -lt "$(ln_of SP16_WDOG_RESTART "$C/wd.out")" ] && echo yes)"
+        check "order: keeper answered before sysrq b" yes "$([ -s "$C/run/sp16-wdog.ack" ] && grep -q "keeper answer '[a-z]" "$C/out.log" && echo yes)"
+        check "order: sysrq b written" b "$(cat "$C/proc/sysrq-trigger" 2>/dev/null)"
+        check "order: flush, then reboot -f" "fsync $C/vol|reboot" "$(grep -E '^(fsync|reboot)' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
+        check "order: keeper stopped feeding" yes "$(s1=$(wc -c < "$C/wd"); sleep 2; [ "$(wc -c < "$C/wd")" = "$s1" ] && echo yes)"
         kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
     fi
 else
