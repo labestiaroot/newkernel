@@ -239,14 +239,19 @@ fi
 # SDMA RAM-script firmware (linux-firmware imx/sdma/sdma-imx6q.bin, see
 # firmware/README.md). Built into the kernel image with EXTRA_FIRMWARE so
 # imx-sdma (=y) finds it at probe without userspace or /lib/firmware.
-# Optional: if the blob is missing the build still succeeds and imx-sdma falls
-# back to the i.MX6Q ROM scripts (SSI audio DMA uses ROM scripts; ECSPI TX DMA
-# needs the RAM script mcu_2_ecspi, without it spi-imx is expected to fall
-# back to PIO).
+# MANDATORY since Round 10 (F39): SSI1-3 now use IMX_DMATYPE_SSI_DUAL
+# (10), whose SDMA script lives ONLY in the RAM firmware
+# (imx-sdma.c: is_ram_script=true for SSI_DUAL; probe fails without
+# fw_loaded). A missing/mismatched blob is therefore a hard build
+# error, not a silent ROM-script fallback (which would half-rate or
+# fail every SSI stream). Keep patch 0006 in place regardless: its
+# else-branch clears stale dual bits only when dual FIFO is unused,
+# so the single-FIFO fallback path stays correct if the DTS dmas
+# type is ever reverted to 1.
 # The blob is NOT kept in this repo (INV-FW-03, no proprietary blobs): it is
 # fetched at build time from linux-firmware.git at a pinned commit into the
 # build directory and checked against its SHA-256. SP16_SDMA_FW=<file> uses a
-# local copy instead; SP16_SDMA_FW=none skips it (ROM scripts only).
+# local copy instead; SP16_SDMA_FW=none is REFUSED (see below).
 SDMA_FW_DIR="$BUILD_DIR/firmware"
 SDMA_FW_REL="imx/sdma/sdma-imx6q.bin"
 SDMA_FW_SHA256="8295b3a4e1aa7b41cabca166da2357848fd172203893e94ecb84fe42143f495e"
@@ -254,25 +259,29 @@ SDMA_FW_URL="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firm
 sdma_fw_ok() { [ -f "$1" ] && [ "$(sha256sum "$1" | awk '{print $1}')" = "$SDMA_FW_SHA256" ]; }
 mkdir -p "$SDMA_FW_DIR/imx/sdma"
 if [ "${SP16_SDMA_FW:-}" = "none" ]; then
-  rm -f "$SDMA_FW_DIR/$SDMA_FW_REL"
+  echo "error: SP16_SDMA_FW=none refused: SSI dual-FIFO (IMX_DMATYPE_SSI_DUAL) requires the RAM script (F39)" >&2
+  exit 1
 elif [ -n "${SP16_SDMA_FW:-}" ]; then
   cp "$SP16_SDMA_FW" "$SDMA_FW_DIR/$SDMA_FW_REL"
-elif ! sdma_fw_ok "$SDMA_FW_DIR/$SDMA_FW_REL"; then
+fi
+# Fetch if missing; refuse if present-but-mismatched (never silently
+# build a kernel whose dual-FIFO SDMA script cannot load).
+if [ -f "$SDMA_FW_DIR/$SDMA_FW_REL" ] && ! sdma_fw_ok "$SDMA_FW_DIR/$SDMA_FW_REL"; then
+  echo "error: $SDMA_FW_REL SHA-256 mismatch, refusing to build it in" >&2
+  exit 1
+fi
+if [ ! -f "$SDMA_FW_DIR/$SDMA_FW_REL" ]; then
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --retry 2 -o "$SDMA_FW_DIR/$SDMA_FW_REL.tmp" "$SDMA_FW_URL" \
       && mv "$SDMA_FW_DIR/$SDMA_FW_REL.tmp" "$SDMA_FW_DIR/$SDMA_FW_REL" \
       || rm -f "$SDMA_FW_DIR/$SDMA_FW_REL.tmp"
   fi
 fi
-if [ -f "$SDMA_FW_DIR/$SDMA_FW_REL" ] && ! sdma_fw_ok "$SDMA_FW_DIR/$SDMA_FW_REL"; then
-  echo "error: $SDMA_FW_REL SHA-256 mismatch, refusing to build it in" >&2
+if [ ! -f "$SDMA_FW_DIR/$SDMA_FW_REL" ] || ! sdma_fw_ok "$SDMA_FW_DIR/$SDMA_FW_REL" ]; then
+  echo "error: $SDMA_FW_REL missing or SHA-256 mismatch; mandatory for SSI dual-FIFO (F39)" >&2
   exit 1
 fi
-if [ -f "$SDMA_FW_DIR/$SDMA_FW_REL" ]; then
-  printf 'CONFIG_EXTRA_FIRMWARE="%s"\nCONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$SDMA_FW_REL" "$SDMA_FW_DIR" >> "$TMP_INITRAMFS_CFG"
-else
-  echo "warning: $SDMA_FW_DIR/$SDMA_FW_REL missing; imx-sdma will use ROM scripts only" >&2
-fi
+printf 'CONFIG_EXTRA_FIRMWARE="%s"\nCONFIG_EXTRA_FIRMWARE_DIR="%s"\n' "$SDMA_FW_REL" "$SDMA_FW_DIR" >> "$TMP_INITRAMFS_CFG"
 
 "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
 
