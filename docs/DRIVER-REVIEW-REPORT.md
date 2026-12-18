@@ -2,7 +2,7 @@
 id: driver-review-report
 title: "Driver Review Report: review/driver-stability verification pass"
 type: review-report
-version: "1.5.0"
+version: "1.6.0"
 status: active
 date: "2026-12-18"
 branch: "review/driver-stability"
@@ -22,7 +22,9 @@ clean_room_policy: "INV-FW-03"
 > front USB-A VBUS regulator, added **Round 7** (`0009`–`0010`, `RXTL=1` PIO MIDI, stock `I2C1`/`LDB-WVGA`/`uSDHC3`,
 > `sp16-rt-tune --apply`), and in **Round 8** hardened end-to-end low-latency dropout-free audio (`0011` configurable
 > SSI FIFO watermark = `<4>`, active `threadirqs`, `RCU_BOOST_DELAY=50` + RT config trims, Core-2 USB IRQ routing,
-> and Core-1 audio IRQ thread prio-90 boosting + `sched_rt_runtime_us = -1`), documenting **F46–F50**.
+> and Core-1 audio IRQ thread prio-90 boosting + `sched_rt_runtime_us = -1`), documenting **F46–F50**, and in
+> **Rounds 9–14** folded PR #19/#20, reconciled Tristantinus's PR #24 hardware feedback, eliminated HIGHMEM via
+> `VMSPLIT_2G`, trimmed 19 unused built-in drivers/USB console noise, and audited SoC/DMA/FEC/SPI invariants (**F51–F54**).
 >
 > **Method and sources:** KB datasheet texts (AK4458/AK4452/AK5386/AD7147/DAC7811/CY2302/PFUZE100/
 > IMX6DQCEC/LAN8720A/M16C64A), stock 3.0.101 GPL (`imx-ak4458.c`, `imx-ak4452.c`, `board-mx6q_sabresd.c`,
@@ -542,12 +544,57 @@ First-hand inspection of `v6.12.120` audio/DMA sources confirms three load-beari
 3. `sound/soc/codecs/ak4458.c:696,811,825` keeps `idle_bias_on = 1` on `ak4458`/`ak4452`, preventing costly I2C
    runtime-suspend regcache resync stalls between streams (in addition to `0003`'s `NOPM` DAC widgets and soft-mute bypass).
 
+### F51 (MEMORY / ZERO-HIGHMEM — FIXED in Round 14, `sp16.config`) — `CONFIG_VMSPLIT_2G=y` + `# CONFIG_HIGHMEM is not set`
+With `imx_v6_v7_defconfig`'s default `VMSPLIT_3G` + `HIGHMEM=y`, ~248 MiB of the SP-16's 1 GiB DDR3
+(`0x10000000..0x4FFFFFFF`) sits above the 760 MiB lowmem ceiling (`PAGE_OFFSET = 0xC0000000`), forcing
+`kmap_atomic` page-table updates and IPI TLB flushes plus DMA bounce-buffer copies under heavy sample-RAM
+loads. Switching [`sp16.config`](../kernel/configs/sp16.config) to `CONFIG_VMSPLIT_2G=y` and
+`# CONFIG_HIGHMEM is not set` direct-maps all 1 GiB DDR3 in kernel lowmem (`0x80000000..0xBFFFFFFF`, matching
+stock `3.0.101`) while preserving ~1 GiB `vmalloc`/MMIO headroom and 2 GiB userspace VA per process.
+
+### F52 (AUDIO / LIVE-PERFORMANCE HYGIENE — FIXED in Round 14, `sp16.config`) — NEON, dynamic ALSA minors, USB printk & image trim
+1. Enabled `CONFIG_KERNEL_MODE_NEON=y` and `CONFIG_SND_DYNAMIC_MINORS=y` (removes the 8-card/minor ALSA
+   ceiling for external USB MIDI/audio gear alongside the 3 built-in cards).
+2. Explicitly disabled `CONFIG_USB_ANNOUNCE_NEW_DEVICES` (set `=y` in `imx_v6_v7_defconfig`) to eliminate
+   multi-line USB hotplug `printk` bursts on the 115200-baud serial console during live performance.
+3. Explicitly disabled 18 unused built-in codecs, ASoC card glue, foreign DMA/SPI controllers, external PMIC
+   watchdogs, and secondary crypto engines inherited from `imx_v6_v7_defconfig` (`SND_SOC_FSL_ASRC`,
+   `EUKREA_TLV320`, `IMX_ES8328`, `IMX_SGTL5000`, `FSL_ASOC_CARD`, `AC97_CODEC`, `CS42XX8_I2C`, `TLV320AIC3X_I2C`,
+   `WM8960`, `WM8962`, `FSL_EDMA`, `MXS_DMA`, `SPI_FSL_QUADSPI`, `SPI_FSL_DSPI`, `DA9062_WATCHDOG`,
+   `RN5T618_WATCHDOG`, `CRYPTO_DEV_SAHARA`, `CRYPTO_DEV_MXS_DCP`) to tighten Cortex-A9 32 KiB L1I cache
+   footprint and shrink `zImage-sp16-dtb`.
+
+### F53 (VERIFIED SILICON / BUS / DMA / NETWORK INVARIANTS — Round 14 audit)
+First-hand inspection of `v6.12.120` confirms six underlying latency/stability invariants are already satisfied:
+1. **CPU & L2 errata:** `SOC_IMX6Q`/`SOC_IMX6` automatically select `ARM_ERRATA_764369`, `754322`, `775420`, and
+   `PL310_ERRATA_769419` plus `CONFIG_SRAM=y` (`arch/arm/mach-imx/Kconfig`).
+2. **Audio pointer accuracy:** `imx-sdma.c:2359` advertises `DMA_RESIDUE_GRANULARITY_SEGMENT` (not `_DESCRIPTOR`),
+   so `soc-generic-dmaengine-pcm` keeps hardware byte residue active without `SNDRV_PCM_INFO_BATCH`.
+3. **Full-speed USB MIDI hub scheduling:** `USB_EHCI_TT_NEWSCHED` defaults `y` (`drivers/usb/host/Kconfig`),
+   allowing multiple full-speed USB MIDI/audio endpoints behind a USB 2.0 hub in the same microframe.
+4. **Zero Ethernet RX coalescing lag:** `fec_imx6q_info` (`fec_main.c`) omits `FEC_QUIRK_HAS_COALESCE`, so FEC
+   delivers Sync/Link/DriftNet UDP frames immediately without the 1 ms `FEC_ITR_ICTT_DEFAULT` coalescing delay.
+5. **Panel/DAC/touchstrip SPI arbitration:** `spi_imx_can_dma()` (`spi-imx.c:233-253`) uses SDMA (hw prio `2`/`1`,
+   below SSI audio's `3`) only when `transfer->len >= fifo_size` (64 words) — i.e., 128-byte panel LED/bitmap DMA,
+   while 2-byte DAC7811 and touchstrip transfers use zero-overhead PIO.
+6. **Block I/O schedulers:** `MQ_IOSCHED_DEADLINE` and `MQ_IOSCHED_KYBER` both default `y` (`block/Kconfig.iosched`).
+
+### F54 (HIL-GATED CANDIDATE — SDMA OCRAM DESCRIPTORS `iram = <&ocram>;`)
+First-hand check of `v6.12.120` `drivers/dma/imx-sdma.c:1388,1418,2139,2330` and
+`Documentation/devicetree/bindings/dma/fsl,imx-sdma.yaml:129-131` shows `imx-sdma` supports `iram = <&ocram>;`
+to allocate the SDMA Channel Control Block (~4.5 KiB) and all cyclic audio Buffer Descriptors inside i.MX6Q's
+256 KiB zero-wait-state on-chip OCRAM (`0x00900000`, `CONFIG_SRAM=y` already enabled), isolating DMA descriptor
+reads/writes from DDR3 refresh/graphics contention. (`imx6qdl.dtsi` puts `iram = <&ocram>;` on the `sdma`
+node; verify via compiled DTB / boot log `"alloc bd from iram."` and on-unit HIL alongside `F39` dual-FIFO
+type `22`.)
+
 ---
 
-## 3. HIL checklist (consolidated: W7 open items + Rounds 6–8)
+## 3. HIL checklist (consolidated: W7 open items + Rounds 6–14)
 
-1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; re-measure `0009` (kexec SSI sanitize), `0011` (`SFCSR`
-   watermark `4` = `0x00440044`), and `threadirqs` A/B on the unit; ALSA Triple-SSI cards (`ak4458audio`,
+1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; confirm `VMSPLIT_2G` (`0` HighTotal, 1 GiB DDR3 in lowmem) and
+   check boot log for `"alloc bd from iram."` (OCRAM SDMA descriptors, **F54**); re-measure `0009` (kexec SSI sanitize),
+   `0011` (`SFCSR` watermark `4` = `0x00440044`), and `threadirqs` A/B on the unit; ALSA Triple-SSI cards (`ak4458audio`,
    `ak4452audio`) match single-FIFO 44,099.86 Hz 0-xrun baseline; `/dev/spidev0.1` panel pads verified; confirm
    44.1 kHz constraint (`0008`) and AK4452 regmap (`0007`, `0x07=0x03` POR); `sp16-dsf-probe` (`ERR-11` pin 133 = 0,
    `RED-09` teardown); run `sp16-rt-tune --apply` (confirm `rt_irqs_boosted > 0` for Core-1 audio prio 90 +
@@ -573,14 +620,16 @@ First-hand inspection of `v6.12.120` audio/DMA sources confirms three load-beari
 
 ## 4. Bottom line
 
-Rounds 6–13 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
+Rounds 6–14 brought the patch queue, config, DTS, loader, and RT tooling to spec parity, hardware alignment, and
 all-green CI: `0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
 (preserving `0x07 = 0x03` POR), `imx-sp16` locked to 44.1 kHz with LIFO `devm` cleanup in [`0008`](../kernel/patches/0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch),
 `fsl_ssi` kexec register sanitization and pre-IRQ init in [`0009`](../kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch),
 sub-ms `uart2` DIN MIDI RX trigger (`RXTL=1`, PIO) in [`0010`](../kernel/patches/0010-serial-imx-low-latency-rx-trigger.patch),
 configurable SSI FIFO watermark (`fsl,fifo-watermark = <4>`, single-FIFO 11-word / +57% underrun margin) in [`0011`](../kernel/patches/0011-asoc-fsl-ssi-configurable-fifo-watermark.patch),
 and hardened S1R72V27 USB-B UDC with non-latching IRQ budget recovery in [`0012`](../kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch);
-`CONFIG_HZ_1000`, `CONFIG_RCU_BOOST_DELAY=50`, `!RT_GROUP_SCHED`/`!SCHED_AUTOGROUP`/`!PM_DEBUG`/`!KSM`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`,
+`CONFIG_VMSPLIT_2G=y` / `# CONFIG_HIGHMEM is not set`, `CONFIG_KERNEL_MODE_NEON=y`, `CONFIG_HZ_1000=y`,
+`CONFIG_RCU_BOOST_DELAY=50`, `!RT_GROUP_SCHED`/`!SCHED_AUTOGROUP`/`!PM_DEBUG`/`!KSM`/`!USB_ANNOUNCE_NEW_DEVICES`,
+`CONFIG_SND_DYNAMIC_MINORS=y`, `CONFIG_PSI`/`FTRACE`/`TIMERLAT_TRACER`, 18 unused built-in drivers trimmed,
 built-in `S1R72V27` UDC, USB audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in [`sp16.config`](../kernel/configs/sp16.config);
 `irqaffinity=0-2 threadirqs` synced between [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) and
 [`launch-kernel.sh`](../bootmenu-app/launch-kernel.sh); stock PR #19 `pinctrl_ecspi1` panel pads, `reg_usb_otg_vbus`,
