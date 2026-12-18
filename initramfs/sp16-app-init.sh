@@ -114,8 +114,11 @@ status() {
     PHASE=$1
     sp16_write_status "$STATUS" "$PHASE" "${APP_ID:-}" "$APP_PID" "$PROC_ROOT" "$SYS_ROOT"
 }
+# bands: test devices only (contract 2.1), and once the app's splash is up only
+# the error band, so the splash stays until the app draws its first picture
 band() {
     [ "$IS_DEV" = 1 ] || return 0
+    [ "${SPLASH_SHOWN:-0}" = 1 ] && [ "$1" != err ] && return 0
     if [ -x "$FB_TOOL" ] && [ -e "$FB_DEV" ]; then
         "$FB_TOOL" --band "$1" --fb "$FB_DEV" >/dev/null 2>&1 || true
     fi
@@ -518,6 +521,7 @@ if [ -n "$SPLASH" ]; then
     if sp16_valid_relpath "$SPLASH" && [ -f "$SESSION/$SPLASH" ]; then
         if [ -x "$SPLASH_TOOL" ] && "$SPLASH_TOOL" --fb "$FB_DEV" "$SESSION/$SPLASH" >> "$INIT_LOG" 2>&1; then
             log "SP16_K612_SPLASH: $SPLASH"
+            SPLASH_SHOWN=1
         else
             log "splash $SPLASH could not be shown"
         fi
