@@ -83,16 +83,51 @@
 		height-mm = <91>;
 		data-mapping = "jeida-18";
 
+		/*
+		 * Stock timing, value for value: Pioneer GPL 1.30 linux-3.0.101
+		 * drivers/video/mxc/ldb.c ldb_modedb[] "LDB-WVGA" (CONFIG_PIONEER_DJ),
+		 * picked by board-mx6q_sabresd.c live_sampler_fb_data (.mode_str
+		 * "LDB-WVGA", RGB666) and live_sampler_ldb_data (IPU1 DI0 -> LVDS0,
+		 * LDB_SEP0, ext_ref). fb_videomode -> panel-timing:
+		 *   pixclock 30303 ps -> 33000 kHz, from PLL5 at 7 x 33 MHz
+		 *     (clock.c CONFIG_PDJ: ldb_di0 parent pll5_video_main_clk; here
+		 *     LDB_DI0_SEL = PLL5_VIDEO_DIV in &clks)
+		 *   left_margin 16 -> hback-porch, right_margin 210 -> hfront-porch,
+		 *   upper_margin 10 -> vback-porch, lower_margin 22 -> vfront-porch,
+		 *   hsync_len 30, vsync_len 13
+		 *     (mxc_ipuv3_fb.c passes left/right/upper/lower to
+		 *     ipu_init_sync_panel as h_start/h_end/v_start/v_end; ipu-di.c
+		 *     puts the first active pixel at hsync-len + hback-porch, as
+		 *     stock's DI counter 5 does)
+		 *   sync 0 -> HSYNC and VSYNC active low (stock also sets the LDB
+		 *     DI0_VS_POL_ACT_LOW bit; imx-ldb.c sets it only for NVSYNC, so
+		 *     it is stated here), DE active high, data driven on the
+		 *     negative clock edge (DI_GENERAL bit 17 clear in both kernels:
+		 *     stock clk_pol = 1 with "if (!clk_pol)", 6.12 clk_pol = 0 with
+		 *     "if (clk_pol)"). imx-ldb takes DE / clock from the lvds-channel
+		 *     (fsl,data-mapping set) whose empty bus flags give the same
+		 *     values; de-active / pixelclk-active below document them.
+		 * Totals equal the old timing (1056 x 525, 59.5 Hz); only where the
+		 * picture starts after the syncs changes: 30 + 16 = 46 clocks and
+		 * 13 + 10 = 23 lines (stock) against 128 + 88 = 216 and 2 + 33 = 35.
+		 * A panel that places the picture from the syncs shows the old
+		 * values 170 pixels right and 12 lines down (seen on the unit as a
+		 * right shift on 2026-12-17).
+		 */
 		panel-timing {
 			clock-frequency = <33000000>;
 			hactive = <800>;
 			vactive = <480>;
-			hback-porch = <88>;
-			hfront-porch = <40>;
-			vback-porch = <33>;
-			vfront-porch = <10>;
-			hsync-len = <128>;
-			vsync-len = <2>;
+			hback-porch = <16>;
+			hfront-porch = <210>;
+			vback-porch = <10>;
+			vfront-porch = <22>;
+			hsync-len = <30>;
+			vsync-len = <13>;
+			hsync-active = <0>;
+			vsync-active = <0>;
+			de-active = <1>;
+			pixelclk-active = <0>;
 		};
 
 		port {
