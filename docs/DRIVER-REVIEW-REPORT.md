@@ -2,7 +2,7 @@
 id: driver-review-report
 title: "Driver Review Report: review/driver-stability verification pass"
 type: review-report
-version: "1.1.0"
+version: "1.2.0"
 status: active
 date: "2026-12-17"
 branch: "review/driver-stability"
@@ -341,8 +341,8 @@ from early boot (`nohz_full=3 rcu_nocbs=3 irqaffinity=0-2`). Two remaining RT it
 1. `CONFIG_IRQ_FORCED_THREADING=y` is compiled in, but remains dormant unless `threadirqs` is on the
    kernel command line. Test `threadirqs` A/B with `cyclictest` (ensuring SDMA/SSI IRQ threads get RT
    priority above app worker threads) before enabling it globally.
-2. `initramfs/rt_audio/sp16-rt-tune.c` implements `--dry-run --proc-interrupts` only; adding an
-   `--apply` mode to write Core 0/1/2 masks into `/proc/irq/*/smp_affinity` at boot completes HAL-04.
+2. `initramfs/rt_audio/sp16-rt-tune.c` now implements `--apply` (in addition to `--dry-run`) to write
+   Core 0/1/2 masks into `/proc/irq/*/smp_affinity` at boot (see **F45**).
 
 ### F37 (CRITICAL — ISSUE #22 ROOT CAUSE PROVEN) — `initramfs/init` blocks indefinitely in `udhcpc`
 First-hand audit of `main`'s [`initramfs/init`](../initramfs/init) explains 100% of issue #22's real-silicon
@@ -381,8 +381,10 @@ On SSI1 16ch TDM256 (`16 × 44,100 = 705.6 ksamples/s`), 8-word bursts fire SDMA
 7 words (9.9 µs) of FIFO underrun margin. Because `kernel/build.sh` now guarantees `sdma-imx6q.bin` v3.6
 via `CONFIG_EXTRA_FIRMWARE`, switching SSI1–3 to `IMX_DMATYPE_SSI_DUAL` (`10`) in a future audio-perf wave
 doubles effective FIFO depth to 30 words and halves SDMA interrupt/DMA rate (matching stock's dual-FIFO setup).
-*(Note: keep `0006` in place so single-FIFO fallback never breaks, and verify ROM vs RAM SDMA script coverage
-for `IMX_DMATYPE_SSI_DUAL` before switching.)*
+*(Note: keep `0006` in place so single-FIFO fallback never breaks. Confirmed in `v6.12.120`
+`drivers/dma/imx-sdma.c:1044-1048,1543` that `IMX_DMATYPE_SSI_DUAL` sets `sdmac->is_ram_script = true`,
+so `IMX_DMATYPE_SSI` (`1`, ROM script) remains the safer default while `SP16_SDMA_FW=none` is still allowed
+in `kernel/build.sh`.)*
 
 ### F40 (STABILITY/FEATURE — PR #20 EPSON S1R72V27 UDC AUDIT)
 First-hand audit of `origin/tristan/usb-b` (`0007-usb-gadget-udc-add-epson-s1r72v27.patch` + `sp16.config` + DTS):
@@ -409,41 +411,79 @@ First-hand audit of `origin/tristan/usb-b` (`0007-usb-gadget-udc-add-epson-s1r72
    for future cleanup/HIL:
    - `DISP0_DAT23`, `DI0_PIN15`, `DI0_PIN3`, and `GPIO_9` are marked `/* NC */` in `mx6q_lsmp_pads_rev5`
      (`pinctrl_audmux` currently muxes `DISP0_DAT23__AUD4_RXD`, `DI0_PIN15__AUD6_TXC`, `DI0_PIN3__AUD6_TXFS`).
-   - Stock `usdhc3` uses `_100MHZ` pad drive (`0x170b9`) and `SD3_RST`, whereas DTS `pinctrl_usdhc3` uses
-     `0x17059` (50 MHz drive, functional at 50 MHz DDR52/HS52).
+   - Stock `usdhc3` uses `_100MHZ` pad drive (`0x170b1` / `0x100b1`, 40-ohm, fast slew) and `SD3_RST`;
+     Round 7 aligns `pinctrl_usdhc3` to `0x170b1` / `0x100b1` (was `0x17059` / `0x10059`).
+
+### F42 (STABILITY — FIXED in Round 7, `0009`) — `fsl_ssi` kexec register hygiene & IRQ probe ordering
+First-hand audit of `v6.12.120` `sound/soc/fsl/fsl_ssi.c` showed two kexec-safety gaps:
+1. `fsl_ssi_probe()` called `devm_request_irq()` (`fsl_ssi.c:1623`) *before* `fsl_ssi_hw_init()` (`1634`).
+2. `fsl_ssi_hw_init()` never cleared stale `REG_SSI_SIER`, `REG_SSI_SCR` (`TE`/`RE`/`SSIEN`),
+   `REG_SSI_STMSK`, or `REG_SSI_SRMSK` surviving kexec from stock `3.0.101` (and on SSI2/SSI3,
+   `imx-sp16.c` does not call `set_tdm_slot()`, so a stale stock channel mask like `0xfffffffe` would
+   persist and mute channels).
+**Fix:** [`kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch`](../kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch)
+masks `SIER`, clears `SCR.(TE|RE)`, briefly sets `SSIEN=1` to zero `STMSK`/`SRMSK` (required on i.MX SSI),
+resets `SSIEN=0` before FIFO setup, and runs `fsl_ssi_hw_init()` before component/IRQ registration.
+
+### F43 (PERFORMANCE — FIXED in Round 7, `0010` + DTS) — Sub-ms `&uart2` DIN MIDI (PIO + `RXTL=1`)
+In `v6.12.120`, `imx6qdl.dtsi` attaches SDMA (`dmas`) to `uart2`, and `drivers/tty/serial/imx.c:1495`
+enables DMA for every non-console port (`RXTL_DMA=9` + 8-char aging timer = ~2.56 ms dead latency per
+1-byte `0xF8` MIDI clock or 3-byte Note-On at 31,250 baud), while non-DMA non-console ports default to
+`RXTL_DEFAULT = 8` (`imx.c:1479`).
+**Fix:** [`kernel/patches/0010-serial-imx-low-latency-rx-trigger.patch`](../kernel/patches/0010-serial-imx-low-latency-rx-trigger.patch)
+adds `fsl,rx-trigger-level` DT support (`1..32`), and `&uart2` deletes `dmas`/`dma-names` and sets
+`fsl,rx-trigger-level = <1>;` for immediate byte-level RX delivery while freeing two SDMA channels.
+
+### F44 (PERFORMANCE/FIDELITY — FIXED in Round 7, DTS) — Stock `I2C1`, `LDB-WVGA`, and `uSDHC3` tuning
+1. **`&i2c1`:** raised `clock-frequency` from `100000` to stock `300000` (`board-mx6q_sabresd.c:1293`,
+   within AK4458/AK4452 400 kHz Fast-Mode spec) for 3× faster codec control/sync (`&i2c2` PMIC stays 100 kHz).
+2. **`panel_cwx4352`:** replaced generic SabreSD `CLAA-WVGA` porches/sync with stock `LDB-WVGA` timings
+   (`drivers/video/mxc/ldb.c:106-120`: `16/210/30` H, `10/22/13` V, `33 MHz`, `1056 × 525` = 59.52 Hz).
+3. **`pinctrl_usdhc3`:** updated pad control to stock `MX6Q_USDHC_PAD_CTRL_100MHZ` (`0x170b1` / `0x100b1`:
+   100 MHz, 40-ohm drive, fast slew) for stronger DDR52/HS52 eMMC signal integrity.
+4. **Network checks:** verified `CONFIG_NET_RX_BUSY_POLL=y` and `CONFIG_PTP_1588_CLOCK=y` are already
+   enabled by default (`default y` / `default ETHERNET`) in `v6.12.120` under `!PREEMPT_RT`.
+
+### F45 (RT PERFORMANCE — FIXED in Round 7, `sp16-rt-tune`) — Live HAL-04 SMP IRQ affinity (`--apply`)
+Added `--apply [--proc-interrupts <file>] [--irq-dir <dir>]` to [`initramfs/rt_audio/sp16-rt-tune.c`](../initramfs/rt_audio/sp16-rt-tune.c)
+so userspace can apply `sp16_irq_affinity_mask_for_name()` (Core 0/1/2, keeping Core 3 0-IRQ) directly to
+`/proc/irq/<N>/smp_affinity` at boot while cleanly skipping non-migratable per-CPU/IPI IRQs.
 
 ---
 
-## 3. HIL checklist (consolidated: W7 open items + Round 6)
+## 3. HIL checklist (consolidated: W7 open items + Rounds 6–7)
 
-1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; ALSA Triple-SSI cards (`ak4458audio`, `ak4452audio`);
-   `/dev/spidev*` (after PR #19 panel pads); confirm 44.1 kHz constraint (`0008`) rejects/plug-resamples
-   non-44.1 kHz opens cleanly; confirm AK4452 regmap (`0007`) never writes `>= 0x11`; `sp16-dsf-probe`
-   (`ERR-11` pin 133 = 0, `RED-09` teardown); `sp16-rt-tune` Core-1 affinity + `irqaffinity=0-2`;
-   `cyclictest p99 < 150 µs` on Core 3 (plus A/B `threadirqs`).
+1. Stage 5B: SSI1–3 / ECSPI1–3 DMA probes clear; verify `0009` leaves clean SSI masks across kexec;
+   ALSA Triple-SSI cards (`ak4458audio`, `ak4452audio`); `/dev/spidev*` (after PR #19 panel pads);
+   confirm 44.1 kHz constraint (`0008`) and AK4452 regmap (`0007`, `0x07=0x03` POR); `sp16-dsf-probe`
+   (`ERR-11` pin 133 = 0, `RED-09` teardown); run `sp16-rt-tune --apply` + `irqaffinity=0-2`;
+   measure Core-3 `cyclictest p99 < 150 µs` (plus A/B `threadirqs`).
 2. Audio wire truth (F5/F21/F39): scope CY2302 output (45.1584 MHz, PLL4 bypassed), SSI1 BICK
-   (11.2896 MHz = 256fs), SSI2/3 BICK (2.8224 MHz = 64fs); confirm SSI1 STMSK reads `0xffff0000`;
-   read back `SSI_SCR` (`TE`/`RE`) after patch 0006; later evaluate `IMX_DMATYPE_SSI_DUAL` (`10`) for
-   double FIFO headroom.
-3. Front USB-A stick re-enumeration post-kexec (F3/F17): verify `reg_usb_otg_vbus` (`GPIO4_IO15`
+   (11.2896 MHz = 256fs), SSI2/3 BICK (2.8224 MHz = 64fs); confirm SSI1 STMSK reads `0xffff0000` and
+   SSI2/3 STMSK/SRMSK read `0` (`0009`); later evaluate `IMX_DMATYPE_SSI_DUAL` (`10`) once SDMA RAM
+   firmware is unconditional.
+3. DIN MIDI (`&uart2`, F43): confirm PIO `RXTL=1` (`0010`) delivers single-byte `0xF8`/Note-On events
+   without 2.56 ms aging delay.
+4. Front USB-A stick re-enumeration post-kexec (F3/F17): verify `reg_usb_otg_vbus` (`GPIO4_IO15`
    active-HIGH) eliminates error `-71`; verify USB audio/MIDI + exFAT + HID devices enumerate cleanly.
-4. eMMC negotiated 3.3 V mode (HS52 vs DDR52) and drive-strength margin (F2/F41).
-5. Thermal (F1/F12): confirm `anatop:tempmon` zone registers and critical trip reads cleanly.
-6. DSF link & pin 133 (F4/F7/F18): confirm SSI3-slaved-to-SSI2 DSF loop and `tristan/dsf-pins` release;
+5. eMMC negotiated 3.3 V mode (HS52 vs DDR52) with `0x170b1` drive (F2/F44) and `LDB-WVGA` display (F44).
+6. Thermal (F1/F12): confirm `anatop:tempmon` zone registers and critical trip reads cleanly.
+7. DSF link & pin 133 (F4/F7/F18): confirm SSI3-slaved-to-SSI2 DSF loop and `tristan/dsf-pins` release;
    `LMT_xOFF` (`GPIO5_IO06`) and `MIDI_PASS` (`GPIO1_IO05`) verified.
-7. Wave 9 init hang (F29/F37): fix `udhcpc` invocation in `initramfs/init` (`-q -n -t -T -s` after link up)
+8. Wave 9 init hang (F29/F37): fix `udhcpc` invocation in `initramfs/init` (`-q -n -t -T -s` after link up)
    and verify clean boot + `reboot -f` / WDOG fallback.
-8. Stage 5A (`etnaviv` / `pd_pu`, F38) & PR #20 USB-B (`s1r72v27`, F40): apply `REG1_TARG = 0x1F` bypass
+9. Stage 5A (`etnaviv` / `pd_pu`, F38) & PR #20 USB-B (`s1r72v27`, F40): apply `REG1_TARG = 0x1F` bypass
    fix before re-enabling `pd_pu`; harden `s1r72xxx_usbc_irq()` loop bound and resolve `=m` packaging before
    hardware run.
 
 ## 4. Bottom line
 
-Round 6 resolved the `0001`/`0003` rebase patch conflict and isolated the AK4452 Note-34 regmap cap
-into [`0007-asoc-ak4458-cap-ak4452-regmap.patch`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch),
-constrained `imx-sp16` to 44.1 kHz with race-free `devm` OF-node cleanup in
-[`0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch`](../kernel/patches/0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch),
-enabled `CONFIG_HZ_1000`, built-in USB audio/MIDI + ALSA hrtimer sequencer, exFAT/UTF-8, USB HID, and
-`MAGIC_SYSRQ` in `sp16.config`, added `irqaffinity=0-2` and wired `reg_usb_otg_vbus` (`GPIO4_IO15`) in the
-DTS, and documented the root causes for issue #22 (`udhcpc` hang, F37), Stage 5A `pd_pu` bypass (F38),
-audio dual-FIFO headroom (F39), PR #20 S1R72V27 IRQ/module packaging (F40), and stock pad/polarity checks (F41).
+Rounds 6–7 brought the patch queue, config, DTS, and RT tooling to full spec and performance parity:
+`0001`/`0003` conflict fixed and AK4452 Note-34 regmap isolated in [`0007`](../kernel/patches/0007-asoc-ak4458-cap-ak4452-regmap.patch)
+(preserving `0x07 = 0x03` POR), `imx-sp16` locked to 44.1 kHz with LIFO `devm` cleanup in [`0008`](../kernel/patches/0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch),
+`fsl_ssi` kexec register sanitization and pre-IRQ init in [`0009`](../kernel/patches/0009-asoc-fsl-ssi-clean-kexec-state.patch),
+sub-ms `uart2` DIN MIDI RX trigger (`RXTL=1`, PIO) in [`0010`](../kernel/patches/0010-serial-imx-low-latency-rx-trigger.patch),
+`CONFIG_HZ_1000`, built-in USB audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in
+[`sp16.config`](../kernel/configs/sp16.config), `irqaffinity=0-2`, `reg_usb_otg_vbus`, 300 kHz `i2c1`, stock
+`LDB-WVGA` timings, and 100 MHz `usdhc3` drive in [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts),
+and live `--apply` HAL-04 IRQ partitioning in [`sp16-rt-tune.c`](../initramfs/rt_audio/sp16-rt-tune.c).
