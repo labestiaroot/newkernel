@@ -184,6 +184,11 @@ Stock U-Boot relocates over `0x4ff00000` on warm WDOG1 resets; the candidate win
 `0x4f000000..0x4fefffff` (above stock MemTotal, below U-Boot relocation) is recorded in W7 for a future
 wave.
 
+**Round 10 update — relocated:** window moved to `0x4F000000..0x4F0FFFFF` in lockstep (DTS node,
+loader `SP16_RAMOOPS_START/END` + marker, initramfs probe header/`PHYS_END`). Collision-free:
+loader `SP16_DDR3_MAX_LOAD_ADDR=0x4BEFFFFF` already excludes it. Warm-reset survival still needs
+HIL proof (power-loss: RAM logs do not survive by definition).
+
 ### F14 (INFO) — USB-B device MIDI is not served by this kernel
 The rear USB-B runs through the external Epson **S1R72V27** hi-speed USB device controller (stock
 `g_midi2.ko`, 16-bit EIM bus, IRQ 381; the part name here follows the DTS comment and tristantinus's
@@ -382,6 +387,13 @@ added: the keeper has no `NOWAYOUT` and the constitution forbids opening `/dev/w
 userland (INV-MS-WDG) — SIGTERM + `close()` is the disarm path; HIL must confirm a stalled reboot
 still resets (see F8).
 
+**Round 10 update — remaining #22 problems 1-4/6/8/9 closed** (`b144f06`): k612.boots resets only
+after 10 s uptime with the app alive (sandbox keeps 0.2 s), `HOME` is the app data dir with
+`<id>-data` legacy fallback, `.sh` exes run via `/bin/sh`, `run_from=ram` stages the whole app dir,
+`/run/sp16-next` becomes `bootmenu.next`, and `finish_boot()` escalates (background `reboot -f`,
+SysRq-`b` at 3 s). Problem 5 (splash) remains open — no BMP splash tooling exists in the initramfs
+yet; tracked in the HIL checklist.
+
 ### F38 (CRITICAL — STAGE 5A ETNAVIV GPU / `pd_pu` ROOT CAUSE PROVEN)
 First-hand audit of Linux `v6.12.120` `drivers/regulator/anatop-regulator.c:266-287` and
 `drivers/pmdomain/imx/gpc.c:88-101,193-195` explains why re-enabling `pd_pu` freezes LDO-bypass SP-16 silicon:
@@ -402,16 +414,20 @@ re-verified in v6.12.120 `imx6qdl.dtsi` + `anatop-regulator.c:266-287`). Path (b
 upstreamable follow-up. `pd_pu`/`&gpu_*` power-domains stay deleted until HIL readback proves
 `sel == 0x1F` / `bypass == true` — the write is inert while pd_pu is absent.
 
-### F39 (PERFORMANCE — AUDIO DMA DUAL-FIFO HEADROOM)
+### F39 (PERFORMANCE — AUDIO DMA DUAL-FIFO HEADROOM; IMPLEMENTED in Round 10)
 Upstream `imx6qdl.dtsi` configures SSI1–3 with single-FIFO `IMX_DMATYPE_SSI` (`1`, 15-word FIFO, watermark 8).
 On SSI1 16ch TDM256 (`16 × 44,100 = 705.6 ksamples/s`), 8-word bursts fire SDMA every 11.3 µs with only
 7 words (9.9 µs) of FIFO underrun margin. Because `kernel/build.sh` now guarantees `sdma-imx6q.bin` v3.6
 via `CONFIG_EXTRA_FIRMWARE`, switching SSI1–3 to `IMX_DMATYPE_SSI_DUAL` (`10`) in a future audio-perf wave
 doubles effective FIFO depth to 30 words and halves SDMA interrupt/DMA rate (matching stock's dual-FIFO setup).
-*(Note: keep `0006` in place so single-FIFO fallback never breaks. Confirmed in `v6.12.120`
-`drivers/dma/imx-sdma.c:1044-1048,1543` that `IMX_DMATYPE_SSI_DUAL` sets `sdmac->is_ram_script = true`,
-so `IMX_DMATYPE_SSI` (`1`, ROM script) remains the safer default while `SP16_SDMA_FW=none` is still allowed
-in `kernel/build.sh`.)*
+*(Note: keep `0006` in place so single-FIFO fallback never breaks.)*
+**Round 10 update — implemented** (`2bbc806`): SSI1-3 now `dmas` type 10 (`IMX_DMATYPE_SSI_DUAL`,
+channels 37/38, 41/42, 45/46), watermark stays `<4>` per FIFO, and `kernel/build.sh` makes
+`sdma-imx6q.bin` mandatory (`SP16_SDMA_FW=none` refused; missing/mismatched blob is a hard build
+error). Verified first-hand in v6.12.120: `fsl_ssi.c` sets `use_dual_fifo` from `dmas[2]==10`,
+programs `TFWM1/RFWM1`, caps bursts even (4 stays 4), adds the period-size step-2 constraint;
+patch `0006`'s else-branch leaves dual bits set only when dual is genuinely used. HIL gate
+unchanged: scope BICK + `STMSK` readback + 32/64-frame zero-xrun before calling it proven.
 
 ### F40 (STABILITY/FEATURE — PR #20 EPSON S1R72V27 UDC AUDIT)
 First-hand audit of `origin/tristan/usb-b` (`0007-usb-gadget-udc-add-epson-s1r72v27.patch` + `sp16.config` + DTS):

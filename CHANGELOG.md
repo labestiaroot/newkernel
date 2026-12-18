@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - **Round 9 charted-improvements pass (`review/driver-stability`, F26/F36/F37/F38/F40):** fixed `sp16-rt-tune` `O_TRUNC` truncation (Round 8 loose end); adopted PR #19 ECSPI1 stock panel pads (CSI0_DAT4-7, CS1=DISP0_DAT15) and PR #20 S1R72V27 UDC as `0012` with F40 hardening (bounded IRQ budget, locked `err_quiet`, `=y`, dormant DTS); fixed issue #22 `udhcpc` hang (link-up-first, bounded DHCP with shipped lease script, `finish_boot()` post-keeper funnel, keeper `setsid()`); loader pre-programs `REG1_TARG=LDO_FET_FULL_ON` for Stage 5A `pd_pu` bypass (GPU still disabled); reconciled stale F36 `threadirqs` text (enabled Round 8, A/B now a HIL regression check).
 
+- **Round 10 #22 closers + ground-up audio (F37/F39, WP13/WP21/F13):** closed remaining issue #22 contract gaps (k612 10s reset, HOME=<id>-data fallback, .sh via /bin/sh, run_from=ram whole-dir, /run/sp16-next, escalating restart); wired `sp16-rt-tune --apply` into boot; SSI1-3 to `IMX_DMATYPE_SSI_DUAL` (RAM-script dual-FIFO, mandatory `sdma-imx6q.bin`); added `CONFIG_PSI` + `FTRACE`/`TIMERLAT`/`OSNOISE` measurement surface; relocated ramoops window to `0x4F000000` (below U-Boot warm-reset relocation). Known QA deltas (tests/ untouched): `test_udhcpc_success_skips_ip`, `test_ramoops_region_and_forbidden_paths_c99` hardcoded old values.
+
 ## [1.0.0] - 2026-12-06
 
 ### Added
