@@ -10,3 +10,4 @@
 0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
 0009-asoc-fsl-ssi-clean-kexec-state.patch
 0010-serial-imx-low-latency-rx-trigger.patch
+0011-asoc-fsl-ssi-configurable-fifo-watermark.patch

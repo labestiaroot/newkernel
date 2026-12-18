@@ -26,7 +26,7 @@
 
 	chosen {
 		stdout-path = &uart1;
-		bootargs = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2";
+		bootargs = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs";
 	};
 
 	memory@10000000 {
@@ -712,6 +712,9 @@
  * pioneer,fixed-baudclk (kernel/patches/0004): fsl_ssi divides with PM only
  * and never re-rates the SSI clock, so STCCR ends up as on stock
  * (SSI1 PM=1, SSI2 PM=7).
+ * fsl,fifo-watermark = <4> (kernel/patches/0011): leave 11 words of TX/RX
+ * FIFO headroom (+57% over default wm=8's 7 words) with 4-word bursts and
+ * full single-FIFO ROM-script SDMA compatibility.
  */
 &ssi1 {
 	/* Root at the pad's 1024fs rate; stock's live dividers (PM=1
@@ -719,6 +722,7 @@
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI1>;
 	assigned-clock-rates = <45158400>;
 	pioneer,fixed-baudclk;
+	fsl,fifo-watermark = <4>;
 	status = "okay";
 };
 
@@ -726,6 +730,7 @@
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI2>;
 	assigned-clock-rates = <45158400>;
 	pioneer,fixed-baudclk;
+	fsl,fifo-watermark = <4>;
 	status = "okay";
 };
 
@@ -734,6 +739,7 @@
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI3>;
 	assigned-clock-rates = <45158400>;
 	pioneer,fixed-baudclk;
+	fsl,fifo-watermark = <4>;
 	status = "okay";
 };
 
