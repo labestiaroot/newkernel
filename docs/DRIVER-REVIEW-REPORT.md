@@ -180,10 +180,10 @@ Stock U-Boot relocates over `0x4ff00000` on warm WDOG1 resets; the candidate win
 wave.
 
 ### F14 (INFO) — USB-B device MIDI is not served by this kernel
-The rear USB-B runs through the external Epson **S2R72V27** hi-speed USB device controller (stock
-`g_midi2.ko`, 16-bit EIM bus, IRQ 381; KB `[OBSERVED-HW-LIVE]` — the earlier "S1R72V27" spelling in the
-first-pass report was wrong and is corrected here, aligning with the DTS comment's part name, modulo
-the vintage suffix letter). The i.MX core is host-only here. DIN MIDI (`uart2` serial-midi, live
+The rear USB-B runs through the external Epson **S1R72V27** hi-speed USB device controller (stock
+`g_midi2.ko`, 16-bit EIM bus, IRQ 381; the part name here follows the DTS comment and tristantinus's
+PR #20 driver — the KB's `FACT-05-04` entry spells it `S2R72V27`, a disagreement worth one line in
+the atlas, not a silent pick). The i.MX core is host-only here. DIN MIDI (`uart2` serial-midi, live
 `SerialMIDI0`) works. Documented as the roadmap workstream it already is.
 
 ### F15 (RESOLVED) — core rails stay untouched
@@ -282,6 +282,42 @@ Tristantinus's PR #19 (`tristan/panel-pads`) corrects it; this branch's `pinctrl
 same correction on rebase. Recorded here because the first review verified rates/modes but never
 pad identity against stock — the pad list is now part of the checklist.
 
+### F27 (NEW, round 5) — patch 0004 (fixed-baudclk) is correct and load-bearing, with one honest caveat
+Reviewing tristantinus's `pioneer,fixed-baudclk` against the pristine `fsl_ssi_set_bclk()`: forcing
+`baudclk_is_used` makes the search compute every candidate from the fixed 45.1584 MHz rate, so SSI1
+lands on pm=1 (256fs) and SSI2 on pm=7 (64fs) — stock's live dividers — and never re-rates the shared
+clock. This is the correct mechanism (stock's `STCCR 0xEF01`/`0x16107` are the dividers the hardware
+measured at 44,099.87 Hz). Caveat, recorded once: the patch's comment says "SSI2 (I2S master, 64 fs)
+would pick PM = 1" — true only because the search prefers the smallest exact pm; the hardware fact
+(PM=7 at a fixed 45.1584 root) is what matters and the patch lands it. No change requested.
+
+### F28 (NEW, round 5) — patch 0006 (stale dual-FIFO clear) is the right class of fix; one residual worth a note
+The stale-bit clear (TFEN1/RFEN1/TCH_EN) at `fsl_ssi_hw_init` is correct and hardware-proven
+(22,049.9 Hz → 44,099.87 Hz). For the record: the same kexec-carries-state class applies to every
+SSI register the driver only *sets* — the SFCSR watermark fields (`TFWM1`/`RFWM1`) and the SCR
+`TE`/`RE` enables are worth one read-back at the next HIL to confirm they match the single-FIFO
+expectations. No defect asserted; a checklist line, not a change.
+
+### F29 (NEW, round 5) — Wave 9 initramfs (PR #21) vs issue #22's open hang
+Tristantinus's issue #22 reports the BOOT-CONTRACT v0.2 init "never reaches the eMMC/network,
+keeper keeps the unit stuck until power cycle" on real hardware. Static review of the shipped
+keeper: `open(dev, O_WRONLY | O_CLOEXEC)`, feeds `'1'` at a 10 s default interval (CLI-capped
+1..30) against the DTS's `timeout-sec = 60` with `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED=y` — the
+feeding side is on-spec and cannot itself hang (a hung keeper would reset at 60 s, not stick). The
+`stage3_init.c` mount flow is sequential and fail-closed (each `ensure_dir_and_mount` logs and the
+verifier refuses prefixless-UBI/RW-flash mounts). The hang therefore sits in the *sequencing* (what
+runs before the keeper exits, or a mount/network wait that never times out), not in the watchdog
+contract — consistent with the keeper doing exactly its job (keeping the unit alive) while init
+stalls behind it. No code change proposed from here; the finding is that #22's fix should time-box
+the pre-keeper waits, not touch the keeper.
+
+### F30 (NEW, round 5) — his two open PRs check out against the findings
+PR #19 (`tristan/panel-pads`, DTS-only + docs) is exactly the F26 correction — CSI0_DAT4-7 with
+CS1 = DISP0_DAT15 — and its branch tips confirm the SPI rate/mode fixes (1.5 MHz, mode 1) ride along.
+PR #20 (`tristan/usb-b`) adds the Epson S1R72V27 UDC (patch 0007, compatible `epson,s1r72v27`) —
+which also settles F14's spelling against my S2R72V27 detour. Both are the right shape; neither is
+this branch's to take.
+
 ---
 
 ## 3. HIL checklist (consolidated: W7 open items + this pass)
@@ -300,6 +336,9 @@ pad identity against stock — the pad list is now part of the checklist.
    single-OPP cpufreq hardening is a later wave, not a pre-HIL blocker.
 6. DSF link behavior (F4): if anything is off, apply the stock-parity path recorded in the DTS comment.
 7. `LMT_xOFF` / `MIDI_PASS` boot states (F7) against QRT1001.
+8. Wave 9 hang (F29): time-box the pre-keeper waits in `initramfs/init` (issue #22) — the keeper
+   contract itself is on-spec; read back SFCSR watermarks + SCR TE/RE on SSI after the patch-0006
+   clear (F28).
 
 ## 4. Bottom line
 
