@@ -1,0 +1,29 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] pmdomain: imx: gpc: add pioneer,always-on for pgc domains
+
+A pgc power-domain node with pioneer,always-on is powered up once at
+probe (as today) and then registered with GENPD_FLAG_ALWAYS_ON, so
+genpd never powers it off: not when unused at late init, not through
+runtime PM. The SP-16 uses this to bring the PU domain (GPU/VPU) up
+without cycling the PU rail until gating has been proven on hardware.
+Without the property nothing changes.
+
+---
+--- a/drivers/pmdomain/imx/gpc.c
++++ b/drivers/pmdomain/imx/gpc.c
+@@ -487,6 +487,15 @@
+ 			domain->regmap = regmap;
+ 			domain->ipg_rate_mhz = ipg_rate_mhz;
+ 
++			/*
++			 * pioneer,always-on: power the domain up once at probe
++			 * and never gate it again (no unused or runtime-PM
++			 * power-off), for boards that must not cycle the PU
++			 * rail until gating has been proven on hardware.
++			 */
++			if (of_property_read_bool(np, "pioneer,always-on"))
++				domain->base.flags |= GENPD_FLAG_ALWAYS_ON;
++
+ 			pd_pdev->dev.parent = &pdev->dev;
+ 			pd_pdev->dev.of_node = of_node_get(np);
+ 			pd_pdev->dev.fwnode = of_fwnode_handle(np);

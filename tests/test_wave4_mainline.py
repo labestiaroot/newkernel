@@ -726,9 +726,13 @@ class TestWave4ConfigAndDtsWave7BContract(unittest.TestCase):
             self.assertEqual(parse_dts_cells(min_line), [1250000])
             self.assertEqual(parse_dts_cells(max_line), [1250000])
 
-        gpc_block = extract_dts_block(dts_text, "&gpc {")
-        pgc_block = extract_dts_block(gpc_block, "pgc {")
-        self.assertRegex(pgc_block, r"/delete-node/\s+power-domain@1\s*;")
+        # PU domain restored but held on (never gated), VDDPU in LDO bypass.
+        self.assertNotRegex(dts_text, r"/delete-node/\s+power-domain@1\s*;")
+        pd_pu_block = extract_dts_block(dts_text, "&pd_pu {")
+        self.assertIn("pioneer,always-on;", pd_pu_block)
+        reg_pu_block = extract_dts_block(dts_text, "&reg_pu {")
+        self.assertIn("pioneer,force-ldo-bypass;", reg_pu_block)
+        self.assertIn("regulator-always-on;", reg_pu_block)
 
         clks_block = extract_dts_block(dts_text, "&clks {")
         clks_match = re.search(r"assigned-clocks\s*=\s*([^;]+);", clks_block, re.S)
@@ -947,7 +951,8 @@ class TestWave4DtbAndImageArtifacts(unittest.TestCase):
                 gpc_out = extract_dts_block(dts_out, "gpc@20dc000 {")
                 pgc_out = extract_dts_block(gpc_out, "pgc {")
                 self.assertIn("power-domain@0 {", pgc_out)
-                self.assertNotIn("power-domain@1", pgc_out)
+                pu_out = extract_dts_block(pgc_out, "power-domain@1 {")
+                self.assertIn("pioneer,always-on;", pu_out)
 
                 ccm_out = extract_dts_block(dts_out, "clock-controller@20c4000 {")
                 clks_line = next(
