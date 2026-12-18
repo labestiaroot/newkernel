@@ -142,7 +142,7 @@ All three SSI ports (`SSI1`/`AUD4`, `SSI2`/`AUD5`, `SSI3`/`AUD6`) lock synchrono
 
 ### 3.2 `ERR-11` Relay Guard (`GPIO5_IO05=0`) & Mandatory `RED-09` Teardown Order
 
-1. **Permanent `GPIO5_IO05 = 0` (`ERR-11`):** `GPIO5_IO05` (Linux pin `133`, `SEL_xDSF_THRU`) controls `RY6200`/`RY5400`. Value `0` maintains normal runtime routing (`AK4458 DRY` -> `MAIN OUT` and `AK4452 Send` -> Prophet-6 -> `AK5386 Return`); value `1` engages Factory Audio Test Mode. [`imx6q-toraiz-sp16.dts`](../../kernel/dts/imx6q-toraiz-sp16.dts) enforces `output-low` via `dsf-thru-hog`.
+1. **Permanent `GPIO5_IO05 = 0` (`ERR-11`):** `GPIO5_IO05` (Linux pin `133`, `SEL_xDSF_THRU`) controls `RY6200`/`RY5400`. Value `0` maintains normal runtime routing (`AK4458 DRY` -> `MAIN OUT` and `AK4452 Send` -> Prophet-6 -> `AK5386 Return`); value `1` engages Factory Audio Test Mode. [`imx6q-toraiz-sp16.dts`](../../kernel/dts/imx6q-toraiz-sp16.dts) sets `output-low` at `gpio5` probe via `dsf-thru-init` (`pioneer,release-after-init`, patch `0007`) and then releases the line so the audio application can drive it (stock `EP085` writes `1` in filter `MASTER` + `ACTIVE`: the filter moves into the `MAIN` path). `LMT_xOFF_ON` (`GPIO5_IO06`, pin `134`) is set `0` (limiter off) the same way.
 2. **Never `snd_pcm_link()` / Single-Process Rule:** Calling `snd_pcm_link()` or splitting `SSI2` and `SSI3` across separate processes triggers a fatal `spin_lock_irqsave` deadlock (`imx-ssi.c:384`). Open all 5 streams unlinked in one process (`SSI2` master opened before `SSI3` slave).
 3. **Mandatory `RED-09` Slave-First Teardown Sequence:** Closing `SSI2` clock master while `SSI3` slave is still running deadlocks `imx-ssi`. Always stop/close PCM streams in this exact order:
 
