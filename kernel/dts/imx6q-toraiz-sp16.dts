@@ -302,10 +302,18 @@
 	status = "okay";
 
 	/* Expose only CS1 front-panel MCU concentrator; leave CS0 updater unmapped */
+	/*
+	 * Panel MCU (IC8008 M2 uCOM) SPI: stock 3.0.101 registers this device
+	 * at 1/1.5 MHz in SPI_MODE_1 (board-mx6q_sabresd.c subucom_spi_device[]
+	 * + subucom_spi.c SUBUCOM_SPI_MODE) and the M16C64A CSI slave-mode max
+	 * external clock is not established in the KB datasheets, so 12 MHz
+	 * had no spec basis. Match stock: 1.5 MHz, mode 1 (spi-cpha).
+	 */
 	subucom@1 {
 		compatible = "rohm,dh2228fv";
 		reg = <1>;
-		spi-max-frequency = <12000000>;
+		spi-max-frequency = <1500000>;
+		spi-cpha;
 	};
 };
 
@@ -319,11 +327,17 @@
 	 * IC7700 AD7147 Touch Strip (CDC ASSY):
 	 *   - GPIO4_IO25 (cdc_pcon): power switch Q8043 (V+3R3D)
 	 *   - GPIO4_IO28 (cdc_int):  active-LOW touch interrupt
+	 *
+	 * SPI: mode 3 is legal (AD7147 Rev D: "SDI BITS ARE LATCHED ON SCLK
+	 * RISING EDGES. SCLK CAN IDLE HIGH OR LOW"), but fSCLK is limited to
+	 * 5 MHz max (AD7147 Table 4); the previous 6 MHz exceeded the
+	 * datasheet limit and stock 3.0.101 runs 1.5 MHz (cdc_spi_device[]).
+	 * Match stock: 1.5 MHz.
 	 */
 	strip@0 {
 		compatible = "rohm,dh2228fv";
 		reg = <0>;
-		spi-max-frequency = <6000000>;
+		spi-max-frequency = <1500000>;
 		spi-cpol;
 		spi-cpha;
 	};
