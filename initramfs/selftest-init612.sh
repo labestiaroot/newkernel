@@ -150,7 +150,7 @@ check "happy: next = the app's request" other_app "$(cat "$S/bootmenu.next")"
 check "happy: restart called" reboot "$(grep -x reboot "$C/calls.log")"
 check "happy: splash tool called" yes "$(grep -q -- "--fb $C/fb0 $S/apps/demo/splash.bmp" "$C/calls.log" && echo yes)"
 check "happy: dropbear started (test device)" yes "$(grep -q -- '-R -s -g -j -k' "$C/calls.log" && echo yes)"
-check "happy: bands on a test device" yes "$(grep -q -- '--band 4' "$C/calls.log" && echo yes)"
+check "happy: no band over the shown splash" no "$(grep -q -- '--band [0-9]' "$C/calls.log" && echo yes || echo no)"
 check "happy: bad env name ignored" yes "$(grep -q 'env line ignored: bad-name=x' "$C/run/sp16-app.log" && echo yes)"
 check "happy: session log" yes "$(grep -q SP16_K612_APP_EXIT "$S/k612-init.log" && echo yes)"
 check "happy: no address in the session log" no "$(grep -q '192\.0\.2\|SP16_NET_UP' "$S/k612-init.log" && echo yes || echo no)"
@@ -173,6 +173,15 @@ check "crash: exit" 0 "$rc"
 check "crash: k612.boots kept" 2 "$(cat "$S/k612.boots")"
 check "crash: next" menu "$(cat "$S/bootmenu.next")"
 check "crash: no bands, no dropbear without sp16_dev" no "$(grep -q -- '--band\|-R -s' "$C/calls.log" && echo yes || echo no)"
+
+# 2b. test device without a splash: the progress bands are painted
+mk_case devband "$BASE sp16_dev=http"
+S=$C/vol/sp16boot
+printf 'name=Demo\nexe=crash\nkernel=6.12\n' > "$S/apps/demo/app.ini"
+printf '#!/bin/sh\nexit 1\n' > "$S/apps/demo/crash"; chmod 755 "$S/apps/demo/crash"
+rc=$(run_case)
+check "devband: exit" 0 "$rc"
+check "devband: bands on a test device" yes "$(grep -q -- '--band 4' "$C/calls.log" && echo yes)"
 
 # 3. refusals: each ends in bootmenu.next = menu and the restart, no app run
 refuse() {   # refuse NAME CMDLINE INI [EXE_NAME]

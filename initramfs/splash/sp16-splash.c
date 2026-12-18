@@ -339,6 +339,18 @@ int main(int argc, char **argv)
 		render(fbmem, &f, &b);
 		(void)msync(fbmem, maplen, MS_SYNC);
 		munmap(fbmem, maplen);
+		{
+			/* 6.12 has no fbcon (kernel/configs/sp16.config), so
+			 * nothing has set the mode yet: show page 0 (fb0 is
+			 * two pages tall) and switch the display on. */
+			struct fb_var_screeninfo v;
+			if (ioctl(fd, FBIOGET_VSCREENINFO, &v) == 0) {
+				v.xoffset = 0U;
+				v.yoffset = 0U;
+				(void)ioctl(fd, FBIOPAN_DISPLAY, &v);
+			}
+			(void)ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
+		}
 		close(fd);
 		free(data);
 	}
