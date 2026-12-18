@@ -121,6 +121,9 @@ run_case() {
         sh "$APPINIT" > "$C/out.log" 2>&1
     echo $?
 }
+fb_black() {   # fb_black FILE: 800x480x2 bytes, all zero
+    [ "$(wc -c < "$1" | tr -d ' ')" = 768000 ] && [ -z "$(tr -d '\000' < "$1" | head -c 1)" ]
+}
 BASE="nohz_full=3 rcu_nocbs=3 panic=10 fec.macaddr=0x02,0x00,0x00,0x00,0x00,0x01 sp16_app=demo sp16_source=emmc sp16_folder=sp16boot sp16_contract=0.2"
 
 # 1. happy path: env, args, k612.boots, the app's own next request, restart
@@ -151,6 +154,9 @@ check "happy: restart called" reboot "$(grep -x reboot "$C/calls.log")"
 check "happy: splash tool called" yes "$(grep -q -- "--fb $C/fb0 $S/apps/demo/splash.bmp" "$C/calls.log" && echo yes)"
 check "happy: dropbear started (test device)" yes "$(grep -q -- '-R -s -g -j -k' "$C/calls.log" && echo yes)"
 check "happy: no band over the shown splash" no "$(grep -q -- '--band [0-9]' "$C/calls.log" && echo yes || echo no)"
+check "happy: rc 3 after GOOD_SEC is no failure: no red band" no "$(grep -q -- '--band err' "$C/calls.log" && echo yes || echo no)"
+check "happy: normal finish: fb0 black (a KMS exit must not show the splash again)" yes "$(fb_black "$C/fb0" && echo yes)"
+check "happy: the splash is not cleared before the app" no "$(grep -q 'fb0 black (progress' "$C/out.log" && echo yes || echo no)"
 check "happy: bad env name ignored" yes "$(grep -q 'env line ignored: bad-name=x' "$C/run/sp16-app.log" && echo yes)"
 check "happy: session log" yes "$(grep -q SP16_K612_APP_EXIT "$S/k612-init.log" && echo yes)"
 check "happy: no address in the session log" no "$(grep -q '192\.0\.2\|SP16_NET_UP' "$S/k612-init.log" && echo yes || echo no)"
@@ -173,6 +179,8 @@ check "crash: exit" 0 "$rc"
 check "crash: k612.boots kept" 2 "$(cat "$S/k612.boots")"
 check "crash: next" menu "$(cat "$S/bootmenu.next")"
 check "crash: no bands, no dropbear without sp16_dev" no "$(grep -q -- '--band\|-R -s' "$C/calls.log" && echo yes || echo no)"
+check "crash: counted as a failure" yes "$(grep -q SP16_K612_APP_FAILED "$C/out.log" && echo yes)"
+check "crash: fb0 untouched (nothing was painted)" 0 "$(wc -c < "$C/fb0" | tr -d ' ')"
 
 # 2b. test device without a splash: the progress bands are painted
 mk_case devband "$BASE sp16_dev=http"
@@ -182,6 +190,21 @@ printf '#!/bin/sh\nexit 1\n' > "$S/apps/demo/crash"; chmod 755 "$S/apps/demo/cra
 rc=$(run_case)
 check "devband: exit" 0 "$rc"
 check "devband: bands on a test device" yes "$(grep -q -- '--band 4' "$C/calls.log" && echo yes)"
+check "devband: bands cleared before the app" yes "$(grep -q 'SP16_K612_SCREEN: fb0 black (progress bands' "$C/out.log" && echo yes)"
+check "devband: an early crash shows the red band" yes "$(grep -q -- '--band err' "$C/calls.log" && echo yes)"
+
+# 2c. test device, no splash, a normal quit (SHIFT + BACK): bands cleared before
+# the app, no band after it, fb0 black at the restart
+mk_case devquiet "$BASE sp16_dev=ssh"
+S=$C/vol/sp16boot
+printf 'name=Demo\nexe=quit\nkernel=6.12\n' > "$S/apps/demo/app.ini"
+printf '#!/bin/sh\nexit 0\n' > "$S/apps/demo/quit"; chmod 755 "$S/apps/demo/quit"
+rc=$(run_case)
+check "devquiet: exit" 0 "$rc"
+check "devquiet: progress bands 4 and 5 while starting" "4|5" "$(sed -n 's/^--band \([0-9a-z]*\) .*/\1/p' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
+check "devquiet: no red band after a normal quit" no "$(grep -q -- '--band err' "$C/calls.log" && echo yes || echo no)"
+check "devquiet: fb0 black" yes "$(fb_black "$C/fb0" && echo yes)"
+check "devquiet: not a failure" no "$(grep -q SP16_K612_APP_FAILED "$C/out.log" && echo yes || echo no)"
 
 # 3. refusals: each ends in bootmenu.next = menu and the restart, no app run
 refuse() {   # refuse NAME CMDLINE INI [EXE_NAME]
@@ -205,6 +228,9 @@ refuse long-value "$BASE" "name=D\nexe=app\nkernel=6.12\ndescription=$(printf '%
 refuse no-name "$BASE" 'exe=app\nkernel=6.12\n'
 refuse data-dotdot "$BASE" 'name=D\nexe=app\nkernel=6.12\ndata=../x\n'
 refuse bad-id "$(echo "$BASE" | sed 's/sp16_app=demo/sp16_app=..\/demo/')" 'name=D\nexe=app\nkernel=6.12\n'
+refuse dev-refused "$BASE sp16_dev=http" 'name=D\nexe=app\nkernel=stock\n'
+check "dev-refused: a refusal shows the red band" yes "$(grep -q -- '--band err' "$C/calls.log" && echo yes)"
+check "dev-refused: fb0 not blacked" no "$(grep -q 'SP16_K612_SCREEN' "$C/out.log" && echo yes || echo no)"
 refuse other-app "$(echo "$BASE" | sed 's/sp16_app=demo/sp16_app=nothere/')" 'name=D\nexe=app\nkernel=6.12\n'
 
 # 4. bad folder / source: nothing is written anywhere

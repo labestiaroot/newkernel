@@ -91,6 +91,7 @@ NET_DONE=0
 FINISHING=0
 DEADLINE_ARMED=0
 APP_STUCK=0
+APP_FAILED=0      # 1: the app crashed (rc not 0) before GOOD_SEC: the red band
 
 # ---- logging: console + RAM always; the session log while writable --------
 _stamp() { cut -d' ' -f1 "$PROC_ROOT/uptime" 2>/dev/null || echo '?'; }
@@ -130,6 +131,15 @@ band() {
     if [ -x "$FB_TOOL" ] && [ -e "$FB_DEV" ]; then
         "$FB_TOOL" --band "$1" --fb "$FB_DEV" >/dev/null 2>&1 || true
     fi
+}
+# fb0 all black (800x480 RGB565). A KMS app hides fb0 while it is DRM master;
+# when it exits, the fbdev emulation shows fb0 again, so whatever this init
+# painted there (progress bands, the splash) would come back just before the
+# restart (user 2026-12-18: "a yellow and green bar, then the Pioneer splash").
+fb_black() {
+    [ -e "$FB_DEV" ] || return 0
+    dd if=/dev/zero of="$FB_DEV" bs=1600 count=480 2>/dev/null || true
+    log "SP16_K612_SCREEN: fb0 black ($1)"
 }
 
 # whole seconds since boot from the real /proc/uptime (a loop count runs slow
@@ -380,10 +390,17 @@ finish() {
     log "SP16_K612_FINISH: $f_reason (next: $f_next)"
     status finishing
     stop_app
+    # the screen before the restart: the red band only for a failure (no start:
+    # mount, app.ini, ...; or a crash in the first GOOD_SEC s); a normal finish
+    # leaves the app's last picture, or black (never our bands or splash again)
+    if [ "$f_hold" = 1 ] || [ "$APP_FAILED" = 1 ]; then
+        band err
+    elif [ "${SPLASH_SHOWN:-0}" = 1 ]; then
+        fb_black "normal finish: no splash again"
+    fi
     if [ "$f_hold" = 1 ] && [ "$IS_DEV" = 1 ] && [ "$SANDBOX" != 1 ]; then
         [ "$NET_DONE" = 1 ] || net_up
         log "test device: holding 120 s for a look over the network before the restart"
-        band err
         sleep 120
     fi
     # from here on a hang (sync, remount, flush) still ends in a reset
@@ -666,6 +683,11 @@ fi
 mkdir -p "$APP_HOME" 2>/dev/null || finish menu "cannot make the data folder" 1
 
 # ---- 5. start the app ----------------------------------------------------------
+# test device without a splash: the progress bands are on fb0; clear them now so
+# a KMS app's exit does not bring them back (the app draws its own picture)
+if [ "$IS_DEV" = 1 ] && [ "${SPLASH_SHOWN:-0}" != 1 ]; then
+    fb_black "progress bands cleared before the app"
+fi
 rm -f "$NEXT_REQ"
 : > "$APP_LOG"
 (
@@ -730,6 +752,12 @@ arm_deadline "the app is gone"
 reap_app; APP_RC=$?
 [ "$APP_STUCK" = 1 ] && APP_RC=stuck
 log "SP16_K612_APP_EXIT: rc $APP_RC after about ${t} s"
+# a crash right after the start is a failure that should show; a non-zero exit
+# after GOOD_SEC (the app ran) is only logged
+if [ "$APP_RC" != 0 ] && [ "$CONFIRMED" = 0 ] && [ "$t" -lt "$GOOD_SEC" ]; then
+    APP_FAILED=1
+    log "SP16_K612_APP_FAILED: rc $APP_RC within ${GOOD_SEC} s of the start"
+fi
 [ -s "$APP_LOG" ] && tail -n 20 "$APP_LOG" | sed 's/^/  app: /'
 
 # ---- 7. back to stock ------------------------------------------------------------
