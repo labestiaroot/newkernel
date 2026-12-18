@@ -22,6 +22,7 @@ check() {   # check DESCRIPTION EXPECTED ACTUAL
 yes_() { if "$@"; then ok; else bad "should pass: $*"; fi; }
 no_() { if "$@"; then bad "should fail: $*"; else ok; fi; }
 
+# shellcheck source=sp16-bootlib.sh
 . "$LIB"
 
 # ---- command line ------------------------------------------------------------

@@ -3,6 +3,7 @@
 # (boot contract 0.2, 6.4 step 3). udhcpc exports interface, ip, mask (prefix
 # length), router, dns. Writes nothing but the interface setup and
 # /etc/resolv.conf (RAM).
+# shellcheck disable=SC2154 # interface, ip: set by udhcpc
 IP_CMD=${SP16_IP_CMD:-ip}
 case "$1" in
     deconfig)
