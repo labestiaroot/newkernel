@@ -30,6 +30,10 @@ This is a forward port of that driver to the 6.12 UDC framework:
  - bus reset after configuration calls usb_gadget_udc_reset()
  - the IRQ is requested after chip init (stock did it before), and
    remove/shutdown no longer wait for timers while holding the lock
+ - nothing pending at IRQ entry returns IRQ_NONE (a wrong trigger type
+   is caught by the spurious IRQ detector); the J-state retry timer and
+   VBUS debounce do nothing while the pull-up is off; NOTATTACHED is
+   reported to the gadget core on detach
  - procfs debug log, the "function" sysfs attribute and the usbb_connect
    export are dropped
 
@@ -777,7 +781,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +
 --- /dev/null
 +++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
-@@ -0,0 +1,5346 @@
+@@ -0,0 +1,5356 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Epson S1R72V27 USB 2.0 high-speed device controller (16-bit CPU bus)
@@ -1289,6 +1293,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +	 * - 1. Clear USB bus speed:
 +	 */
 +	usbc_dev->gadget.speed = USB_SPEED_UNKNOWN;
++	usb_gadget_set_state(&usbc_dev->gadget, USB_STATE_NOTATTACHED);
 +
 +	/*
 +	 * - 2. Set interrupt enable to initial state:
@@ -2674,6 +2679,10 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +	main_irq = rcD_RegRead8(usbc_dev, rcMainIntStat) & (DevInt | FinishedPM);
 +
 +	s1r72xxx_queue_log(S1R72_DEBUG_IRQ_S, rcMainIntStat, main_irq);
++	if (main_irq == S1R72_IRQ_NONE) {
++		spin_unlock_irqrestore(&usbc_dev->lock, flags);
++		return IRQ_NONE;
++	}
 +	while (main_irq != S1R72_IRQ_NONE) {
 +		/*
 +		 * - 2.1. Interrupt source check on DeviceIntStat:
@@ -5435,6 +5444,10 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +	 */
 +	spinlock_dmsg("%s, lock_irqsave\n", __func__);
 +	spin_lock_irqsave(&usbc_dev->lock, flags);
++	if (!usbc_dev->softconnect) {
++		spin_unlock_irqrestore(&usbc_dev->lock, flags);
++		return;
++	}
 +
 +	/*
 +	 * - 2. Check bus state:
@@ -5850,6 +5863,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +		usbc_dev->scount = S1R72_VBUS_COUNT_MAX;
 +		mod_timer(&usbc_dev->vbus_timer, S1R72_WAIT_VBUS_TIMEOUT_TM);
 +	} else if (usbc_dev->state != S1R72_GD_REGD) {
++		timer_delete(&usbc_dev->wait_j_timer);
 +		s1r72xxx_detach_locked(usbc_dev);
 +		/* BOUND/ATTACH/RUN -> REGD (GoSleep), then REGD -> BOUND */
 +		usbc_dev->state = change_driver_state(usbc_dev, usbc_dev->state,

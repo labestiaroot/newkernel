@@ -771,8 +771,9 @@
  *    xDREQ on GPIO4_IO31 (DISP0_DAT10, input, unused: the driver uses PIO)
  *  - EIM_D29 is the ball of GPIO3_IO29 ("pin 93" in the stock gpiodrv
  *    numbering, never to be read there). Stock muxes it as EIM data bit 29
- *    for this chip (mx6q_weim_usb_pads); the "power off" use of that GPIO is
- *    the SabreSD table, which the SP-16 build does not apply. Same here.
+ *    for this chip (mx6q_weim_usb_pads); this node does the same. It must
+ *    never be requested as a GPIO.
+ *  - xDACK on EIM_WAIT is muxed as GPIO5_IO00 like stock (unused input)
  *  - IRQ level LOW is an inference: stock never sets a trigger type and the
  *    i.MX GPIO ICR reset value is low level; the chip's CPUConfig.LEV_HIGH
  *    is left at its reset value 0 by the stock driver
@@ -1005,10 +1006,11 @@
 			MX6QDL_PAD_EIM_DA6__EIM_AD06		0xb0b1
 			MX6QDL_PAD_EIM_DA7__EIM_AD07		0xb0b1
 			MX6QDL_PAD_EIM_DA8__EIM_AD08		0xb0b1
-			/* XRST, XINT, xDREQ */
+			/* XRST, XINT, xDREQ, xDACK */
 			MX6QDL_PAD_DI0_DISP_CLK__GPIO4_IO16	0x1b0b0
 			MX6QDL_PAD_DISP0_DAT8__GPIO4_IO29	0x1b0b0
 			MX6QDL_PAD_DISP0_DAT10__GPIO4_IO31	0x1b0b0
+			MX6QDL_PAD_EIM_WAIT__GPIO5_IO00		0x1b0b0
 		>;
 	};
 
