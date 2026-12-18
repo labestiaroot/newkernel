@@ -277,7 +277,7 @@ if [ ! -f "$SDMA_FW_DIR/$SDMA_FW_REL" ]; then
       || rm -f "$SDMA_FW_DIR/$SDMA_FW_REL.tmp"
   fi
 fi
-if [ ! -f "$SDMA_FW_DIR/$SDMA_FW_REL" ] || ! sdma_fw_ok "$SDMA_FW_DIR/$SDMA_FW_REL" ]; then
+if [ ! -f "$SDMA_FW_DIR/$SDMA_FW_REL" ] || ! sdma_fw_ok "$SDMA_FW_DIR/$SDMA_FW_REL"; then
   echo "error: $SDMA_FW_REL missing or SHA-256 mismatch; mandatory for SSI dual-FIFO (F39)" >&2
   exit 1
 fi
