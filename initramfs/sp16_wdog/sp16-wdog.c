@@ -25,19 +25,32 @@
  *            sync / read-only, so a sync or remount that hangs still resets.
  *   SIGTERM, SIGINT, SIGHUP, SIGQUIT  ignored (a stray kill must not stop it).
  *
+ * CPU watch (on by default): one heartbeat thread pinned to each online CPU
+ * (SCHED_FIFO 99 when allowed) stamps the time every second. The keeper feeds
+ * only while EVERY watched CPU has stamped within --cpu-stale S (15 s). A CPU
+ * stuck in the kernel (an AXI or GPU register hang, a spin with interrupts
+ * off) cannot run its heartbeat, so feeding stops for good and WDOG1 resets
+ * the unit. Without this, a keeper running on a healthy CPU fed the watchdog
+ * forever while CPU 0 (which takes every device interrupt: no ping, no SSH)
+ * was dead. Once stopped, feeding never resumes (latched).
+ *
  * Usage: sp16-wdog [--dev PATH] [--interval S] [--pidfile PATH] [--ackfile PATH]
- *                  [--foreground]
+ *                  [--foreground] [--cpu-stale S] [--no-cpu-watch]
+ *                  [--test-freeze-cpu N]
+ *   --test-freeze-cpu N: self-test only, CPU N's heartbeat stops after 1 s.
  *        sp16-wdog --flush BLOCKDEV
  *   --flush: one shot, no watchdog: fsync() on BLOCKDEV opened read-only, which
  *   makes the kernel send a cache flush (eMMC FLUSH_CACHE) before a restart
  *   that skips device_shutdown(). Exit 0 when the flush succeeded.
  */
 
-#define _XOPEN_SOURCE 700
+#define _GNU_SOURCE
 
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/watchdog.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +62,8 @@
 #include <unistd.h>
 
 #define SP16_WDOG_DEADLINE_S 60
+#define SP16_WDOG_MAX_CPUS 8
+#define SP16_WDOG_CPU_STALE_S 15
 
 static volatile sig_atomic_t g_restart_now;
 static volatile sig_atomic_t g_restart_armed;
@@ -70,6 +85,124 @@ static long mono_s(void)
 		return (long)time(NULL);
 	}
 	return (long)ts.tv_sec;
+}
+
+/* one line into the kernel log too (kept by ramoops across the reset) */
+static void kmsg(const char *line)
+{
+	int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+
+	if (fd >= 0) {
+		(void)!write(fd, line, strlen(line));
+		close(fd);
+	}
+}
+
+/* ---- CPU watch: one heartbeat thread per CPU ---------------------------- */
+static volatile long g_beat_ms[SP16_WDOG_MAX_CPUS]; /* last stamp, CLOCK_MONOTONIC ms */
+static volatile int g_watched[SP16_WDOG_MAX_CPUS];  /* 1 = pinned and stamping */
+static int g_ncpu;
+static int g_freeze_cpu = -1;                       /* self-test only */
+
+static long mono_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		return (long)time(NULL) * 1000L;
+	}
+	return (long)ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static void *heartbeat(void *arg)
+{
+	int cpu = (int)(long)arg;
+	cpu_set_t set;
+	struct sched_param sp;
+	long started = mono_ms();
+
+	CPU_ZERO(&set);
+	CPU_SET(cpu, &set);
+	if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+		/* offline or not allowed: not watched (cannot prove anything) */
+		g_watched[cpu] = 0;
+		return NULL;
+	}
+	memset(&sp, 0, sizeof(sp));
+	sp.sched_priority = 99;
+	/* without CAP_SYS_NICE (tests) it stays SCHED_OTHER: still proves the CPU schedules */
+	(void)sched_setscheduler(0, SCHED_FIFO, &sp);
+	for (;;) {
+		struct timespec ts = { 1, 0 };
+
+		if (g_freeze_cpu == cpu && mono_ms() - started > 1000L) {
+			for (;;) {
+				pause(); /* self-test: this CPU "hangs" */
+			}
+		}
+		if (sched_getcpu() == cpu) {
+			g_beat_ms[cpu] = mono_ms();
+		}
+		(void)nanosleep(&ts, NULL);
+	}
+	return NULL;
+}
+
+/* start the heartbeats; returns the number of CPUs watched */
+static int cpu_watch_start(void)
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	int cpu;
+	int started = 0;
+
+	if (n < 1) {
+		return 0;
+	}
+	if (n > SP16_WDOG_MAX_CPUS) {
+		n = SP16_WDOG_MAX_CPUS;
+	}
+	g_ncpu = (int)n;
+	for (cpu = 0; cpu < g_ncpu; cpu++) {
+		pthread_t th;
+		pthread_attr_t at;
+
+		g_beat_ms[cpu] = mono_ms();
+		g_watched[cpu] = 1;
+		if (pthread_attr_init(&at) != 0) {
+			g_watched[cpu] = 0;
+			continue;
+		}
+		(void)pthread_attr_setstacksize(&at, 64U * 1024U);
+		(void)pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+		if (pthread_create(&th, &at, heartbeat, (void *)(long)cpu) != 0) {
+			g_watched[cpu] = 0;
+		} else {
+			started++;
+		}
+		(void)pthread_attr_destroy(&at);
+	}
+	return started;
+}
+
+/* the first watched CPU whose heartbeat is older than stale_ms, else -1 */
+static int cpu_silent(long stale_ms, long *age_ms)
+{
+	long now = mono_ms();
+	int cpu;
+
+	for (cpu = 0; cpu < g_ncpu; cpu++) {
+		long age;
+
+		if (!g_watched[cpu]) {
+			continue;
+		}
+		age = now - g_beat_ms[cpu];
+		if (age > stale_ms) {
+			*age_ms = age;
+			return cpu;
+		}
+	}
+	return -1;
 }
 
 static void sleep_s(unsigned int s)
@@ -231,6 +364,10 @@ int main(int argc, char **argv)
 	const char *ackfile = "/run/sp16-wdog.ack";
 	unsigned int interval = 5U;
 	int foreground = 0;
+	int cpu_watch = 1;
+	long cpu_stale_s = SP16_WDOG_CPU_STALE_S;
+	int watched = 0;
+	int starved = 0;
 	int timeout = 0;
 	int fd;
 	int i;
@@ -256,9 +393,20 @@ int main(int argc, char **argv)
 			interval = (unsigned int)v;
 		} else if (strcmp(argv[i], "--foreground") == 0) {
 			foreground = 1;
+		} else if (strcmp(argv[i], "--no-cpu-watch") == 0) {
+			cpu_watch = 0;
+		} else if (strcmp(argv[i], "--cpu-stale") == 0 && i + 1 < argc) {
+			cpu_stale_s = strtol(argv[++i], NULL, 10);
+			if (cpu_stale_s < 2 || cpu_stale_s > 50) {
+				fprintf(stderr, "sp16-wdog: --cpu-stale 2..50\n");
+				return 2;
+			}
+		} else if (strcmp(argv[i], "--test-freeze-cpu") == 0 && i + 1 < argc) {
+			g_freeze_cpu = (int)strtol(argv[++i], NULL, 10);
 		} else {
 			fprintf(stderr,
 				"Usage: %s [--dev PATH] [--interval S] [--pidfile PATH] [--ackfile PATH] [--foreground]\n"
+				"          [--cpu-stale S] [--no-cpu-watch]\n"
 				"       %s --flush BLOCKDEV\n",
 				argv[0], argv[0]);
 			return 2;
@@ -300,13 +448,37 @@ int main(int argc, char **argv)
 		}
 	}
 	write_pidfile(pidfile);
-	printf("SP16_WDOG_KEEPER: pid %ld dev %s timeout %d s interval %u s\n",
-	       (long)getpid(), dev, timeout, interval);
+	/* threads only now: after the fork (a fork keeps only the calling thread) */
+	if (cpu_watch) {
+		watched = cpu_watch_start();
+	}
+	printf("SP16_WDOG_KEEPER: pid %ld dev %s timeout %d s interval %u s, cpu watch %d of %d cpus (stale %ld s)\n",
+	       (long)getpid(), dev, timeout, interval, watched, g_ncpu, cpu_stale_s);
 	fflush(stdout);
 
 	for (;;) {
 		if (g_restart_now) {
 			restart_by_watchdog(fd, ackfile);
+		}
+		if (watched > 0 && !starved) {
+			long age = 0;
+			int c = cpu_silent(cpu_stale_s * 1000L, &age);
+
+			if (c >= 0) {
+				/* latched: a CPU that went silent this long is not trusted again */
+				char m[160];
+
+				starved = 1;
+				(void)snprintf(m, sizeof(m), "SP16_WDOG_CPU_SILENT: cpu %d silent for %ld ms: feeding stopped, "
+					       "WDOG1 resets within %d s\n", c, age, timeout);
+				kmsg(m);
+				fputs(m, stderr);
+			}
+		}
+		if (starved) {
+			/* keep the fd open (no clean stop) and stop feeding: the time-out resets */
+			sleep_s(1U);
+			continue;
 		}
 		if (g_restart_armed && armed_at < 0) {
 			armed_at = mono_s();

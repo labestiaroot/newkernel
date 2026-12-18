@@ -319,6 +319,64 @@ PY
         check "order: flush, then reboot -f" "fsync $C/vol|reboot" "$(grep -E '^(fsync|reboot)' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
         check "order: keeper stopped feeding" yes "$(s1=$(wc -c < "$C/wd"); sleep 2; [ "$(wc -c < "$C/wd")" = "$s1" ] && echo yes)"
         kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+
+        # CPU watch: every CPU's heartbeat keeps the feeding going ...
+        : > "$T/wc"
+        "$T/wdog" --dev "$T/wc" --interval 1 --pidfile "$T/wc.pid" --ackfile "$T/wc.ack" \
+            --foreground --cpu-stale 3 > "$T/wc.out" 2>&1 &
+        wp=$!
+        sleep 5
+        check "cpu watch: started" yes "$(grep -q 'cpu watch [1-9]' "$T/wc.out" && echo yes)"
+        check "cpu watch: healthy CPUs keep it fed" no "$(grep -q SP16_WDOG_CPU_SILENT "$T/wc.out" && echo yes || echo no)"
+        check "cpu watch: still feeding" yes "$(s1=$(wc -c < "$T/wc"); sleep 2; [ "$(wc -c < "$T/wc")" -gt "$s1" ] && echo yes)"
+        kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+        # ... and one silent CPU (a CPU hung in the kernel) stops it for good
+        : > "$T/wf"
+        "$T/wdog" --dev "$T/wf" --interval 1 --pidfile "$T/wf.pid" --ackfile "$T/wf.ack" \
+            --foreground --cpu-stale 3 --test-freeze-cpu 0 > "$T/wf.out" 2>&1 &
+        wp=$!
+        sleep 7
+        check "cpu watch: silent cpu 0 reported" yes "$(grep -q 'SP16_WDOG_CPU_SILENT: cpu 0' "$T/wf.out" && echo yes)"
+        check "cpu watch: feeding stopped" yes "$(s1=$(wc -c < "$T/wf"); sleep 3; [ "$(wc -c < "$T/wf")" = "$s1" ] && echo yes)"
+        kill -USR1 "$wp"; sleep 1
+        check "cpu watch: restart (USR1) still answered" yes "$(grep -q SP16_WDOG_RESTART "$T/wf.out" && echo yes)"
+        kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+
+        # a thread that never dies (as a GPU / DRM teardown stuck in the
+        # kernel after kill -9): the main thread is gone (zombie leader), a
+        # second thread lives on. PID 1 must not block in wait(): deadline
+        # first, give up after SP16_APP_EXIT_SEC, then the normal restart.
+        if "$CC" -std=c99 -Wall -O2 -pthread -x c - -o "$T/zleader" 2>/dev/null <<'CEOF'
+#include <pthread.h>
+#include <unistd.h>
+static void *forever(void *a) { (void)a; for (;;) pause(); return 0; }
+int main(void) { pthread_t t; pthread_create(&t, 0, forever, 0); sleep(1); pthread_exit(0); }
+CEOF
+        then
+            mk_case stuck "$BASE"
+            printf 'name=D\nexe=app\nkernel=6.12\n' > "$C/vol/sp16boot/apps/demo/app.ini"
+            cp "$T/zleader" "$C/vol/sp16boot/apps/demo/app"
+            : > "$C/wd"
+            "$T/wdog" --dev "$C/wd" --interval 1 --pidfile "$C/run/sp16-wdog.pid" \
+                --ackfile "$C/run/sp16-wdog.ack" --foreground > "$C/wd.out" 2>&1 &
+            wp=$!
+            i=0; while [ $i -lt 50 ] && [ ! -s "$C/run/sp16-wdog.pid" ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+            rc=$(RUN_EXTRA="SP16_RESTART_STEP_SEC=1 SP16_APP_EXIT_SEC=2" run_case)
+            check "stuck: init finished (did not hang in wait)" 0 "$rc"
+            s_dl=$(ln_of SP16_K612_DEADLINE "$C/out.log")
+            s_st=$(ln_of SP16_K612_APP_STUCK "$C/out.log")
+            s_ex=$(ln_of "SP16_K612_APP_EXIT: rc stuck" "$C/out.log")
+            s_rs=$(ln_of SP16_K612_RESTART "$C/out.log")
+            check "stuck: deadline, stuck, exit, restart in order" yes \
+                "$([ "$s_dl" -gt 0 ] && [ "$s_dl" -lt "$s_st" ] && [ "$s_st" -lt "$s_ex" ] && [ "$s_ex" -lt "$s_rs" ] && echo yes)"
+            check "stuck: the live thread logged" yes "$(grep -q 'SP16_K612_STUCK_THREAD: tid' "$C/out.log" && echo yes)"
+            check "stuck: next written" menu "$(cat "$C/vol/sp16boot/bootmenu.next" 2>/dev/null)"
+            check "stuck: keeper got the deadline" yes "$(grep -q SP16_WDOG_DEADLINE "$C/wd.out" && echo yes)"
+            kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+            pkill -KILL -f "$C/vol/sp16boot/apps/demo/app" 2>/dev/null
+        else
+            echo "note: no pthread host build: stuck-thread case skipped"
+        fi
     fi
 else
     echo "note: no C compiler ($CC): sp16-splash / sp16-wdog checks skipped"

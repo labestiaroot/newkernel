@@ -8,7 +8,11 @@
 #   4 apps/<id>/app.ini
 #   5 the app, with the contract environment
 #   6 after 10 s running: k612.boots = 0
-#   7 app gone: keeper deadline (60 s), bootmenu.next, sync, read-only, flush
+#   7 app gone (or dying: killed, PF_EXITING): the keeper's 60 s deadline is
+#     armed at once, before any wait; the app is reaped only once its whole
+#     thread group is gone (bounded: a thread stuck in the kernel, e.g. a GPU
+#     or DRM teardown after kill -9, must not hold PID 1 in wait() while the
+#     keeper feeds the watchdog). Then bootmenu.next, sync, read-only, flush
 #     the volume's write cache, then the restart: the keeper's WDOG1 1 s
 #     time-out first (no device_shutdown(), no restart handler), sysrq b 3 s
 #     later, reboot -f only as the last resort (see restart_unit)
@@ -19,7 +23,8 @@
 # opens the watchdog, runs DHCP or restarts): SP16_PROC_ROOT, SP16_SYS_ROOT,
 # SP16_RUN_DIR, SP16_MNT, SP16_FB_DEV, SP16_FB_TOOL, SP16_SPLASH_TOOL,
 # SP16_IP_CMD, SP16_DROPBEAR_BIN, SP16_DROPBEAR_KEYS, SP16_APP_GOOD_SEC,
-# SP16_REBOOT_CMD, SP16_EMMC_DEV, SP16_FSYNC_CMD, SP16_RESTART_STEP_SEC.
+# SP16_REBOOT_CMD, SP16_EMMC_DEV, SP16_FSYNC_CMD, SP16_RESTART_STEP_SEC,
+# SP16_APP_EXIT_SEC.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
@@ -38,7 +43,7 @@ if [ "$$" = 1 ]; then
     for v in SP16_SANDBOX_MODE SP16_PROC_ROOT SP16_SYS_ROOT SP16_RUN_DIR SP16_MNT SP16_FB_DEV \
         SP16_FB_TOOL SP16_SPLASH_TOOL SP16_WDOG_TOOL SP16_IP_CMD SP16_DROPBEAR_BIN \
         SP16_DROPBEAR_KEYS SP16_UDHCPC_SCRIPT SP16_CGI_SRC SP16_EMMC_DEV SP16_APP_GOOD_SEC \
-        SP16_BOOTLIB SP16_FSYNC_CMD SP16_RESTART_STEP_SEC; do
+        SP16_BOOTLIB SP16_FSYNC_CMD SP16_RESTART_STEP_SEC SP16_APP_EXIT_SEC; do
         unset "$v"
     done
     [ "${SP16_REBOOT_CMD:-}" = true ] || unset SP16_REBOOT_CMD
@@ -63,6 +68,7 @@ GOOD_SEC=${SP16_APP_GOOD_SEC:-10}
 REBOOT_CMD=${SP16_REBOOT_CMD:-reboot -f}
 FSYNC_CMD=${SP16_FSYNC_CMD:-$WDOG_TOOL --flush}
 STEP_SEC=${SP16_RESTART_STEP_SEC:-3}
+EXIT_SEC=${SP16_APP_EXIT_SEC:-10}
 [ "$SANDBOX" = 1 ] && STEP_SEC=${SP16_RESTART_STEP_SEC:-0}
 LOG_CAP=262144
 
@@ -83,6 +89,8 @@ PHASE=start
 APP_PID=""
 NET_DONE=0
 FINISHING=0
+DEADLINE_ARMED=0
+APP_STUCK=0
 
 # ---- logging: console + RAM always; the session log while writable --------
 _stamp() { cut -d' ' -f1 "$PROC_ROOT/uptime" 2>/dev/null || echo '?'; }
@@ -141,17 +149,89 @@ alive() {
     return 0
 }
 
+# dying PID: the app's main thread is exiting (PF_EXITING) or has SIGKILL
+# pending (kill -9 queues it on every thread), but the group is not gone yet.
+# Only the main thread counts: other threads end during normal running.
+# Always the real /proc.
+dying() {
+    dy_s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    dy_s=${dy_s##*) }
+    # fields from 3 on: state ppid pgrp session tty_nr tpgid flags
+    dy_f=$(echo "$dy_s" | cut -d' ' -f7)
+    case "$dy_f" in ''|*[!0-9]*) dy_f=0 ;; esac
+    [ $((dy_f & 4)) -ne 0 ] && return 0                         # PF_EXITING
+    for dy_k in SigPnd ShdPnd; do
+        dy_p=$(sed -n "s/^$dy_k:[[:space:]]*//p" "/proc/$1/status" 2>/dev/null)
+        dy_p=${dy_p#"${dy_p%????????}"}                         # low 32 bits
+        case "$dy_p" in ''|*[!0-9a-fA-F]*) dy_p=0 ;; esac
+        [ $((0x$dy_p & 0x100)) -ne 0 ] && return 0              # SIGKILL pending
+    done
+    return 1
+}
+# the whole thread group of PID is gone (wait cannot block): reaped already, or
+# a zombie leader with no other thread left. Always the real /proc.
+group_gone() {
+    [ -d "/proc/$1" ] || return 0
+    gg_s=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+    gg_s=${gg_s##*) }
+    case "$gg_s" in Z*|X*) ;; *) return 1 ;; esac
+    gg_n=0
+    for gg_t in /proc/"$1"/task/*; do [ -e "$gg_t" ] && gg_n=$((gg_n + 1)); done
+    [ "$gg_n" -le 1 ]
+}
+# one line per thread still there: tid, name, state, kernel wait channel, and
+# the kernel stack when readable. To the kernel log (ramoops) and RAM.
+dump_threads() {
+    for dt_t in /proc/"$1"/task/*; do
+        [ -e "$dt_t" ] || continue
+        dt_s=$(cat "$dt_t/stat" 2>/dev/null) || continue
+        dt_st=${dt_s##*) }; dt_st=${dt_st%% *}
+        klog "SP16_K612_STUCK_THREAD: tid ${dt_t##*/} '$(cat "$dt_t/comm" 2>/dev/null)' state $dt_st wchan $(cat "$dt_t/wchan" 2>/dev/null || echo ?)"
+        if [ -r "$dt_t/stack" ]; then
+            head -n 12 "$dt_t/stack" 2>/dev/null | while IFS= read -r dt_l; do klog "  $dt_l"; done
+        fi
+    done
+}
+# the keeper's 60 s deadline, once: from here on any hang still ends in a reset
+arm_deadline() {
+    [ "$DEADLINE_ARMED" = 1 ] && return 0
+    ad_wp=$(keeper_pid)
+    if [ -n "$ad_wp" ]; then
+        kill -USR2 "$ad_wp" 2>/dev/null
+        DEADLINE_ARMED=1
+        klog "SP16_K612_DEADLINE: keeper resets the unit in 60 s at the latest ($1)"
+    fi
+}
+# reap the app without ever blocking PID 1 for good: wait() only once the whole
+# thread group is gone, at most EXIT_SEC; else APP_STUCK=1 (threads logged)
+reap_app() {
+    ra_end=$(( $(now_s) + EXIT_SEC ))
+    while ! group_gone "$APP_PID"; do
+        if [ "$(now_s)" -ge "$ra_end" ]; then
+            APP_STUCK=1
+            klog "SP16_K612_APP_STUCK: pid $APP_PID did not finish exiting in $EXIT_SEC s: not waiting for it"
+            dump_threads "$APP_PID"
+            return 1
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    wait "$APP_PID" 2>/dev/null
+    return $?
+}
+
 # ---- 7. the end: bootmenu.next, sync, read-only, restart ---------------------
 stop_app() {
     [ -n "$APP_PID" ] || return 0
+    [ "$APP_STUCK" = 1 ] && return 0
     if alive "$APP_PID" || kill -0 -- "-$APP_PID" 2>/dev/null; then
+        arm_deadline "stopping the app"
         log "stopping the app (process group $APP_PID)"
         kill -TERM -- "-$APP_PID" 2>/dev/null || kill -TERM "$APP_PID" 2>/dev/null
         i=0
         while [ $i -lt 20 ] && kill -0 -- "-$APP_PID" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
         kill -KILL -- "-$APP_PID" 2>/dev/null
     fi
-    wait "$APP_PID" 2>/dev/null
+    reap_app >/dev/null 2>&1
     return 0
 }
 # kill whatever still has a file open for writing on the mount (not us, not the keeper)
@@ -204,6 +284,29 @@ flush_volume() {
         klog "cannot flush the write cache of $MNT_DEV (data is synced, read-only)"
     fi
 }
+# The GPU cores' runtime-PM state before the restart, logged (kernel log =
+# ramoops): etnaviv autosuspends 200 ms after its last job. Up to 1 s for
+# "suspended"; nothing is unbound or powered off here (pd_pu stays on, as at
+# power-on reset, which is what the boot ROM and stock expect).
+gpu_state() {
+    gs_end=$(( $(now_s) + 1 ))
+    while :; do
+        gs_all=""; gs_busy=0
+        for gs_d in "$SYS_ROOT"/bus/platform/drivers/etnaviv-gpu/*/power/runtime_status; do
+            [ -e "$gs_d" ] || continue
+            gs_v=$(cat "$gs_d" 2>/dev/null)
+            gs_n=${gs_d%/power/runtime_status}; gs_n=${gs_n##*/}
+            gs_all="$gs_all $gs_n=$gs_v"
+            [ "$gs_v" = suspended ] || gs_busy=1
+        done
+        [ -n "$gs_all" ] || return 0
+        if [ "$gs_busy" = 0 ] || [ "$(now_s)" -ge "$gs_end" ]; then
+            klog "SP16_K612_GPU:$gs_all"
+            return 0
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+}
 # The restart. reboot -f is NOT the first step: it runs device_shutdown()
 # (DRM, USB, MMC, ... any of which can stall), imx2_wdt's shutdown hook loads
 # the 128 s maximum, and machine_restart() stops the other CPUs before the
@@ -220,6 +323,7 @@ flush_volume() {
 # Everything was synced, made read-only and flushed before step 1.
 restart_unit() {
     status restarting
+    gpu_state
     flush_volume
     wpid=$(keeper_pid)
     if [ -n "$wpid" ]; then
@@ -283,11 +387,7 @@ finish() {
         sleep 120
     fi
     # from here on a hang (sync, remount, flush) still ends in a reset
-    f_wp=$(keeper_pid)
-    if [ -n "$f_wp" ]; then
-        kill -USR2 "$f_wp" 2>/dev/null
-        log "SP16_K612_DEADLINE: keeper resets the unit in 60 s at the latest"
-    fi
+    arm_deadline "finish"
     if [ "$MOUNTED" = 1 ] && [ -n "$SESSION" ]; then
         if sp16_write_atomic "$SESSION/bootmenu.next" "$f_next"; then
             log "SP16_K612_NEXT: bootmenu.next = $f_next"
@@ -595,8 +695,20 @@ status running
 T0=$(now_s)
 t=0
 CONFIRMED=0
+DYING_AT=""
 while alive "$APP_PID"; do
     t=$(( $(now_s) - T0 ))
+    # killed but not gone (a thread stuck in the kernel, e.g. a DRM / GPU
+    # teardown): arm the deadline now, stop waiting after EXIT_SEC
+    if dying "$APP_PID"; then
+        if [ -z "$DYING_AT" ]; then
+            DYING_AT=$(now_s)
+            log "SP16_K612_APP_DYING: pid $APP_PID is exiting"
+            arm_deadline "the app is exiting"
+        elif [ $(( $(now_s) - DYING_AT )) -ge "$EXIT_SEC" ]; then
+            break
+        fi
+    fi
     if [ "$CONFIRMED" = 0 ] && [ $t -ge "$GOOD_SEC" ]; then
         CONFIRMED=1
         if sp16_write_atomic "$SESSION/k612.boots" 0; then
@@ -614,8 +726,9 @@ while alive "$APP_PID"; do
     sleep 1
 done
 t=$(( $(now_s) - T0 ))
-wait "$APP_PID"
-APP_RC=$?
+arm_deadline "the app is gone"
+reap_app; APP_RC=$?
+[ "$APP_STUCK" = 1 ] && APP_RC=stuck
 log "SP16_K612_APP_EXIT: rc $APP_RC after about ${t} s"
 [ -s "$APP_LOG" ] && tail -n 20 "$APP_LOG" | sed 's/^/  app: /'
 
