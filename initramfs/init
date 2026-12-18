@@ -127,7 +127,24 @@ finish_boot() {
     stop_wdt_keeper
     sync 2>/dev/null || true
     if [ "$SANDBOX_MODE" != "1" ]; then
-        "$REBOOT_CMD" -f 2>/dev/null || poweroff -f 2>/dev/null || true
+        # Escalating restart (#22 problem 6): a single foreground
+        # `reboot -f` can stall in device shutdown (e.g. DRM commit
+        # timeouts in QEMU). Run it in the background, give it 3 s,
+        # then stop feeding (keeper already stopped above sets the
+        # 60 s WDOG arm running; killing here + SysRq-b at 6 s is the
+        # last resort). The keeper is stopped first so its SIGTERM
+        # close() disarms WDOG and the reboot itself decides.
+        "$REBOOT_CMD" -f >/dev/null 2>&1 &
+        rb_pid=$!
+        sleep 3 2>/dev/null || true
+        if kill -0 "$rb_pid" 2>/dev/null; then
+            if [ -w /proc/sysrq-trigger ]; then
+                printf 'b' > /proc/sysrq-trigger 2>/dev/null || true
+            fi
+            sleep 3 2>/dev/null || true
+        fi
+        wait "$rb_pid" 2>/dev/null || true
+        poweroff -f 2>/dev/null || true
     fi
     exit 1
 }
@@ -612,7 +629,24 @@ export BOOTMENU_UNIT=sp16
 export BOOTMENU_APP_ID="$SP16_APP_ID"
 export BOOTMENU_APP_DIR="$APP_DIR"
 export BOOTMENU_STICK="$STICK"
-export HOME=/root
+# data handling + HOME (#22 problems 2/3): HOME is the app data dir,
+# not /root. Resolution order: explicit data= (or data/<id>), else an
+# existing <id>-data folder on the stick (legacy units, e.g.
+# sp16app-data), else data/<id>.
+if [ "$data" != "none" ]; then
+    case "$data" in
+        /*) DATA_PATH="$data" ;;
+        *) DATA_PATH="$STICK/$data" ;;
+    esac
+    if [ "$data_set" = "0" ] && [ ! -d "$DATA_PATH" ] && [ -d "$STICK/$SP16_APP_ID-data" ]; then
+        DATA_PATH="$STICK/$SP16_APP_ID-data"
+    fi
+    mkdir -p "$DATA_PATH" 2>/dev/null || true
+    export SP16_APP_DATA="$DATA_PATH"
+    export HOME="$DATA_PATH"
+else
+    export HOME="/root"
+fi
 export BOOTMENU_KERNEL=6.12
 export STICK="$STICK"
 export APP_DIR="$APP_DIR"
@@ -624,26 +658,19 @@ if [ -n "$prefix" ]; then
     export SP16_APP_PREFIX="$prefix"
 fi
 
-# data handling
-if [ "$data" != "none" ]; then
-    case "$data" in
-        /*) DATA_PATH="$data" ;;
-        *) DATA_PATH="$STICK/$data" ;;
-    esac
-    mkdir -p "$DATA_PATH" 2>/dev/null || true
-    export SP16_APP_DATA="$DATA_PATH"
-fi
+# data handling (HOME exported above)
 
-# run_from ram: copy exe into RUN_DIR
+# run_from ram (#22 problem 9): stage the WHOLE app dir (siblings,
+# libs, $0-relative files), not just the exe.
 EXE_PATH="$APP_DIR/$exe"
 if [ "$run_from" = "ram" ]; then
     RAM_DIR="$RUN_DIR/sp16-app/$SP16_APP_ID"
     mkdir -p "$RAM_DIR" 2>/dev/null || true
-    if ! cp "$EXE_PATH" "$RAM_DIR/"; then
-        printf 'SP16_APP_ERR: failed to stage exe in ram\n' >&2
+    if ! cp -R "$APP_DIR/." "$RAM_DIR/" 2>/dev/null; then
+        printf 'SP16_APP_ERR: failed to stage app in ram\n' >&2
         finish_boot "SP16_APP_ERR"
     fi
-    EXE_PATH="$RAM_DIR/$(basename "$exe")"
+    EXE_PATH="$RAM_DIR/$exe"
     chmod 0755 "$EXE_PATH" 2>/dev/null || true
 fi
 
@@ -667,23 +694,63 @@ IFS=$old_ifs
 
 printf 'SP16_APP_STATUS: starting %s\n' "$SP16_APP_ID"
 
-# reset session/k612.boots to 0 + sync once alive
+# k612 boots counter (#22 problem 1): the stock menu reads
+# <session folder>/k612.boots and refuses a 6.12 app after 3
+# auto-starts. Reset ONLY after the app has run well (10 s uptime);
+# resetting at launch would let a crash-looping app clear its own
+# guard. The old $STICK/session path + 0.2 s reset never reached
+# the menu and defeated the loop guard.
 mkdir -p "$STICK/session" 2>/dev/null || true
-printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
-sync 2>/dev/null || true
 
-# launch
-"$EXE_PATH" $args &
+# launch (#22 problem 8): .sh exes run via /bin/sh (FAT has no
+# reliable exec bit/shebang); other exes run directly.
+case "$exe" in
+    *.sh)
+        /bin/sh "$EXE_PATH" $args &
+        ;;
+    *)
+        "$EXE_PATH" $args &
+        ;;
+esac
 app_pid=$!
 
-# wait for alive briefly
-sleep 0.2 2>/dev/null || true
-printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
-sync 2>/dev/null || true
+# After 10 s of uptime with the app still alive, clear the counter.
+# In sandbox mode keep the 0.2 s timing so tests stay fast (the
+# sandbox app exits immediately; wall-clock uptime is meaningless,
+# so in sandbox also touch the file to keep the harness observable).
+if [ "$SANDBOX_MODE" = "1" ]; then
+    sleep 0.2 2>/dev/null || true
+    printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
+    sync 2>/dev/null || true
+else
+    sleep 10 2>/dev/null || true
+fi
+if kill -0 "$app_pid" 2>/dev/null; then
+    printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
+    sync 2>/dev/null || true
+fi
+
+# RT audio tuning (#22-adjacent, Round 8 F49): apply SMP IRQ affinity
+# + prio-90 audio IRQ threads + RT unthrottle before the app starts
+# screens audio. Best-effort: a missing/failing tuner must never
+# block app launch. Sandbox builds host binaries without sched
+# support, so skip there (the sandbox -D__linux__ path is inert).
+if [ "$SANDBOX_MODE" != "1" ] && [ -x /bin/sp16-rt-tune ]; then
+    /bin/sp16-rt-tune --apply >/dev/null 2>&1 || true
+fi
 
 wait $app_pid
 app_rc=$?
 echo "SP16_APP_EXIT: $app_rc"
+# Next-app request (#22 problem 4): /run/sp16-next (app-written)
+# becomes bootmenu.next, taking precedence over the default menu.
+if [ -f "$RUN_DIR/sp16-next" ]; then
+    sp16_next_val=$(cat "$RUN_DIR/sp16-next" 2>/dev/null || printf '')
+    if [ -n "$sp16_next_val" ]; then
+        printf '%s\n' "$sp16_next_val" > "$STICK/bootmenu.next" 2>/dev/null || true
+    fi
+    rm -f "$RUN_DIR/sp16-next" 2>/dev/null || true
+fi
 # cleanup on exit/failure
 if [ ! -f "$STICK/bootmenu.next" ]; then
     printf 'menu\n' > "$STICK/bootmenu.next" 2>/dev/null || true
