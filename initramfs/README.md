@@ -9,3 +9,26 @@ Defines the minimal `musl` / BusyBox rootfs embedded directly inside `kernel/` `
 - **`/init` Bring-Up:** Mounts `devtmpfs`, `proc`, `sysfs`, `devpts`, and `pstore` (`ramoops` @ `0x4FF00000`), enforces `ZERO-FLASH` (aborts with Band `ERR` if `/dev/mtd*`, `ubi*`, or `/dev/mmcblk0*` is mounted RW), and paints `/dev/fb0` Band `4` (`Yellow`, `0xFFE0`).
 - **Network & SSH Telemetry (`eth0`):** Brings up `lo` and `LAN8720A-CP` `eth0` using configured `sp16_ip=` (`${SP16_IP}` or `169.254.16.16/16` fallback), waits up to `6 s` for carrier (`SP16_NET_CARRIER`), starts key-only Dropbear SSH (`-s -g -j -k`), and paints `/dev/fb0` Band `5` (`Green`, `0x07E0`).
 - **Safe Hardware Tooling:** Includes `sp16-fb-postcode`, `sp16-ramoops-probe`, `sp16-rt-tune`, and Wave 8 `sp16-dsf-probe` (`/usr/bin/sp16-dsf-probe`); enforces `ZERO-FLASH` and `INV-MS-WDG` / `H-05` / `INV-MS-BL` blacklists.
+
+## Starting an app (boot contract 0.2)
+When the stock-side boot menu starts a 6.12 app, the command line carries
+`sp16_app=<id> sp16_source=emmc|usb sp16_folder=<rel> sp16_contract=0.2`
+(plus `sp16_splash=`, `sp16_ip=`, `sp16_dev=`, `sp16_dev_http_port=`). Then:
+
+- **`stage3_init.c`** starts **`sp16-wdog`** (`sp16_wdog/`) right after the virtual file systems: it holds
+  `/dev/watchdog` (WDOG1, armed for 60 s by `kexec_ram`) and feeds it. It never writes the magic close `V`;
+  `SIGUSR2` arms a 3 s fallback restart (timeout 1 s, feeding stops). Band 4 is painted only with `sp16_dev=`.
+- **`init`** hands over to **`sp16-app-init.sh`**, which mounts the eMMC FAT (`/dev/mmcblk0p1`) or the first
+  USB disk's first partition read-write on `/mnt/sp16`, shows the splash (**`sp16-splash`**, `splash/`:
+  24/32-bit BMP to the fb in any 16/24/32 bpp format), brings up eth0 (DHCP via **`sp16-udhcpc.sh`**, else
+  `sp16_ip=`, else `169.254.16.16/16`), starts the test-device services listed in `sp16_dev=` (Dropbear with the
+  image's keys + `<session>/ssh/authorized_keys`, `telnetd`, BusyBox `httpd` + **`sp16-status.cgi`**), reads
+  `apps/<id>/app.ini` and runs `exe` with the contract environment (`BOOTMENU_*`, `HOME`,
+  `BOOTMENU_KERNEL=6.12`, `env=` lines).
+- 10 s after the start it writes `<session>/k612.boots` = `0`. When the app exits it writes
+  `<session>/bootmenu.next` (`menu`, or the id the app put in `/run/sp16-next`), syncs, remounts read-only and
+  restarts with `reboot -f`. Logs: console, `/run/sp16-init.log`, `<session>/k612-init.log` (256 KiB cap).
+- Parsers live in **`sp16-bootlib.sh`**; **`selftest-init612.sh`** checks them and the whole flow in
+  `SP16_SANDBOX_MODE=1`; `tools/qemu-init612.sh` boots an image in QEMU with a FAT stick.
+
+Without `sp16_app=` (hand launches, `sp16_qemu_smoke=1`) nothing above runs and the bring-up is unchanged.

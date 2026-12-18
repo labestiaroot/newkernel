@@ -1,0 +1,494 @@
+#!/bin/sh
+# initramfs/sp16-app-init.sh -- start an SP-16 app on Linux 6.12 (boot contract
+# 0.2, section 6.4). /etc/sp16-init.sh execs this (as PID 1) when the command
+# line carries sp16_app=. Order:
+#   1 watchdog keeper (started by /init before this; checked here)
+#   2 storage (eMMC FAT or stick, read-write) so the splash can be read; splash
+#   3 network: DHCP first, else sp16_ip=, else link-local; test-device services
+#   4 apps/<id>/app.ini
+#   5 the app, with the contract environment
+#   6 after 10 s running: k612.boots = 0
+#   7 app gone: bootmenu.next, sync, read-only, restart (reboot -f, watchdog
+#     fallback armed 3 s before)
+# Never writes raw eMMC or NAND: only files inside the FAT volume it mounts.
+# Every failure ends in finish(), never in an exit of PID 1.
+#
+# Test hooks (initramfs/selftest-init612.sh; SP16_SANDBOX_MODE=1 never mounts,
+# opens the watchdog, runs DHCP or restarts): SP16_PROC_ROOT, SP16_SYS_ROOT,
+# SP16_RUN_DIR, SP16_MNT, SP16_FB_DEV, SP16_FB_TOOL, SP16_SPLASH_TOOL,
+# SP16_IP_CMD, SP16_DROPBEAR_BIN, SP16_DROPBEAR_KEYS, SP16_APP_GOOD_SEC,
+# SP16_REBOOT_CMD, SP16_EMMC_DEV.
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
+export PATH
+umask 022
+
+SELF_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+LIB=${SP16_BOOTLIB:-$SELF_DIR/sp16-bootlib.sh}
+# shellcheck source=sp16-bootlib.sh
+. "$LIB" || { echo "SP16_K612_ERR: cannot load $LIB"; while :; do sleep 3600; done; }
+
+SANDBOX=${SP16_SANDBOX_MODE:-0}
+PROC_ROOT=${SP16_PROC_ROOT:-/proc}
+SYS_ROOT=${SP16_SYS_ROOT:-/sys}
+RUN=${SP16_RUN_DIR:-/run}
+MNT=${SP16_MNT:-/mnt/sp16}
+FB_DEV=${SP16_FB_DEV:-/dev/fb0}
+FB_TOOL=${SP16_FB_TOOL:-/bin/sp16-fb-postcode}
+SPLASH_TOOL=${SP16_SPLASH_TOOL:-/bin/sp16-splash}
+WDOG_TOOL=${SP16_WDOG_TOOL:-/bin/sp16-wdog}
+IP_CMD=${SP16_IP_CMD:-ip}
+DROPBEAR_BIN=${SP16_DROPBEAR_BIN:-/usr/sbin/dropbear}
+DROPBEAR_KEYS=${SP16_DROPBEAR_KEYS:-/etc/dropbear/authorized_keys}
+UDHCPC_SCRIPT=${SP16_UDHCPC_SCRIPT:-$SELF_DIR/sp16-udhcpc.sh}
+CGI_SRC=${SP16_CGI_SRC:-$SELF_DIR/sp16-status.cgi}
+EMMC_DEV=${SP16_EMMC_DEV:-/dev/mmcblk0p1}
+GOOD_SEC=${SP16_APP_GOOD_SEC:-10}
+REBOOT_CMD=${SP16_REBOOT_CMD:-reboot -f}
+LOG_CAP=262144
+
+INIT_LOG=$RUN/sp16-init.log
+STATUS=$RUN/sp16-status.json
+APP_LOG=$RUN/sp16-app.log
+NEXT_REQ=$RUN/sp16-next
+BUILD_ID=$(cat "$SELF_DIR/sp16-build-id" 2>/dev/null || echo source)
+
+mkdir -p "$RUN" 2>/dev/null
+SESSION=""        # the session folder once mounted
+SESS_LOG=""       # <session>/k612-init.log while the storage is writable
+MOUNTED=0
+PHASE=start
+APP_PID=""
+NET_DONE=0
+FINISHING=0
+
+# ---- logging: console + RAM always; the session log while writable --------
+_stamp() { cut -d' ' -f1 "$PROC_ROOT/uptime" 2>/dev/null || echo '?'; }
+log() {
+    l="[k612 $(_stamp)] $*"
+    printf '%s\n' "$l"
+    printf '%s\n' "$l" >> "$INIT_LOG" 2>/dev/null
+    [ -n "$SESS_LOG" ] && printf '%s\n' "$l" >> "$SESS_LOG" 2>/dev/null
+    return 0
+}
+# values read on the unit (addresses) go to the console and RAM only
+log_ram() {
+    l="[k612 $(_stamp)] $*"
+    printf '%s\n' "$l"
+    printf '%s\n' "$l" >> "$INIT_LOG" 2>/dev/null
+    return 0
+}
+status() {
+    PHASE=$1
+    sp16_write_status "$STATUS" "$PHASE" "${APP_ID:-}" "$APP_PID" "$PROC_ROOT" "$SYS_ROOT"
+}
+band() {
+    [ "$IS_DEV" = 1 ] || return 0
+    if [ -x "$FB_TOOL" ] && [ -e "$FB_DEV" ]; then
+        "$FB_TOOL" --band "$1" --fb "$FB_DEV" >/dev/null 2>&1 || true
+    fi
+}
+
+# alive PID: running and not a zombie (kill -0 succeeds on zombies; PID 1 only
+# reaps them in wait). Always the real /proc.
+alive() {
+    al_s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    al_s=${al_s##*) }
+    case "$al_s" in Z*|X*|"") return 1 ;; esac
+    return 0
+}
+
+# ---- 7. the end: bootmenu.next, sync, read-only, restart ---------------------
+stop_app() {
+    [ -n "$APP_PID" ] || return 0
+    if alive "$APP_PID" || kill -0 -- "-$APP_PID" 2>/dev/null; then
+        log "stopping the app (process group $APP_PID)"
+        kill -TERM -- "-$APP_PID" 2>/dev/null || kill -TERM "$APP_PID" 2>/dev/null
+        i=0
+        while [ $i -lt 20 ] && kill -0 -- "-$APP_PID" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        kill -KILL -- "-$APP_PID" 2>/dev/null
+    fi
+    wait "$APP_PID" 2>/dev/null
+    return 0
+}
+# kill whatever still has a file open for writing on the mount (not us, not the keeper)
+kill_holders() {
+    kh_keep=$(cat "$RUN/sp16-wdog.pid" 2>/dev/null)
+    for kh_d in "$PROC_ROOT"/[0-9]*; do
+        kh_p=${kh_d##*/}
+        [ "$kh_p" = 1 ] || [ "$kh_p" = $$ ] || [ "$kh_p" = "$kh_keep" ] && continue
+        for kh_f in "$kh_d"/fd/*; do
+            case "$(readlink "$kh_f" 2>/dev/null)" in
+                "$MNT"|"$MNT"/*)
+                    log "storage busy: pid $kh_p ($(cat "$kh_d/comm" 2>/dev/null)): SIGKILL"
+                    kill -KILL "$kh_p" 2>/dev/null
+                    break
+                    ;;
+            esac
+        done
+    done
+}
+make_readonly() {
+    [ "$MOUNTED" = 1 ] || return 0
+    SESS_LOG=""
+    sync
+    if [ "$SANDBOX" = 1 ]; then log "sandbox: would remount $MNT read-only"; return 0; fi
+    mount -o remount,ro "$MNT" 2>/dev/null && { log "$MNT read-only"; return 0; }
+    kill_holders
+    sleep 1
+    sync
+    mount -o remount,ro "$MNT" 2>/dev/null && { log "$MNT read-only"; return 0; }
+    umount "$MNT" 2>/dev/null && { log "$MNT unmounted"; return 0; }
+    log "cannot make $MNT read-only: emergency remount (sysrq u)"
+    echo u > "$PROC_ROOT/sysrq-trigger" 2>/dev/null
+    sleep 1
+    return 0
+}
+restart_unit() {
+    log "SP16_K612_RESTART: reboot -f (watchdog fallback armed: 3 s)"
+    status restarting
+    if [ "$SANDBOX" = 1 ]; then
+        [ -n "${SP16_REBOOT_CMD:-}" ] && $REBOOT_CMD
+        exit 0
+    fi
+    wpid=$(cat "$RUN/sp16-wdog.pid" 2>/dev/null)
+    if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+        kill -USR2 "$wpid" 2>/dev/null
+    else
+        log "no watchdog keeper: relying on reboot -f and the kernel's watchdog"
+    fi
+    sync
+    $REBOOT_CMD
+    log "reboot -f returned ($?): waiting for the watchdog"
+    while :; do sleep 60; done
+}
+# finish NEXT REASON [hold]: the one way out. hold=1 on a test device keeps the
+# remote services up for a while so a failed start can be looked at.
+finish() {
+    [ "$FINISHING" = 1 ] && return 0
+    FINISHING=1
+    f_next=$1; f_reason=$2; f_hold=${3:-0}
+    log "SP16_K612_FINISH: $f_reason (next: $f_next)"
+    status finishing
+    stop_app
+    if [ "$f_hold" = 1 ] && [ "$IS_DEV" = 1 ] && [ "$SANDBOX" != 1 ]; then
+        [ "$NET_DONE" = 1 ] || net_up
+        log "test device: holding 120 s for a look over the network before the restart"
+        band err
+        sleep 120
+    fi
+    if [ "$MOUNTED" = 1 ] && [ -n "$SESSION" ]; then
+        if sp16_write_atomic "$SESSION/bootmenu.next" "$f_next"; then
+            log "SP16_K612_NEXT: bootmenu.next = $f_next"
+        else
+            log "cannot write bootmenu.next"
+        fi
+        if [ -s "$APP_LOG" ] && [ -n "$SESS_LOG" ]; then
+            { echo "---- app output (last 40 lines) ----"; tail -n 40 "$APP_LOG"; echo "----"; } >> "$SESS_LOG" 2>/dev/null
+        fi
+        sync
+    fi
+    make_readonly
+    restart_unit
+}
+
+# ---- 2. storage -------------------------------------------------------------
+find_usb_part() {   # first partition of the first USB disk (or the disk itself)
+    for fu_b in "$SYS_ROOT"/block/sd*; do
+        [ -e "$fu_b" ] || continue
+        case "$(readlink -f "$fu_b" 2>/dev/null)" in */usb*) ;; *) continue ;; esac
+        fu_n=${fu_b##*/}
+        if [ -e "$fu_b/${fu_n}1" ]; then echo "/dev/${fu_n}1"; else echo "/dev/$fu_n"; fi
+        return 0
+    done
+    return 1
+}
+mount_storage() {
+    if [ "$SANDBOX" = 1 ]; then
+        [ -d "$MNT" ] || return 1
+        MOUNTED=1
+        log "sandbox: using $MNT as the $SRC volume"
+        return 0
+    fi
+    ms_dev=""
+    ms_i=0
+    while [ $ms_i -lt 150 ]; do      # 15 s: the eMMC is fast, a stick needs USB enumeration
+        if [ "$SRC" = emmc ]; then
+            [ -b "$EMMC_DEV" ] && ms_dev=$EMMC_DEV
+        else
+            ms_dev=$(find_usb_part) || ms_dev=""
+            [ -n "$ms_dev" ] && [ ! -b "$ms_dev" ] && ms_dev=""
+        fi
+        [ -n "$ms_dev" ] && break
+        sleep 0.1 2>/dev/null || sleep 1
+        ms_i=$((ms_i + 1))
+    done
+    [ -n "$ms_dev" ] || { log "no $SRC volume appeared"; return 1; }
+    mkdir -p "$MNT"
+    if mount -t vfat -o rw,noatime,umask=022 "$ms_dev" "$MNT" 2>/dev/null; then
+        MOUNTED=1
+        log "SP16_K612_MOUNT: $ms_dev ($SRC) on $MNT read-write"
+        return 0
+    fi
+    log "cannot mount $ms_dev as vfat"
+    return 1
+}
+open_session_log() {
+    sl=$SESSION/k612-init.log
+    if [ -f "$sl" ] && [ "$(wc -c < "$sl" 2>/dev/null || echo 0)" -gt $LOG_CAP ]; then
+        mv -f "$sl" "$sl.old" 2>/dev/null || rm -f "$sl"
+    fi
+    { echo "==== 6.12 start, init $BUILD_ID ===="; grep -v 'addr\|SP16_NET' "$INIT_LOG" 2>/dev/null; } >> "$sl" 2>/dev/null && SESS_LOG=$sl
+}
+
+# ---- 3. network -------------------------------------------------------------
+net_up() {
+    NET_DONE=1
+    if [ "$SANDBOX" = 1 ]; then
+        "$IP_CMD" link set eth0 up 2>/dev/null
+        log "sandbox: network skipped (no DHCP)"
+        start_services
+        return 0
+    fi
+    "$IP_CMD" link set lo up 2>/dev/null
+    "$IP_CMD" link set eth0 up 2>/dev/null
+    nu_c=""
+    nu_i=0
+    while [ $nu_i -lt 6 ]; do
+        nu_c=$(cat "$SYS_ROOT/class/net/eth0/carrier" 2>/dev/null)
+        [ "$nu_c" = 1 ] && break
+        sleep 1
+        nu_i=$((nu_i + 1))
+    done
+    nu_how=""
+    if [ "$nu_c" = 1 ] && command -v udhcpc >/dev/null 2>&1 && [ -x "$UDHCPC_SCRIPT" ]; then
+        if udhcpc -i eth0 -f -q -n -t 3 -T 2 -s "$UDHCPC_SCRIPT" >> "$INIT_LOG" 2>&1; then
+            nu_how=dhcp
+        fi
+    fi
+    if [ -z "$nu_how" ]; then
+        nu_cidr=""
+        if [ -n "$CMD_IP" ]; then
+            case "$CMD_IP" in */*) nu_cidr=$CMD_IP ;; *) nu_cidr=$CMD_IP/16 ;; esac
+            sp16_valid_cidr "$nu_cidr" || nu_cidr=""
+        fi
+        if [ -n "$nu_cidr" ]; then nu_how=sp16_ip; else nu_cidr=169.254.16.16/16; nu_how=link-local; fi
+        "$IP_CMD" addr flush dev eth0 2>/dev/null
+        "$IP_CMD" addr add "$nu_cidr" dev eth0 2>/dev/null
+    fi
+    nu_addr=$("$IP_CMD" -4 addr show dev eth0 2>/dev/null | sed -n 's/.*inet \([0-9./]*\).*/\1/p' | head -n 1)
+    log "SP16_K612_NET: eth0 by $nu_how (carrier ${nu_c:-unknown})"
+    log_ram "SP16_NET_UP: eth0 ${nu_addr:-none}"
+    start_services
+}
+sp16_valid_cidr() {
+    case "$1" in */*) ;; *) return 1 ;; esac
+    vc_ip=${1%%/*}; vc_p=${1#*/}
+    case "$vc_p" in ""|*[!0-9]*) return 1 ;; esac
+    [ "${#vc_p}" -le 2 ] && [ "$vc_p" -le 32 ] || return 1
+    case "$vc_ip" in ""|.*|*.|*..*|*[!0-9.]*) return 1 ;; esac
+    vc_old=$IFS; IFS=.; set -f; set -- $vc_ip; set +f; IFS=$vc_old
+    [ $# -eq 4 ] || return 1
+    for vc_o in "$@"; do
+        [ "${#vc_o}" -le 3 ] && [ "$vc_o" -le 255 ] || return 1
+    done
+    return 0
+}
+start_services() {
+    [ "$IS_DEV" = 1 ] || return 0
+    if sp16_list_has "$DEV" ssh; then start_ssh; fi
+    if sp16_list_has "$DEV" telnet; then
+        if [ "$SANDBOX" = 1 ]; then log "sandbox: would start telnetd"
+        elif command -v telnetd >/dev/null 2>&1 && telnetd -p 23 -l /bin/sh; then log "SP16_K612_TELNET: port 23"
+        else log "telnetd failed"; fi
+    fi
+    if sp16_list_has "$DEV" http; then start_http; fi
+}
+start_ssh() {
+    if ! { command -v "$DROPBEAR_BIN" >/dev/null 2>&1 || [ -x "$DROPBEAR_BIN" ]; }; then
+        log "ssh asked but no dropbear in this image"; return 0
+    fi
+    if [ "$SANDBOX" != 1 ]; then
+        mkdir -p /root/.ssh /etc/dropbear && chmod 0700 /root/.ssh
+        : > /root/.ssh/authorized_keys
+        [ -s "$DROPBEAR_KEYS" ] && cat "$DROPBEAR_KEYS" >> /root/.ssh/authorized_keys
+        chmod 0600 /root/.ssh/authorized_keys
+    fi
+    # RAM-only host key (-R); keys only (-s -g); no forwarding (-j -k)
+    if "$DROPBEAR_BIN" -R -s -g -j -k; then
+        log "SP16_K612_SSH: dropbear on port 22"
+        band 5
+    else
+        log "dropbear failed to start"
+    fi
+}
+add_session_keys() {   # contract 7.1: <session>/ssh/authorized_keys, read by 6.12 itself
+    [ "$IS_DEV" = 1 ] && sp16_list_has "$DEV" ssh || return 0
+    [ -s "$SESSION/ssh/authorized_keys" ] || { log "no ssh/authorized_keys in the session folder"; return 0; }
+    [ "$SANDBOX" = 1 ] && { log "sandbox: would add the session's ssh keys"; return 0; }
+    tr -d '\r' < "$SESSION/ssh/authorized_keys" >> /root/.ssh/authorized_keys 2>/dev/null &&
+        log "session ssh keys added"
+}
+start_http() {
+    hp=${HTTP_PORT:-8080}
+    case "$hp" in ""|*[!0-9]*) hp=8080 ;; esac
+    [ "$hp" -ge 1 ] && [ "$hp" -le 65535 ] || hp=8080
+    www=$RUN/www
+    mkdir -p "$www/cgi-bin"
+    cp "$CGI_SRC" "$www/cgi-bin/status" 2>/dev/null && chmod 0755 "$www/cgi-bin/status"
+    printf '<!doctype html><title>SP-16 6.12</title><meta http-equiv="refresh" content="0; url=/cgi-bin/status">\n' > "$www/index.html"
+    if [ "$SANDBOX" = 1 ]; then log "sandbox: would start httpd on $hp"; return 0; fi
+    if command -v httpd >/dev/null 2>&1 && httpd -p "$hp" -h "$www"; then
+        log "SP16_K612_HTTP: status monitor on port $hp"
+    else
+        log "httpd failed"
+    fi
+}
+
+# ============================================================================
+CMDLINE=$(cat "$PROC_ROOT/cmdline" 2>/dev/null)
+APP_ID=$(sp16_cmdline_get "$CMDLINE" sp16_app) || APP_ID=""
+SRC=$(sp16_cmdline_get "$CMDLINE" sp16_source) || SRC=""
+FOLDER=$(sp16_cmdline_get "$CMDLINE" sp16_folder) || FOLDER=""
+SPLASH=$(sp16_cmdline_get "$CMDLINE" sp16_splash) || SPLASH=""
+DEV=$(sp16_cmdline_get "$CMDLINE" sp16_dev) || DEV=""
+HTTP_PORT=$(sp16_cmdline_get "$CMDLINE" sp16_dev_http_port) || HTTP_PORT=""
+CMD_IP=$(sp16_cmdline_get "$CMDLINE" sp16_ip) || CMD_IP=""
+CONTRACT=$(sp16_cmdline_get "$CMDLINE" sp16_contract) || CONTRACT=""
+IS_DEV=0; [ -n "$DEV" ] && IS_DEV=1
+
+log "SP16_K612_INIT: init $BUILD_ID, contract ${CONTRACT:-?}, app '$APP_ID', source '$SRC', folder '$FOLDER'${DEV:+, test device ($DEV)}"
+status start
+
+# ---- 1. watchdog keeper -------------------------------------------------------
+if [ "$SANDBOX" = 1 ]; then
+    log "sandbox: watchdog not opened"
+else
+    wk=$(cat "$RUN/sp16-wdog.pid" 2>/dev/null)
+    if [ -n "$wk" ] && kill -0 "$wk" 2>/dev/null; then
+        log "SP16_K612_WDOG: keeper running (pid $wk)"
+    elif [ -x "$WDOG_TOOL" ] && "$WDOG_TOOL"; then
+        log "SP16_K612_WDOG: keeper started here (pid $(cat "$RUN/sp16-wdog.pid" 2>/dev/null))"
+    else
+        log "SP16_K612_WDOG: no keeper (the kernel keeps feeding until someone opens it)"
+    fi
+fi
+
+# ---- zero-flash: nothing on NAND / raw eMMC may be mounted read-write yet ----
+if awk '{ d = $1; if (d ~ /^ubi[0-9]+:/ || d ~ /^\/dev\/(mtd|ubi|mmcblk0)/) { n = split($4, o, ","); for (i = 1; i <= n; i++) if (o[i] == "rw") bad = 1 } } END { exit bad ? 0 : 1 }' "$PROC_ROOT/mounts" 2>/dev/null; then
+    log "SP16_ZERO_FLASH_VIOLATION before the app start"
+    band err
+    finish menu "flash mounted read-write before start" 1
+fi
+log "SP16_ZERO_FLASH_OK"
+
+# ---- the command line, checked before any path is touched -------------------
+case "$SRC" in emmc|usb) ;; *) finish menu "sp16_source='$SRC' is not emmc or usb" 1 ;; esac
+sp16_valid_folder "$FOLDER" || finish menu "sp16_folder is not a plain relative path" 1
+
+# ---- 2. storage, then the splash --------------------------------------------
+mount_storage || finish menu "the $SRC volume could not be mounted" 1
+FOLDER=${FOLDER%/}
+if [ -n "$FOLDER" ]; then SESSION=$MNT/$FOLDER; else SESSION=$MNT; fi
+[ -d "$SESSION" ] || finish menu "no session folder $SESSION" 1
+open_session_log
+log "session folder $SESSION"
+
+if [ -n "$SPLASH" ]; then
+    if sp16_valid_relpath "$SPLASH" && [ -f "$SESSION/$SPLASH" ]; then
+        if [ -x "$SPLASH_TOOL" ] && "$SPLASH_TOOL" --fb "$FB_DEV" "$SESSION/$SPLASH" >> "$INIT_LOG" 2>&1; then
+            log "SP16_K612_SPLASH: $SPLASH"
+        else
+            log "splash $SPLASH could not be shown"
+        fi
+    else
+        log "splash '$SPLASH' is not a file in the session folder"
+    fi
+fi
+band 4
+
+# ---- 3. network and the test-device services --------------------------------
+net_up
+add_session_keys
+status network
+
+# ---- 4. app.ini --------------------------------------------------------------
+sp16_valid_id "$APP_ID" || finish menu "sp16_app is not a valid app id" 1
+APP_DIR=$SESSION/apps/$APP_ID
+INI=$RUN/app.ini.norm
+[ -d "$APP_DIR" ] || finish menu "no app folder apps/$APP_ID" 1
+sp16_ini_normalize "$APP_DIR/app.ini" "$INI" 2>> "$INIT_LOG"
+rc=$?
+[ $rc -eq 2 ] && finish menu "apps/$APP_ID/app.ini is missing" 1
+[ $rc -eq 3 ] && finish menu "apps/$APP_ID/app.ini has a value over 255 bytes: app skipped" 1
+[ $rc -eq 0 ] || finish menu "apps/$APP_ID/app.ini could not be read" 1
+
+NAME=$(sp16_ini_get "$INI" name) || NAME=""
+EXE=$(sp16_ini_get "$INI" exe) || EXE=""
+ARGS=$(sp16_ini_get "$INI" args) || ARGS=""
+KERNEL=$(sp16_ini_get "$INI" kernel) || KERNEL=stock
+if DATA_V=$(sp16_ini_get "$INI" data); then HAS_DATA=1; else HAS_DATA=0; DATA_V=""; fi
+log "SP16_K612_APPINI: name '$NAME', exe '$EXE', kernel '$KERNEL'${ARGS:+, args '$ARGS'}"
+[ -n "$NAME" ] || finish menu "app.ini has no name=" 1
+[ "$KERNEL" = 6.12 ] || finish menu "app.ini says kernel=$KERNEL, not 6.12" 1
+sp16_valid_exe "$EXE" || finish menu "exe='$EXE' is not a path inside the app folder" 1
+[ -f "$APP_DIR/$EXE" ] || finish menu "exe $EXE not found in the app folder" 1
+DATA_DIR=$(sp16_data_dir "$SESSION" "$APP_ID" "$DATA_V" "$HAS_DATA") || finish menu "data='$DATA_V' is not a plain relative path" 1
+if [ "$DATA_DIR" = none ]; then
+    APP_HOME=$RUN/home-$APP_ID
+else
+    APP_HOME=$DATA_DIR
+fi
+mkdir -p "$APP_HOME" 2>/dev/null || finish menu "cannot make the data folder" 1
+
+# ---- 5. start the app ----------------------------------------------------------
+rm -f "$NEXT_REQ"
+: > "$APP_LOG"
+(
+    cd "$APP_DIR" || exit 127
+    export BOOTMENU_UNIT=sp16 BOOTMENU_APP_ID="$APP_ID" BOOTMENU_APP_DIR="$APP_DIR" \
+        BOOTMENU_STICK="$SESSION" HOME="$APP_HOME" BOOTMENU_KERNEL=6.12
+    # env= lines (repeatable): NAME=value with ${STICK} and ${APP_DIR} replaced
+    sp16_ini_all "$INI" env > "$RUN/app.env" 2>/dev/null
+    while IFS= read -r ev; do
+        en=${ev%%=*}
+        [ "$en" != "$ev" ] && sp16_valid_env_name "$en" || { echo "sp16: env line ignored: $ev"; continue; }
+        case "$en" in BOOTMENU_*|HOME) echo "sp16: env $en cannot be overridden"; continue ;; esac
+        export "$en=$(sp16_subst "${ev#*=}" "$SESSION" "$APP_DIR")"
+    done < "$RUN/app.env"
+    set -f
+    # args: split on white space (no quoting), as the menu does
+    case "$EXE" in
+        *.sh) exec setsid /bin/sh "$APP_DIR/$EXE" $ARGS ;;
+        *) exec setsid "$APP_DIR/$EXE" $ARGS ;;
+    esac
+) < /dev/null >> "$APP_LOG" 2>&1 &
+APP_PID=$!
+log "SP16_K612_APP_START: $APP_ID pid $APP_PID (HOME $APP_HOME)"
+status running
+
+# ---- 6. running well after GOOD_SEC: k612.boots = 0 ---------------------------
+t=0
+CONFIRMED=0
+while alive "$APP_PID"; do
+    if [ "$CONFIRMED" = 0 ] && [ $t -ge "$GOOD_SEC" ]; then
+        CONFIRMED=1
+        if sp16_write_atomic "$SESSION/k612.boots" 0; then
+            sync
+            log "SP16_K612_BOOTS_RESET: k612.boots = 0 after ${GOOD_SEC} s"
+        else
+            log "cannot write k612.boots"
+        fi
+    fi
+    sleep 1
+    t=$((t + 1))
+done
+wait "$APP_PID"
+APP_RC=$?
+log "SP16_K612_APP_EXIT: rc $APP_RC after about ${t} s"
+[ -s "$APP_LOG" ] && tail -n 20 "$APP_LOG" | sed 's/^/  app: /'
+
+# ---- 7. back to stock ------------------------------------------------------------
+NEXT=$(sp16_read_next "$NEXT_REQ")
+[ -f "$NEXT_REQ" ] && log "the app asked for: $NEXT"
+finish "$NEXT" "app exited (rc $APP_RC)"
