@@ -3,6 +3,7 @@
 0001-asoc-ak4458-add-ak4452-compatible.patch
 0034-arm-smp-hint-while-waiting-for-stoppers.patch
 0002-watchdog-imx2-wdt-ping-when-running.patch
+0035-arm-smp-hint-after-stop-ipi.patch
 0003-asoc-ak4458-sp16-stock-codec-setup.patch
 0004-asoc-fsl-ssi-fixed-baudclk.patch
 0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch
