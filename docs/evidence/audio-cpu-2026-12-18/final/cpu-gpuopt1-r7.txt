@@ -1,0 +1,23 @@
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_GPU=0
+image=zImage-gpuopt1
+6.12.120-sp16
+env: SP16_AUTOPLAY=30 SP16_GPU=0 SP16_APROF=1  gpu  audio 314
+temp 47961
+mmdc 4s: busy 44.0% of 2112 M cycles, read 265.5 MB/s, write 49.7 MB/s
+1938024452 cycles  942732967 instructions  12904420 cache-misses  
+== cpu1
+cpu 34.5  cpu0 55.3  cpu1 49.0  cpu2 13.3  cpu3 17.9  | gl thread 0.0% of a core
+total 709.6 total 702.9 
+frame cpu-fb 5.0s: HOME n 194 paint 5.11/6.00/9.14 present 0.30/0.50/0.77 ms (avg/p95/max) | imx_thermal_zone 47.4 C | reopens main 0 phones 0 loop 0 capture 0
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 195 (3242176 px), flush whole 0 (0 px) boxed 195 (12168320 px)
+temp 47961
+mmdc 4s: busy 44.3% of 2112 M cycles, read 270.1 MB/s, write 50.3 MB/s
+1938758395 cycles  943850192 instructions  12918493 cache-misses  
+== cpu2
+cpu 34.7  cpu0 54.9  cpu1 49.6  cpu2 12.5  cpu3 19.1  | gl thread 0.0% of a core
+total 703.5 total 698.9 
+frame cpu-fb 5.0s: HOME n 196 paint 5.16/6.20/10.13 present 0.31/0.50/3.31 ms (avg/p95/max) | imx_thermal_zone 47.4 C | reopens main 0 phones 0 loop 0 capture 0
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 195 (3242176 px), flush whole 0 (0 px) boxed 195 (12168320 px)
+temp 48531
+runner    1806 alive, state: app sp16app
+3.0.101-2790-gc248ed7
