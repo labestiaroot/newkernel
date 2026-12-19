@@ -14,5 +14,5 @@
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
 0021-dma-imx-sdma-count-cyclic-faults.patch
 0025-dma-imx-sdma-guard-cyclic-completion.patch
-0028-alsa-avoid-common-period-divisions.patch
 0029-dma-imx-sdma-check-startup-errors.patch
+0028-alsa-avoid-common-period-divisions.patch
