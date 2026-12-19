@@ -1,0 +1,67 @@
+Subject: dmaengine: imx-sdma: allow a local one-shot for cached SSI drains
+
+An unpinned absolute timer can migrate to another CPU for the stop
+interval. Allow a local timer for retained two-period SP-16 SSI rings.
+Preserve the confirmed stop deadline, slack and IRQ synchronization.
+The worker path stays unpinned. Keep the option off by default since
+a caller on an isolated CPU may incur an extra local timer interrupt.
+
+---
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -49,6 +49,10 @@
+ static bool ssi_ring_cache;
+ module_param(ssi_ring_cache, bool, 0444);
+ MODULE_PARM_DESC(ssi_ring_cache, "Reuse drained two-period SSI rings on SP-16");
++
++static bool ssi_local_timer;
++module_param(ssi_local_timer, bool, 0444);
++MODULE_PARM_DESC(ssi_local_timer, "Keep SP-16 cached SSI drain timers on the calling CPU");
+ 
+ /* SDMA registers */
+ #define SDMA_H_C0PTR		0x000
+@@ -1230,15 +1234,14 @@
+ 	return 0;
+ }
+ 
+-static void sdma_wait_ssi_stop(ktime_t stopped)
++static void sdma_wait_ssi_stop(ktime_t stopped, enum hrtimer_mode mode)
+ {
+ 	ktime_t deadline = ktime_add_us(stopped, 1000);
+ 
+ 	/* Keep the full one BD drain, including across early wakeups. */
+ 	while (ktime_before(ktime_get(), deadline)) {
+ 		__set_current_state(TASK_UNINTERRUPTIBLE);
+-		if (!schedule_hrtimeout_range(&deadline, 100 * NSEC_PER_USEC,
+-					      HRTIMER_MODE_ABS))
++		if (!schedule_hrtimeout_range(&deadline, 100 * NSEC_PER_USEC, mode))
+ 			break;
+ 	}
+ }
+@@ -1266,7 +1269,7 @@
+ 		return;
+ 
+ 	if (stopped)
+-		sdma_wait_ssi_stop(stopped);
++		sdma_wait_ssi_stop(stopped, HRTIMER_MODE_ABS);
+ 	else
+ 		usleep_range(1000, 2000);
+ 
+@@ -1356,8 +1359,15 @@
+ 	if (!stopped)
+ 		return;
+ 
++	/*
++	 * Only a confirmed, retained SP-16 ring can reach this wait.
++	 * A local one-shot can avoid a remote timer and cross-CPU wakeup.
++	 * Keep the worker, interrupt routing and drain interval unchanged.
++	 */
++	sdma_wait_ssi_stop(stopped, ssi_local_timer ? HRTIMER_MODE_ABS_PINNED :
++						     HRTIMER_MODE_ABS);
++
+ 	/* A detached descriptor can still be referenced by a cyclic IRQ. */
+-	sdma_wait_ssi_stop(stopped);
+ 	synchronize_irq(sdmac->sdma->irq);
+ 
+ 	spin_lock_irqsave(&sdmac->vc.lock, flags);
