@@ -1,0 +1,46 @@
+Subject: [PATCH] dmaengine: imx-sdma: check the active cookie before walking the issued list
+
+Cyclic audio queries the active transfer on every period. Look it up
+directly while holding vc.lock. Keep the list walk for queued cookies.
+Take the status and cookie snapshot under the same lock so a completion
+on IRQ restore cannot mix the next status with the previous residue.
+
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -1888,11 +1888,14 @@
+ 
+ 	spin_lock_irqsave(&sdmac->vc.lock, flags);
+ 
+-	vd = vchan_find_desc(&sdmac->vc, cookie);
+-	if (vd)
+-		desc = to_sdma_desc(&vd->tx);
+-	else if (sdmac->desc && sdmac->desc->vd.tx.cookie == cookie)
++	/* sdma_start_desc() removes the active descriptor from desc_issued. */
++	if (sdmac->desc && sdmac->desc->vd.tx.cookie == cookie) {
+ 		desc = sdmac->desc;
++	} else {
++		vd = vchan_find_desc(&sdmac->vc, cookie);
++		if (vd)
++			desc = to_sdma_desc(&vd->tx);
++	}
+ 
+ 	if (desc) {
+ 		if (sdmac->flags & IMX_DMA_SG_LOOP)
+@@ -1904,12 +1907,13 @@
+ 		residue = 0;
+ 	}
+ 
+-	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+-
++	/* Sample status and cookies with the residue, before IRQs resume. */
++	ret = sdmac->status;
+ 	dma_set_tx_state(txstate, chan->completed_cookie, chan->cookie,
+ 			 residue);
+-
+-	return sdmac->status;
++	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
++
++	return ret;
+ }
+ 
+ static void sdma_issue_pending(struct dma_chan *chan)
