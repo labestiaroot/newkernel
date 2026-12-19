@@ -5,6 +5,15 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run full CI or only warm the shared Mainline 6.12 ccache on main"
+        required: false
+        default: full
+        type: choice
+        options:
+          - full
+          - warm-ccache-6-12
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -12,6 +21,7 @@ concurrency:
 
 permissions:
   contents: read
+  packages: read
   pull-requests: read
 
 jobs:
@@ -34,6 +44,7 @@ jobs:
         id: path-gates
         env:
           EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_MODE: ${{ inputs.mode }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -77,6 +88,21 @@ jobs:
 
           def main():
               event = os.environ.get("EVENT_NAME", "")
+              dispatch_mode = os.environ.get("DISPATCH_MODE", "").strip()
+              if event == "workflow_dispatch" and dispatch_mode == "warm-ccache-6-12":
+                  out("run_stock_and_loader", False)
+                  out("run_kernel_6_12", True)
+                  out("run_sanitizers", False)
+                  lines = [
+                      "### CI path gates",
+                      "- Mode: **warm-ccache-6-12**",
+                      "- run_stock_and_loader: **false**",
+                      "- run_kernel_6_12: **true**",
+                      "- run_sanitizers: **false**",
+                  ]
+                  print("\n".join(lines))
+                  summary(lines)
+                  return
               if event not in ("pull_request", "push"):
                   set_all(True, f"event {event} runs full certification")
                   return
@@ -287,15 +313,15 @@ jobs:
   tests:
     name: Repository test suite
     needs: [lint, cleanroom]
+    if: needs.lint.outputs.run_stock_and_loader != 'true' || needs.lint.outputs.run_kernel_6_12 != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install host and cross-toolchain test dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi device-tree-compiler
-          gcc --version
       - name: Build Stage 2-5 diagnostic and RT host tools
         run: |
           make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
@@ -368,12 +394,13 @@ jobs:
     if: needs.lint.outputs.has_stock_kbuild == 'true' && needs.lint.outputs.run_stock_and_loader == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    container:
+      image: ghcr.io/labestiaroot/newkernel-stock-3-0-101:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install ARMv7 toolchain and Kbuild dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi bc bison flex libelf-dev libssl-dev kmod xz-utils
       - name: Cache Linux 3.0.101 source tarball
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -409,12 +436,13 @@ jobs:
     if: ${{ always() && needs.lint.outputs.has_loader == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' && needs.stock-kbuild.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    container:
+      image: ghcr.io/labestiaroot/newkernel-stock-3-0-101:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install ARMv7 toolchain and Kbuild dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi bc bison flex libelf-dev libssl-dev kmod xz-utils
       - name: Cache Linux 3.0.101 source tarball
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -457,19 +485,23 @@ jobs:
     if: needs.lint.outputs.has_kernel == 'true' && needs.lint.outputs.run_kernel_6_12 == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    container:
+      image: ghcr.io/labestiaroot/newkernel-mainline-6-12:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     env:
+      CCACHE_DIR: /tmp/sp16-ccache
       CCACHE_COMPILERCHECK: content
       CCACHE_NOHASHDIR: '1'
       CCACHE_BASEDIR: /tmp/sp16-nk-work
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPRESS: '1'
       CCACHE_COMPRESSLEVEL: '6'
+      CCACHE_SLOPPINESS: time_macros,file_macro
+      KBUILD_BUILD_TIMESTAMP: '1970-01-01 00:00:00 UTC'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install ARMv7 hard-float toolchain and kernel build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross linux-libc-dev-armhf-cross bc bison flex cpio device-tree-compiler libelf-dev libssl-dev xz-utils ccache file
       - name: Cache Linux 6.12 LTS source tarball
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -480,13 +512,14 @@ jobs:
       - name: Cache kernel ccache objects
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ~/.ccache
+          path: /tmp/sp16-ccache
           key: mainline-6.12-ccache-${{ hashFiles('kernel/configs/**', 'kernel/upstream-ref.lock.json') }}-${{ github.sha }}
           restore-keys: |
             mainline-6.12-ccache-${{ hashFiles('kernel/configs/**', 'kernel/upstream-ref.lock.json') }}-
             mainline-6.12-ccache-
       - name: Build Mainline 6.12 LTS kernel, appended DTB, and initramfs
         run: |
+          mkdir -p "$CCACHE_DIR"
           ccache -z
           WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
           [ -s out/zImage-sp16-dtb ]
@@ -495,6 +528,7 @@ jobs:
           echo "out/zImage-sp16-dtb size: ${zimage_size} bytes (max: 16777216)"
           [ "$zimage_size" -le 16777216 ]
           ls -lh out/
+          ccache -s
           {
             echo "### Mainline 6.12 ccache statistics"
             echo '```'
@@ -518,6 +552,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi device-tree-compiler kmod
       - name: Download Stage 0 hello_probe.ko artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -533,10 +571,6 @@ jobs:
         with:
           name: stage3-mainline-6-12-zimage-dtb
           path: out
-      - name: Install toolchain, DTC, and kmod verification dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi device-tree-compiler kmod
       - name: Build Stage 2-5 diagnostic and RT host tools
         run: |
           make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
@@ -566,9 +600,14 @@ jobs:
   qemu-smoke:
     name: Wave 4 QEMU smoke test
     needs: [lint, cleanroom, kernel-6-12]
-    if: ${{ always() && needs.lint.outputs.has_qemu_smoke == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' && needs.kernel-6-12.result == 'success' }}
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.mode != 'warm-ccache-6-12') && needs.lint.outputs.has_qemu_smoke == 'true' && needs.lint.result == 'success' && needs.cleanroom.result == 'success' && needs.kernel-6-12.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    container:
+      image: ghcr.io/labestiaroot/newkernel-mainline-6-12:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download Stage 3 Mainline 6.12 LTS artifacts
@@ -576,10 +615,6 @@ jobs:
         with:
           name: stage3-mainline-6-12-zimage-dtb
           path: out
-      - name: Install QEMU ARM emulator
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-arm
       - name: Run 2 consecutive live ARMv7 QEMU smoke boots
         run: |
           ulimit -c 0
@@ -600,3 +635,76 @@ jobs:
             echo "| Boot 1 | ${boot1_sec} | **PASS** |"
             echo "| Boot 2 | ${boot2_sec} | **PASS** |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [lint, cleanroom, tests, sanitizers, stock-kbuild, loader, kernel-6-12, qemu-smoke, artifact-verify]
+    if: always()
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      DISPATCH_MODE: ${{ inputs.mode }}
+      RES_LINT: ${{ needs.lint.result }}
+      RES_CLEANROOM: ${{ needs.cleanroom.result }}
+      RES_TESTS: ${{ needs.tests.result }}
+      RES_SANITIZERS: ${{ needs.sanitizers.result }}
+      RES_STOCK_KBUILD: ${{ needs.stock-kbuild.result }}
+      RES_LOADER: ${{ needs.loader.result }}
+      RES_KERNEL_6_12: ${{ needs.kernel-6-12.result }}
+      RES_QEMU_SMOKE: ${{ needs.qemu-smoke.result }}
+      RES_ARTIFACT_VERIFY: ${{ needs.artifact-verify.result }}
+    steps:
+      - name: Evaluate CI gate
+        run: |
+          {
+            echo "### CI Gate"
+            echo ""
+            echo "| Job | Result |"
+            echo "| :--- | :--- |"
+            echo "| lint | $RES_LINT |"
+            echo "| cleanroom | $RES_CLEANROOM |"
+            echo "| tests | $RES_TESTS |"
+            echo "| sanitizers | $RES_SANITIZERS |"
+            echo "| stock-kbuild | $RES_STOCK_KBUILD |"
+            echo "| loader | $RES_LOADER |"
+            echo "| kernel-6-12 | $RES_KERNEL_6_12 |"
+            echo "| qemu-smoke | $RES_QEMU_SMOKE |"
+            echo "| artifact-verify | $RES_ARTIFACT_VERIFY |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          fail=0
+          if [ "$RES_LINT" != "success" ] || [ "$RES_CLEANROOM" != "success" ]; then
+            echo "::error::lint or cleanroom did not succeed (lint=$RES_LINT cleanroom=$RES_CLEANROOM)"
+            fail=1
+          fi
+
+          for pair in \
+            "lint:$RES_LINT" \
+            "cleanroom:$RES_CLEANROOM" \
+            "tests:$RES_TESTS" \
+            "sanitizers:$RES_SANITIZERS" \
+            "stock-kbuild:$RES_STOCK_KBUILD" \
+            "loader:$RES_LOADER" \
+            "kernel-6-12:$RES_KERNEL_6_12" \
+            "qemu-smoke:$RES_QEMU_SMOKE" \
+            "artifact-verify:$RES_ARTIFACT_VERIFY"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::job $job result is '$res' (expected success or skipped)"
+              fail=1
+            fi
+          done
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DISPATCH_MODE" = "warm-ccache-6-12" ]; then
+            if [ "$RES_KERNEL_6_12" != "success" ]; then
+              echo "::error::warm-ccache-6-12 requires kernel-6-12 to succeed (got $RES_KERNEL_6_12)"
+              fail=1
+            fi
+          elif [ "$RES_TESTS" != "success" ] && [ "$RES_ARTIFACT_VERIFY" != "success" ]; then
+            echo "::error::neither tests nor artifact-verify succeeded (tests=$RES_TESTS artifact-verify=$RES_ARTIFACT_VERIFY)"
+            fail=1
+          fi
+
+          exit "$fail"
