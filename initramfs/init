@@ -187,10 +187,14 @@ SP16_SOURCE=""
 SP16_FOLDER=""
 SP16_DEV_MODE=0
 SMOKE=0
+AUDIO_IRQS=0
 NET_CIDR=""
 set -f
 for tok in $CMDLINE; do
     case "$tok" in
+        sp16_audio_irqs=1)
+            AUDIO_IRQS=1
+            ;;
         sp16_ip=*)
             NET_CIDR=${tok#sp16_ip=}
             ;;
@@ -215,6 +219,11 @@ for tok in $CMDLINE; do
     esac
 done
 set +f
+
+# Optional early routing. Keep the normal boot path if the topology differs.
+if [ "$AUDIO_IRQS" = 1 ] && [ "$SANDBOX_MODE" = 0 ] && [ "$PROC_ROOT" = /proc ]; then
+    /bin/sp16-audio-irqs --apply || echo 'SP16_AUDIO_IRQ_WARN: check affinity' >&2
+fi
 
 if [ -z "$NET_CIDR" ] && [ -n "${SP16_IP:-}" ]; then
     NET_CIDR=$SP16_IP

@@ -124,6 +124,9 @@ chmod 0755 "$ROOTFS_DIR/bin/sp16-rt-tune"
     -o "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
 chmod 0755 "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
 
+cp "$SCRIPT_DIR/rt_audio/sp16-audio-irqs" "$ROOTFS_DIR/bin/sp16-audio-irqs"
+chmod 0755 "$ROOTFS_DIR/bin/sp16-audio-irqs"
+
 # 3. Stage optional validated ARMv7 userspace binaries (BusyBox / Dropbear)
 if [ -n "$SP16_ARM_BUSYBOX" ]; then
     verify_arm32_binary "$SP16_ARM_BUSYBOX" "SP16_ARM_BUSYBOX"
