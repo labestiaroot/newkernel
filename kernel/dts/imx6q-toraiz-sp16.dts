@@ -26,7 +26,7 @@
 
 	chosen {
 		stdout-path = &uart1;
-		bootargs = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs";
+		bootargs = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2";
 	};
 
 	memory@10000000 {

@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1341,6 +1342,16 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
             self.assertTrue(tmpfs_calls, msg=f"calls={calls}")
             self.assertTrue(any("size=128m" in c for c in tmpfs_calls), msg=f"calls={calls}")
 
+    def _insmod_cmdline(self, call: str) -> str:
+        lines = [arg.removeprefix("cmdline=") for arg in shlex.split(call) if arg.startswith("cmdline=")]
+        self.assertEqual(len(lines), 1, msg=call)
+        return lines[0]
+
+    def _assert_generated_workqueue(self, call: str) -> None:
+        args = self._insmod_cmdline(call).split()
+        self.assertEqual([arg for arg in args if arg.startswith("workqueue.unbound_cpus=")],
+                         ["workqueue.unbound_cpus=0-2"])
+
     def test_fb_paddr_forwarded(self) -> None:
         with robust_tempdir() as tmpdir:
             paths = self._create_sandbox(Path(tmpdir))
@@ -1369,6 +1380,8 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
                 "SP16_SKIP_UNAME_CHECK": "0",
                 "SP16_UNAME_R": "",
                 "SP16_FB_TOOL": POSIX.to_posix(fb_tool),
+                "SP16_CMDLINE": "",
+                "SP16_SYS_NET_ROOT": "",
                 "SHIM_LOG": POSIX.to_posix(paths["log"]),
             }
             proc = POSIX.run(["sh", POSIX.to_posix(LAUNCH_SCRIPT)], env_vars=env_vars, cwd=paths["app"])
@@ -1376,8 +1389,20 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr + paths["console"].read_text(encoding="utf-8"))
             insmod_calls = [c for c in calls if c.startswith("insmod ")]
             self.assertEqual(len(insmod_calls), 1)
+            self._assert_generated_workqueue(insmod_calls[0])
             self.assertIn("sp16_fb_paddr=0x18800000", insmod_calls[0])
             self.assertIn("atags_addr=0", insmod_calls[0])
+
+            # The framebuffer address is still appended to a custom command line.
+            custom = self._create_sandbox(Path(tmpdir) / "override")
+            shutil.copy2(fb_tool, custom["app"] / fb_tool.name)
+            with (custom["app"] / "SHA256SUMS.txt").open("ab") as manifest:
+                manifest.write(f"{hashlib.sha256(fb_tool.read_bytes()).hexdigest()}  {fb_tool.name}\n".encode())
+            override = "console=ttymxc0,115200 quiet"
+            proc, calls = self._run_launch(custom, cmdline=override)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            insmod = next(c for c in calls if c.startswith("insmod "))
+            self.assertEqual(self._insmod_cmdline(insmod), f"{override} sp16_fb_paddr=0x18800000")
 
     def test_wave7b_bootmenu_tmp_quiesce_eth0_quiesce_and_atags_zero(self) -> None:
         base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1431,6 +1456,7 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
                 "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
                 "SP16_BOOTMENU_TMP_DIR": POSIX.to_posix(bm_tmp),
                 "SP16_SYS_NET_ROOT": POSIX.to_posix(sys_net),
+                "SP16_CMDLINE": "",
                 "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
                 "SP16_SKIP_UNAME_CHECK": "0",
                 "SP16_UNAME_R": "",
@@ -1454,11 +1480,14 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
             self.assertIn("atags_addr=0", insmod_call)
             self.assertIn("nohz_full=3 rcu_nocbs=3", insmod_call)
             self.assertIn(expected_fec_arg, insmod_call)
+            self._assert_generated_workqueue(insmod_call)
 
         # 2. Fallback when ifconfig fails: ip link set eth0 down executes before remount,ro
         with robust_tempdir() as sandbox:
             paths, bm_tmp, sys_net = _setup_net_and_tmp(sandbox, clean_mac + "\n")
+            override = "console=ttymxc0,115200 workqueue.unbound_cpus=0"
             env_vars = {
+                "SP16_CMDLINE": override,
                 "PATH": f"{POSIX.to_posix(paths['bin'])}:{base_path}",
                 "BOOTMENU_UNIT": "sp16",
                 "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
@@ -1479,6 +1508,8 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
             proc = POSIX.run(["sh", POSIX.to_posix(LAUNCH_SCRIPT)], env_vars=env_vars, cwd=paths["app"])
             self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
             calls = [ln.strip() for ln in paths["log"].read_text(encoding="utf-8").splitlines() if ln.strip()]
+            insmod = next(c for c in calls if c.startswith("insmod "))
+            self.assertEqual(self._insmod_cmdline(insmod), f"{override} {expected_fec_arg}")
             self.assertIn("ifconfig eth0 down", calls)
             self.assertIn("ip link set eth0 down", calls)
             self.assertLess(
