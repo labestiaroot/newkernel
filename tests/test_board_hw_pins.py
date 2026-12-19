@@ -247,24 +247,38 @@ class TestSwitchableLinesDts(unittest.TestCase):
                     "MX6QDL_PAD_GPIO_5__GPIO1_IO05"):
             self.assertRegex(dts, re.escape(pad) + r"\s+0x130b0")
 
-    def test_compiled_dtb_when_headers_present(self) -> None:
+    def _compile_tree(self, source: Path) -> str:
         linux = find_linux_src()
         if linux is None or shutil.which("dtc") is None or shutil.which("cpp") is None:
             self.skipTest("kernel headers (SP16_WORK_DIR) or dtc not available")
         imx_dts = linux / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx"
         with robust_tempdir() as sandbox:
-            pre = sandbox / "sp16.pre.dts"
-            dtb = sandbox / "sp16.dtb"
+            pre = sandbox / "board.pre.dts"
+            dtb = sandbox / "board.dtb"
             cpp = run(
-                ["cpp", "-nostdinc", f"-I{linux / 'include'}", f"-I{imx_dts}", f"-I{DTS_PATH.parent}",
-                 "-undef", "-x", "assembler-with-cpp", str(DTS_PATH), "-o", str(pre)]
+                ["cpp", "-nostdinc", f"-I{linux / 'include'}", f"-I{imx_dts}", f"-I{source.parent}",
+                 "-undef", "-x", "assembler-with-cpp", str(source), "-o", str(pre)]
             )
             self.assertEqual(cpp.returncode, 0, msg=cpp.stderr)
             comp = run(["dtc", "-I", "dts", "-O", "dtb", "-q", "-o", str(dtb), str(pre)])
             self.assertEqual(comp.returncode, 0, msg=comp.stderr)
             dec = run(["dtc", "-I", "dtb", "-O", "dts", "-q", str(dtb)])
             self.assertEqual(dec.returncode, 0, msg=dec.stderr)
-            tree = dec.stdout
+            return dec.stdout
+
+    def test_djs_tree_keeps_unverified_controllers_disabled(self) -> None:
+        tree = self._compile_tree(DTS_PATH.with_name("imx6q-djs1000.dts"))
+        self.assertIn('model = "Pioneer DJ DJS-1000";', tree)
+        for node in (
+            "nand-controller@112000", "mmc@2198000", "ethernet@2188000",
+            "i2c@21a0000", "i2c@21a4000", "serial@2020000",
+        ):
+            with self.subTest(node=node):
+                block = extract_block(tree, node + " {")
+                self.assertIn('status = "disabled";', block.split("{", 2)[1])
+
+    def test_compiled_dtb_when_headers_present(self) -> None:
+        tree = self._compile_tree(DTS_PATH)
         for name, (_ctl, node, hog, line) in LINES.items():
             ctl_block = extract_block(tree, node)
             self._assert_hog(extract_block(ctl_block, hog), line, name, compiled=True)
