@@ -11,7 +11,14 @@ A completed cookie with a state buffer now takes the channel lock.
 
 --- a/drivers/dma/imx-sdma.c
 +++ b/drivers/dma/imx-sdma.c
-@@ -1882,17 +1882,28 @@
+@@ -1876,40 +1876,52 @@
+ 				      struct dma_tx_state *txstate)
+ {
+ 	struct sdma_channel *sdmac = to_sdma_chan(chan);
+-	struct sdma_desc *desc = NULL;
++	struct sdma_desc *desc;
+ 	u32 residue;
+ 	struct virt_dma_desc *vd;
  	enum dma_status ret;
  	unsigned long flags;
  
@@ -27,33 +34,48 @@ A completed cookie with a state buffer now takes the channel lock.
  
 -	vd = vchan_find_desc(&sdmac->vc, cookie);
 -	if (vd)
--		desc = to_sdma_desc(&vd->tx);
--	else if (sdmac->desc && sdmac->desc->vd.tx.cookie == cookie)
 +	/*
 +	 * The IRQ completes the active cookie and replaces desc under
 +	 * this same lock. A matching active transfer needs no list walk
 +	 * or second cookie snapshot on each audio period.
 +	 */
 +	if (likely(sdmac->desc && sdmac->desc->vd.tx.cookie == cookie)) {
- 		desc = sdmac->desc;
++		desc = sdmac->desc;
 +	} else {
 +		ret = dma_cookie_status(chan, cookie, txstate);
 +		if (ret == DMA_COMPLETE)
 +			goto unlock;
 +
 +		vd = vchan_find_desc(&sdmac->vc, cookie);
-+		if (vd)
-+			desc = to_sdma_desc(&vd->tx);
-+	}
- 
- 	if (desc) {
- 		if (sdmac->flags & IMX_DMA_SG_LOOP)
-@@ -1904,12 +1915,13 @@
- 		residue = 0;
- 	}
- 
++		if (!vd) {
++			/* dma_cookie_status() already reported zero residue. */
++			ret = sdmac->status;
++			goto unlock;
++		}
+ 		desc = to_sdma_desc(&vd->tx);
+-	else if (sdmac->desc && sdmac->desc->vd.tx.cookie == cookie)
+-		desc = sdmac->desc;
+-
+-	if (desc) {
+-		if (sdmac->flags & IMX_DMA_SG_LOOP)
+-			residue = (desc->num_bd - desc->buf_ptail) *
+-				desc->period_len - desc->chn_real_count;
+-		else
+-			residue = desc->chn_count - desc->chn_real_count;
+-	} else {
+-		residue = 0;
+-	}
+-
 -	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
 -
++	}
++
++	if (sdmac->flags & IMX_DMA_SG_LOOP)
++		residue = (desc->num_bd - desc->buf_ptail) *
++			desc->period_len - desc->chn_real_count;
++	else
++		residue = desc->chn_count - desc->chn_real_count;
++
 +	ret = sdmac->status;
  	dma_set_tx_state(txstate, chan->completed_cookie, chan->cookie,
  			 residue);
