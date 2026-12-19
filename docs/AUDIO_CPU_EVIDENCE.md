@@ -327,7 +327,7 @@ Differences under about 25 µs between single boots are not established.
 
 ### 6.1 Test project
 
-"Test Project A" is a user project on the unit's eMMC (`/mnt/emmc/PIONEER DJ SAMPLER/Projects/Test Project A.prj`). It is not published: it holds third-party sample-pack names. Its structure:
+"Test Project A" is a user project on the unit's eMMC (file name withheld; identified by the sha256 below). It is not published: it holds third-party sample-pack names. Its structure:
 
 | Item | Value |
 | :--- | :--- |
