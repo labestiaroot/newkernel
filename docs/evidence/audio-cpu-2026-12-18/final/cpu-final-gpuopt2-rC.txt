@@ -1,0 +1,51 @@
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_GPU=0
+image=zImage-gpuopt2
+6.12.120-sp16
+MMDC0 MDMISC   0x018 = 40011740
+MMDC0 MAARCR   0x400 = 514201f0
+MMDC0 MAPSR    0x404 = 00001007
+MMDC0 MAEXIDR0 0x408 = 00200000
+MMDC0 MAEXIDR1 0x40c = 00600040
+IOMUXC GPR4  0x10 = f00000cf
+IOMUXC GPR6  0x18 = 007f007f
+IOMUXC GPR7  0x1c = 007f007f
+env: SP16_AUTOPLAY=30 SP16_GPU=0 SP16_APROF=1  gpu  audio 317
+temp 47961
+mmdc 4s: busy 41.6% of 2112 M cycles, read 257.7 MB/s, write 47.2 MB/s
+1868298702 cycles  924637714 instructions  13445491 cache-misses  
+  irq 24: cpu0 9001 cpu1 819 cpu2 2468 cpu3 7218 Edge twd
+  irq IPI2: cpu0 10 cpu1 36 cpu2 74 cpu3 102 Rescheduling interrupts
+  irq IPI3: cpu0 164 cpu1 5696 cpu2 6149 cpu3 93 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-43887    audio ctxsw nonvoluntary_ctxt_switches: +-26  
+== cpu1
+cpu 30.8  cpu0 44.4  cpu1 47.7  cpu2 9.4  cpu3 23.1  | gl thread 0.0% of a core
+total 685.6 total 677.0 
+frame cpu-fb 5.0s: HOME n 195 paint 5.32/7.30/10.66 present 0.32/0.60/1.01 ms (avg/p95/max) | imx_thermal_zone 47.4 C | reopens main 0 phones 0 loop 0 capture 0
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 196 (3363136 px), flush whole 0 (0 px) boxed 196 (13035264 px)
+temp 49671
+mmdc 4s: busy 41.3% of 2112 M cycles, read 254.3 MB/s, write 46.8 MB/s
+1870574123 cycles  928354092 instructions  13469755 cache-misses  
+  irq 24: cpu0 9081 cpu1 819 cpu2 2517 cpu3 7208 Edge twd
+  irq IPI2: cpu0 9 cpu1 24 cpu2 63 cpu3 49 Rescheduling interrupts
+  irq IPI3: cpu0 151 cpu1 5705 cpu2 6229 cpu3 58 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-65889    audio ctxsw nonvoluntary_ctxt_switches: +-48  
+== cpu2
+cpu 31.3  cpu0 45.1  cpu1 47.6  cpu2 9.7  cpu3 23.9  | gl thread 0.0% of a core
+total 676.4 total 675.0 
+frame cpu-fb 5.0s: HOME n 199 paint 5.22/7.30/10.19 present 0.31/0.60/1.17 ms (avg/p95/max) | imx_thermal_zone 47.4 C | reopens main 0 phones 0 loop 0 capture 0
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 196 (3363136 px), flush whole 0 (0 px) boxed 196 (13035264 px)
+temp 50241
+mmdc 4s: busy 41.5% of 2112 M cycles, read 255.3 MB/s, write 46.9 MB/s
+1867292795 cycles  928578099 instructions  13458709 cache-misses  
+  irq 24: cpu0 9020 cpu1 818 cpu2 2532 cpu3 7189 Edge twd
+  irq IPI2: cpu0 10 cpu1 21 cpu2 69 cpu3 70 Rescheduling interrupts
+  irq IPI3: cpu0 155 cpu1 5686 cpu2 6246 cpu3 78 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-92575    audio ctxsw nonvoluntary_ctxt_switches: +-67  
+== cpu3
+cpu 31.1  cpu0 45.2  cpu1 47.5  cpu2 9.7  cpu3 23.1  | gl thread 0.0% of a core
+total 683.1 total 673.3 
+frame cpu-fb 5.0s: HOME n 193 paint 5.29/7.40/12.84 present 0.32/0.60/2.11 ms (avg/p95/max) | imx_thermal_zone 47.4 C | reopens main 0 phones 0 loop 0 capture 0
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 196 (3363136 px), flush whole 0 (0 px) boxed 196 (13035264 px)
+temp 50241
+runner    1806 alive, state: app sp16app
+3.0.101-2790-gc248ed7
