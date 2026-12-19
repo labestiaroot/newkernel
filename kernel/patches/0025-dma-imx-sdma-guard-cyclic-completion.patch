@@ -6,9 +6,8 @@ millisecond drain only after confirming an SSI SP channel stopped.
 Leave the conservative worker delay for other channels and busy
 readbacks. Keep clock reads out of period processing.
 
-On a running SSI channel, avoid repeatedly consuming a re-filled
-ring ahead of other channels if hardware has already reasserted
-its interrupt. The SP-16 SDMA line is level high.
+Use a monotonic deadline for the confirmed stop plus the full drain
+time. Keep that deadline across preemption and early wakeups.
 
 On a running SSI channel, avoid repeatedly consuming a re-filled
 ring ahead of other channels if hardware has already reasserted
@@ -18,15 +17,16 @@ its interrupt. The SP-16 SDMA line is level high.
 diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
 --- a/drivers/dma/imx-sdma.c
 +++ b/drivers/dma/imx-sdma.c
-@@ -20,6 +20,7 @@
+@@ -20,6 +20,8 @@
  #include <linux/interrupt.h>
  #include <linux/clk.h>
  #include <linux/delay.h>
++#include <linux/hrtimer.h>
 +#include <linux/ktime.h>
  #include <linux/sched.h>
  #include <linux/semaphore.h>
  #include <linux/spinlock.h>
-@@ -433,6 +434,7 @@
+@@ -433,6 +435,7 @@
   * @per_addr:		value for gReg[2]
   * @status:		status of dma channel
   * @data:		specific sdma interface structure
@@ -34,7 +34,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
   * @terminate_worker:	used to call back into terminate work function
   * @terminated:		terminated list
   * @is_ram_script:	flag for script in ram
-@@ -464,6 +466,7 @@
+@@ -464,6 +467,7 @@
  	u32				shp_addr, per_addr;
  	enum dma_status			status;
  	struct imx_dma_data		data;
@@ -42,7 +42,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  	struct work_struct		terminate_worker;
  	struct list_head                terminated;
  	bool				is_ram_script;
-@@ -858,8 +861,10 @@
+@@ -858,8 +862,10 @@
  	sdma_enable_channel(sdma, sdmac->channel);
  }
  
@@ -55,7 +55,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  	struct sdma_buffer_descriptor *bd;
  	int error = 0;
  	enum dma_status	old_status = sdmac->status;
-@@ -891,7 +896,8 @@
+@@ -891,7 +897,8 @@
  		desc->chn_real_count = bd->mode.count;
  		bd->mode.count = desc->period_len;
  		desc->buf_ptail = desc->buf_tail;
@@ -65,7 +65,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  
  		/*
  		 * The callback is called from the interrupt context in order
-@@ -903,11 +909,30 @@
+@@ -903,11 +910,30 @@
  		dmaengine_desc_get_callback_invoke(&desc->vd.tx, NULL);
  		spin_lock(&sdmac->vc.lock);
  
@@ -96,7 +96,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  	}
  
  	/*
-@@ -967,7 +992,7 @@
+@@ -967,7 +993,7 @@
  		if (desc) {
  			if (sdmac->flags & IMX_DMA_SG_LOOP) {
  				if (sdmac->peripheral_type != IMX_DMATYPE_HDMI)
@@ -105,7 +105,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  				else
  					vchan_cyclic_callback(&desc->vd);
  			} else {
-@@ -1192,15 +1217,39 @@
+@@ -1192,15 +1218,43 @@
  {
  	struct sdma_channel *sdmac = container_of(work, struct sdma_channel,
  						  terminate_worker);
@@ -131,11 +131,15 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
 +		return;
 +
 +	if (stopped) {
-+		/* Count time already spent queued. Round elapsed time down. */
-+		s64 elapsed = ktime_us_delta(ktime_get(), stopped);
++		ktime_t deadline = ktime_add_us(stopped, 1000);
 +
-+		if (elapsed < 1000)
-+			usleep_range(1000 - elapsed, 1100 - elapsed);
++		/* A preempted worker must not restart a relative wait. */
++		while (ktime_before(ktime_get(), deadline)) {
++			__set_current_state(TASK_UNINTERRUPTIBLE);
++			if (!schedule_hrtimeout_range(&deadline, 100 * NSEC_PER_USEC,
++						      HRTIMER_MODE_ABS))
++				break;
++		}
 +	} else {
 +		usleep_range(1000, 2000);
 +	}
@@ -148,7 +152,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  }
  
  static int sdma_terminate_all(struct dma_chan *chan)
-@@ -1213,6 +1262,17 @@
+@@ -1213,6 +1267,17 @@
  	sdma_disable_channel(chan);
  
  	if (sdmac->desc) {
@@ -166,7 +170,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  		vchan_terminate_vdesc(&sdmac->desc->vd);
  		/*
  		 * move out current descriptor into terminated list so that
-@@ -1735,15 +1795,20 @@
+@@ -1735,15 +1800,20 @@
  {
  	struct sdma_channel *sdmac = to_sdma_chan(chan);
  	struct sdma_engine *sdma = sdmac->sdma;
@@ -190,7 +194,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  
  	sdma_config_write(chan, &sdmac->slave_config, direction);
  
-@@ -1764,7 +1829,7 @@
+@@ -1764,7 +1834,7 @@
  	if (sdmac->peripheral_type == IMX_DMATYPE_HDMI)
  		return vchan_tx_prep(&sdmac->vc, &desc->vd, flags);
  
@@ -199,7 +203,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  		struct sdma_buffer_descriptor *bd = &desc->bd[i];
  		int param;
  
-@@ -1791,9 +1856,6 @@
+@@ -1791,9 +1861,6 @@
  		bd->mode.status = param;
  
  		dma_addr += period_len;
