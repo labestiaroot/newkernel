@@ -307,6 +307,14 @@ static int run_paint_fb(const char *fb_path, enum sp16_fb_band band, int pan_res
 	}
 
 	ret = paint_mapped_fd(fd, fb_path, band, 0);
+	if (ret == 0) {
+		/* No fbcon on 6.12: show page 0 and switch the display on
+		 * (the fbdev emulation's first modeset). Harmless on stock. */
+		vinfo.xoffset = 0U;
+		vinfo.yoffset = 0U;
+		(void)ioctl(fd, FBIOPAN_DISPLAY, &vinfo);
+		(void)ioctl(fd, FBIOBLANK, FB_BLANK_UNBLANK);
+	}
 	close(fd);
 	return ret;
 }
