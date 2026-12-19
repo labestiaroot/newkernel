@@ -391,6 +391,12 @@ class TestWave6ReleaseWorkflowContract(unittest.TestCase):
         ci_doc = _load_workflow(ci_path)
         self.assertIsInstance(ci_doc, dict)
 
+        # Top-level permissions must include contents: read and pull-requests: read
+        ci_perms = ci_doc.get("permissions", {})
+        self.assertIsInstance(ci_perms, dict)
+        self.assertEqual(ci_perms.get("contents"), "read")
+        self.assertEqual(ci_perms.get("pull-requests"), "read")
+
         concurrency = ci_doc.get("concurrency")
         self.assertIsInstance(concurrency, dict)
         self.assertTrue(concurrency.get("cancel-in-progress") is True)
@@ -1020,8 +1026,259 @@ exec sh path_gates.sh
             )
             self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
             self.assertEqual(len(calls), 1, f"expected one gh api call: {calls}")
-            self.assertIn("gh api error", summary)
+            self.assertIn("gh api and git diff error", summary)
 
+    def _setup_git_repo(self, sandbox: Path, base_name: str, head_name: str, 
+                         base_files: list[str] | None, head_files: list[str] | None) -> tuple[str, str]:
+        """Initialize a git repo in sandbox with base and head commits.
+        
+        Returns (base_sha, head_sha) such that `git diff --name-only base_sha head_sha`
+        produces the changed files described by head_files - base_files.
+        """
+        import subprocess
+        # Init git repo
+        subprocess.run(["git", "init"], cwd=sandbox, capture_output=True, text=True, check=False)
+        subprocess.run(["git", "config", "user.email", "test@test.com"], 
+                      cwd=sandbox, capture_output=True, text=True, check=False)
+        subprocess.run(["git", "config", "user.name", "Test"], 
+                      cwd=sandbox, capture_output=True, text=True, check=False)
+        
+        # Write base files
+        if base_files:
+            for f in base_files:
+                parts = f.split("/")
+                target = sandbox
+                for p in parts[:-1]:
+                    target = target / p
+                    target.mkdir(parents=True, exist_ok=True)
+                target = target / parts[-1]
+                target.write_text(f"\n", encoding="utf-8")
+        
+        # Write head files
+        if head_files:
+            for f in head_files:
+                parts = f.split("/")
+                target = sandbox
+                for p in parts[:-1]:
+                    target = target / p
+                    target.mkdir(parents=True, exist_ok=True)
+                target = target / parts[-1]
+                target.write_text(f"\n", encoding="utf-8")
+        
+        # Commit base state
+        if base_files:
+            subprocess.run(["git", "add", "."], cwd=sandbox, capture_output=True, text=True, check=False)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=sandbox, 
+                          capture_output=True, text=True, check=False)
+        else:
+            subprocess.run(["git", "commit", "--allow-empty", "-m", "base"], 
+                          cwd=sandbox, capture_output=True, text=True, check=False)
+        base_sha = subprocess.run(["git", "rev-parse", "HEAD"], 
+                                 cwd=sandbox, capture_output=True, text=True, check=True).stdout.strip()
+        
+        # Set head state (reset or add new files)
+        if head_files:
+            # Remove base files, add head files
+            subprocess.run(["git", "rm", "-r", "."], cwd=sandbox, 
+                          capture_output=True, text=True, check=False)
+            if base_files:
+                subprocess.run(["git", "clean", "-fd"], cwd=sandbox, 
+                              capture_output=True, text=True, check=False)
+            for f in head_files:
+                parts = f.split("/")
+                target = sandbox
+                for p in parts[:-1]:
+                    target = target / p
+                    target.mkdir(parents=True, exist_ok=True)
+                target = target / parts[-1]
+                target.write_text(f"\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=sandbox, capture_output=True, text=True, check=False)
+            subprocess.run(["git", "commit", "-m", "head"], cwd=sandbox, 
+                          capture_output=True, text=True, check=False)
+        head_sha = subprocess.run(["git", "rev-parse", "HEAD"], 
+                                 cwd=sandbox, capture_output=True, text=True, check=True).stdout.strip()
+        
+        return base_sha, head_sha
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_gh_api_failure_git_diff_success_audiomd(self) -> None:
+        """When gh api fails AND git diff succeeds returning docs/AUDIO.md, all heavy jobs are disabled.
+
+        This exercises the git diff fallback path: the fake gh shim exits with 1,
+        path-gates falls back to `git diff --name-only`, and if that succeeds with
+        docs/AUDIO.md the outputs are all false (no heavy jobs triggered).
+        """
+        import subprocess
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_path_gates_"))
+        try:
+            bin_dir = sandbox / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "gh").write_text(self.FAKE_GH_SHIM, encoding="utf-8", newline="\n")
+            fixture = [[{"filename": name} for name in page] for page in [["docs/AUDIO.md"]]]
+            (sandbox / "gh_fixture.json").write_text(json.dumps(fixture), encoding="utf-8", newline="\n")
+            
+            # Setup git repo: base commit (no docs/AUDIO.md), head commit (has docs/AUDIO.md)
+            base_sha, head_sha = self._setup_git_repo(
+                sandbox,
+                base_name="",
+                head_name="docs/AUDIO.md",
+                base_files=[],
+                head_files=["docs/AUDIO.md"],
+            )
+            
+            # Write the path_gates.sh script with BASE_SHA/HEAD_SHA exports
+            # so the path-gates Python script can read them from os.environ
+            run_block = self._path_gates_run_block()
+            enhanced_driver = (
+                "export BASE_SHA=\"" + base_sha + "\"\n"
+                "export HEAD_SHA=\"" + head_sha + "\"\n"
+                + run_block
+            )
+            (sandbox / "path_gates.sh").write_text(enhanced_driver, encoding="utf-8", newline="\n")
+            driver = sandbox / "driver.sh"
+            # Enhanced DRIVER_SH that also passes through BASE_SHA/HEAD_SHA exports
+            enhanced_driver_sh = (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "SANDBOX=\"$1\"\n"
+                "EVENT_NAME_ARG=\"$2\"\n"
+                "REPO_ARG=\"$3\"\n"
+                "PR_NUMBER_ARG=\"$4\"\n"
+                "GH_FAIL_ARG=\"$5\"\n"
+                "cd \"$SANDBOX\"\n"
+                "chmod +x bin/gh\n"
+                "PATH=\"$SANDBOX/bin:$PATH\"\n"
+                "export PATH\n"
+                "EVENT_NAME=\"$EVENT_NAME_ARG\"\n"
+                "GH_TOKEN=\"fake-token\"\n"
+                "REPO=\"$REPO_ARG\"\n"
+                "PR_NUMBER=\"$PR_NUMBER_ARG\"\n"
+                "GITHUB_OUTPUT=\"$SANDBOX/github_output\"\n"
+                "GITHUB_STEP_SUMMARY=\"$SANDBOX/github_step_summary\"\n"
+                "FAKE_GH_FIXTURE=\"$SANDBOX/gh_fixture.json\"\n"
+                "FAKE_GH_LOG=\"$SANDBOX/gh_calls.log\"\n"
+                "FAKE_GH_FAIL=\"$GH_FAIL_ARG\"\n"
+                "export EVENT_NAME GH_TOKEN REPO PR_NUMBER GITHUB_OUTPUT GITHUB_STEP_SUMMARY\n"
+                "export FAKE_GH_FIXTURE FAKE_GH_LOG FAKE_GH_FAIL\n"
+                ": > \"$GITHUB_OUTPUT\"\n"
+                ": > \"$GITHUB_STEP_SUMMARY\"\n"
+                "resolved=$(command -v gh)\n"
+                "if [ \"$resolved\" != \"$SANDBOX/bin/gh\" ]; then\n"
+                "    echo \"fake gh is not first on PATH: $resolved\" >&2\n"
+                "    exit 99\n"
+                "fi\n"
+                "exec sh path_gates.sh\n"
+            )
+            driver.write_text(enhanced_driver_sh, encoding="utf-8", newline="\n")
+            
+            # Run path-gates with gh_fail
+            FAKE_GH_FAIL = "1"
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(driver),
+                    _POSIX.to_posix(sandbox),
+                    "pull_request",
+                    "octo/demo",
+                    "42",
+                    FAKE_GH_FAIL,
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+            out_file = sandbox / "github_output"
+            out_lines = [
+                line for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            ] if out_file.is_file() else []
+            self.assertEqual(len(out_lines), 3, f"expected exactly 3 GITHUB_OUTPUT lines: {out_lines}")
+            outputs: dict[str, str] = {}
+            for line in out_lines:
+                key, _sep, value = line.partition("=")
+                outputs[key] = value
+
+            summary_file = sandbox / "github_step_summary"
+            summary = summary_file.read_text(encoding="utf-8") if summary_file.is_file() else ""
+
+            log_file = sandbox / "gh_calls.log"
+            calls = [
+                line for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            ] if log_file.is_file() else []
+
+            self.assertEqual(len(calls), 1, f"expected one gh api call then fallback: {calls}")
+            self._assert_outputs(outputs, stock=False, kernel=False, sanitizers=False)
+            # Success case: summary shows changed files and outputs but no Reason (no error)
+            self.assertIn("### CI path gates", summary)
+            self.assertIn("Changed files: **3**", summary)
+            self.assertIn("run_stock_and_loader: **false**", summary)
+            self.assertIn("run_kernel_6_12: **false**", summary)
+            self.assertIn("run_sanitizers: **false**", summary)
+        finally:
+            _remove_tree(sandbox)
+
+    def test_gh_and_git_diff_both_fail_fail_safe(self) -> None:
+        """When BOTH gh api AND git diff fail, path-gates fail-safes all 3 outputs to true.
+
+        This is the double-fail scenario: the fake gh shim exits 1, the git diff
+        fallback also fails (e.g. missing BASE_SHA/HEAD_SHA or git error), and
+        set_all(True, "gh api and git diff error; fail-safe run all heavy jobs") runs.
+        """
+        import subprocess
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_path_gates_"))
+        try:
+            bin_dir = sandbox / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "gh").write_text(self.FAKE_GH_SHIM, encoding="utf-8", newline="\n")
+            
+            # Write the path_gates.sh script
+            run_block = self._path_gates_run_block()
+            (sandbox / "path_gates.sh").write_text(run_block + "\n", encoding="utf-8", newline="\n")
+            driver = sandbox / "driver.sh"
+            driver.write_text(self.DRIVER_SH, encoding="utf-8", newline="\n")
+            
+            # Setup git repo with same SHA for base and head so git diff fails
+            subprocess.run(["git", "init"], cwd=sandbox, capture_output=True, text=True, check=False)
+            subprocess.run(["git", "config", "user.email", "test@test.com"], 
+                          cwd=sandbox, capture_output=True, text=True, check=False)
+            subprocess.run(["git", "config", "user.name", "Test"], 
+                          cwd=sandbox, capture_output=True, text=True, check=False)
+            subprocess.run(["git", "commit", "--allow-empty", "-m", "only"], 
+                          cwd=sandbox, capture_output=True, text=True, check=False)
+            same_sha = subprocess.run(["git", "rev-parse", "HEAD"], 
+                                     cwd=sandbox, capture_output=True, text=True, check=True).stdout.strip()
+            
+            # Run path-gates with gh_fail and same BASE_SHA/HEAD_SHA so git diff fails
+            FAKE_GH_FAIL = "1"
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(driver),
+                    _POSIX.to_posix(sandbox),
+                    "pull_request",
+                    "octo/demo",
+                    "42",
+                    FAKE_GH_FAIL,
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+            out_file = sandbox / "github_output"
+            out_lines = [
+                line for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            ] if out_file.is_file() else []
+            self.assertEqual(len(out_lines), 3, f"expected exactly 3 GITHUB_OUTPUT lines: {out_lines}")
+            outputs: dict[str, str] = {}
+            for line in out_lines:
+                key, _sep, value = line.partition("=")
+                outputs[key] = value
+
+            summary_file = sandbox / "github_step_summary"
+            summary = summary_file.read_text(encoding="utf-8") if summary_file.is_file() else ""
+
+            log_file = sandbox / "gh_calls.log"
+            calls = [
+                line for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            ] if log_file.is_file() else []
+
+            self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
+            self.assertIn("gh api and git diff error", summary)
+        finally:
+            _remove_tree(sandbox)
