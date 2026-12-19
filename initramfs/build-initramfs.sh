@@ -102,6 +102,8 @@ chmod 0755 "$ROOTFS_DIR/bin/sp16-fb-postcode"
     "$SCRIPT_DIR/ramoops/sp16-ramoops-probe.c" \
     -o "$ROOTFS_DIR/bin/sp16-ramoops-probe"
 chmod 0755 "$ROOTFS_DIR/bin/sp16-ramoops-probe"
+cp "$SCRIPT_DIR/rt_audio/sp16-timer-snapshot" "$ROOTFS_DIR/bin/"
+chmod 0755 "$ROOTFS_DIR/bin/sp16-timer-snapshot"
 
 "$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
     -I"$SCRIPT_DIR/rt_audio" \
