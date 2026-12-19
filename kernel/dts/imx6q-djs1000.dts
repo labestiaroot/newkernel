@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Pioneer DJ DJS-1000 (i.MX6Quad). Compile only.
+ * The SP-16 loader and its memory reservations do not apply to this board.
+ */
+/dts-v1/;
+
+#include "imx6q-pioneer-sampler.dtsi"
+
+/ {
+	model = "Pioneer DJ DJS-1000";
+	compatible = "pioneer,djs1000", "fsl,imx6q";
+};
+
+&gpmi {
+	status = "disabled";
+};

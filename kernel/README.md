@@ -5,6 +5,17 @@
 ## Charter & Scope
 Houses all target kernel configuration, Device Tree sources, pinned upstream references, and minimal patches required to build a self-contained `zImage-dtb` for the Pioneer DJ TORAIZ SP-16 (`MCIMX6Q5EYM10AD`, `DWX3864`) on **Mainline Linux `6.12 LTS`**.
 
+## Device trees
+
+The build compiles both boards. Only the SP-16 tree is packaged with the kernel.
+The DJS-1000 tree is for compile checks only. It has no verified memory layout or boot path.
+Keep the SP-16 launcher guard in place.
+
+Use [the shared include](dts/imx6q-pioneer-sampler.dtsi) for matching pin assignments
+and bus wiring. The [SP-16](dts/imx6q-toraiz-sp16.dts) enables its controllers and owns
+its clock, power, audio, Ethernet and memory settings. The [DJS-1000](dts/imx6q-djs1000.dts)
+inherits disabled buses and leaves internal storage disabled.
+
 ## Responsibilities
 - **Pinned Upstream (`upstream-ref.lock.json`):** Locks upstream `kernel.org` `6.12.y` (`6.12.120`) LTS series, architecture, and fragment/DTS pointers without vendoring kernel source trees (`kernel/build.sh` always applies `patches/series` cleanly even on cached source trees).
 - **Board Device Tree (`dts/imx6q-toraiz-sp16.dts`):** Models `DWX3864` hardware accurately (`LAN8720A-CP` `RMII` `PHYAD=1` with `ethphy1` `GPIO2_IO14` reset & `PHY_POLL`, `LVDS0` `CWX4352` `PLL5_VIDEO_DIV` + `PWM2`, `PFUZE100` `1.25 V` LDO-bypass `sw1ab`/`sw1c`/`reg_pu`, `/delete-node/ power-domain@1` until Stage 5A, `anaclk1` `45.1584 MHz` (1024 fs) Triple-SSI + `ak4452@12/@13` + `ak5386` + the two stock ALSA cards `ak4458audio` / `ak4452audio`, `uSDHC3` 8-bit eMMC, `&gpmi` disabled, `ECSPI1/3/5` `spidev`, `GPIO5_IO05=0`, and `reserved-memory` `ramoops` @ `0x4FF00000`).
