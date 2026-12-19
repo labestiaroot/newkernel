@@ -1,0 +1,79 @@
+samples 137814
+ 75.01%  sp16aprof.bin
+ 15.73%  kernel
+  4.67%  libm-2.13.so
+  3.39%  libc-2.13.so
+  0.69%  libasound.so.2.0.0
+  0.50%  librt-2.13.so
+  0.01%  libpthread-2.13.so
+---
+ 11.21%  sp16aprof.bin: vc::Voice::render
+  8.62%  sp16aprof.bin: fx::ours::tape::te_process
+  4.82%  sp16aprof.bin: Engine::mixPiece
+  3.74%  sp16aprof.bin: loop
+  3.71%  sp16aprof.bin: vban::Tap::push
+  3.60%  sp16aprof.bin: Engine::renderJob
+  2.95%  sp16aprof.bin: Engine::process
+  2.59%  sp16aprof.bin: aux_write.part.0
+  2.55%  sp16aprof.bin: fx::stock::InsertDelayUnit::process
+  2.55%  sp16aprof.bin: grn::render
+  2.48%  sp16aprof.bin: mod::Bus::block
+  2.35%  libc-2.13.so: memset@@GLIBC_2.4
+  2.16%  kernel: _raw_spin_unlock_irqrestore
+  1.91%  sp16aprof.bin: fx::stock::MultiModeFilterUnit::process
+  1.91%  kernel: _raw_read_unlock_irq
+  1.72%  sp16aprof.bin: fx::Host::runLive
+  1.68%  sp16aprof.bin: vc::TrackVoices::applyTrackGain
+  1.54%  sp16aprof.bin: fx::Host::applyParams
+  1.43%  kernel: __copy_from_user
+  1.31%  sp16aprof.bin: seq::Clock::collect
+  1.30%  sp16aprof.bin: vc::TrackVoices::renderTrackDry
+  1.23%  kernel: ktime_get_ts
+  1.13%  sp16aprof.bin: Engine::aux
+  1.11%  sp16aprof.bin: mfx::Host::beginBlock
+  1.08%  sp16aprof.bin: mod::Bus::applyFx
+  1.06%  sp16aprof.bin: vc::Envelope::render
+  1.05%  sp16aprof.bin: _init
+  1.02%  libm-2.13.so: floorl@@GLIBC_2.4
+  0.97%  kernel: __copy_to_user_std
+  0.93%  sp16aprof.bin: vc::TrackVoices::busIn
+  0.84%  kernel: vector_swi
+  0.81%  sp16aprof.bin: Engine::render
+  0.64%  kernel: sys_clock_gettime
+  0.64%  libm-2.13.so: __ieee754_powf
+  0.62%  sp16aprof.bin: __aeabi_idivmod
+  0.55%  kernel: __do_div64
+  0.55%  libc-2.13.so: memcpy@@GLIBC_2.4
+  0.55%  sp16aprof.bin: grn::resample
+  0.55%  libm-2.13.so: floorf@@GLIBC_2.4
+  0.52%  sp16aprof.bin: .divsi3_skip_div0_test
+  0.50%  librt-2.13.so: clock_gettime@@GLIBC_2.4
+  0.50%  sp16aprof.bin: vc::Voice::renderGrain
+  0.40%  kernel: fget_light
+  0.35%  sp16aprof.bin: fx::Host::runSlot
+  0.35%  sp16aprof.bin: Engine::mfxBegin
+  0.35%  libm-2.13.so: sinf@@GLIBC_2.4
+  0.33%  sp16aprof.bin: __udivmoddi4
+  0.33%  sp16aprof.bin: mc::Pool::inlineWatch
+  0.31%  sp16aprof.bin: audio_capture_pull
+  0.29%  sp16aprof.bin: vc::TrackVoices::takeParams
+  0.29%  sp16aprof.bin: mod::kindOf
+  0.25%  libm-2.13.so: __ieee754_expf
+  0.25%  kernel: do_vfs_ioctl
+  0.24%  kernel: snd_pcm_playback_ioctl1
+  0.24%  sp16aprof.bin: vc::Voice::setDecay
+  0.23%  kernel: ret_fast_syscall
+  0.23%  libm-2.13.so: __ieee754_rem_pio2f
+  0.23%  sp16aprof.bin: smp::InputTap::process
+  0.23%  libc-2.13.so: ioctl@@GLIBC_2.4
+  0.23%  sp16aprof.bin: juce::AbstractFifo::finishedWrite
+  0.22%  sp16aprof.bin: fx::stock::MultiModeFilterUnit::control
+  0.22%  kernel: sys_ioctl
+  0.21%  sp16aprof.bin: ableton::BasicLink<ableton::platforms::linux_::Clock<4> >::captureAudioSessionState
+  0.20%  sp16aprof.bin: __aeabi_dadd
+  0.20%  kernel: posix_cpu_clock_get
+  0.20%  kernel: snd_pcm_sync_ptr
+  0.19%  kernel: fput
+  0.19%  libm-2.13.so: __ieee754_fmod
+  0.18%  sp16aprof.bin: juce::AbstractFifo::prepareToWrite
+  0.17%  kernel: snd_pcm_playback_ioctl
