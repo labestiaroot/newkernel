@@ -57,6 +57,8 @@ SUBUCOM_DEV=${SP16_SUBUCOM_DEV:-/dev/subucom_spi0.1}
 MUTE_TOOL=${SP16_MUTE_TOOL:-}
 IMAGE_NAME=${SP16_IMAGE_NAME:-zImage-sp16-dtb}
 CMDLINE=${SP16_CMDLINE:-}
+# Match /chosen when adding runtime arguments to an otherwise empty command line.
+DEFAULT_BOOTARGS="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2"
 SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
 
 [ "$APP_DIR" != "/" ] && APP_DIR=${APP_DIR%/}
@@ -420,7 +422,7 @@ if [ ! -L "$FB_TOOL" ] && [ -x "$FB_TOOL" ]; then
                             else
                                 # Preserve DTB /chosen/bootargs Core 3 RT isolation when
                                 # kexec_ram.ko overrides bootargs to pass sp16_fb_paddr=.
-                                CMDLINE="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs $fb_out"
+                                CMDLINE="$DEFAULT_BOOTARGS $fb_out"
                             fi
                             ;;
                     esac
@@ -456,7 +458,7 @@ if [ -n "$SYS_NET_ROOT" ]; then
                     if [ -n "$CMDLINE" ]; then
                         CMDLINE="$CMDLINE $fec_mac_arg"
                     else
-                        CMDLINE="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs $fec_mac_arg"
+                        CMDLINE="$DEFAULT_BOOTARGS $fec_mac_arg"
                     fi
                     ;;
             esac
