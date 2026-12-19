@@ -25,6 +25,7 @@
 0013-regulator-anatop-pioneer-force-ldo-bypass.patch
 0014-pmdomain-imx-gpc-pioneer-always-on.patch
 0015-spi-spidev-allow-cs-word.patch
+0016-gpiolib-of-hog-release-after-init.patch
 0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch
 0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch
 0021-dma-imx-sdma-count-cyclic-faults.patch
