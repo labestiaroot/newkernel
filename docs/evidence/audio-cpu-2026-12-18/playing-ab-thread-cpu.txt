@@ -1,0 +1,69 @@
+# Real-app playing / idle A/B, 2026-12-18 (UTC = start of the capture command). "Test Project A", 3 audio cores, GPU drawing AUTO.
+# Verbatim command output; only IPv4 addresses would be removed (none present). Headers (### An) added by hand.
+# Thread % = (delta utime + delta stime) in clock ticks (CLK_TCK 100) / 20 s, i.e. percent of one core.
+
+### A1 stock 3.0.101, EMBER16 1.1.1+392ae36 softfp (unit md5 cb902983), project loaded, STOPPED (idle), 20 s, per-thread utime+stime  [2026-12-18T15:47:14.002Z]
+ 22.4 % sp16-audio
+  6.3 % sp16-ui
+  1.9 % sp16-ui
+  1.4 % sp16-capture
+  1.2 % sp16-panel_rx
+  0.7 % sp16-monitor
+  0.3 % sp16-gpu
+  0.3 % MidiOut
+  0.1 % sp16-ui
+  0.1 % sp16-panel_tx
+  0.1 % MidiClockIn
+Tasks: 106 total,   1 running, 105 sleeping,   0 stopped,   0 zombie
+Cpu(s):  9.3%us,  5.9%sy,  0.1%ni, 83.7%id,  0.0%wa,  0.0%hi,  1.0%si,  0.0%st
+
+### A2 stock, same boot, idle, audio thread only, user/sys split over 20 s  [2026-12-18T15:47:42.983Z]
+stock sp16-audio: user 17.8 %  sys 4.3 %
+
+### A3 6.12 zImage-gpu6 (ff03b1cf), EMBER16 1.1.1+1048780 hf (sha256 a3cd3669...), idle, audio thread user/sys over 20 s; then xruns and cmdline nohz_full  [2026-12-18T15:48:15.465Z]
+ctl: run sp16app612gpu -> kexec sp16app612gpu
+6.12 UP after 17 s
+6.12 sp16-audio: user 20.1 %  sys 6.3 %
+0
+nohz_full=3
+
+### A4 6.12 zImage-gpu6, same boot as A3, PLAYING (PLAY pressed by hand at the unit), 20 s per-thread; "xruns in 20 s" = new "audio: XRUN" log lines in the window; last stats lines from the app log  [2026-12-18T15:50:12.870Z]
+ 52.8 % (user 44.6 sys  8.1) sp16-audio
+ 27.6 % (user 23.6 sys  3.9) sp16-ui
+  7.5 % (user  0.6 sys  7.0) sp16-panel_rx
+  7.1 % (user  3.9 sys  3.2) sp16-gpu
+  3.5 % (user  0.7 sys  2.8) sp16-ui
+  3.4 % (user  0.6 sys  2.8) sp16-capture
+  2.2 % (user  0.7 sys  1.6) sp16-ahelp2
+  1.0 % (user  0.3 sys  0.7) MidiOut
+xruns in 20 s: 0
+[sp16-mod] app: alive: paints 1489 avg paint ms 5.29 audio blocks 82008 xruns 0 capture xruns 1 glitches 1 cpu avg 39.7% peak 89.9% reopens 0
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7531: render > 50 % 1254, > 100 % 0, > 200 % 0, worst 1447 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playi
+
+### A5 stock 3.0.101, EMBER16 1.1.1+392ae36, PLAYING (after the 6.12 quit; transport running when measured), 20 s per-thread; last stats lines from the app log (cut at 200 chars by the capture command); no xrun window count on this side (alive line: xruns 0 since start)  [2026-12-18T15:55:45.216Z]
+ 45.5 % (user 40.0 sys  5.4) sp16-audio
+ 27.1 % (user 23.9 sys  3.2) sp16-ui
+  4.3 % (user  3.4 sys  1.0) sp16-gpu
+  2.1 % (user  0.6 sys  1.6) sp16-ui
+  1.6 % (user  0.3 sys  1.3) sp16-capture
+  1.5 % (user  0.8 sys  0.8) sp16-panel_rx
+  0.8 % (user  0.2 sys  0.6) sp16-ahelp2
+  0.8 % (user  0.1 sys  0.6) sp16-monitor
+[sp16-mod] app: alive: paints 9843 avg paint ms 5.41 audio blocks 206672 xruns 0 capture xruns 1 glitches 0 cpu avg 35.9% peak 70.5% reopens 0
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7576: render > 50 % 525, > 100 % 0, > 200 % 0, worst 1104 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playin
+
+### A6 6.12 zImage-gpu9 (773c0c54, no NO_HZ_FULL), EMBER16 1.1.1+a265ad9 hf (unit md5 f26f24a7), PLAYING (PLAY pressed by hand), 20 s per-thread (meas.sh)  [2026-12-18T18:18:03.877Z]
+ 52.8 % (user 45.0 sys  7.8) sp16-audio
+ 27.6 % (user 20.5 sys  7.2) sp16-ui
+  7.4 % (user  1.1 sys  6.2) sp16-panel_rx
+  6.8 % (user  2.8 sys  4.1) sp16-gpu
+  4.2 % (user  0.5 sys  3.7) sp16-strip
+  3.4 % (user  0.6 sys  2.9) sp16-capture
+  3.3 % (user  1.0 sys  2.3) sp16-ui
+xruns in 20 s: 0
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7591: render > 50 % 1400, > 100 % 0, > 200 % 0, worst 1272 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playi
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7546: render > 50 % 1261, > 100 % 0, > 200 % 0, worst 1333 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playi
+[sp16-mod] app: strip: HOLD off
+[sp16-mod] app: strip: released
+temp: 46821
+

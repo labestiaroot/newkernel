@@ -1,0 +1,55 @@
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_GPU=1 ETNA_SP16_RSSTATS=1
+image=zImage-gpuopt1
+6.12.120-sp16
+env: ETNA_SP16_RSSTATS=1 SP16_AUTOPLAY=30 SP16_GPU=1 SP16_APROF=1  gpu 406 audio 314
+temp 49101
+mmdc 4s: busy 47.9% of 2112 M cycles, read 320.6 MB/s, write 73.2 MB/s
+2016211694 cycles  939570387 instructions  13945835 cache-misses  
+  irq 24: cpu0 8845 cpu1 819 cpu2 4727 cpu3 4824 Edge twd
+  irq IPI2: cpu0 24 cpu1 53 cpu2 1907 cpu3 1911 Rescheduling interrupts
+  irq IPI3: cpu0 98 cpu1 5695 cpu2 6054 cpu3 6645 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-43692    audio ctxsw nonvoluntary_ctxt_switches: +-26  
+== box
+cpu 32.6  cpu0 44.3  cpu1 51.7  cpu2 16.8  cpu3 18.5  | gl thread 5.3% of a core
+total 736.7 total 729.7 
+gpu: 194 frames in 5 s, per frame build 5.27 ms (max 7.71), GL 0.94 (max 1.80), swap 0.61 (max 2.42), SoC 48.5 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.30 flip 0.23 wait 0.07 ms/frame, lost 0; GL split upload 0.00 vbo 0.20 kept 0.34 copy 0.38 finish 0.00 ms, per frame 238 quads 1.0 batches 1.1 rects 1.1 draws 40999 copy px
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 196 (3331456 px), flush whole 0 (0 px) boxed 196 (11821568 px)
+temp 50811
+mmdc 4s: busy 53.1% of 2112 M cycles, read 398.5 MB/s, write 145.7 MB/s
+2100054940 cycles  936760250 instructions  13948344 cache-misses  
+  irq 24: cpu0 8865 cpu1 817 cpu2 2810 cpu3 6570 Edge twd
+  irq IPI2: cpu0 24 cpu1 43 cpu2 2021 cpu3 1954 Rescheduling interrupts
+  irq IPI3: cpu0 101 cpu1 5660 cpu2 6621 cpu3 6211 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-64305    audio ctxsw nonvoluntary_ctxt_switches: +-44  
+== full
+cpu 33.8  cpu0 47.9  cpu1 53.3  cpu2 11.4  cpu3 23.4  | gl thread 5.0% of a core
+total 765.0 total 754.0 
+gpu: 194 frames in 5 s, per frame build 5.55 ms (max 10.97), GL 0.99 (max 2.05), swap 0.88 (max 5.75), SoC 49.1 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.26 flip 0.25 wait 0.36 ms/frame, lost 0; GL split upload 0.00 vbo 0.21 kept 0.34 copy 0.40 finish 0.00 ms, per frame 239 quads 1.0 batches 1.1 rects 1.1 draws 31662 copy px
+etnaviv rsstats 5 s: sampler whole 193 (74112000 px) boxed 0 (0 px), flush whole 193 (74112000 px) boxed 0 (0 px)
+temp 51381
+mmdc 4s: busy 47.4% of 2112 M cycles, read 315.0 MB/s, write 72.4 MB/s
+2017140162 cycles  943269023 instructions  13990666 cache-misses  
+  irq 24: cpu0 8809 cpu1 818 cpu2 6785 cpu3 2714 Edge twd
+  irq IPI2: cpu0 16 cpu1 47 cpu2 2248 cpu3 2276 Rescheduling interrupts
+  irq IPI3: cpu0 67 cpu1 5688 cpu2 6592 cpu3 6140 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-84968    audio ctxsw nonvoluntary_ctxt_switches: +-63  
+== box
+cpu 32.8  cpu0 44.6  cpu1 51.7  cpu2 22.0  cpu3 13.6  | gl thread 5.0% of a core
+total 735.9 total 726.8 
+gpu: 192 frames in 5 s, per frame build 5.37 ms (max 9.14), GL 0.96 (max 2.65), swap 0.64 (max 2.24), SoC 49.7 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.32 flip 0.22 wait 0.08 ms/frame, lost 0; GL split upload 0.00 vbo 0.20 kept 0.34 copy 0.39 finish 0.00 ms, per frame 237 quads 1.0 batches 1.1 rects 1.1 draws 46875 copy px
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 191 (3308864 px), flush whole 0 (0 px) boxed 191 (13240704 px)
+temp 50241
+mmdc 4s: busy 53.9% of 2112 M cycles, read 407.5 MB/s, write 150.6 MB/s
+2076206534 cycles  938936847 instructions  13953976 cache-misses  
+  irq 24: cpu0 8826 cpu1 820 cpu2 5114 cpu3 4344 Edge twd
+  irq IPI2: cpu0 22 cpu1 46 cpu2 1987 cpu3 1856 Rescheduling interrupts
+  irq IPI3: cpu0 90 cpu1 5775 cpu2 6336 cpu3 6441 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-107054    audio ctxsw nonvoluntary_ctxt_switches: +-87  
+== full
+cpu 33.8  cpu0 46.5  cpu1 52.9  cpu2 18.6  cpu3 18.4  | gl thread 5.1% of a core
+total 751.8 total 751.8 
+gpu: 191 frames in 5 s, per frame build 5.31 ms (max 7.54), GL 0.96 (max 2.47), swap 0.87 (max 4.13), SoC 49.7 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.30 flip 0.28 wait 0.21 ms/frame, lost 0; GL split upload 0.00 vbo 0.20 kept 0.34 copy 0.40 finish 0.00 ms, per frame 237 quads 1.0 batches 1.1 rects 1.1 draws 33002 copy px
+etnaviv rsstats 5 s: sampler whole 194 (74496000 px) boxed 0 (0 px), flush whole 194 (74496000 px) boxed 0 (0 px)
+temp 50811
+runner    1811 alive, state: app sp16app
+3.0.101-2790-gc248ed7

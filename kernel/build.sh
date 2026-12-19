@@ -49,8 +49,10 @@ if ! command -v "${CROSS_COMPILE}gcc" >/dev/null 2>&1; then
 fi
 
 KERNEL_CC="${CROSS_COMPILE}gcc"
+KERNEL_HOSTCC="gcc"
 if command -v ccache >/dev/null 2>&1; then
   KERNEL_CC="ccache ${CROSS_COMPILE}gcc"
+  KERNEL_HOSTCC="ccache gcc"
 fi
 
 LOCK_INFO=$(python3 - "$LOCK_FILE" <<'PY'
@@ -201,8 +203,9 @@ mkdir -p "$BUILD_DIR"
 
 KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-builder}
 KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-sp16-cleanroom}
+KBUILD_BUILD_TIMESTAMP=${KBUILD_BUILD_TIMESTAMP:-"1970-01-01 00:00:00 UTC"}
 KCFLAGS="${KCFLAGS:+$KCFLAGS }-ffile-prefix-map=$KSRC_DIR=. -ffile-prefix-map=$BUILD_DIR=. -ffile-prefix-map=$REPO_ROOT=."
-export KBUILD_BUILD_USER KBUILD_BUILD_HOST KCFLAGS
+export KBUILD_BUILD_USER KBUILD_BUILD_HOST KBUILD_BUILD_TIMESTAMP KCFLAGS
 
 JOBS=1
 if command -v nproc >/dev/null 2>&1; then
@@ -218,7 +221,7 @@ if [ ! -f "$KSRC_DIR/arch/$KARCH/configs/$DEFCONFIG" ]; then
   fi
 fi
 
-make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" "$DEFCONFIG"
+make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DEFCONFIG"
 
 TMP_INITRAMFS_CFG=""
 cleanup_tmp_cfg() {
@@ -276,10 +279,10 @@ fi
 
 "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
 
-make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" olddefconfig
+make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" olddefconfig
 
 DTB_REL="nxp/imx/imx6q-toraiz-sp16.dtb"
-make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" "$DTB_REL"
+make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL"
 
 BUILT_DTB="$BUILD_DIR/arch/arm/boot/dts/$DTB_REL"
 if [ ! -f "$BUILT_DTB" ]; then
@@ -308,7 +311,7 @@ if [ "$DTB_ONLY" = "1" ]; then
   exit 0
 fi
 
-make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" zImage
+make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" zImage
 
 BUILT_ZIMAGE="$BUILD_DIR/arch/arm/boot/zImage"
 if [ ! -f "$BUILT_ZIMAGE" ]; then
