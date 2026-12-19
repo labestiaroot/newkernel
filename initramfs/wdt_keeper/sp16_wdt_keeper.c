@@ -131,6 +131,14 @@ int main(int argc, char **argv)
 			/* Parent exits; child continues as keeper. */
 			return 0;
 		}
+		/* Detach from the caller's session/controlling terminal so the
+		 * keeper survives the parent exec (stage3_init -> /bin/sh) and
+		 * is not killed with the spawning shell's process group (F37).
+		 */
+		if (setsid() < 0) {
+			/* Best effort: a failed setsid (already a leader) must not
+			 * abort the keeper; it can still feed. */
+		}
 	}
 
 	{
