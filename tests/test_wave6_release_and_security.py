@@ -985,6 +985,292 @@ exec sh path_gates.sh
         self.assertEqual(str(env.get("CCACHE_COMPRESS")), "1")
         self.assertEqual(str(env.get("CCACHE_COMPRESSLEVEL")), "6")
 
+    def test_kernel_job_env_sets_ccache_sloppiness_and_build_timestamp(self) -> None:
+        doc = _load_workflow(self.WORKFLOW)
+        jobs = doc.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+        kernel_job = jobs.get("kernel-6-12")
+        self.assertIsInstance(kernel_job, dict, "ci.yml must define a kernel-6-12 job")
+        env = kernel_job.get("env", {}) or {}
+        self.assertIsInstance(env, dict)
+
+        sloppiness_raw = str(env.get("CCACHE_SLOPPINESS", ""))
+        sloppiness_tokens = [
+            token.strip()
+            for token in re.split(r"[,\s]+", sloppiness_raw)
+            if token.strip()
+        ]
+        self.assertIn(
+            "time_macros",
+            sloppiness_tokens,
+            f"kernel-6-12 CCACHE_SLOPPINESS must enable time_macros: {sloppiness_raw!r}",
+        )
+        self.assertIn(
+            "file_macro",
+            sloppiness_tokens,
+            f"kernel-6-12 CCACHE_SLOPPINESS must enable file_macro: {sloppiness_raw!r}",
+        )
+        self.assertEqual(
+            str(env.get("KBUILD_BUILD_TIMESTAMP", "")),
+            "1970-01-01 00:00:00 UTC",
+            "kernel-6-12 must pin KBUILD_BUILD_TIMESTAMP for reproducible builds",
+        )
+
+    KERNEL_BUILD_DRIVER_SH = r'''#!/bin/sh
+set -eu
+SANDBOX="$1"
+WITH_CCACHE="$2"
+write_wrapper() {
+    name="$1"
+    real="$2"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$real" > "$SANDBOX/bin/$name"
+    chmod +x "$SANDBOX/bin/$name"
+}
+for tool in python3 sed awk mkdir cp rm cat grep sha256sum dirname; do
+    real=$(command -v "$tool")
+    write_wrapper "$tool" "$real"
+done
+chmod +x "$SANDBOX/bin/arm-linux-gnueabihf-gcc"
+chmod +x "$SANDBOX/bin/make"
+if [ "$WITH_CCACHE" = "1" ]; then
+    chmod +x "$SANDBOX/bin/ccache"
+else
+    rm -f "$SANDBOX/bin/ccache"
+fi
+chmod +x "$SANDBOX/work/src/linux-6.12.120/scripts/kconfig/merge_config.sh"
+unset KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST || true
+export PATH="$SANDBOX/bin"
+export FAKE_MAKE_LOG="$SANDBOX/make.log"
+export WORK_DIR="$SANDBOX/work"
+export CACHE_DIR="$SANDBOX/work/cache"
+export OUT_DIR="$SANDBOX/out"
+export SKIP_INITRAMFS=1
+export SP16_SDMA_FW=none
+exec /bin/sh "$SANDBOX/kernel/build.sh" --dtb-only
+'''
+
+    FAKE_MAKE_SH = r'''#!/bin/sh
+{
+    printf 'CALL_BEGIN\n'
+    for arg in "$@"; do
+        printf 'ARG:%s\n' "$arg"
+    done
+    printf 'ENV_TS:%s\n' "${KBUILD_BUILD_TIMESTAMP-__UNSET__}"
+    printf 'CALL_END\n'
+} >> "${FAKE_MAKE_LOG:?}"
+out_dir=""
+make_dtb=0
+for arg in "$@"; do
+    case "$arg" in
+        O=*) out_dir=${arg#O=} ;;
+        nxp/imx/imx6q-toraiz-sp16.dtb) make_dtb=1 ;;
+    esac
+done
+if [ "$make_dtb" = "1" ]; then
+    mkdir -p "$out_dir/arch/arm/boot/dts/nxp/imx"
+    python3 - "$out_dir/arch/arm/boot/dts/nxp/imx/imx6q-toraiz-sp16.dtb" <<'PY'
+import struct
+import sys
+with open(sys.argv[1], "wb") as handle:
+    handle.write(struct.pack(">II", 0xD00DFEED, 40) + b"\x00" * 32)
+PY
+fi
+exit 0
+'''
+
+    @classmethod
+    def _parse_fake_make_log(cls, text: str) -> list[dict]:
+        calls: list[dict] = []
+        current: dict | None = None
+        for line in text.splitlines():
+            if line == "CALL_BEGIN":
+                current = {"args": [], "timestamp": None}
+            elif line == "CALL_END":
+                if current is not None:
+                    calls.append(current)
+                    current = None
+            elif line.startswith("ARG:") and current is not None:
+                current["args"].append(line[4:])
+            elif line.startswith("ENV_TS:") and current is not None:
+                current["timestamp"] = line[7:]
+        return calls
+
+    def _run_kernel_build_fixture(self, *, with_ccache: bool) -> list[dict]:
+        if not _POSIX.available:
+            self.skipTest("POSIX shell (or WSL on Windows) is required to execute kernel/build.sh")
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_kernel_build_"))
+        try:
+            bin_dir = sandbox / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "make").write_text(self.FAKE_MAKE_SH, encoding="utf-8", newline="\n")
+            (bin_dir / "ccache").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+            (bin_dir / "arm-linux-gnueabihf-gcc").write_text(
+                "#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n"
+            )
+
+            kernel_dir = sandbox / "kernel"
+            (kernel_dir / "configs").mkdir(parents=True, exist_ok=True)
+            (kernel_dir / "dts").mkdir(parents=True, exist_ok=True)
+            (kernel_dir / "patches").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                REPO_ROOT / "kernel" / "build.sh",
+                kernel_dir / "build.sh",
+            )
+            (kernel_dir / "configs" / "sp16.config").write_text(
+                "", encoding="utf-8", newline="\n"
+            )
+            (kernel_dir / "dts" / "imx6q-toraiz-sp16.dts").write_text(
+                "/dts-v1/;\n", encoding="utf-8", newline="\n"
+            )
+            (kernel_dir / "patches" / "series").write_text(
+                "", encoding="utf-8", newline="\n"
+            )
+
+            tarball = sandbox / "work" / "cache" / "linux-6.12.120.tar.xz"
+            tarball.parent.mkdir(parents=True, exist_ok=True)
+            tarball_bytes = b"sp16-kernel-build-fixture\n"
+            tarball.write_bytes(tarball_bytes)
+            lock = {
+                "version": "6.12.120",
+                "tarballUrl": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz",
+                "tarballSha256": hashlib.sha256(tarball_bytes).hexdigest(),
+                "arch": "arm",
+                "defconfig": "imx_v7_defconfig",
+            }
+            (kernel_dir / "upstream-ref.lock.json").write_text(
+                json.dumps(lock), encoding="utf-8", newline="\n"
+            )
+
+            ksrc = sandbox / "work" / "src" / "linux-6.12.120"
+            (ksrc / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx").mkdir(
+                parents=True, exist_ok=True
+            )
+            (ksrc / "arch" / "arm" / "configs").mkdir(parents=True, exist_ok=True)
+            (ksrc / "scripts" / "kconfig").mkdir(parents=True, exist_ok=True)
+            (ksrc / "arch" / "arm" / "configs" / "imx_v7_defconfig").write_text(
+                "", encoding="utf-8", newline="\n"
+            )
+            (ksrc / "scripts" / "kconfig" / "merge_config.sh").write_text(
+                "#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n"
+            )
+            (ksrc / ".extracted.ok").write_text("", encoding="utf-8", newline="\n")
+            (ksrc / ".sp16-patches.ok").write_text(
+                hashlib.sha256(b"").hexdigest() + "\n", encoding="utf-8", newline="\n"
+            )
+
+            driver = sandbox / "driver.sh"
+            driver.write_text(self.KERNEL_BUILD_DRIVER_SH, encoding="utf-8", newline="\n")
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(driver),
+                    _POSIX.to_posix(sandbox),
+                    "1" if with_ccache else "0",
+                ]
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"kernel/build.sh fixture failed (ccache={with_ccache}): {proc.stdout}{proc.stderr}",
+            )
+            log_file = sandbox / "make.log"
+            self.assertTrue(log_file.is_file(), "kernel/build.sh never invoked make")
+            return self._parse_fake_make_log(log_file.read_text(encoding="utf-8"))
+        finally:
+            _remove_tree(sandbox)
+
+    def test_kernel_build_script_hostcc_ccache_and_reproducible_timestamp(self) -> None:
+        cases = (
+            (False, "arm-linux-gnueabihf-gcc", "gcc"),
+            (True, "ccache arm-linux-gnueabihf-gcc", "ccache gcc"),
+        )
+        for with_ccache, expected_cc, expected_hostcc in cases:
+            with self.subTest(ccache=with_ccache):
+                calls = self._run_kernel_build_fixture(with_ccache=with_ccache)
+                self.assertEqual(
+                    len(calls),
+                    3,
+                    f"expected defconfig, olddefconfig, and dtb make calls: {calls}",
+                )
+                for index, call in enumerate(calls):
+                    args = call["args"]
+                    cc_args = [arg[len("CC="):] for arg in args if arg.startswith("CC=")]
+                    hostcc_args = [
+                        arg[len("HOSTCC="):] for arg in args if arg.startswith("HOSTCC=")
+                    ]
+                    self.assertEqual(
+                        len(cc_args),
+                        1,
+                        f"make call #{index} must receive CC=: {args}",
+                    )
+                    self.assertEqual(
+                        len(hostcc_args),
+                        1,
+                        f"make call #{index} must receive HOSTCC= alongside CC=: {args}",
+                    )
+                    self.assertEqual(cc_args[0], expected_cc, f"unexpected CC in make call #{index}")
+                    self.assertEqual(
+                        hostcc_args[0],
+                        expected_hostcc,
+                        f"unexpected HOSTCC in make call #{index}",
+                    )
+                    self.assertEqual(
+                        call["timestamp"],
+                        "1970-01-01 00:00:00 UTC",
+                        f"kernel/build.sh must export default KBUILD_BUILD_TIMESTAMP to make call #{index}",
+                    )
+
+    @staticmethod
+    def _dockerfile_apt_packages(dockerfile_text: str) -> set[str]:
+        logical_lines: list[str] = []
+        current = ""
+        for raw_line in dockerfile_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.endswith("\\"):
+                current += stripped[:-1].strip() + " "
+                continue
+            current += stripped
+            logical_lines.append(current)
+            current = ""
+        if current.strip():
+            logical_lines.append(current)
+
+        packages: set[str] = set()
+        for line in logical_lines:
+            if not re.match(r"^RUN\b", line, re.IGNORECASE):
+                continue
+            for segment in re.split(r"&&|\|\||;", line):
+                tokens = segment.split()
+                if "apt-get" not in tokens or "install" not in tokens:
+                    continue
+                install_index = tokens.index("install")
+                for token in tokens[install_index + 1:]:
+                    if token.startswith("-"):
+                        continue
+                    packages.add(token)
+        return packages
+
+    def test_toolchain_dockerfiles_install_required_build_packages(self) -> None:
+        expectations = {
+            "stock-3.0.101": {"curl", "git", "patch"},
+            "mainline-6.12": {"clang", "curl", "git", "patch"},
+        }
+        for tc_name, required in expectations.items():
+            with self.subTest(toolchain=tc_name):
+                df_path = TOOLCHAIN_DIR / tc_name / "Dockerfile"
+                self.assertTrue(df_path.is_file(), f"Missing Dockerfile: {df_path}")
+                installed = self._dockerfile_apt_packages(
+                    df_path.read_text(encoding="utf-8")
+                )
+                missing = sorted(required - installed)
+                self.assertEqual(
+                    missing,
+                    [],
+                    f"{tc_name}/Dockerfile missing required apt packages: {missing}",
+                )
+
     def test_path_gates_env_passes_push_before_and_push_after(self) -> None:
         step = self._path_gates_step()
         env = step.get("env", {}) or {}
