@@ -466,6 +466,7 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
     env:
+      CCACHE_DIR: /tmp/sp16-ccache
       CCACHE_COMPILERCHECK: content
       CCACHE_NOHASHDIR: '1'
       CCACHE_BASEDIR: /tmp/sp16-nk-work
@@ -486,13 +487,14 @@ jobs:
       - name: Cache kernel ccache objects
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ~/.ccache
+          path: /tmp/sp16-ccache
           key: mainline-6.12-ccache-${{ hashFiles('kernel/configs/**', 'kernel/upstream-ref.lock.json') }}-${{ github.sha }}
           restore-keys: |
             mainline-6.12-ccache-${{ hashFiles('kernel/configs/**', 'kernel/upstream-ref.lock.json') }}-
             mainline-6.12-ccache-
       - name: Build Mainline 6.12 LTS kernel, appended DTB, and initramfs
         run: |
+          mkdir -p "$CCACHE_DIR"
           ccache -z
           WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
           [ -s out/zImage-sp16-dtb ]
@@ -501,6 +503,7 @@ jobs:
           echo "out/zImage-sp16-dtb size: ${zimage_size} bytes (max: 16777216)"
           [ "$zimage_size" -le 16777216 ]
           ls -lh out/
+          ccache -s
           {
             echo "### Mainline 6.12 ccache statistics"
             echo '```'
