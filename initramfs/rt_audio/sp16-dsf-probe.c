@@ -107,7 +107,7 @@ static int write_all_bytes(int fd, const uint8_t *buf, size_t len)
 }
 
 static int run_write_sim(const char *path, const char *code_arg,
-			 const char *slew_arg)
+			 const char *slew_arg, int msb_first)
 {
 	uint32_t raw_code = 0U;
 	uint32_t slew_ms = SP16_DAC7811_SLEW_MIN_MS;
@@ -155,8 +155,23 @@ static int run_write_sim(const char *path, const char *code_arg,
 		return 1;
 	}
 
-	payload[0] = (uint8_t)(word & 0xFFU);
-	payload[1] = (uint8_t)((word >> 8) & 0xFFU);
+	/*
+	 * Byte order by transport:
+	 *   - little-endian (default): the stock 3.0.101 /dev/dac_spi4.0
+	 *     chardev contract - the kernel driver takes a 2-byte LE payload
+	 *     and builds the 16-bit MSB-first frame itself.
+	 *   - --msb-first: raw SPI transports (spidev & friends) shift MSB
+	 *     first, so the frame must go out hi-byte first. The DAC7811
+	 *     16-bit frame is (control 0001 "Load and update") << 12 | code,
+	 *     loaded MSB first (datasheet Table 2).
+	 */
+	if (msb_first) {
+		payload[0] = (uint8_t)((word >> 8) & 0xFFU);
+		payload[1] = (uint8_t)(word & 0xFFU);
+	} else {
+		payload[0] = (uint8_t)(word & 0xFFU);
+		payload[1] = (uint8_t)((word >> 8) & 0xFFU);
+	}
 
 	open_flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
 	fd = open(path, open_flags, 0600);
@@ -289,7 +304,7 @@ static void print_usage(const char *prog)
 	fprintf(stderr,
 		"Usage:\n"
 		"  %s --encode-code <N>\n"
-		"  %s --write-sim <path> --code <N> [--slew-ms <M>]\n"
+		"  %s --write-sim <path> --code <N> [--slew-ms <M>] [--msb-first]\n"
 		"  %s --check-relay <0|1> [--allow-factory-test]\n"
 		"  %s --check-teardown <dev1,dev2,dev3,dev4,dev5>\n",
 		prog, prog, prog, prog);
@@ -305,6 +320,7 @@ int main(int argc, char **argv)
 	const char *relay_arg = NULL;
 	const char *teardown_arg = NULL;
 	int allow_factory_test = 0;
+	int msb_first = 0;
 	int i;
 
 	for (i = 1; i < argc; i++) {
@@ -350,6 +366,8 @@ int main(int argc, char **argv)
 			}
 			mode = DSF_MODE_CHECK_TEARDOWN;
 			teardown_arg = argv[++i];
+		} else if (strcmp(argv[i], "--msb-first") == 0) {
+			msb_first = 1;
 		} else if (strcmp(argv[i], "--help") == 0 ||
 			   strcmp(argv[i], "-h") == 0) {
 			print_usage(argv[0]);
@@ -372,12 +390,17 @@ int main(int argc, char **argv)
 			"error: --allow-factory-test is only valid with --check-relay\n");
 		return 1;
 	}
+	if (mode != DSF_MODE_WRITE_SIM && msb_first != 0) {
+		fprintf(stderr,
+			"error: --msb-first is only valid with --write-sim\n");
+		return 1;
+	}
 
 	switch (mode) {
 	case DSF_MODE_ENCODE_CODE:
 		return run_encode_code(encode_arg);
 	case DSF_MODE_WRITE_SIM:
-		return run_write_sim(write_path, code_arg, slew_arg);
+		return run_write_sim(write_path, code_arg, slew_arg, msb_first);
 	case DSF_MODE_CHECK_RELAY:
 		return run_check_relay(relay_arg, allow_factory_test);
 	case DSF_MODE_CHECK_TEARDOWN:
