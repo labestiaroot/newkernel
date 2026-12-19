@@ -1990,13 +1990,15 @@ exec bash ci_gate.sh
     # --- CI Phase 2B: GHCR container images, pull credentials, least privilege ---
 
     STOCK_CONTAINER_JOBS: tuple[str, ...] = ("stock-kbuild", "loader")
-    MAINLINE_CONTAINER_JOBS: tuple[str, ...] = (
+    MAINLINE_CONTAINER_JOBS: tuple[str, ...] = ("kernel-6-12", "qemu-smoke")
+    RUNNER_NATIVE_JOBS: tuple[str, ...] = (
+        "lint",
+        "cleanroom",
         "tests",
-        "kernel-6-12",
+        "sanitizers",
         "artifact-verify",
-        "qemu-smoke",
+        "ci-gate",
     )
-    RUNNER_NATIVE_JOBS: tuple[str, ...] = ("lint", "cleanroom", "sanitizers", "ci-gate")
     STOCK_IMAGE = "ghcr.io/labestiaroot/newkernel-stock-3-0-101:latest"
     MAINLINE_IMAGE = "ghcr.io/labestiaroot/newkernel-mainline-6-12:latest"
 
@@ -2078,8 +2080,9 @@ exec bash ci_gate.sh
                         "run apt-get inside its pinned container image",
                     )
 
-        # (5) lint, cleanroom, sanitizers, and ci-gate stay on the hosted runner:
-        # they must not declare container: (sanitizers' apt-get is runner-side
+        # (5) lint, cleanroom, tests, sanitizers, artifact-verify, and ci-gate
+        # stay on the hosted runner (they must not declare container:).
+        # (sanitizers' and tests'/artifact-verify's apt-get is runner-side
         # and therefore intentionally outside the containerized job set).
         for job_name in self.RUNNER_NATIVE_JOBS:
             with self.subTest(job=job_name, guard="no-container"):
@@ -2090,3 +2093,19 @@ exec bash ci_gate.sh
                     job,
                     f"{job_name} must not declare container: (runs on the hosted runner)",
                 )
+
+        # The container and runner-native job sets must exactly partition
+        # the workflow jobs: every job declares container: or none at all.
+        container_job_names = set(self.STOCK_CONTAINER_JOBS) | set(
+            self.MAINLINE_CONTAINER_JOBS
+        )
+        runner_native_names = set(self.RUNNER_NATIVE_JOBS)
+        self.assertEqual(
+            set(jobs),
+            container_job_names | runner_native_names,
+            "ci.yml job set must be exactly the container jobs plus the runner-native jobs",
+        )
+        self.assertTrue(
+            container_job_names.isdisjoint(runner_native_names),
+            "container and runner-native job sets must not overlap",
+        )
