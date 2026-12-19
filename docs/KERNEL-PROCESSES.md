@@ -76,7 +76,7 @@ Code: [`bootmenu-app/launch-kernel.sh`](../bootmenu-app/launch-kernel.sh) + [`lo
 
 ## P2 — Kernel entry → init take-over (contract §6.4 steps 1–3)
 
-Code: [`initramfs/init`](../initramfs/init) + [`initramfs/wdt_keeper/sp16_wdt_keeper.c`](../initramfs/wdt_keeper/sp16_wdt_keeper.c).
+Code: [`initramfs/init`](../initramfs/init) + `initramfs/wdt_keeper/sp16_wdt_keeper.c` as merged in #21. #26 replaces the `sp16_app=` path with [`initramfs/sp16-app-init.sh`](../initramfs/sp16-app-init.sh) and the keeper with [`initramfs/sp16_wdog/sp16-wdog.c`](../initramfs/sp16_wdog/sp16-wdog.c).
 
 1. **Keeper first (contract §6.4.1).** Open `/dev/watchdog` and keep feeding it *before
    anything else* — the loader armed it for 60 s, so a hang before this point resets the unit
