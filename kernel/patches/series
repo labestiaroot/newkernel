@@ -8,6 +8,7 @@
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
 0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
+0036-dma-imx-sdma-use-housekeeping-workers-on-sp16.patch
 0009-asoc-fsl-ssi-clean-kexec-state.patch
 0010-serial-imx-low-latency-rx-trigger.patch
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
