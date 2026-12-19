@@ -437,16 +437,20 @@
 };
 
 /*
- * Remove pd_pu (power-domain@1) while operating on fixed SW1C = 1.25 V
- * LDO-bypass rails: drivers/pmdomain/imx/gpc.c iterates pgc children via
- * for_each_child_of_node_scoped() (ignoring status = "disabled"), and toggling
- * PU power/LDO froze real SP-16 hardware. Stage 5A will re-enable pd_pu safely
- * alongside Etnaviv bring-up.
+ * PU power domain (GPU 3D/2D/VG + VPU), restored. It was deleted after an
+ * SP-16 boot froze with pd_pu, imx6q-cpufreq, variable SW1AB/SW1C and
+ * cpuidle all enabled at once (docs: HIL-WAVE7-REPORT #8). Now: SW1AB/SW1C
+ * are fixed at 1.25 V, cpufreq and cpuidle are off, &reg_pu only ever
+ * writes 0x1f/0x00 like stock. The domain is gated as stock gates it: once
+ * etnaviv has runtime-suspended all three GPU cores, genpd powers it down
+ * (PGC isolation, wait for the PGC, then VDDPU 0x00) and powers it up again
+ * on the next GPU job (VDDPU 0x1f, ramp, clocks, PGC power-up).
+ * pioneer,stock-gating (kernel/patches/0019): stock's wait for the PGC
+ * before the cut, plus counters in debugfs pioneer_PU_stats.
+ * pioneer,always-on (kernel/patches/0014) instead holds the domain up.
  */
-&gpc {
-	pgc {
-		/delete-node/ power-domain@1;
-	};
+&pd_pu {
+	pioneer,stock-gating;
 };
 
 /*
@@ -467,19 +471,21 @@
 	pioneer,mmdc-no-power-saving;
 };
 
+/*
+ * GC2000 (3D), GC320 (2D), GC355 (VG) for etnaviv, in pd_pu (power-domains
+ * from imx6qdl.dtsi). etnaviv's runtime autosuspend gates their clocks and,
+ * once all three are suspended, the PU domain and its rail.
+ */
 &gpu_3d {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpu_2d {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpu_vg {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpio1 {
@@ -758,12 +764,25 @@
 	vin-supply = <&sw1a_reg>;
 };
 
+/*
+ * VDDPU = SW1C through the PU LDO held in bypass (FET full on, 0x1f), the
+ * only "on" value the stock 3.0.101 kernel ever writes on this board
+ * (mx6_anatop_regulator.c pu_enable(): PU target = SOC target = 0x1f).
+ * pioneer,force-ldo-bypass (kernel/patches/0013) keeps that true even when
+ * stock left the LDO power-gated at kexec (galcore idle). Its only
+ * consumer is &pd_pu, which holds it enabled while the PU domain is up and
+ * releases it only after the GPC has isolated and switched the domain off
+ * (kernel/patches/0019), as stock does. The regulator core's 30 s cleanup
+ * only cuts enabled regulators nobody holds, so it never cuts VDDPU under a
+ * powered domain. Brownout detector (MISC2 REG1_ENABLE_BO) off at probe.
+ */
 &reg_pu {
 	vin-supply = <&sw1c_reg>;
 	regulator-min-microvolt = <1250000>;
 	regulator-max-microvolt = <1250000>;
 	regulator-allow-bypass;
-	regulator-always-on;
+	pioneer,force-ldo-bypass;
+	pioneer,brownout-enable-bit = <13>;
 };
 
 &reg_soc {
