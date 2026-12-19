@@ -4,6 +4,7 @@
 0002-watchdog-imx2-wdt-ping-when-running.patch
 0003-asoc-ak4458-sp16-stock-codec-setup.patch
 0004-asoc-fsl-ssi-fixed-baudclk.patch
+0043-dma-imx-sdma-serialize-channel-routing.patch
 0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
