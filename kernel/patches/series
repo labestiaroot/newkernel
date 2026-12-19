@@ -9,6 +9,7 @@
 0007-asoc-ak4458-cap-ak4452-regmap.patch
 0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
 0009-asoc-fsl-ssi-clean-kexec-state.patch
+0020-spi-imx-respect-pio-only-dt.patch
 0010-serial-imx-low-latency-rx-trigger.patch
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0022-asoc-imx-sp16-enforce-wire-geometry.patch
