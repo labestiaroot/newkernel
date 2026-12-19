@@ -1,0 +1,61 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] ASoC: fsl_ssi: sanitize stale kexec state and initialize before IRQ
+
+After kexec from the stock 3.0.101 kernel, SSI registers retain stale
+interrupt enables (SIER), active TX/RX/SSIEN bits (SCR), and TDM slot masks
+(STMSK/SRMSK, which require SSIEN=1 to write on i.MX SSI). Additionally,
+fsl_ssi_probe() previously registered devm_request_irq() before calling
+fsl_ssi_hw_init().
+
+Sanitize SIER, SCR.(TE|RE|SSIEN), STMSK, and SRMSK inside fsl_ssi_hw_init()
+for non-AC97 links, and invoke fsl_ssi_hw_init() before registering the ASoC
+component or claiming the SSI IRQ.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+diff --git a/sound/soc/fsl/fsl_ssi.c b/sound/soc/fsl/fsl_ssi.c
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -1300,6 +1300,22 @@
+ 
+ 	/* Initialize regvals */
+ 	fsl_ssi_setup_regvals(ssi);
++
++	/*
++	 * Sanitize SSI state across kexec: mask stale interrupts/DMA requests,
++	 * halt any running TX/RX engines, clear stale slot masks (requires
++	 * SSIEN=1 on i.MX SSI), and reset SSIEN to 0 before programming FIFOs.
++	 */
++	if (!fsl_ssi_is_ac97(ssi)) {
++		regmap_write(ssi->regs, REG_SSI_SIER, 0);
++		regmap_update_bits(ssi->regs, REG_SSI_SCR,
++				   SSI_SCR_TE | SSI_SCR_RE, 0);
++		regmap_update_bits(ssi->regs, REG_SSI_SCR,
++				   SSI_SCR_SSIEN, SSI_SCR_SSIEN);
++		regmap_write(ssi->regs, REG_SSI_STMSK, 0);
++		regmap_write(ssi->regs, REG_SSI_SRMSK, 0);
++		regmap_update_bits(ssi->regs, REG_SSI_SCR, SSI_SCR_SSIEN, 0);
++	}
+ 
+ 	/* Set watermarks */
+ 	regmap_write(ssi->regs, REG_SSI_SFCSR,
+@@ -1634,6 +1650,9 @@
+ 			goto error_ac97_ops;
+ 		}
+ 	}
++
++	/* Initially configures SSI registers before IRQ/component registration */
++	fsl_ssi_hw_init(ssi);
+ 
+ 	ret = devm_snd_soc_register_component(dev, &fsl_ssi_component,
+ 					      &ssi->cpu_dai_drv, 1);
+@@ -1653,9 +1672,6 @@
+ 
+ 	fsl_ssi_debugfs_create(&ssi->dbg_stats, dev);
+ 
+-	/* Initially configures SSI registers */
+-	fsl_ssi_hw_init(ssi);
+-
+ 	/* Register a platform device for older bindings or AC97 */
+ 	if (ssi->card_name[0]) {
+ 		struct device *parent = dev;
