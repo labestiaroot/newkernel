@@ -40,6 +40,7 @@
 0041-dma-imx-sdma-allow-local-ssi-drain-timer.patch
 
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
+0046-dma-imx-sdma-prioritize-ssi-retirement.patch
 # ALSA cyclic callbacks and pointer reporting
 0040-alsa-pcm-trim-period-callback-work.patch
 0042-alsa-reuse-cyclic-pointer-geometry.patch
