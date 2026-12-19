@@ -266,11 +266,52 @@ class TestSwitchableLinesDts(unittest.TestCase):
             self.assertEqual(dec.returncode, 0, msg=dec.stderr)
             return dec.stdout
 
+    def _assert_shared_controls(self, tree: str, *, enabled: bool) -> None:
+        def cells(block: str, key: str) -> list[int]:
+            match = re.search(r"^\s*" + re.escape(key) + r" = <([^>]+)>;", block, re.M)
+            self.assertIsNotNone(match, f"missing {key} in {block}")
+            assert match is not None
+            return [int(item, 0) for item in match.group(1).split()]
+
+        def controller(node: str) -> str:
+            block = extract_block(tree, node + " {")
+            expected = "okay" if enabled else "disabled"
+            self.assertIn(f'status = "{expected}";', block.split("{", 2)[1], node)
+            return block
+
+        for node, group in (("serial@21e8000", "uart2grp"), ("pwm@2084000", "pwm2grp")):
+            pins = extract_block(tree, group + " {")
+            self.assertEqual(cells(controller(node), "pinctrl-0"), cells(pins, "phandle"))
+
+        fec = controller("ethernet@2188000")
+        self.assertIn('phy-mode = "rmii";', fec)
+        enet = extract_block(tree, "enetgrp {")
+        self.assertIn(cells(enet, "phandle")[0], cells(fec, "pinctrl-0"))
+        if enabled:
+            phy = extract_block(fec, "ethernet-phy@1 {")
+            self.assertEqual(cells(fec, "phy-handle"), cells(phy, "phandle"))
+        else:
+            self.assertNotIn("phy-handle", fec)
+            self.assertNotIn("ethernet-phy@1", fec)
+
+        panel = controller("spi@2008000")
+        self.assertNotRegex(panel, r"@0\s*\{")
+        strip = controller("spi@2010000")
+        self.assertEqual("cs-gpios =" in strip, enabled)
+        for bus, device, cs, mode in ((panel, "subucom", 1, 1), (strip, "strip", 0, 3)):
+            with self.subTest(device=device):
+                child = extract_block(bus, f"{device}@{cs} {{")
+                self.assertEqual(cells(child, "reg"), [cs])
+                self.assertEqual(cells(child, "spi-max-frequency"), [1_500_000])
+                self.assertEqual("spi-cpha;" in child, bool(mode & 1))
+                self.assertEqual("spi-cpol;" in child, bool(mode & 2))
+
     def test_djs_tree_keeps_unverified_controllers_disabled(self) -> None:
         tree = self._compile_tree(DTS_PATH.with_name("imx6q-djs1000.dts"))
+        self._assert_shared_controls(tree, enabled=False)
         self.assertIn('model = "Pioneer DJ DJS-1000";', tree)
         for node in (
-            "nand-controller@112000", "mmc@2198000", "ethernet@2188000",
+            "nand-controller@112000", "mmc@2198000",
             "i2c@21a0000", "i2c@21a4000", "serial@2020000",
         ):
             with self.subTest(node=node):
@@ -279,6 +320,7 @@ class TestSwitchableLinesDts(unittest.TestCase):
 
     def test_compiled_dtb_when_headers_present(self) -> None:
         tree = self._compile_tree(DTS_PATH)
+        self._assert_shared_controls(tree, enabled=True)
         for name, (_ctl, node, hog, line) in LINES.items():
             ctl_block = extract_block(tree, node)
             self._assert_hog(extract_block(ctl_block, hog), line, name, compiled=True)
