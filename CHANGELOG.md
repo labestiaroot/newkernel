@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **SP-16 on 6.12 field notes (`docs/sp16-field-notes/`):** hardware facts, traps, measurements and lessons from bringing the SP-16 up on 6.12, one file per subsystem (boot and handover, clocks and audio, display and GPU power, panel MCU and touch strip, pins and USB, performance, thermal, network, testing methods), each fact with how it is known and when; plus a mistakes log and notes where repo documents disagree with our measurements (`corrections.md`). Docs only.
 - **Audio-thread CPU evidence, stock 3.0.101 vs 6.12 (`docs/AUDIO_CPU_EVIDENCE.md`, `docs/evidence/audio-cpu-2026-12-18/`):** the pins behind the "6.12 audio thread costs more" numbers. Covers:
   - app builds (commit, toolchain, flags, sha256);
   - kernel images (commit, config/DTS delta, sha256);
