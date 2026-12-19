@@ -1,5 +1,6 @@
 # Quilt patch series for Pioneer DJ TORAIZ SP-16 Mainline Linux 6.12.120 LTS
 # Stage 3+ board/postcode patches are appended here in apply order.
+0044-hrtimer-trace-recovery-after-retry-exhaustion.patch
 0001-asoc-ak4458-add-ak4452-compatible.patch
 0034-arm-smp-hint-while-waiting-for-stoppers.patch
 0002-watchdog-imx2-wdt-ping-when-running.patch

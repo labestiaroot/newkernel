@@ -1,0 +1,112 @@
+Subject: hrtimer: separate retry recovery and trace forced deadlines
+
+Keep warning and recovery work out of the usual high resolution timer
+interrupt. Account for each exhausted retry sequence even after the
+one-time warning and when the boot maximum is unchanged. Record full
+monotonic timestamps and the result only after forcing the next event.
+The retry limit, backoff cap, counters and warning are unchanged.
+
+---
+--- a/include/trace/events/timer.h
++++ b/include/trace/events/timer.h
+@@ -252,6 +252,41 @@
+ );
+ 
+ /**
++ * hrtimer_hang - all three next-event programming attempts failed
++ * @entry_ns: first timer base update in the interrupt
++ * @now: timer base update after the third failure
++ * @target: requested recovery deadline, before device clamping
++ * @result: return code from forced reprogramming
++ *
++ * All three timestamps are CLOCK_MONOTONIC nanoseconds. The target
++ * describes the request, not the time the next interrupt arrives.
++ */
++TRACE_EVENT(hrtimer_hang,
++
++	TP_PROTO(ktime_t entry_ns, ktime_t now, ktime_t target, int result),
++
++	TP_ARGS(entry_ns, now, target, result),
++
++	TP_STRUCT__entry(
++		__field(s64, entry_ns)
++		__field(s64, now)
++		__field(s64, target)
++		__field(int, result)
++	),
++
++	TP_fast_assign(
++		__entry->entry_ns = entry_ns;
++		__entry->now = now;
++		__entry->target = target;
++		__entry->result = result;
++	),
++
++	TP_printk("entry_ns=%lld now=%lld target=%lld result=%d",
++		  (long long)__entry->entry_ns, (long long)__entry->now,
++		  (long long)__entry->target, __entry->result)
++);
++
++/**
+  * hrtimer_expire_entry - called immediately before the hrtimer callback
+  * @hrtimer:	pointer to struct hrtimer
+  * @now:	pointer to variable which contains current time of the
+--- a/kernel/time/hrtimer.c
++++ b/kernel/time/hrtimer.c
+@@ -1842,6 +1842,26 @@
+ 
+ #ifdef CONFIG_HIGH_RES_TIMERS
+ 
++/* Keep recovery and optional tracing off the normal interrupt path. */
++static noinline __cold void hrtimer_recover_hang(struct hrtimer_cpu_base *cpu_base,
++						 ktime_t entry_time, ktime_t now)
++{
++	ktime_t expires_next, delta;
++	int ret;
++
++	delta = ktime_sub(now, entry_time);
++	if ((unsigned int)delta > cpu_base->max_hang_time)
++		cpu_base->max_hang_time = (unsigned int)delta;
++	/* Keep the recovery delay bounded even after a long stall. */
++	if (delta > 100 * NSEC_PER_MSEC)
++		expires_next = ktime_add_ns(now, 100 * NSEC_PER_MSEC);
++	else
++		expires_next = ktime_add(now, delta);
++	ret = tick_program_event(expires_next, 1);
++	trace_hrtimer_hang(entry_time, now, expires_next, ret);
++	pr_warn_once("hrtimer: interrupt took %llu ns\n", ktime_to_ns(delta));
++}
++
+ /*
+  * High resolution timer interrupt
+  * Called with interrupts disabled
+@@ -1849,7 +1869,7 @@
+ void hrtimer_interrupt(struct clock_event_device *dev)
+ {
+ 	struct hrtimer_cpu_base *cpu_base = this_cpu_ptr(&hrtimer_bases);
+-	ktime_t expires_next, now, entry_time, delta;
++	ktime_t expires_next, now, entry_time;
+ 	unsigned long flags;
+ 	int retries = 0;
+ 
+@@ -1922,19 +1942,7 @@
+ 	cpu_base->hang_detected = 1;
+ 	raw_spin_unlock_irqrestore(&cpu_base->lock, flags);
+ 
+-	delta = ktime_sub(now, entry_time);
+-	if ((unsigned int)delta > cpu_base->max_hang_time)
+-		cpu_base->max_hang_time = (unsigned int) delta;
+-	/*
+-	 * Limit it to a sensible value as we enforce a longer
+-	 * delay. Give the CPU at least 100ms to catch up.
+-	 */
+-	if (delta > 100 * NSEC_PER_MSEC)
+-		expires_next = ktime_add_ns(now, 100 * NSEC_PER_MSEC);
+-	else
+-		expires_next = ktime_add(now, delta);
+-	tick_program_event(expires_next, 1);
+-	pr_warn_once("hrtimer: interrupt took %llu ns\n", ktime_to_ns(delta));
++	hrtimer_recover_hang(cpu_base, entry_time, now);
+ }
+ #endif /* !CONFIG_HIGH_RES_TIMERS */
+ 
