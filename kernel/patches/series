@@ -12,8 +12,11 @@
 0010-serial-imx-low-latency-rx-trigger.patch
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
+0015-spi-spidev-allow-cs-word.patch
 0021-dma-imx-sdma-count-cyclic-faults.patch
-0025-dma-imx-sdma-guard-cyclic-completion.patch
-0028-alsa-avoid-common-period-divisions.patch
 0026-alsa-pcm-report-stream-progress.patch
 0027-asoc-fsl-ssi-read-fifo-faults.patch
+0025-dma-imx-sdma-guard-cyclic-completion.patch
+0028-alsa-avoid-common-period-divisions.patch
+
+# ALSA cyclic callbacks and pointer reporting
