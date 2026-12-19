@@ -8,6 +8,8 @@ Run with Python 3, qemu-system-arm, arm-linux-gnueabihf-gcc, cpio and dtc tools:
   Add --capture-gap to follow a grouped run with SSI3 return capture alone.
   Compare immediate PREPARE, a 2.1 ms sleep after DROP and sleep alone with
   all streams prepared. Timer counts refer to the whole control CPU.
+  Add --twd-100mhz for a QEMU SabreLite-only timer control. The disposable
+  guest DTB uses a 100 MHz private timer clock (requires dtc and fdtoverlay).
   Use --icount-5 for a serialized four-CPU TCG boot, PCM and shutdown smoke
   test. Its instruction-counted time is unsuitable for performance comparisons.
   With --periods 4 the driver should still schedule termination work.
@@ -29,6 +31,44 @@ import tempfile
 from pathlib import Path
 
 
+def sabrelite_timer(dtb):
+    timer = "/soc/timer@a00600"
+    clock = "/clock-twd-qemu"
+
+    def get(*args):
+        return subprocess.check_output(["fdtget", *args], text=True).strip()
+
+    if ("pioneer,toraiz-sp16" not in get(dtb, "/", "compatible").split()
+            or get(dtb, timer, "compatible") != "arm,cortex-a9-twd-timer"
+            or get("-t", "x", dtb, timer, "reg") != "a00600 20"
+            or get("-d", "okay", dtb, timer, "status") not in ("ok", "okay")):
+        raise ValueError("unsupported board or private timer for SabreLite control")
+    if any("/" + node.split("@")[0] == clock for node in get("-l", dtb, "/").splitlines()):
+        raise ValueError(f"clock node already exists: {clock}")
+
+    # Let libfdt relocate the local phandle above all existing handles.
+    overlay = dtb.with_suffix(".dtbo")
+    guest = dtb.with_name("sabrelite.dtb")
+    subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", overlay, "-"], check=True, input=b"""
+/dts-v1/;
+/plugin/;
+&{/} {
+    control: clock-twd-qemu {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <100000000>;
+    };
+};
+&{/soc/timer@a00600} { clocks = <&control>; };
+""")
+    subprocess.run(["fdtoverlay", "-i", dtb, "-o", guest, overlay], check=True)
+    handle = int(get("-t", "u", guest, clock, "phandle"))
+    if (not 0 < handle < 0xffffffff or get("-t", "u", guest, timer, "clocks") != str(handle)
+            or get("-t", "u", guest, clock, "clock-frequency", clock, "#clock-cells").split() != ["100000000", "0"]):
+        raise ValueError("invalid SabreLite private timer clock")
+    return guest
+
+
 def run_guest(args, tmp):
     image = args.kernel.read_bytes()
     tree = args.dtb.read_bytes()
@@ -43,6 +83,8 @@ def run_guest(args, tmp):
     # Bind the guest-only init to this disposable copy of the board DTB.
     tag = secrets.token_hex(16)
     subprocess.run(["fdtput", "-t", "s", dtb, "/chosen", "pcm-restart-tag", tag], check=True)
+    if args.twd_100mhz:
+        dtb = sabrelite_timer(dtb)
     subprocess.run([
         "arm-linux-gnueabihf-gcc", "-std=c11", "-static", "-O2", "-Wall", "-Wextra", "-Werror",
         f'-DGUEST_TAG="{tag}"', f"-DRESTARTS={args.restarts}",
@@ -154,6 +196,9 @@ def report_gaps(args, lines, output):
         if (header[:2] != ["PCM_TIMERS", str(trial)] or len(header) != 5
                 or not all(v.isdecimal() for v in header[2:])):
             raise ValueError(f"invalid timer counters {header}")
+        events, retries, hangs = map(int, header[2:])
+        if hangs > events or not 3 * hangs <= retries <= 2 * events + hangs:
+            raise ValueError(f"inconsistent timer deltas for {label}, repeat capture")
         samples = []
         for n, row in enumerate(rows, 1):
             if (row[:3] != ["PCM_GAP", str(trial), str(n)] or len(row) != 11
@@ -179,6 +224,8 @@ def report(args, lines):
     if len(cache) != 1 or cache[0] not in (("Y",) if args.ring_cache else ("N", "absent")):
         raise ValueError(f"unexpected imx_sdma.ssi_ring_cache state {cache}")
     output = [f"imx_sdma.ssi_ring_cache (sysfs) {cache[0]}"]
+    if args.twd_100mhz:
+        output.append("QEMU SabreLite emulator only, 100 MHz private timer (TWD) control")
     if args.icount_5:
         output.append("Serialized four-CPU TCG smoke (shift 5), virtual time only")
     if args.reopen:
@@ -214,6 +261,7 @@ def main():
     mode.add_argument("--periods", type=int, choices=(2, 4), default=2, help="64-frame periods per ring")
     mode.add_argument("--reopen", action="store_true", help="close and reopen with 2, 4, then 2 periods")
     parser.add_argument("--capture-gap", action="store_true", help="compare SSI3 restarts and sleep alone")
+    parser.add_argument("--twd-100mhz", action="store_true", help="QEMU SabreLite-only 100 MHz timer control")
     parser.add_argument("--icount-5", action="store_true", help="serialize the four virtual CPUs under TCG")
     parser.add_argument("--ring-cache", action="store_true", help="enable and verify imx_sdma.ssi_ring_cache")
     parser.add_argument("--check-workqueue", action="store_true", help="reject SDMA termination work on CPU 3")
