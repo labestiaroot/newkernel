@@ -12,29 +12,8 @@ DROPBEAR_BIN=${SP16_DROPBEAR_BIN:-/usr/sbin/dropbear}
 DROPBEAR_KEYS=${SP16_DROPBEAR_KEYS:-/etc/dropbear/authorized_keys}
 SANDBOX_MODE=${SP16_SANDBOX_MODE:-0}
 
-WDT_KEEPER=${SP16_WDT_KEEPER:-/sbin/sp16-wdt-keeper}
-WDT_DEV=${SP16_WDT_DEV:-}
-if [ -z "$WDT_DEV" ]; then
-    WDT_DEV=/dev/watch"dog"
-fi
-UDHCPC_CMD=${SP16_UDHCPC_CMD:-udhcpc}
-TELNETD_CMD=${SP16_TELNETD_CMD:-telnetd}
-HTTPD_CMD=${SP16_HTTPD_CMD:-httpd}
-MOUNT_CMD=${SP16_MOUNT_CMD:-mount}
-UMOUNT_CMD=${SP16_UMOUNT_CMD:-umount}
-REBOOT_CMD=${SP16_REBOOT_CMD:-reboot}
-EMMC_DEV=${SP16_EMMC_DEV:-}
-if [ -z "$EMMC_DEV" ]; then
-    EMMC_DEV=/dev/mmcblk""0p1
-fi
-USB_DEV=${SP16_USB_DEV:-/dev/sda1}
-MNT_EMMC=${SP16_MNT_EMMC:-/mnt/emmc}
-MNT_USB=${SP16_MNT_USB:-/mnt/usb}
-RUN_DIR=${SP16_RUN_DIR:-/run}
-
 [ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
 [ "$SYS_ROOT" != "/" ] && SYS_ROOT=${SYS_ROOT%/}
-[ "$RUN_DIR" != "/" ] && RUN_DIR=${RUN_DIR%/}
 
 paint_band() {
     pb_band="$1"
@@ -101,21 +80,6 @@ is_valid_ipv4_cidr() {
     return 0
 }
 
-start_wdt_keeper_if_needed() {
-    wsk_running=0
-    if [ -f "$RUN_DIR/sp16-wdt-keeper.pid" ]; then
-        wsk_pid=$(cat "$RUN_DIR/sp16-wdt-keeper.pid" 2>/dev/null || printf '')
-        if [ -n "$wsk_pid" ]; then
-            if kill -0 "$wsk_pid" 2>/dev/null; then
-                wsk_running=1
-            fi
-        fi
-    fi
-    if [ "$wsk_running" = "0" ] && [ -x "$WDT_KEEPER" ] && [ -e "$WDT_DEV" ]; then
-        "$WDT_KEEPER" >/dev/null 2>&1 || true
-    fi
-}
-
 if [ "$SANDBOX_MODE" != "1" ]; then
     [ -d /proc ] || mkdir -p /proc
     [ -d /sys ] || mkdir -p /sys
@@ -129,7 +93,22 @@ if [ "$SANDBOX_MODE" != "1" ]; then
     mount -t pstore pstore "$SYS_ROOT/fs/pstore" 2>/dev/null || true
 fi
 
-mkdir -p "$RUN_DIR" 2>/dev/null || true
+# Boot contract 0.2 (6.4): the menu started an app (sp16_app= on the command
+# line). The app start has its own flow (watchdog keeper, storage, splash,
+# network, app.ini, the app, restart); without sp16_app= this script carries
+# on as the plain bring-up below.
+EARLY_CMDLINE=$(cat "$PROC_ROOT/cmdline" 2>/dev/null || true)
+case " $EARLY_CMDLINE " in
+    *" sp16_qemu_smoke=1 "*)
+        ;;
+    *" sp16_app="*)
+        APP_INIT="$(dirname "$0")/sp16-app-init.sh"
+        if [ -r "$APP_INIT" ]; then
+            exec sh "$APP_INIT"
+        fi
+        printf 'SP16_K612_ERR: %s missing, plain bring-up only\n' "$APP_INIT"
+        ;;
+esac
 
 if [ ! -r "$PROC_ROOT/mounts" ]; then
     fail_zero_flash "mounts unreadable"
@@ -175,55 +154,30 @@ printf 'SP16_ZERO_FLASH_OK\n'
 
 paint_band 4
 
-start_wdt_keeper_if_needed
-
 CMDLINE=""
 if [ -r "$PROC_ROOT/cmdline" ]; then
     CMDLINE=$(cat "$PROC_ROOT/cmdline" 2>/dev/null || true)
 fi
 
-SP16_APP_ID=""
-SP16_SOURCE=""
-SP16_FOLDER=""
-SP16_DEV_MODE=0
-SMOKE=0
-AUDIO_IRQS=0
+# Only opt in after the zero-flash check. Keep the normal boot on failure.
+case " $CMDLINE " in
+    *" sp16_audio_irqs=1 "*)
+        if [ "$SANDBOX_MODE" = 0 ] && [ "$PROC_ROOT" = /proc ]; then
+            /bin/sp16-audio-irqs --apply || echo 'SP16_AUDIO_IRQ_WARN: check affinity' >&2
+        fi
+        ;;
+esac
+
 NET_CIDR=""
 set -f
 for tok in $CMDLINE; do
     case "$tok" in
-        sp16_audio_irqs=1)
-            AUDIO_IRQS=1
-            ;;
         sp16_ip=*)
             NET_CIDR=${tok#sp16_ip=}
-            ;;
-        sp16_app=*)
-            SP16_APP_ID=${tok#sp16_app=}
-            ;;
-        sp16_source=*)
-            SP16_SOURCE=${tok#sp16_source=}
-            ;;
-        sp16_folder=*)
-            SP16_FOLDER=${tok#sp16_folder=}
-            ;;
-        sp16_dev)
-            SP16_DEV_MODE=1
-            ;;
-        sp16_dev=*)
-            SP16_DEV_MODE=1
-            ;;
-        sp16_qemu_smoke=1)
-            SMOKE=1
             ;;
     esac
 done
 set +f
-
-# Optional early routing. Keep the normal boot path if the topology differs.
-if [ "$AUDIO_IRQS" = 1 ] && [ "$SANDBOX_MODE" = 0 ] && [ "$PROC_ROOT" = /proc ]; then
-    /bin/sp16-audio-irqs --apply || echo 'SP16_AUDIO_IRQ_WARN: check affinity' >&2
-fi
 
 if [ -z "$NET_CIDR" ] && [ -n "${SP16_IP:-}" ]; then
     NET_CIDR=$SP16_IP
@@ -246,44 +200,31 @@ if ! is_valid_ipv4_cidr "$NET_CIDR"; then
     NET_CIDR="169.254.16.16/16"
 fi
 
-if [ "$SP16_DEV_MODE" = "1" ] || [ "$SMOKE" = "1" ]; then
-    paint_band 5
-fi
-
 carrier_final="unknown"
-udhcpc_ok=0
-if command -v "$UDHCPC_CMD" >/dev/null 2>&1 || [ -x "$UDHCPC_CMD" ]; then
-    if "$UDHCPC_CMD" -i eth0 >/dev/null 2>&1; then
-        udhcpc_ok=1
+if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
+    "$IP_CMD" link set lo up 2>/dev/null || true
+    "$IP_CMD" link set eth0 up 2>/dev/null || true
+    if [ "$SANDBOX_MODE" != "1" ]; then
+        carrier_wait=0
+        while [ "$carrier_wait" -lt 6 ]; do
+            if [ -r "$SYS_ROOT/class/net/eth0/carrier" ]; then
+                carrier_val=$(cat "$SYS_ROOT/class/net/eth0/carrier" 2>/dev/null || printf '')
+                case "$carrier_val" in
+                    1)
+                        carrier_final="1"
+                        break
+                        ;;
+                    0)
+                        carrier_final="0"
+                        ;;
+                esac
+            fi
+            sleep 1
+            carrier_wait=$((carrier_wait + 1))
+        done
     fi
-fi
-
-if [ "$udhcpc_ok" != "1" ]; then
-    if command -v "$IP_CMD" >/dev/null 2>&1 || [ -x "$IP_CMD" ]; then
-        "$IP_CMD" link set lo up 2>/dev/null || true
-        "$IP_CMD" link set eth0 up 2>/dev/null || true
-        if [ "$SANDBOX_MODE" != "1" ]; then
-            carrier_wait=0
-            while [ "$carrier_wait" -lt 6 ]; do
-                if [ -r "$SYS_ROOT/class/net/eth0/carrier" ]; then
-                    carrier_val=$(cat "$SYS_ROOT/class/net/eth0/carrier" 2>/dev/null || printf '')
-                    case "$carrier_val" in
-                        1)
-                            carrier_final="1"
-                            break
-                            ;;
-                        0)
-                            carrier_final="0"
-                            ;;
-                    esac
-                fi
-                sleep 1
-                carrier_wait=$((carrier_wait + 1))
-            done
-        fi
-        "$IP_CMD" addr flush dev eth0 2>/dev/null || true
-        "$IP_CMD" addr add "$NET_CIDR" dev eth0 2>/dev/null || true
-    fi
+    "$IP_CMD" addr flush dev eth0 2>/dev/null || true
+    "$IP_CMD" addr add "$NET_CIDR" dev eth0 2>/dev/null || true
 fi
 if [ "$carrier_final" != "1" ] && [ -r "$SYS_ROOT/class/net/eth0/carrier" ]; then
     carrier_val=$(cat "$SYS_ROOT/class/net/eth0/carrier" 2>/dev/null || printf '')
@@ -296,374 +237,74 @@ fi
 printf 'SP16_NET_UP: eth0 %s\n' "$NET_CIDR"
 printf 'SP16_NET_CARRIER: eth0 %s\n' "$carrier_final"
 
-# Absent sp16_app: preserve existing behavior
-if [ -z "$SP16_APP_ID" ]; then
-    if { command -v "$DROPBEAR_BIN" >/dev/null 2>&1 || [ -x "$DROPBEAR_BIN" ]; } && [ -s "$DROPBEAR_KEYS" ]; then
-        if [ "$SANDBOX_MODE" != "1" ]; then
-            mkdir -p /etc/dropbear /root/.ssh || {
-                printf 'SP16_SSH_ERR: failed to create dropbear directories\n' >&2
-                paint_band err
-                exit 1
-            }
-            chmod 0700 /root/.ssh || {
-                printf 'SP16_SSH_ERR: failed to chmod /root/.ssh\n' >&2
-                paint_band err
-                exit 1
-            }
-            if [ "$DROPBEAR_KEYS" != "/root/.ssh/authorized_keys" ]; then
-                if ! cp "$DROPBEAR_KEYS" /root/.ssh/authorized_keys || \
-                   ! chmod 0600 /root/.ssh/authorized_keys; then
-                    printf 'SP16_SSH_ERR: failed to stage authorized_keys\n' >&2
-                    paint_band err
-                    exit 1
-                fi
-            fi
-        fi
-        if [ -s /etc/dropbear/dropbear_ed25519_host_key ] || \
-           [ -s /etc/dropbear/dropbear_ecdsa_host_key ] || \
-           [ -s /etc/dropbear/dropbear_rsa_host_key ]; then
-            if "$DROPBEAR_BIN" -s -g -j -k; then
-                paint_band 5
-                printf 'SP16_SSH_READY\n'
-            else
-                printf 'SP16_SSH_ERR: dropbear failed to start\n' >&2
-                paint_band err
-            fi
-        else
-            if "$DROPBEAR_BIN" -s -g -j -k -R; then
-                paint_band 5
-                printf 'SP16_SSH_READY\n'
-            else
-                printf 'SP16_SSH_ERR: dropbear failed to start\n' >&2
-                paint_band err
-            fi
-        fi
-    fi
-
-    printf 'SP16_STAGE3_INIT_READY\n'
-
-    SMOKE=0
-    set -f
-    for tok in $CMDLINE; do
-        case "$tok" in
-            sp16_qemu_smoke=1)
-                SMOKE=1
-                ;;
-        esac
-    done
-    set +f
-
-    if [ "$SMOKE" -eq 1 ]; then
-        printf 'SP16_QEMU_SMOKE_PASS\n'
-        if [ "$SANDBOX_MODE" = "1" ]; then
-            exit 0
-        fi
-        sync
-        poweroff -f
-    fi
-
-    if [ "$SANDBOX_MODE" = "1" ]; then
-        exit 0
-    fi
-
-    while :; do
-        sleep 60
-    done
-fi
-
-# sp16_app present path
-case "$SP16_APP_ID" in
-    ""|*[!a-z0-9_-]*)
-        printf 'SP16_APP_ERR: invalid app id\n' >&2
-        exit 1
-        ;;
-esac
-if [ "${#SP16_APP_ID}" -lt 1 ] || [ "${#SP16_APP_ID}" -gt 32 ]; then
-    printf 'SP16_APP_ERR: invalid app id length\n' >&2
-    exit 1
-fi
-
-if [ -z "$SP16_SOURCE" ]; then
-    SP16_SOURCE="usb"
-fi
-
-case "$SP16_SOURCE" in
-    emmc)
-        APP_DEV="$EMMC_DEV"
-        APP_MNT="$MNT_EMMC"
-        ;;
-    usb)
-        APP_DEV="$USB_DEV"
-        APP_MNT="$MNT_USB"
-        ;;
-    *)
-        printf 'SP16_APP_ERR: invalid sp16_source\n' >&2
-        exit 1
-        ;;
-esac
-
-case "$APP_DEV" in
-    /dev/mt"d"*|/dev/ub"i"*|/dev/mmcblk[0])
-        printf 'SP16_APP_ERR: unsafe device\n' >&2
-        exit 1
-        ;;
-esac
-
-mkdir -p "$APP_MNT" 2>/dev/null || true
-if ! "$MOUNT_CMD" -t vfat -o rw "$APP_DEV" "$APP_MNT"; then
-    printf 'SP16_APP_ERR: mount failed\n' >&2
-    exit 1
-fi
-
-STICK="$APP_MNT"
-
-if [ -z "$SP16_FOLDER" ]; then
-    SP16_FOLDER="apps/$SP16_APP_ID"
-fi
-
-case "$SP16_FOLDER" in
-    *..*)
-        printf 'SP16_APP_ERR: invalid folder\n' >&2
-        exit 1
-        ;;
-esac
-
-APP_DIR="$STICK/$SP16_FOLDER"
-
-# devaccess handling
-DEVACCESS_SSH=0
-DEVACCESS_HTTP=0
-DEVACCESS_TELNET=0
-for da in "$APP_DIR/devaccess" "$APP_DIR/devaccess.conf" "$STICK/devaccess" "$STICK/devaccess.conf"; do
-    if [ -f "$da" ]; then
-        DEVACCESS_SSH=1
-        DEVACCESS_HTTP=1
-    fi
-done
-# telnet requires telnet=1 in devaccess.conf or sp16_dev
-for da in "$APP_DIR/devaccess.conf" "$STICK/devaccess.conf"; do
-    if [ -f "$da" ]; then
-        if grep -q 'telnet=1' "$da" 2>/dev/null; then
-            DEVACCESS_TELNET=1
-        fi
-    fi
-done
-if [ "$SP16_DEV_MODE" = "1" ]; then
-    DEVACCESS_TELNET=1
-fi
-
-# devaccess enables ssh+http only
-if [ -f "$APP_DIR/devaccess" ] || [ -f "$STICK/devaccess" ]; then
-    DEVACCESS_SSH=1
-    DEVACCESS_HTTP=1
-fi
-
-printf 'SP16_STAGE3_INIT_READY\n'
-
-# authorized_keys from session/ssh/authorized_keys
-AUTH_KEYS=""
-for ak in "$STICK/session/ssh/authorized_keys" "$APP_DIR/session/ssh/authorized_keys"; do
-    if [ -s "$ak" ]; then
-        AUTH_KEYS="$ak"
-        break
-    fi
-done
-if [ -z "$AUTH_KEYS" ] && [ -s "$DROPBEAR_KEYS" ]; then
-    AUTH_KEYS="$DROPBEAR_KEYS"
-fi
-
-if [ "$DEVACCESS_SSH" = "1" ] && { command -v "$DROPBEAR_BIN" >/dev/null 2>&1 || [ -x "$DROPBEAR_BIN" ]; } && [ -n "$AUTH_KEYS" ] && [ -s "$AUTH_KEYS" ]; then
+if { command -v "$DROPBEAR_BIN" >/dev/null 2>&1 || [ -x "$DROPBEAR_BIN" ]; } && [ -s "$DROPBEAR_KEYS" ]; then
     if [ "$SANDBOX_MODE" != "1" ]; then
-        mkdir -p /etc/dropbear /root/.ssh || true
-        chmod 0700 /root/.ssh 2>/dev/null || true
-        if [ "$AUTH_KEYS" != "/root/.ssh/authorized_keys" ]; then
-            cp "$AUTH_KEYS" /root/.ssh/authorized_keys 2>/dev/null || true
-            chmod 0600 /root/.ssh/authorized_keys 2>/dev/null || true
+        mkdir -p /etc/dropbear /root/.ssh || {
+            printf 'SP16_SSH_ERR: failed to create dropbear directories\n' >&2
+            paint_band err
+            exit 1
+        }
+        chmod 0700 /root/.ssh || {
+            printf 'SP16_SSH_ERR: failed to chmod /root/.ssh\n' >&2
+            paint_band err
+            exit 1
+        }
+        if [ "$DROPBEAR_KEYS" != "/root/.ssh/authorized_keys" ]; then
+            if ! cp "$DROPBEAR_KEYS" /root/.ssh/authorized_keys || \
+               ! chmod 0600 /root/.ssh/authorized_keys; then
+                printf 'SP16_SSH_ERR: failed to stage authorized_keys\n' >&2
+                paint_band err
+                exit 1
+            fi
         fi
     fi
     if [ -s /etc/dropbear/dropbear_ed25519_host_key ] || \
        [ -s /etc/dropbear/dropbear_ecdsa_host_key ] || \
        [ -s /etc/dropbear/dropbear_rsa_host_key ]; then
-        "$DROPBEAR_BIN" -s -g -j -k >/dev/null 2>&1 || true
+        if "$DROPBEAR_BIN" -s -g -j -k; then
+            paint_band 5
+            printf 'SP16_SSH_READY\n'
+        else
+            printf 'SP16_SSH_ERR: dropbear failed to start\n' >&2
+            paint_band err
+        fi
     else
-        "$DROPBEAR_BIN" -s -g -j -k -R >/dev/null 2>&1 || true
-    fi
-    printf 'SP16_SSH_READY\n'
-fi
-
-if [ "$DEVACCESS_TELNET" = "1" ]; then
-    if command -v "$TELNETD_CMD" >/dev/null 2>&1 || [ -x "$TELNETD_CMD" ]; then
-        "$TELNETD_CMD" >/dev/null 2>&1 || true
-    fi
-fi
-
-if [ "$DEVACCESS_HTTP" = "1" ]; then
-    mkdir -p "$RUN_DIR/sp16-httpd" 2>/dev/null || true
-    printf '{"unit":"sp16","app":"%s","state":"running"}\n' "$SP16_APP_ID" > "$RUN_DIR/sp16-status.json"
-    printf '{"app_id":"%s","app_dir":"%s","state":"running"}\n' "$SP16_APP_ID" "$APP_DIR" > "$RUN_DIR/sp16-app-status.json"
-    if command -v "$HTTPD_CMD" >/dev/null 2>&1 || [ -x "$HTTPD_CMD" ]; then
-        "$HTTPD_CMD" -h "$RUN_DIR" -p 80 >/dev/null 2>&1 || true
+        if "$DROPBEAR_BIN" -s -g -j -k -R; then
+            paint_band 5
+            printf 'SP16_SSH_READY\n'
+        else
+            printf 'SP16_SSH_ERR: dropbear failed to start\n' >&2
+            paint_band err
+        fi
     fi
 fi
 
-# parse app.ini
-APP_INI="$APP_DIR/app.ini"
-if [ ! -f "$APP_INI" ]; then
-    printf 'SP16_APP_ERR: missing app.ini\n' >&2
-    exit 1
-fi
+printf 'SP16_STAGE3_INIT_READY\n'
 
-APP_INI_CLEAN="$RUN_DIR/sp16-app.ini.$$"
-tr -d '\r' < "$APP_INI" | sed '1s/^\xEF\xBB\xBF//' > "$APP_INI_CLEAN" 2>/dev/null || cp "$APP_INI" "$APP_INI_CLEAN"
-
-exe=""
-args=""
-data=""
-data_set=0
-run_from="stick"
-env_lines=""
-conf=""
-prefix=""
-
-while IFS='=' read -r key value || [ -n "$key" ]; do
-    # trim key/value
-    key=$(printf '%s' "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    [ -z "$key" ] && continue
-    case "$key" in
-        \#*) continue ;;
+SMOKE=0
+set -f
+for tok in $CMDLINE; do
+    case "$tok" in
+        sp16_qemu_smoke=1)
+            SMOKE=1
+            ;;
     esac
-    if [ "${#value}" -gt 255 ]; then
-        printf 'SP16_APP_ERR: value too long\n' >&2
-        exit 1
-    fi
-    case "$key" in
-        exe) exe="$value" ;;
-        args) args="$value" ;;
-        data) data="$value"; data_set=1 ;;
-        run_from) run_from="$value" ;;
-        env) env_lines="$env_lines$value
-" ;;
-        conf) conf="$value" ;;
-        prefix) prefix="$value" ;;
-    esac
-done < "$APP_INI_CLEAN"
-
-rm -f "$APP_INI_CLEAN" 2>/dev/null || true
-
-if [ -z "$exe" ]; then
-    printf 'SP16_APP_ERR: missing exe\n' >&2
-    exit 1
-fi
-
-case "$exe" in
-    /*)
-        printf 'SP16_APP_ERR: exe must be relative\n' >&2
-        exit 1
-        ;;
-esac
-if printf '%s' "$exe" | grep -q '\.\.'; then
-    printf 'SP16_APP_ERR: exe contains ..\n' >&2
-    exit 1
-fi
-
-if [ "$data_set" = "0" ]; then
-    data="data/$SP16_APP_ID"
-fi
-
-if [ "$run_from" != "ram" ] && [ "$run_from" != "stick" ]; then
-    run_from="stick"
-fi
-
-# export core env
-export BOOTMENU_UNIT=sp16
-export BOOTMENU_APP_ID="$SP16_APP_ID"
-export BOOTMENU_APP_DIR="$APP_DIR"
-export BOOTMENU_STICK="$STICK"
-export HOME=/root
-export BOOTMENU_KERNEL=6.12
-export STICK="$STICK"
-export APP_DIR="$APP_DIR"
-
-if [ -n "$conf" ]; then
-    export SP16_APP_CONF="$conf"
-fi
-if [ -n "$prefix" ]; then
-    export SP16_APP_PREFIX="$prefix"
-fi
-
-# data handling
-if [ "$data" != "none" ]; then
-    case "$data" in
-        /*) DATA_PATH="$data" ;;
-        *) DATA_PATH="$STICK/$data" ;;
-    esac
-    mkdir -p "$DATA_PATH" 2>/dev/null || true
-    export SP16_APP_DATA="$DATA_PATH"
-fi
-
-# run_from ram: copy exe into RUN_DIR
-EXE_PATH="$APP_DIR/$exe"
-if [ "$run_from" = "ram" ]; then
-    RAM_DIR="$RUN_DIR/sp16-app/$SP16_APP_ID"
-    mkdir -p "$RAM_DIR" 2>/dev/null || true
-    if ! cp "$EXE_PATH" "$RAM_DIR/"; then
-        printf 'SP16_APP_ERR: failed to stage exe in ram\n' >&2
-        exit 1
-    fi
-    EXE_PATH="$RAM_DIR/$(basename "$exe")"
-    chmod 0755 "$EXE_PATH" 2>/dev/null || true
-fi
-
-if [ ! -x "$EXE_PATH" ]; then
-    chmod 0755 "$EXE_PATH" 2>/dev/null || true
-fi
-
-# env lines
-old_ifs=$IFS
-IFS='
-'
-for envline in $env_lines; do
-    IFS=$old_ifs
-    [ -z "$envline" ] && continue
-    envkey=${envline%%=*}
-    envval=${envline#*=}
-    envval=$(printf '%s' "$envval" | sed "s|\\\$STICK|$STICK|g;s|\\\$APP_DIR|$APP_DIR|g")
-    export "$envkey=$envval"
 done
-IFS=$old_ifs
+set +f
 
-printf 'SP16_APP_STATUS: starting %s\n' "$SP16_APP_ID"
-
-# reset session/k612.boots to 0 + sync once alive
-mkdir -p "$STICK/session" 2>/dev/null || true
-printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
-sync 2>/dev/null || true
-
-# launch
-"$EXE_PATH" $args &
-app_pid=$!
-
-# wait for alive briefly
-sleep 0.2 2>/dev/null || true
-printf '0\n' > "$STICK/session/k612.boots" 2>/dev/null || true
-sync 2>/dev/null || true
-
-wait $app_pid
-app_rc=$?
-echo "SP16_APP_EXIT: $app_rc"
-# cleanup on exit/failure
-if [ ! -f "$STICK/bootmenu.next" ]; then
-    printf 'menu\n' > "$STICK/bootmenu.next" 2>/dev/null || true
+if [ "$SMOKE" -eq 1 ]; then
+    printf 'SP16_QEMU_SMOKE_PASS\n'
+    if [ "$SANDBOX_MODE" = "1" ]; then
+        exit 0
+    fi
+    sync
+    poweroff -f
 fi
-sync 2>/dev/null || true
-
-# remount ro
-"$MOUNT_CMD" -o remount,ro "$APP_DEV" "$APP_MNT" 2>/dev/null || "$UMOUNT_CMD" "$APP_MNT" 2>/dev/null || true
 
 if [ "$SANDBOX_MODE" = "1" ]; then
     exit 0
 fi
 
-"$REBOOT_CMD" -f 2>/dev/null || true
-exit 0
+while :; do
+    sleep 60
+done

@@ -88,13 +88,6 @@ chmod 0700 "$ROOTFS_DIR/root/.ssh"
     -o "$ROOTFS_DIR/init"
 chmod 0755 "$ROOTFS_DIR/init"
 
-# 1b. Compile static watchdog keeper into /sbin
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    -I"$SCRIPT_DIR" \
-    "$SCRIPT_DIR/wdt_keeper/sp16_wdt_keeper.c" \
-    -o "$ROOTFS_DIR/sbin/sp16-wdt-keeper"
-chmod 0755 "$ROOTFS_DIR/sbin/sp16-wdt-keeper"
-
 # 2. Compile static diagnostic CLI utilities into /bin
 "$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
     -I"$SCRIPT_DIR/fb_postcode" \
@@ -127,15 +120,31 @@ chmod 0755 "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
 cp "$SCRIPT_DIR/rt_audio/sp16-audio-irqs" "$ROOTFS_DIR/bin/sp16-audio-irqs"
 chmod 0755 "$ROOTFS_DIR/bin/sp16-audio-irqs"
 
+# Boot contract 0.2 app start: WDOG1 keeper and splash (BMP -> /dev/fb0)
+"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
+    "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" \
+    -o "$ROOTFS_DIR/bin/sp16-wdog"
+chmod 0755 "$ROOTFS_DIR/bin/sp16-wdog"
+
+"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
+    "$SCRIPT_DIR/splash/sp16-splash.c" \
+    -o "$ROOTFS_DIR/bin/sp16-splash"
+chmod 0755 "$ROOTFS_DIR/bin/sp16-splash"
+
 # 3. Stage optional validated ARMv7 userspace binaries (BusyBox / Dropbear)
 if [ -n "$SP16_ARM_BUSYBOX" ]; then
     verify_arm32_binary "$SP16_ARM_BUSYBOX" "SP16_ARM_BUSYBOX"
     cp "$SP16_ARM_BUSYBOX" "$ROOTFS_DIR/bin/busybox"
     chmod 0755 "$ROOTFS_DIR/bin/busybox"
-    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir sync udhcpc httpd telnetd reboot umount rm mv grep tr head tail kill dirname basename; do
+    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir sync \
+        umount mv rm ln grep tr cut head tail wc tee date uptime printf \
+        kill ps setsid readlink dirname basename touch sort uniq stat df \
+        free top env test expr seq timeout vi less hexdump sha256sum md5sum \
+        uname dd find xargs nc wget ping netstat true false; do
         ln -sf busybox "$ROOTFS_DIR/bin/$app"
     done
-    for sapp in ip poweroff reboot; do
+    for sapp in ip poweroff reboot halt watchdog udhcpc httpd telnetd \
+        ifconfig route; do
         ln -sf ../bin/busybox "$ROOTFS_DIR/sbin/$sapp"
     done
 fi
@@ -159,6 +168,20 @@ fi
 # 4. Stage early userspace bring-up script & minimal root account files
 cp "$SCRIPT_DIR/init" "$ROOTFS_DIR/etc/sp16-init.sh"
 chmod 0755 "$ROOTFS_DIR/etc/sp16-init.sh"
+
+# Boot contract 0.2 app start (sp16_app= on the command line)
+for f in sp16-app-init.sh sp16-bootlib.sh sp16-udhcpc.sh sp16-status.cgi; do
+    cp "$SCRIPT_DIR/$f" "$ROOTFS_DIR/etc/$f"
+done
+chmod 0755 "$ROOTFS_DIR/etc/sp16-app-init.sh" "$ROOTFS_DIR/etc/sp16-udhcpc.sh" \
+    "$ROOTFS_DIR/etc/sp16-status.cgi"
+chmod 0644 "$ROOTFS_DIR/etc/sp16-bootlib.sh"
+mkdir -p "$ROOTFS_DIR/mnt"
+# build id: the init scripts' content hash (printed at start, to tell images apart)
+cat "$SCRIPT_DIR/init" "$SCRIPT_DIR/sp16-app-init.sh" "$SCRIPT_DIR/sp16-bootlib.sh" \
+    "$SCRIPT_DIR/sp16-udhcpc.sh" "$SCRIPT_DIR/sp16-status.cgi" "$SCRIPT_DIR/stage3_init.c" \
+    "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" "$SCRIPT_DIR/splash/sp16-splash.c" \
+    | sha256sum | cut -c1-12 > "$ROOTFS_DIR/etc/sp16-build-id"
 
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOTFS_DIR/etc/passwd"
 printf 'root:x:0:\n' > "$ROOTFS_DIR/etc/group"

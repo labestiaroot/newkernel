@@ -12,3 +12,4 @@
 0010-serial-imx-low-latency-rx-trigger.patch
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
+0015-spi-spidev-allow-cs-word.patch
