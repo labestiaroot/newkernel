@@ -860,6 +860,9 @@
  *  - IRQ level LOW is an inference: stock never sets a trigger type and the
  *    i.MX GPIO ICR reset value is low level; the chip's CPUConfig.LEV_HIGH
  *    is left at its reset value 0 by the stock driver
+ *  - Dormant until EIM HIL: &weim stays disabled (driver 0012 built-in,
+ *    =y, but no probe) until the XINT polarity / pull-up / iso-IN checks
+ *    in PR #20 run on a unit. Flip status to "okay" only with that proof.
  */
 &weim {
 	pinctrl-names = "default";
@@ -869,7 +872,7 @@
 			  <&clks IMX6QDL_CLK_EIM_SLOW_PODF>;
 	assigned-clock-parents = <&clks IMX6QDL_CLK_AXI>;
 	assigned-clock-rates = <0>, <132000000>;
-	status = "okay";
+	status = "disabled";
 
 	usb@0,0 {
 		compatible = "epson,s1r72v27";

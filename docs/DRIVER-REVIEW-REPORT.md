@@ -434,11 +434,12 @@ First-hand audit of `origin/tristan/usb-b` (`0007-usb-gadget-udc-add-epson-s1r72
    `spin_lock_irqsave` or `timer_delete_sync()` after `devm_request_irq()` has already registered the handler.
 4. **Confirmed safe:** `v6.12.120` `drivers/bus/imx-weim.c:285` uses `devm_clk_get_enabled(&pdev->dev, NULL)`,
    so `eim_slow` stays enabled cleanly at the DTS-assigned 132 MHz rate.
-**Round 9/13 update — ADOPTED as patch `0012` with hardening and enabled in DTS:** (renumbered from
+**Round 9/13 update — ADOPTED as patch `0012` with hardening, DTS dormant until EIM HIL:** (renumbered from
 PR #20's `0007`, which collides with this branch's AK4452 cap): items 1–3 fixed (`=y`; 64-pass IRQ
 budget + `dev_warn_ratelimited` that yields without permanently masking `rcMainIntEnb` per PR #24 review;
-locked `err_quiet` + `timer_delete_sync` ×3). `&weim` is enabled (`status = "okay";`) to bring up the
-hardware-proven USB-B port (`sp16_rt_guard.c` core2 substring `"s1r72"` matches `"s1r72v27"`). Full
+locked `err_quiet` + `timer_delete_sync` ×3). `&weim` ships `status = "disabled";` (driver built-in,
+no probe until the PR #20 XINT-polarity / pull-up / iso-IN checks run on a unit;
+`sp16_rt_guard.c` core2 substring `"s1r72"` matches `"s1r72v27"` once enabled). Full
 series `0001–0012` verified `--fuzz=0` clean vs pristine v6.12.120.
 
 ### F41 (VERIFIED — STOCK `NB_IF` vs `NB_NF` + FULL PAD TABLE AUDIT)
@@ -716,9 +717,10 @@ Verified first-hand in `v6.12.120` `arch/arm/configs/imx_v6_v7_defconfig:15-26,2
 8. Wave 9 init hang (F29/F37): initramfs `init` restored to `origin/main` pending Tristantinus's hardware-proven
    init PR (keeper `setsid()` retained).
 9. Stage 5A (`etnaviv` / `pd_pu`, F38) & PR #20 USB-B (`s1r72v27`, F40): pre-mapped loader `g_mmio.anatop`
-   `REG1_TARG=0x1F` preset + `&reg_pu regulator-always-on;` + enabled `&weim` S1R72V27 (`0012` yielding IRQ budget)
-   all landed; confirm `sel==0x1F` / USB-B gadget bind on hardware before restoring `pd_pu`/`&gpu_*`. `threadirqs`
-   A/B (F36/F47) rides this session.
+   `REG1_TARG=0x1F` preset + `&reg_pu regulator-always-on;` landed; `&weim` S1R72V27 (`0012` yielding IRQ budget)
+   ships dormant (`status = "disabled";`, driver `=y`). Confirm `sel==0x1F` on hardware before restoring
+   `pd_pu`/`&gpu_*`; flip `&weim` to `"okay"` only after the PR #20 XINT-polarity / pull-up / iso-IN HIL checks.
+   `threadirqs` A/B (F36/F47) rides this session.
 
 ## 4. Bottom line
 
@@ -735,7 +737,7 @@ and hardened S1R72V27 USB-B UDC with fixed full hunk registration and non-latchi
 built-in `S1R72V27` UDC, USB audio/MIDI + `SND_SEQUENCER` hrtimer, exFAT/UTF-8, HID, and `MAGIC_SYSRQ` in [`sp16.config`](../kernel/configs/sp16.config);
 `irqaffinity=0-2 threadirqs` synced between [`imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts) and
 [`launch-kernel.sh`](../bootmenu-app/launch-kernel.sh); stock PR #19 `pinctrl_ecspi1` panel pads, `reg_usb_otg_vbus`,
-`&reg_pu regulator-always-on;` with pre-mapped loader `ANATOP` bypass preset, enabled `&weim` S1R72V27, disabled unused `&ipu2`/`&asrc`/`&dma_apbh`, 300 kHz `i2c1`,
+`&reg_pu regulator-always-on;` with pre-mapped loader `ANATOP` bypass preset, dormant `&weim` S1R72V27 (driver `=y`, node `disabled` until EIM HIL), disabled unused `&ipu2`/`&asrc`/`&dma_apbh`, 300 kHz `i2c1`,
 stock `LDB-WVGA` timings + sync polarities, and 100 MHz `usdhc3` drive in the DTS; and precision ECSPI1/3/5 + USB
 Core-2 IRQ routing, prio-90 audio + prio-80 MIDI/SPI IRQ boosting, and opt-in `--unthrottle-rt` in
 [`sp16_rt_guard.c`](../initramfs/rt_audio/sp16_rt_guard.c) / [`sp16-rt-tune.c`](../initramfs/rt_audio/sp16-rt-tune.c).
