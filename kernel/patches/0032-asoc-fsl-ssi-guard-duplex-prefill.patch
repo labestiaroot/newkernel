@@ -1,0 +1,332 @@
+Subject: ASoC: fsl_ssi: serialize duplex triggers and account for TX prefill
+
+Serialize duplex register changes and clean up partial starts without
+disabling the opposite stream. Count empty starts instead of printing
+from the playback trigger. Support an explicit strict start trial and
+propagate register errors before consuming FIFO or IRQ status. Retry a
+failed shutdown register write once and account for persistent errors.
+
+---
+diff --git a/sound/soc/fsl/fsl_ssi.c b/sound/soc/fsl/fsl_ssi.c
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -55,6 +55,10 @@
+ /* Define RX and TX to index ssi->regvals array; Can be 0 or 1 only */
+ #define RX 0
+ #define TX 1
++
++static bool require_tx_prefill;
++module_param(require_tx_prefill, bool, 0444);
++MODULE_PARM_DESC(require_tx_prefill, "Reject DMA playback starts with an empty TX FIFO");
+ 
+ /**
+  * FSLSSI_I2S_FORMATS: audio formats supported by the SSI
+@@ -209,6 +213,13 @@
+  * @irq: IRQ of this SSI
+  * @cpu_dai_drv: CPU DAI driver for this device
+  * @dai_fmt: DAI configuration this device is currently used with
++ * @trigger_lock: Serializes TX and RX changes to shared registers and streams
++ * @prefill_attempts: DMA TX prefill polls started
++ * @prefill_timeouts: Polls that found the FIFO empty on all reads
++ * @prefill_errors: Failed FIFO status reads
++ * @prefill_max_reads: Largest number of status reads in a poll
++ * @stop_retries: Register clears retried during stop or start rollback
++ * @stop_errors: Register clears still failing after one retry
+  * @streams: Mask of current active streams: BIT(TX) and BIT(RX)
+  * @i2s_net: I2S and Network mode configurations of SCR register
+  *           (this is the initial settings based on the DAI format)
+@@ -254,6 +265,13 @@
+ 	struct snd_soc_dai_driver cpu_dai_drv;
+ 
+ 	unsigned int dai_fmt;
++	spinlock_t trigger_lock;
++	u32 prefill_attempts;
++	u32 prefill_timeouts;
++	u32 prefill_errors;
++	u32 prefill_max_reads;
++	u32 stop_retries;
++	u32 stop_errors;
+ 	u8 streams;
+ 	u8 i2s_net;
+ 	bool synchronous;
+@@ -380,7 +398,8 @@
+ 	struct regmap *regs = ssi->regs;
+ 	u32 sisr, sisr2;
+ 
+-	regmap_read(regs, REG_SSI_SISR, &sisr);
++	if (regmap_read(regs, REG_SSI_SISR, &sisr))
++		return IRQ_NONE;
+ 
+ 	sisr2 = sisr & ssi->soc->sisr_write_mask;
+ 	/* Clear the bits that we set */
+@@ -390,6 +409,28 @@
+ 	fsl_ssi_dbg_isr(&ssi->dbg_stats, sisr);
+ 
+ 	return IRQ_HANDLED;
++}
++
++/* Called only at trigger time. Never print or sleep in the poll. */
++static int fsl_ssi_wait_tx(struct fsl_ssi *ssi, bool strict)
++{
++	u32 reads, sfcsr;
++	int ret;
++
++	ssi->prefill_attempts++;
++	for (reads = 1; reads <= 100; reads++) {
++		ret = regmap_read(ssi->regs, REG_SSI_SFCSR, &sfcsr);
++		if (ret || SSI_SFCSR_TFCNT0(sfcsr)) {
++			ssi->prefill_max_reads = max(ssi->prefill_max_reads, reads);
++			if (ret)
++				ssi->prefill_errors++;
++			return ret;
++		}
++	}
++
++	ssi->prefill_max_reads = 100;
++	ssi->prefill_timeouts++;
++	return strict ? -EPIPE : 0;
+ }
+ 
+ /**
+@@ -397,21 +438,25 @@
+  * cached values in regvals
+  * @ssi: SSI context
+  * @tx: direction
++ * @strict: reject an empty FIFO on a fresh DMA playback start
+  *
+  * Notes:
+  * 1) For offline_config SoCs, enable all necessary bits of both streams
+  *    when 1st stream starts, even if the opposite stream will not start
+  * 2) It also clears FIFO before setting regvals; SOR is safe to set online
+  */
+-static void fsl_ssi_config_enable(struct fsl_ssi *ssi, bool tx)
++static int fsl_ssi_config_enable(struct fsl_ssi *ssi, bool tx, bool strict)
+ {
+ 	struct fsl_ssi_regvals *vals = ssi->regvals;
+ 	int dir = tx ? TX : RX;
+ 	u32 sier, srcr, stcr;
++	int ret;
+ 
+ 	/* Clear dirty data in the FIFO; It also prevents channel slipping */
+-	regmap_update_bits(ssi->regs, REG_SSI_SOR,
+-			   SSI_SOR_xX_CLR(tx), SSI_SOR_xX_CLR(tx));
++	ret = regmap_update_bits(ssi->regs, REG_SSI_SOR,
++				 SSI_SOR_xX_CLR(tx), SSI_SOR_xX_CLR(tx));
++	if (ret)
++		return ret;
+ 
+ 	/*
+ 	 * On offline_config SoCs, SxCR and SIER are already configured when
+@@ -437,9 +482,15 @@
+ 	}
+ 
+ 	/* Configure SRCR, STCR and SIER at once */
+-	regmap_update_bits(ssi->regs, REG_SSI_SRCR, srcr, srcr);
+-	regmap_update_bits(ssi->regs, REG_SSI_STCR, stcr, stcr);
+-	regmap_update_bits(ssi->regs, REG_SSI_SIER, sier, sier);
++	ret = regmap_update_bits(ssi->regs, REG_SSI_SRCR, srcr, srcr);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(ssi->regs, REG_SSI_STCR, stcr, stcr);
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(ssi->regs, REG_SSI_SIER, sier, sier);
++	if (ret)
++		return ret;
+ 
+ enable_scr:
+ 	/*
+@@ -449,30 +500,24 @@
+ 	 * TODO: FIQ cases might also need this upon testing
+ 	 */
+ 	if (ssi->use_dma && tx) {
+-		int try = 100;
+-		u32 sfcsr;
+-
+ 		/* Enable SSI first to send TX DMA request */
+-		regmap_update_bits(ssi->regs, REG_SSI_SCR,
+-				   SSI_SCR_SSIEN, SSI_SCR_SSIEN);
+-
+-		/* Busy wait until TX FIFO not empty -- DMA working */
+-		do {
+-			regmap_read(ssi->regs, REG_SSI_SFCSR, &sfcsr);
+-			if (SSI_SFCSR_TFCNT0(sfcsr))
+-				break;
+-		} while (--try);
+-
+-		/* FIFO still empty -- something might be wrong */
+-		if (!SSI_SFCSR_TFCNT0(sfcsr))
+-			dev_warn(ssi->dev, "Timeout waiting TX FIFO filling\n");
++		ret = regmap_update_bits(ssi->regs, REG_SSI_SCR,
++					 SSI_SCR_SSIEN, SSI_SCR_SSIEN);
++		if (ret)
++			return ret;
++		ret = fsl_ssi_wait_tx(ssi, strict);
++		if (ret)
++			return ret;
+ 	}
+ 	/* Enable all remaining bits in SCR */
+-	regmap_update_bits(ssi->regs, REG_SSI_SCR,
+-			   vals[dir].scr, vals[dir].scr);
++	ret = regmap_update_bits(ssi->regs, REG_SSI_SCR,
++				 vals[dir].scr, vals[dir].scr);
++	if (ret)
++		return ret;
+ 
+ 	/* Log the enabled stream to the mask */
+ 	ssi->streams |= BIT(dir);
++	return 0;
+ }
+ 
+ /*
+@@ -495,6 +540,19 @@
+ #define ssi_excl_shared_bits(vals, avals, aactive) \
+ 	((vals) & _ssi_xor_shared_bits(vals, avals, aactive))
+ 
++/* Complete the other cleanup steps even if a register remains inaccessible. */
++static void fsl_ssi_stop_bits(struct fsl_ssi *ssi, unsigned int reg,
++			      u32 mask, u32 value)
++{
++	if (!mask || !regmap_update_bits(ssi->regs, reg, mask, value))
++		return;
++
++	/* The failed write may have updated the cache. Force one retry. */
++	ssi->stop_retries++;
++	if (regmap_write_bits(ssi->regs, reg, mask, value))
++		ssi->stop_errors++;
++}
++
+ /**
+  * fsl_ssi_config_disable - Unset SCR, SIER, STCR and SRCR registers
+  * with cached values in regvals
+@@ -529,7 +587,7 @@
+ 	scr = ssi_excl_shared_bits(vals->scr, avals->scr, aactive);
+ 
+ 	/* Disable safe bits of SCR register for the current stream */
+-	regmap_update_bits(ssi->regs, REG_SSI_SCR, scr, 0);
++	fsl_ssi_stop_bits(ssi, REG_SSI_SCR, scr, 0);
+ 
+ 	/* Log the disabled stream to the mask */
+ 	ssi->streams &= ~BIT(dir);
+@@ -557,14 +615,14 @@
+ 	}
+ 
+ 	/* Clear configurations of SRCR, STCR and SIER at once */
+-	regmap_update_bits(ssi->regs, REG_SSI_SRCR, srcr, 0);
+-	regmap_update_bits(ssi->regs, REG_SSI_STCR, stcr, 0);
+-	regmap_update_bits(ssi->regs, REG_SSI_SIER, sier, 0);
++	fsl_ssi_stop_bits(ssi, REG_SSI_SRCR, srcr, 0);
++	fsl_ssi_stop_bits(ssi, REG_SSI_STCR, stcr, 0);
++	fsl_ssi_stop_bits(ssi, REG_SSI_SIER, sier, 0);
+ 
+ fifo_clear:
+ 	/* Clear remaining data in the FIFO */
+-	regmap_update_bits(ssi->regs, REG_SSI_SOR,
+-			   SSI_SOR_xX_CLR(tx), SSI_SOR_xX_CLR(tx));
++	fsl_ssi_stop_bits(ssi, REG_SSI_SOR,
++			  SSI_SOR_xX_CLR(tx), SSI_SOR_xX_CLR(tx));
+ }
+ 
+ static void fsl_ssi_tx_ac97_saccst_setup(struct fsl_ssi *ssi)
+@@ -1118,7 +1176,13 @@
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct fsl_ssi *ssi = snd_soc_dai_get_drvdata(snd_soc_rtd_to_cpu(rtd, 0));
+ 	bool tx = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
+-
++	unsigned long flags;
++	u32 stop_errors;
++	int ret = 0;
++
++	/* Playback and capture can hold different PCM stream locks. */
++	spin_lock_irqsave(&ssi->trigger_lock, flags);
++	stop_errors = ssi->stop_errors;
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+@@ -1132,7 +1196,11 @@
+ 		 */
+ 		if (tx && fsl_ssi_is_ac97(ssi))
+ 			fsl_ssi_tx_ac97_saccst_setup(ssi);
+-		fsl_ssi_config_enable(ssi, tx);
++		ret = fsl_ssi_config_enable(ssi, tx, require_tx_prefill &&
++					    cmd == SNDRV_PCM_TRIGGER_START);
++		/* ASoC marks the DAI for rollback only after success. */
++		if (ret)
++			fsl_ssi_config_disable(ssi, tx);
+ 		break;
+ 
+ 	case SNDRV_PCM_TRIGGER_STOP:
+@@ -1142,10 +1210,13 @@
+ 		break;
+ 
+ 	default:
+-		return -EINVAL;
+-	}
+-
+-	return 0;
++		ret = -EINVAL;
++	}
++
++	if (ssi->stop_errors != stop_errors)
++		ret = -EIO;
++	spin_unlock_irqrestore(&ssi->trigger_lock, flags);
++	return ret;
+ }
+ 
+ static int fsl_ssi_dai_probe(struct snd_soc_dai *dai)
+@@ -1527,6 +1598,37 @@
+ 	return 0;
+ }
+ 
++static ssize_t tx_prefill_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct fsl_ssi *ssi = dev_get_drvdata(dev);
++	u32 attempts, timeouts, errors, reads, retries, failures;
++	unsigned long flags;
++
++	spin_lock_irqsave(&ssi->trigger_lock, flags);
++	attempts = ssi->prefill_attempts;
++	timeouts = ssi->prefill_timeouts;
++	errors = ssi->prefill_errors;
++	reads = ssi->prefill_max_reads;
++	retries = ssi->stop_retries;
++	failures = ssi->stop_errors;
++	spin_unlock_irqrestore(&ssi->trigger_lock, flags);
++
++	return sysfs_emit(buf, "attempts=%u\ntimeouts=%u\nread_errors=%u\nmax_reads=%u\n"
++			  "stop_retries=%u\nstop_errors=%u\n",
++			  attempts, timeouts, errors, reads, retries, failures);
++}
++static DEVICE_ATTR_RO(tx_prefill);
++
++static struct attribute *fsl_ssi_prefill_attrs[] = {
++	&dev_attr_tx_prefill.attr,
++	NULL,
++};
++
++static const struct attribute_group fsl_ssi_prefill_group = {
++	.attrs = fsl_ssi_prefill_attrs,
++};
++
+ static int fsl_ssi_probe(struct platform_device *pdev)
+ {
+ 	struct regmap_config regconfig = fsl_ssi_regconfig;
+@@ -1540,6 +1642,7 @@
+ 	if (!ssi)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&ssi->trigger_lock);
+ 	ssi->dev = dev;
+ 	ssi->soc = of_device_get_match_data(&pdev->dev);
+ 
+@@ -1626,6 +1729,9 @@
+ 			return ret;
+ 	}
+ 
++	if (ssi->use_dma && devm_device_add_group(dev, &fsl_ssi_prefill_group))
++		dev_warn(dev, "TX prefill statistics unavailable\n");
++
+ 	if (fsl_ssi_is_ac97(ssi)) {
+ 		mutex_init(&ssi->ac97_reg_lock);
+ 		ret = snd_soc_set_ac97_ops_of_reset(&fsl_ssi_ac97_ops, pdev);

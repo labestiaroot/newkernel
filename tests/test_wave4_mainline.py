@@ -575,7 +575,8 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
             self.assertEqual(fail_proc.returncode, 1)
             self.assertIn("not found", fail_proc.stderr)
 
-    def test_qemu_smoke_sh_passes_fbdev_emulation_zero_without_initcall_blacklist(self) -> None:
+    @contextlib.contextmanager
+    def _mock_qemu(self) -> Iterator[tuple[Path, Path, dict[str, str]]]:
         with robust_tempdir() as sandbox:
             bin_dir = sandbox / "bin"
             bin_dir.mkdir(parents=True, exist_ok=True)
@@ -590,6 +591,7 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
                     [
                         "#!/bin/sh",
                         'printf "%s\\n" "$@" > "$MOCK_QEMU_ARGS"',
+                        'printf "%s\\n" "$MOCK_QEMU_CONSOLE"',
                         'printf "%s\\n" \\',
                         '  "Linux version 6.12.120-sp16" \\',
                         '  "Machine model: Pioneer DJ TORAIZ SP-16 (DWX3864)" \\',
@@ -615,7 +617,13 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
             env_vars = {
                 "PATH": f"{POSIX.to_posix(bin_dir)}:{base_path}",
                 "MOCK_QEMU_ARGS": POSIX.to_posix(args_log),
+                "MOCK_QEMU_CONSOLE": "",
+                "TMPDIR": POSIX.to_posix(sandbox),
             }
+            yield dummy_img, args_log, env_vars
+
+    def test_qemu_smoke_sh_passes_fbdev_emulation_zero_without_initcall_blacklist(self) -> None:
+        with self._mock_qemu() as (dummy_img, args_log, env_vars):
             before_img_sha = hashlib.sha256(dummy_img.read_bytes()).hexdigest()
             proc = POSIX.run(
                 [
@@ -652,6 +660,38 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
             )
             self.assertEqual(fail_proc.returncode, 1)
             self.assertIn("missing console milestone: SP16_QEMU_SMOKE_PASS", fail_proc.stderr)
+
+    def test_qemu_smoke_rejects_rcu_failures_despite_all_milestones(self) -> None:
+        with self._mock_qemu() as (image, _, env):
+            sandbox = image.parent
+            command = ["sh", POSIX.to_posix(QEMU_SMOKE_SCRIPT), "--image", POSIX.to_posix(image)]
+            benign = (
+                "rcu: Hierarchical Preemptible RCU implementation.\n"
+                "rcu: RCU calculated value of scheduler-enlistment delay is 100 jiffies.\n"
+                "Kernel command line: rcutree.rcu_cpu_stall_timeout=21\n"
+            )
+            ok = POSIX.run(command, env_vars=dict(env, MOCK_QEMU_CONSOLE=benign), cwd=sandbox)
+            self.assertEqual(ok.returncode, 0, msg=ok.stdout + ok.stderr)
+            self.assertIn("qemu-smoke PASS", ok.stdout)
+
+            for report in (
+                "INFO: rcu_preempt self-detected stall on CPU",
+                "INFO: rcu_preempt detected stalls on CPUs/tasks:",
+                "INFO: rcu_sched detected expedited stalls on CPUs/tasks: { 1-... }",
+                "INFO: rcu_preempt detected stall, but suppressed full report due to a stuck CSD-lock.",
+                "rcu_preempt kthread starved for 21001 jiffies! g42 f0x0 RCU_GP_WAIT_FQS(5)",
+                "rcu_sched kthread timer wakeup didn't happen for 20999 jiffies! g42 f0x0",
+            ):
+                with self.subTest(report=report):
+                    # Keep the fault outside the last 60 lines of console output.
+                    line = f"[   21.123456] rcu: {report}"
+                    console = line + "\r\n" + "boot continues\n" * 65
+                    before = snapshot_tree(sandbox), set(sandbox.rglob("*"))
+                    fail = POSIX.run(command, env_vars=dict(env, MOCK_QEMU_CONSOLE=console), cwd=sandbox)
+                    self.assertEqual((snapshot_tree(sandbox), set(sandbox.rglob("*"))), before)
+                    self.assertEqual(fail.returncode, 1, msg=fail.stdout + fail.stderr)
+                    self.assertIn(line, fail.stderr)
+                    self.assertNotIn("qemu-smoke PASS", fail.stdout)
 
 
 class TestWave4ConfigAndDtsWave7BContract(unittest.TestCase):

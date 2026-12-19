@@ -1,0 +1,84 @@
+Subject: [PATCH] ASoC: imx-sp16: require exact clock and PCM framing
+
+Prevent mono and alternate sample widths from changing the fixed
+bit-clock geometry of the TDM and stereo links. Only touch setup,
+never the period callback. Reject missing or inexact fixed clocks
+before enabling playback. Retain the flexible clock path on other boards.
+
+--- a/sound/soc/fsl/imx-sp16.c
++++ b/sound/soc/fsl/imx-sp16.c
+@@ -99,7 +99,20 @@
+ 
+ static int sp16_pcm_startup(struct snd_pcm_substream *substream)
+ {
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	bool tdm = rtd->dai_link->init == sp16_tdm_init;
++	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	int ret;
++
++	ret = snd_pcm_hw_constraint_single(runtime, SNDRV_PCM_HW_PARAM_CHANNELS,
++					   tdm ? 16 : 2);
++	if (ret < 0)
++		return ret;
++	ret = snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_FORMAT,
++					   tdm ? SNDRV_PCM_FMTBIT_S16_LE :
++					   SNDRV_PCM_FMTBIT_S24_LE);
++	if (ret < 0)
++		return ret;
+ 
+ 	/*
+ 	 * All three SSIs share an undivided 45.1584 MHz bypass clock (1024 fs
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -717,7 +717,7 @@
+ 	 * Hardware limitation: The bclk rate must be
+ 	 * never greater than 1/5 IPG clock rate
+ 	 */
+-	if (freq * 5 > clk_get_rate(ssi->clk)) {
++	if (!freq || freq > clk_get_rate(ssi->clk) / 5) {
+ 		dev_err(dai->dev, "bitclk > ipgclk / 5\n");
+ 		return -EINVAL;
+ 	}
+@@ -736,6 +736,16 @@
+ 
+ 	factor = (div2 + 1) * (7 * psr + 1) * 2;
+ 
++	/* A fixed root has exactly one possible integer divider. */
++	if (ssi->baudclk_fixed) {
++		baudrate = clk_get_rate(ssi->baudclk);
++		pm = baudrate / (freq * factor);
++		if (pm < 2 || pm > 255 || pm * freq * factor != baudrate)
++			return -EINVAL;
++		pm--;
++		goto program_divider;
++	}
++
+ 	for (i = 0; i < 255; i++) {
+ 		tmprate = freq * factor * (i + 1);
+ 
+@@ -747,6 +757,8 @@
+ 		clkrate /= factor;
+ 		afreq = clkrate / (i + 1);
+ 
++		if (!afreq)
++			continue;
+ 		if (freq == afreq)
+ 			sub = 0;
+ 		else if (freq / afreq == 1)
+@@ -777,12 +789,15 @@
+ 		return -EINVAL;
+ 	}
+ 
++program_divider:
+ 	stccr = SSI_SxCCR_PM(pm + 1);
+ 	mask = SSI_SxCCR_PM_MASK | SSI_SxCCR_DIV2 | SSI_SxCCR_PSR;
+ 
+ 	/* STCCR is used for RX in synchronous mode */
+ 	tx2 = tx || ssi->synchronous;
+-	regmap_update_bits(regs, REG_SSI_SxCCR(tx2), mask, stccr);
++	ret = regmap_update_bits(regs, REG_SSI_SxCCR(tx2), mask, stccr);
++	if (ret < 0)
++		return ret;
+ 
+ 	if (!baudclk_is_used) {
+ 		ret = clk_set_rate(ssi->baudclk, baudrate);

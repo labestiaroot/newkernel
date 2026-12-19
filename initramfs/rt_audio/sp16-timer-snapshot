@@ -1,0 +1,42 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Manual boundary sample. Keep the timer-list walk out of audio.
+set -eu
+[ "$#" -le 1 ] || { echo "usage: sp16-timer-snapshot [ROOT]" >&2; exit 2; }
+proc=/proc
+if [ "$#" -eq 1 ]; then proc=$1/proc; fi
+IFS= read -r boot < "$proc/sys/kernel/random/boot_id"
+IFS=' ' read -r uptime rest < "$proc/uptime"
+# Print only complete counter sets. Never export pending timers or addresses.
+awk -v boot="$boot" -v up="$uptime" '
+function finish() {
+    if (!active) return
+    if (n != 4) bad = 1
+    rows = rows "cpu " cpu " " value[".nr_events"] " " value[".nr_retries"] \
+        " " value[".nr_hangs"] " " value[".max_hang_time"] "\n"
+}
+$1 == "cpu:" {
+    finish()
+    if (NF != 2 || $2 !~ /^[0-3]$/ || seen[$2]++) { bad = 1; exit }
+    cpu = $2
+    active = 1
+    n = 0
+    for (key in value) delete value[key]
+    next
+}
+$1 ~ /^\.(nr_events|nr_retries|nr_hangs|max_hang_time)$/ {
+    if (!active || NF != 3 || $2 != ":" || $3 !~ /^[0-9]+$/ || ($1 in value)) {
+        bad = 1
+        exit
+    }
+    value[$1] = $3
+    n++
+}
+END {
+    finish()
+    if (bad || !active || boot == "" || up !~ /^[0-9]+([.][0-9]+)?$/) exit 2
+    printf "boot %s\nuptime %s\n%s", boot, up, rows
+}' "$proc/timer_list" || {
+    echo "Incomplete high-resolution timer counters" >&2
+    exit 2
+}
