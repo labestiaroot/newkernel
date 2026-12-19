@@ -26,7 +26,7 @@
 
 	chosen {
 		stdout-path = &uart1;
-		bootargs = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs";
+		bootargs = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2";
 	};
 
 	memory@10000000 {
@@ -324,19 +324,32 @@
 /*
  * Panel uCOMs on ECSPI1, pads as on stock 3.0.101 (board-mx6q_sabresd.h,
  * GPLv2 source 1.30): SCLK/MOSI/MISO on CSI0_DAT4/5/6 (ALT2, MISO select
- * input 3), CS0 = CSI0_DAT7 (GPIO5_IO25, uCOM1 = updater MCU), CS1 =
- * DISP0_DAT15 (GPIO5_IO09, uCOM2 = panel MCU). Stock board data lists the
- * same two lines as GPIO chip selects. KEY_COL0/ROW0/COL1/COL2 (the SabreSD
- * ECSPI1 pads) are not connected on this board.
- * CS0 has a cs-gpios entry but no child: the SPI core drives it inactive
- * (high), so the updater MCU is never selected and /dev/spidev0.0 does not
- * exist. Stock runs both uCOMs at 1.5 MHz. (Adopted from PR #19, F26.)
+ * input 3), CS0 = CSI0_DAT7 (uCOM1 = updater MCU), CS1 = DISP0_DAT15
+ * (uCOM2 = panel MCU). KEY_COL0/ROW0/COL1/COL2 (the SabreSD ECSPI1 pads)
+ * are not connected on this board. Stock runs both uCOMs at 1.5 MHz.
+ *
+ * CS1 is the NATIVE ECSPI1_SS1 (stock muxes DISP0_DAT15__ECSPI1_SS1, and
+ * its spi_imx sets SBBCTRL with a 32-bit burst: the controller negates SS
+ * between 32-bit words inside one exchange). No cs-gpios property at all:
+ * only then does spi-imx offer SPI_CS_WORD, and a 128-byte panel frame with
+ * SPI_CS_WORD (spidev patch 0015) is ONE transfer with SS framed per word
+ * in hardware, instead of 32 transfers with a GPIO chip select (one IRQ and
+ * wake-up per word, ~10,000 IRQs/s on CPU 0).
+ * CS0 (updater MCU) stays a plain GPIO held inactive (high) by the
+ * ucom1-cs-hog on gpio5 (pad muxed by that hog's group): the updater MCU
+ * is never selected and /dev/spidev0.0 does not exist (no @0 child).
  */
 &ecspi1 {
-	cs-gpios = <&gpio5 25 GPIO_ACTIVE_LOW>, <&gpio5 9 GPIO_ACTIVE_LOW>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_ecspi1>;
 	status = "okay";
+	/*
+	 * PIO, as stock's subucom driver: with SDMA the 128-byte panel frame (one transfer per frame, SS per
+	 * word in hardware) shares the SDMA engine with the SSI audio streams and caused audio xruns on the unit
+	 * (2026-12-18 A/B: DMA on 7 and 4 xruns / 30 s, DMA off 0). PIO costs ~6 % of a core in the reader.
+	 */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
 
 	/* Expose only CS1 front-panel MCU concentrator; leave CS0 updater unmapped */
 	/*
@@ -355,6 +368,9 @@
 };
 
 &ecspi3 {
+	/* Keep control traffic off the DMA engine serving the five PCMs. */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
 	cs-gpios = <&gpio4 24 GPIO_ACTIVE_LOW>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_ecspi3>;
@@ -381,6 +397,9 @@
 };
 
 &ecspi5 {
+	/* Keep control traffic off the DMA engine serving the five PCMs. */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
 	cs-gpios = <&gpio1 17 GPIO_ACTIVE_LOW>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_ecspi5>;
@@ -424,43 +443,88 @@
 };
 
 /*
- * Remove pd_pu (power-domain@1) while operating on fixed SW1C = 1.25 V
- * LDO-bypass rails: drivers/pmdomain/imx/gpc.c iterates pgc children via
- * for_each_child_of_node_scoped() (ignoring status = "disabled"), and toggling
- * PU power/LDO froze real SP-16 hardware. Stage 5A will re-enable pd_pu safely
- * alongside Etnaviv bring-up.
+ * PU power domain (GPU 3D/2D/VG + VPU), restored. It was deleted after an
+ * SP-16 boot froze with pd_pu, imx6q-cpufreq, variable SW1AB/SW1C and
+ * cpuidle all enabled at once (docs: HIL-WAVE7-REPORT #8). Now: SW1AB/SW1C
+ * are fixed at 1.25 V, cpufreq and cpuidle are off, &reg_pu only ever
+ * writes 0x1f/0x00 like stock. The domain is gated as stock gates it: once
+ * etnaviv has runtime-suspended all three GPU cores, genpd powers it down
+ * (PGC isolation, wait for the PGC, then VDDPU 0x00) and powers it up again
+ * on the next GPU job (VDDPU 0x1f, ramp, clocks, PGC power-up).
+ * pioneer,stock-gating (kernel/patches/0019): stock's wait for the PGC
+ * before the cut, plus counters in debugfs pioneer_PU_stats.
+ * pioneer,always-on (kernel/patches/0014) instead holds the domain up.
  */
-&gpc {
-	pgc {
-		/delete-node/ power-domain@1;
-	};
+&pd_pu {
+	pioneer,stock-gating;
 };
 
+/*
+ * Cortex-A9 PMU: i.MX6Q wires the four cores' PMU interrupts into ONE SPI
+ * (94). With one SPI and no interrupt-affinity, arm_pmu_platform gives the
+ * PMU to CPU 0 only, so hardware counters on cores 1-3 (the audio threads)
+ * read "<not counted>". Without an interrupt the PMU covers every CPU for
+ * counting (perf stat); sampling on hardware events is then unsupported
+ * (cpu-clock sampling is unaffected).
+ */
+&pmu {
+	/delete-property/ interrupts;
+	/delete-property/ interrupt-parent;
+};
+
+/* DDR automatic power saving off, as stock leaves it (kernel/patches/0017) */
+&mmdc0 {
+	pioneer,mmdc-no-power-saving;
+};
+
+/*
+ * GC2000 (3D), GC320 (2D), GC355 (VG) for etnaviv, in pd_pu (power-domains
+ * from imx6qdl.dtsi). etnaviv's runtime autosuspend gates their clocks and,
+ * once all three are suspended, the PU domain and its rail.
+ */
 &gpu_3d {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpu_2d {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpu_vg {
-	/delete-property/ power-domains;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpio1 {
 	pinctrl-names = "default";
-	pinctrl-0 = <&pinctrl_midi_hog>;
+	pinctrl-0 = <&pinctrl_midi_pass>;
 
-	/* IC3201 DIN MIDI THRU gate (GPIO1_IO05 MIDI_PASS, H-05 safe in GPIO_CDEV) */
-	midi-pass-hog {
+	/* Schematic net names; userspace finds the lines by name (gpio-cdev). */
+	gpio-line-names =
+		"", "", "", "", "", "MIDI_PASS", "", "", "", "",	/*  0..9  */
+		"", "", "", "", "", "", "", "", "", "",			/* 10..19 */
+		"", "", "", "", "", "", "", "", "", "",			/* 20..29 */
+		"", "";							/* 30..31 */
+
+	/*
+	 * GPIO1_IO05 MIDI_PASS (stock pin 5) switches IC3201, the DIN MIDI
+	 * THRU gate: 0 = DIN OUT carries UART2 TX, 1 = DIN IN passed through to
+	 * DIN OUT in hardware. Stock board code (board-mx6q_sabresd.c,
+	 * mx6q_live_sampler_init_uart) drives it 0 at boot ("default thru OFF");
+	 * stock's midi_thru.ko (/proc/midi_through) sets 1 for THRU and 0 for
+	 * OUT, so the application owns the line. Boot level 0, set once at
+	 * gpiochip probe and then released (patch 0016,
+	 * pioneer,release-after-init).
+	 * Note: stock THRU ON also re-muxes the GPIO_7 pad (UART2 TX) to
+	 * GPIO1_IO07 and drives it low; THRU OFF muxes it back to UART2 TX.
+	 * That pad stays UART2 TX here (userspace cannot re-mux it).
+	 * Userspace: never request this line as an input (H-05 output-only).
+	 */
+	midi-pass-init {
 		gpio-hog;
 		gpios = <5 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "MIDI_PASS";
+		pioneer,release-after-init;
 	};
 };
 
@@ -488,13 +552,60 @@
 
 &gpio5 {
 	pinctrl-names = "default";
-	pinctrl-0 = <&pinctrl_dsf_hog>;
+	pinctrl-0 = <&pinctrl_dsf_lines &pinctrl_ucom1_cs_hog>;
 
-	dsf-thru-hog {
+	/* Schematic net names; userspace finds the lines by name (gpio-cdev). */
+	gpio-line-names =
+		"", "", "", "", "",					/*  0..4  */
+		"SEL_xDSF_THRU", "LMT_xOFF_ON", "", "", "",		/*  5..9  */
+		"", "", "", "", "", "", "", "", "", "",			/* 10..19 */
+		"", "", "", "", "", "", "", "", "", "",			/* 20..29 */
+		"", "";							/* 30..31 */
+
+	/*
+	 * ECSPI1 CS0 = uCOM1, the updater MCU: never selected. Was a cs-gpios
+	 * entry driven inactive by the SPI core; ecspi1 has no cs-gpios now
+	 * (native SS1 for the panel), so the line is held high here.
+	 */
+	ucom1-cs-hog {
+		gpio-hog;
+		gpios = <25 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "UCOM1_xCS";
+	};
+
+	/*
+	 * GPIO5_IO05 SEL_xDSF/THRU (stock "pin 133") selects WHERE the Dave
+	 * Smith analog filter sits: 0 = on the send/return loop (AK4452 #2
+	 * out -> filter -> in), MAIN direct; 1 = in the MAIN analog path
+	 * (MAIN DAC -> filter -> MAIN jacks). Stock EP085 writes 1 only in
+	 * filter MASTER + ACTIVE and 0 otherwise (DaveSmithManager, Ghidra),
+	 * so the application owns this line. Boot level 0 = stock default.
+	 *
+	 * GPIO5_IO06 LMT_xOFF/ON (stock "pin 134"): audio input limiter,
+	 * 1 = on. Stock board code (board-mx6q_sabresd.c) drives it 0 at
+	 * boot ("Audio Input Limit Off"). Boot level 0.
+	 *
+	 * Both are set once at gpiochip probe and then released (patch 0016,
+	 * pioneer,release-after-init): the pads stay outputs at 0 until the
+	 * application requests them as outputs through gpio-cdev. A kernel
+	 * without patch 0016 treats these as permanent hogs (old behaviour).
+	 * Userspace: never request these lines as inputs (H-05 output-only).
+	 */
+	dsf-thru-init {
 		gpio-hog;
 		gpios = <5 GPIO_ACTIVE_HIGH>;
 		output-low;
 		line-name = "SEL_xDSF_THRU";
+		pioneer,release-after-init;
+	};
+
+	input-limiter-init {
+		gpio-hog;
+		gpios = <6 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "LMT_xOFF_ON";
+		pioneer,release-after-init;
 	};
 };
 
@@ -715,12 +826,25 @@
 	vin-supply = <&sw1a_reg>;
 };
 
+/*
+ * VDDPU = SW1C through the PU LDO held in bypass (FET full on, 0x1f), the
+ * only "on" value the stock 3.0.101 kernel ever writes on this board
+ * (mx6_anatop_regulator.c pu_enable(): PU target = SOC target = 0x1f).
+ * pioneer,force-ldo-bypass (kernel/patches/0013) keeps that true even when
+ * stock left the LDO power-gated at kexec (galcore idle). Its only
+ * consumer is &pd_pu, which holds it enabled while the PU domain is up and
+ * releases it only after the GPC has isolated and switched the domain off
+ * (kernel/patches/0019), as stock does. The regulator core's 30 s cleanup
+ * only cuts enabled regulators nobody holds, so it never cuts VDDPU under a
+ * powered domain. Brownout detector (MISC2 REG1_ENABLE_BO) off at probe.
+ */
 &reg_pu {
 	vin-supply = <&sw1c_reg>;
 	regulator-min-microvolt = <1250000>;
 	regulator-max-microvolt = <1250000>;
 	regulator-allow-bypass;
-	regulator-always-on;
+	pioneer,force-ldo-bypass;
+	pioneer,brownout-enable-bit = <13>;
 };
 
 &reg_soc {
@@ -779,6 +903,9 @@
 };
 
 &uart1 {
+	/* Keep control traffic off the DMA engine serving the five PCMs. */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_uart1>;
 	status = "okay";
@@ -864,7 +991,7 @@
  *    probes (rev 0x08), level-LOW XINT is quiet when idle (no storm), the
  *    configfs gadget enumerates at high speed with the stock IDs, f_midi
  *    passes MIDI both ways, and f_uac2 isochronous IN streams 2-40 channels
- *    to macOS (patches 0020-0022)
+ *    to macOS (patches 0050-0052)
  */
 &weim {
 	pinctrl-names = "default";
@@ -950,9 +1077,21 @@
 		>;
 	};
 
-	pinctrl_dsf_hog: dsfhoggrp {
+	pinctrl_ucom1_cs_hog: ucom1cshoggrp {
 		fsl,pins = <
-			MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05	0x1b0b0
+			/* ECSPI1 CS0 uCOM1 (updater MCU), held inactive (high) */
+			MX6QDL_PAD_CSI0_DAT7__GPIO5_IO25	0x1b0b0
+		>;
+	};
+
+	pinctrl_dsf_lines: dsflinesgrp {
+		fsl,pins = <
+			/*
+			 * 100k pull-DOWN (0x130b0, not the 0x1b0b0 pull-up): if a
+			 * line is ever left as an input it idles at the safe 0.
+			 */
+			MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05	0x130b0	/* SEL_xDSF/THRU */
+			MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06	0x130b0	/* LMT_xOFF/ON */
 		>;
 	};
 
@@ -961,9 +1100,8 @@
 			MX6QDL_PAD_CSI0_DAT4__ECSPI1_SCLK	0x100b1
 			MX6QDL_PAD_CSI0_DAT5__ECSPI1_MOSI	0x100b1
 			MX6QDL_PAD_CSI0_DAT6__ECSPI1_MISO	0x100b1
-			/* CS0 uCOM1 (updater MCU, held inactive), CS1 uCOM2 (panel) */
-			MX6QDL_PAD_CSI0_DAT7__GPIO5_IO25	0x1b0b0
-			MX6QDL_PAD_DISP0_DAT15__GPIO5_IO09	0x1b0b0
+			/* CS1 uCOM2 (panel): native SS1, as stock (pull-up as before) */
+			MX6QDL_PAD_DISP0_DAT15__ECSPI1_SS1	0x1b0b0
 			/*
 			 * M1/M2 uCOM handshake lines (XREADY1/XREADY2):
 			 * H-05 safe input in Linux 6.12 GPIO_CDEV (no legacy gpiodrv direction flip).
@@ -1025,10 +1163,13 @@
 		>;
 	};
 
-	pinctrl_midi_hog: midihoggrp {
+	pinctrl_midi_pass: midipassgrp {
 		fsl,pins = <
-			/* GPIO1_IO05 MIDI_PASS -> IC3201 DIN MIDI THRU gate */
-			MX6QDL_PAD_GPIO_5__GPIO1_IO05		0x1b0b0
+			/*
+			 * GPIO1_IO05 MIDI_PASS -> IC3201 DIN MIDI THRU gate. 100k
+			 * pull-DOWN: an input left floating idles at 0 = THRU off.
+			 */
+			MX6QDL_PAD_GPIO_5__GPIO1_IO05		0x130b0
 		>;
 	};
 

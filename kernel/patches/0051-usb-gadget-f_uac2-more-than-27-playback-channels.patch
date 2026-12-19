@@ -1,5 +1,5 @@
 From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
-Subject: [PATCH 0021] usb: gadget: f_uac2: p_nchannels, more than 27 playback channels
+Subject: [PATCH 0051] usb: gadget: f_uac2: p_nchannels, more than 27 playback channels
 
 f_uac2 takes the channel count from the bits of p_chmask, and the mask
 may only use the 27 spatial positions of UAC2 (0x07FFFFFF), so a gadget

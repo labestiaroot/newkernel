@@ -1,5 +1,5 @@
 From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
-Subject: [PATCH 0020] usb: gadget: u_audio: larger PCM buffer for many channels
+Subject: [PATCH 0050] usb: gadget: u_audio: larger PCM buffer for many channels
 
 USB AUDIO OUT streams up to 40 channels of 24-bit audio (120 bytes a
 frame) from the SP-16. u_audio caps the ALSA buffer at 16 pages (64 KiB =

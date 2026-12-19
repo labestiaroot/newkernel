@@ -1,0 +1,20 @@
+Subject: [PATCH] ARM: initialize static keys before parsing early IRQ options
+
+ARM calls parse_early_param from setup_arch, before the generic
+jump_label_init call. With threadirqs, setup_forced_irqthreads enables
+a static key and warns on every boot. Initialize the keys first, in
+the same order as arm64 and RISC-V. The generic call is idempotent.
+
+--- a/arch/arm/kernel/setup.c
++++ b/arch/arm/kernel/setup.c
+@@ -24,3 +24,4 @@
+ #include <linux/interrupt.h>
++#include <linux/jump_label.h>
+ #include <linux/smp.h>
+ #include <linux/proc_fs.h>
+@@ -1143,3 +1144,5 @@
+ 
++	/* Early options such as threadirqs enable static keys. */
++	jump_label_init();
+ 	parse_early_param();
+ 

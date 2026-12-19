@@ -1,0 +1,29 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] spi: spidev: let userspace set SPI_CS_WORD
+
+SPI_CS_WORD (chip select toggled around every word) is a valid
+spi_device mode bit: spi_setup() accepts it on every controller (the
+core falls back to one-word transfers with cs_change when the
+controller cannot do it, or the chip select is a GPIO), and spi-imx
+does it in hardware with a native chip select (burst length = word
+size, SBBCTRL). spidev's SPI_MODE_MASK did not list it, so
+SPI_IOC_WR_MODE32 refused it with -EINVAL.
+
+The SP-16 front panel MCU (ECSPI1 SS1, 32-bit words) needs its chip
+select framed per 32-bit word, as the stock 3.0.101 subucom driver
+ran it. With this bit a 128-byte frame is ONE spi_transfer (one
+ioctl, one FIFO fill or one DMA job) instead of 32 four-byte
+transfers with an interrupt and a wake-up each.
+
+---
+--- a/drivers/spi/spidev.c
++++ b/drivers/spi/spidev.c
+@@ -65,7 +65,7 @@
+ 				| SPI_TX_QUAD | SPI_TX_OCTAL | SPI_RX_DUAL \
+ 				| SPI_RX_QUAD | SPI_RX_OCTAL \
+ 				| SPI_RX_CPHA_FLIP | SPI_3WIRE_HIZ \
+-				| SPI_MOSI_IDLE_LOW)
++				| SPI_MOSI_IDLE_LOW | SPI_CS_WORD)
+ 
+ struct spidev_data {
+ 	dev_t			devt;

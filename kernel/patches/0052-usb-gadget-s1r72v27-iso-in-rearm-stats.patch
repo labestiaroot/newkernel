@@ -1,5 +1,5 @@
 From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
-Subject: [PATCH 0022] usb: gadget: s1r72v27: re-arm a stalled IN endpoint, iso_stats
+Subject: [PATCH 0052] usb: gadget: s1r72v27: re-arm a stalled IN endpoint, iso_stats
 
 The S1R72V27 has no DMA: every isochronous IN packet is written into the
 endpoint FIFO by the CPU in the interrupt that completes the previous one,

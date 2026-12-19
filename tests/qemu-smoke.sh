@@ -155,6 +155,16 @@ if [ "$QEMU_RC" -ne 0 ]; then
     exit 1
 fi
 
+# A stalled kernel can recover and print every success milestone. Check the
+# whole console and retain matching diagnostics even outside the tail below.
+if LC_ALL=C grep -E \
+    -e '(^|[[:space:]])rcu_(preempt|sched) (self-)?detected (expedited )?stalls?( on CPU|, but suppressed)' \
+    -e "(^|[[:space:]])rcu_(preempt|sched) kthread (starved|timer wakeup didn't happen) for [0-9]+ jiffies" \
+    "$LOG_FILE" >&2; then
+    echo "qemu-smoke: FAIL (RCU stall or grace-period delay)" >&2
+    exit 1
+fi
+
 check_milestone() {
     if ! grep -F -q -- "$1" "$LOG_FILE"; then
         echo "qemu-smoke: FAIL (missing console milestone: $1)" >&2

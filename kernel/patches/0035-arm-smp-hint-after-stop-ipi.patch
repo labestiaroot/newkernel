@@ -1,0 +1,24 @@
+Subject: ARM: SMP: let serialized CPUs take the stop IPI before polling
+
+Offer one nonblocking ARMv7 scheduling hint after posting the stop IPI.
+Keep the original wait limit and warning. This is only the CPU shutdown
+path, separate from the stop_machine synchronization loop.
+
+---
+--- a/arch/arm/kernel/smp.c
++++ b/arch/arm/kernel/smp.c
+@@ -745,8 +745,13 @@
+ 
+ 	cpumask_copy(&mask, cpu_online_mask);
+ 	cpumask_clear_cpu(smp_processor_id(), &mask);
+-	if (!cpumask_empty(&mask))
++	if (!cpumask_empty(&mask)) {
+ 		smp_cross_call(&mask, IPI_CPU_STOP);
++#if __LINUX_ARM_ARCH__ >= 7
++		/* Let serialized peers handle the IPI before the timed wait. */
++		asm volatile("yield" ::: "memory");
++#endif
++	}
+ 
+ 	/* Wait up to one second for other CPUs to stop */
+ 	timeout = USEC_PER_SEC;
