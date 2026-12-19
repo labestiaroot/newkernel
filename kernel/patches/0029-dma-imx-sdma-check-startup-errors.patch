@@ -1,0 +1,178 @@
+Subject: [PATCH] dmaengine: imx-sdma: shorten channel zero setup and reject failed starts
+
+Prepare the private script copy before masking IRQs. Keep the hardware
+timeout unchanged and move its error reporting out of the shared lock.
+Do not advertise a failed script load, program a context after a failed
+channel setup or issue pending audio on a failed cookie.
+
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -756,8 +756,6 @@
+ 
+ 	ret = readl_relaxed_poll_timeout_atomic(sdma->regs + SDMA_H_STATSTOP,
+ 						reg, !(reg & 1), 1, 500);
+-	if (ret)
+-		dev_err(sdma->dev, "Timeout waiting for CH0 ready\n");
+ 
+ 	/* Set bits of CONFIG register with dynamic context switching */
+ 	reg = readl(sdma->regs + SDMA_H_CONFIG);
+@@ -781,6 +779,7 @@
+ 	buf_virt = dma_alloc_coherent(sdma->dev, size, &buf_phys, GFP_KERNEL);
+ 	if (!buf_virt)
+ 		return -ENOMEM;
++	memcpy(buf_virt, buf, size);
+ 
+ 	spin_lock_irqsave(&sdma->channel_0_lock, flags);
+ 
+@@ -789,8 +788,6 @@
+ 	bd0->mode.count = size / 2;
+ 	bd0->buffer_addr = buf_phys;
+ 	bd0->ext_buffer_addr = address;
+-
+-	memcpy(buf_virt, buf, size);
+ 
+ 	ret = sdma_run_channel0(sdma);
+ 
+@@ -1173,6 +1170,9 @@
+ 	ret = sdma_run_channel0(sdma);
+ 
+ 	spin_unlock_irqrestore(&sdma->channel_0_lock, flags);
++	if (ret)
++		dev_err_ratelimited(sdma->dev, "Channel %d context timeout: %d\n",
++				    channel, ret);
+ 
+ 	return ret;
+ }
+@@ -1669,7 +1669,8 @@
+ 	struct scatterlist *sg;
+ 	struct sdma_desc *desc;
+ 
+-	sdma_config_write(chan, &sdmac->slave_config, direction);
++	if (sdma_config_write(chan, &sdmac->slave_config, direction))
++		goto err_out;
+ 
+ 	desc = sdma_transfer_init(sdmac, direction, sg_len);
+ 	if (!desc)
+@@ -1758,6 +1759,12 @@
+ 
+ 	dev_dbg(sdma->dev, "%s channel: %d\n", __func__, channel);
+ 
++	if (period_len > SDMA_BD_MAX_CNT) {
++		dev_err_ratelimited(sdma->dev, "Channel %d period too large: %zu\n",
++				    channel, period_len);
++		return NULL;
++	}
++
+ 	if (sdmac->peripheral_type != IMX_DMATYPE_HDMI) {
+ 		if (!period_len || !buf_len || buf_len % period_len)
+ 			return NULL;
+@@ -1766,7 +1773,8 @@
+ 			return NULL;
+ 	}
+ 
+-	sdma_config_write(chan, &sdmac->slave_config, direction);
++	if (sdma_config_write(chan, &sdmac->slave_config, direction))
++		goto err_out;
+ 
+ 	desc = sdma_transfer_init(sdmac, direction, num_periods);
+ 	if (!desc)
+@@ -1775,12 +1783,6 @@
+ 	desc->period_len = period_len;
+ 
+ 	sdmac->flags |= IMX_DMA_SG_LOOP;
+-
+-	if (period_len > SDMA_BD_MAX_CNT) {
+-		dev_err(sdma->dev, "SDMA channel %d: maximum period size exceeded: %zu > %d\n",
+-				channel, period_len, SDMA_BD_MAX_CNT);
+-		goto err_bd_out;
+-	}
+ 
+ 	if (sdmac->peripheral_type == IMX_DMATYPE_HDMI)
+ 		return vchan_tx_prep(&sdmac->vc, &desc->vd, flags);
+@@ -2001,6 +2003,7 @@
+ 	const struct sdma_firmware_header *header;
+ 	const struct sdma_script_start_addrs *addr;
+ 	unsigned short *ram_code;
++	int ret;
+ 
+ 	if (!fw) {
+ 		dev_info(sdma->dev, "external firmware not found, using ROM firmware\n");
+@@ -2009,14 +2012,14 @@
+ 	}
+ 
+ 	if (fw->size < sizeof(*header))
+-		goto err_firmware;
++		goto release_fw;
+ 
+ 	header = (struct sdma_firmware_header *)fw->data;
+ 
+ 	if (header->magic != SDMA_FIRMWARE_MAGIC)
+-		goto err_firmware;
++		goto release_fw;
+ 	if (header->ram_code_start + header->ram_code_size > fw->size)
+-		goto err_firmware;
++		goto release_fw;
+ 	switch (header->version_major) {
+ 	case 1:
+ 		sdma->script_number = SDMA_SCRIPT_ADDRS_ARRAY_SIZE_V1;
+@@ -2032,20 +2035,27 @@
+ 		break;
+ 	default:
+ 		dev_err(sdma->dev, "unknown firmware version\n");
+-		goto err_firmware;
++		goto release_fw;
+ 	}
+ 
+ 	addr = (void *)header + header->script_addrs_start;
+ 	ram_code = (void *)header + header->ram_code_start;
+ 
+-	clk_enable(sdma->clk_ipg);
+-	clk_enable(sdma->clk_ahb);
+-	/* download the RAM image for SDMA */
+-	sdma_load_script(sdma, ram_code,
+-			 header->ram_code_size,
+-			 addr->ram_code_start_addr);
++	ret = clk_enable(sdma->clk_ipg);
++	if (ret)
++		goto err_script;
++	ret = clk_enable(sdma->clk_ahb);
++	if (ret) {
++		clk_disable(sdma->clk_ipg);
++		goto err_script;
++	}
++
++	ret = sdma_load_script(sdma, ram_code, header->ram_code_size,
++			       addr->ram_code_start_addr);
++	clk_disable(sdma->clk_ahb);
+ 	clk_disable(sdma->clk_ipg);
+-	clk_disable(sdma->clk_ahb);
++	if (ret)
++		goto err_script;
+ 
+ 	sdma_add_scripts(sdma, addr);
+ 
+@@ -2054,8 +2064,11 @@
+ 	dev_info(sdma->dev, "loaded firmware %d.%d\n",
+ 		 header->version_major,
+ 		 header->version_minor);
+-
+-err_firmware:
++	goto release_fw;
++
++err_script:
++	dev_err(sdma->dev, "SDMA script setup failed: %d\n", ret);
++release_fw:
+ 	release_firmware(fw);
+ }
+ 
+--- a/sound/core/pcm_dmaengine.c
++++ b/sound/core/pcm_dmaengine.c
+@@ -171,7 +171,7 @@
+ 	desc->callback_param = substream;
+ 	prtd->cookie = dmaengine_submit(desc);
+ 
+-	return 0;
++	return dma_submit_error(prtd->cookie);
+ }
+ 
+ /**
