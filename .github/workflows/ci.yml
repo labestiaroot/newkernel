@@ -287,6 +287,7 @@ jobs:
   tests:
     name: Repository test suite
     needs: [lint, cleanroom]
+    if: needs.lint.outputs.run_stock_and_loader != 'true' || needs.lint.outputs.run_kernel_6_12 != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -464,6 +465,8 @@ jobs:
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPRESS: '1'
       CCACHE_COMPRESSLEVEL: '6'
+      CCACHE_SLOPPINESS: time_macros,file_macro
+      KBUILD_BUILD_TIMESTAMP: '1970-01-01 00:00:00 UTC'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install ARMv7 hard-float toolchain and kernel build dependencies
@@ -600,3 +603,69 @@ jobs:
             echo "| Boot 1 | ${boot1_sec} | **PASS** |"
             echo "| Boot 2 | ${boot2_sec} | **PASS** |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [lint, cleanroom, tests, sanitizers, stock-kbuild, loader, kernel-6-12, qemu-smoke, artifact-verify]
+    if: always()
+    env:
+      RES_LINT: ${{ needs.lint.result }}
+      RES_CLEANROOM: ${{ needs.cleanroom.result }}
+      RES_TESTS: ${{ needs.tests.result }}
+      RES_SANITIZERS: ${{ needs.sanitizers.result }}
+      RES_STOCK_KBUILD: ${{ needs.stock-kbuild.result }}
+      RES_LOADER: ${{ needs.loader.result }}
+      RES_KERNEL_6_12: ${{ needs.kernel-6-12.result }}
+      RES_QEMU_SMOKE: ${{ needs.qemu-smoke.result }}
+      RES_ARTIFACT_VERIFY: ${{ needs.artifact-verify.result }}
+    steps:
+      - name: Evaluate CI gate
+        run: |
+          {
+            echo "### CI Gate"
+            echo ""
+            echo "| Job | Result |"
+            echo "| :--- | :--- |"
+            echo "| lint | $RES_LINT |"
+            echo "| cleanroom | $RES_CLEANROOM |"
+            echo "| tests | $RES_TESTS |"
+            echo "| sanitizers | $RES_SANITIZERS |"
+            echo "| stock-kbuild | $RES_STOCK_KBUILD |"
+            echo "| loader | $RES_LOADER |"
+            echo "| kernel-6-12 | $RES_KERNEL_6_12 |"
+            echo "| qemu-smoke | $RES_QEMU_SMOKE |"
+            echo "| artifact-verify | $RES_ARTIFACT_VERIFY |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          fail=0
+          if [ "$RES_LINT" != "success" ] || [ "$RES_CLEANROOM" != "success" ]; then
+            echo "::error::lint or cleanroom did not succeed (lint=$RES_LINT cleanroom=$RES_CLEANROOM)"
+            fail=1
+          fi
+
+          for pair in \
+            "lint:$RES_LINT" \
+            "cleanroom:$RES_CLEANROOM" \
+            "tests:$RES_TESTS" \
+            "sanitizers:$RES_SANITIZERS" \
+            "stock-kbuild:$RES_STOCK_KBUILD" \
+            "loader:$RES_LOADER" \
+            "kernel-6-12:$RES_KERNEL_6_12" \
+            "qemu-smoke:$RES_QEMU_SMOKE" \
+            "artifact-verify:$RES_ARTIFACT_VERIFY"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ] && [ "$res" != "skipped" ]; then
+              echo "::error::job $job result is '$res' (expected success or skipped)"
+              fail=1
+            fi
+          done
+
+          if [ "$RES_TESTS" != "success" ] && [ "$RES_ARTIFACT_VERIFY" != "success" ]; then
+            echo "::error::neither tests nor artifact-verify succeeded (tests=$RES_TESTS artifact-verify=$RES_ARTIFACT_VERIFY)"
+            fail=1
+          fi
+
+          exit "$fail"

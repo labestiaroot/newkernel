@@ -15,7 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       busybox-static \
       ca-certificates \
       ccache \
+      clang \
       cpio \
+      curl \
       device-tree-compiler \
       dwarves \
       file \
@@ -23,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc \
       gcc-arm-linux-gnueabi \
       gcc-arm-linux-gnueabihf \
+      git \
       kmod \
       libc6-dev \
       libc6-dev-armhf-cross \
@@ -31,6 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       linux-libc-dev-armhf-cross \
       lzop \
       make \
+      patch \
       python3 \
       qemu-system-arm \
       u-boot-tools \

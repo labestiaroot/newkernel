@@ -6,6 +6,7 @@ release readiness without external Python dependencies or sibling repo assumptio
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -984,6 +985,292 @@ exec sh path_gates.sh
         self.assertEqual(str(env.get("CCACHE_COMPRESS")), "1")
         self.assertEqual(str(env.get("CCACHE_COMPRESSLEVEL")), "6")
 
+    def test_kernel_job_env_sets_ccache_sloppiness_and_build_timestamp(self) -> None:
+        doc = _load_workflow(self.WORKFLOW)
+        jobs = doc.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+        kernel_job = jobs.get("kernel-6-12")
+        self.assertIsInstance(kernel_job, dict, "ci.yml must define a kernel-6-12 job")
+        env = kernel_job.get("env", {}) or {}
+        self.assertIsInstance(env, dict)
+
+        sloppiness_raw = str(env.get("CCACHE_SLOPPINESS", ""))
+        sloppiness_tokens = [
+            token.strip()
+            for token in re.split(r"[,\s]+", sloppiness_raw)
+            if token.strip()
+        ]
+        self.assertIn(
+            "time_macros",
+            sloppiness_tokens,
+            f"kernel-6-12 CCACHE_SLOPPINESS must enable time_macros: {sloppiness_raw!r}",
+        )
+        self.assertIn(
+            "file_macro",
+            sloppiness_tokens,
+            f"kernel-6-12 CCACHE_SLOPPINESS must enable file_macro: {sloppiness_raw!r}",
+        )
+        self.assertEqual(
+            str(env.get("KBUILD_BUILD_TIMESTAMP", "")),
+            "1970-01-01 00:00:00 UTC",
+            "kernel-6-12 must pin KBUILD_BUILD_TIMESTAMP for reproducible builds",
+        )
+
+    KERNEL_BUILD_DRIVER_SH = r'''#!/bin/sh
+set -eu
+SANDBOX="$1"
+WITH_CCACHE="$2"
+write_wrapper() {
+    name="$1"
+    real="$2"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$real" > "$SANDBOX/bin/$name"
+    chmod +x "$SANDBOX/bin/$name"
+}
+for tool in python3 sed awk mkdir cp rm cat grep sha256sum dirname; do
+    real=$(command -v "$tool")
+    write_wrapper "$tool" "$real"
+done
+chmod +x "$SANDBOX/bin/arm-linux-gnueabihf-gcc"
+chmod +x "$SANDBOX/bin/make"
+if [ "$WITH_CCACHE" = "1" ]; then
+    chmod +x "$SANDBOX/bin/ccache"
+else
+    rm -f "$SANDBOX/bin/ccache"
+fi
+chmod +x "$SANDBOX/work/src/linux-6.12.120/scripts/kconfig/merge_config.sh"
+unset KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST || true
+export PATH="$SANDBOX/bin"
+export FAKE_MAKE_LOG="$SANDBOX/make.log"
+export WORK_DIR="$SANDBOX/work"
+export CACHE_DIR="$SANDBOX/work/cache"
+export OUT_DIR="$SANDBOX/out"
+export SKIP_INITRAMFS=1
+export SP16_SDMA_FW=none
+exec /bin/sh "$SANDBOX/kernel/build.sh" --dtb-only
+'''
+
+    FAKE_MAKE_SH = r'''#!/bin/sh
+{
+    printf 'CALL_BEGIN\n'
+    for arg in "$@"; do
+        printf 'ARG:%s\n' "$arg"
+    done
+    printf 'ENV_TS:%s\n' "${KBUILD_BUILD_TIMESTAMP-__UNSET__}"
+    printf 'CALL_END\n'
+} >> "${FAKE_MAKE_LOG:?}"
+out_dir=""
+make_dtb=0
+for arg in "$@"; do
+    case "$arg" in
+        O=*) out_dir=${arg#O=} ;;
+        nxp/imx/imx6q-toraiz-sp16.dtb) make_dtb=1 ;;
+    esac
+done
+if [ "$make_dtb" = "1" ]; then
+    mkdir -p "$out_dir/arch/arm/boot/dts/nxp/imx"
+    python3 - "$out_dir/arch/arm/boot/dts/nxp/imx/imx6q-toraiz-sp16.dtb" <<'PY'
+import struct
+import sys
+with open(sys.argv[1], "wb") as handle:
+    handle.write(struct.pack(">II", 0xD00DFEED, 40) + b"\x00" * 32)
+PY
+fi
+exit 0
+'''
+
+    @classmethod
+    def _parse_fake_make_log(cls, text: str) -> list[dict]:
+        calls: list[dict] = []
+        current: dict | None = None
+        for line in text.splitlines():
+            if line == "CALL_BEGIN":
+                current = {"args": [], "timestamp": None}
+            elif line == "CALL_END":
+                if current is not None:
+                    calls.append(current)
+                    current = None
+            elif line.startswith("ARG:") and current is not None:
+                current["args"].append(line[4:])
+            elif line.startswith("ENV_TS:") and current is not None:
+                current["timestamp"] = line[7:]
+        return calls
+
+    def _run_kernel_build_fixture(self, *, with_ccache: bool) -> list[dict]:
+        if not _POSIX.available:
+            self.skipTest("POSIX shell (or WSL on Windows) is required to execute kernel/build.sh")
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_kernel_build_"))
+        try:
+            bin_dir = sandbox / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "make").write_text(self.FAKE_MAKE_SH, encoding="utf-8", newline="\n")
+            (bin_dir / "ccache").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+            (bin_dir / "arm-linux-gnueabihf-gcc").write_text(
+                "#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n"
+            )
+
+            kernel_dir = sandbox / "kernel"
+            (kernel_dir / "configs").mkdir(parents=True, exist_ok=True)
+            (kernel_dir / "dts").mkdir(parents=True, exist_ok=True)
+            (kernel_dir / "patches").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                REPO_ROOT / "kernel" / "build.sh",
+                kernel_dir / "build.sh",
+            )
+            (kernel_dir / "configs" / "sp16.config").write_text(
+                "", encoding="utf-8", newline="\n"
+            )
+            (kernel_dir / "dts" / "imx6q-toraiz-sp16.dts").write_text(
+                "/dts-v1/;\n", encoding="utf-8", newline="\n"
+            )
+            (kernel_dir / "patches" / "series").write_text(
+                "", encoding="utf-8", newline="\n"
+            )
+
+            tarball = sandbox / "work" / "cache" / "linux-6.12.120.tar.xz"
+            tarball.parent.mkdir(parents=True, exist_ok=True)
+            tarball_bytes = b"sp16-kernel-build-fixture\n"
+            tarball.write_bytes(tarball_bytes)
+            lock = {
+                "version": "6.12.120",
+                "tarballUrl": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz",
+                "tarballSha256": hashlib.sha256(tarball_bytes).hexdigest(),
+                "arch": "arm",
+                "defconfig": "imx_v7_defconfig",
+            }
+            (kernel_dir / "upstream-ref.lock.json").write_text(
+                json.dumps(lock), encoding="utf-8", newline="\n"
+            )
+
+            ksrc = sandbox / "work" / "src" / "linux-6.12.120"
+            (ksrc / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx").mkdir(
+                parents=True, exist_ok=True
+            )
+            (ksrc / "arch" / "arm" / "configs").mkdir(parents=True, exist_ok=True)
+            (ksrc / "scripts" / "kconfig").mkdir(parents=True, exist_ok=True)
+            (ksrc / "arch" / "arm" / "configs" / "imx_v7_defconfig").write_text(
+                "", encoding="utf-8", newline="\n"
+            )
+            (ksrc / "scripts" / "kconfig" / "merge_config.sh").write_text(
+                "#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n"
+            )
+            (ksrc / ".extracted.ok").write_text("", encoding="utf-8", newline="\n")
+            (ksrc / ".sp16-patches.ok").write_text(
+                hashlib.sha256(b"").hexdigest() + "\n", encoding="utf-8", newline="\n"
+            )
+
+            driver = sandbox / "driver.sh"
+            driver.write_text(self.KERNEL_BUILD_DRIVER_SH, encoding="utf-8", newline="\n")
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(driver),
+                    _POSIX.to_posix(sandbox),
+                    "1" if with_ccache else "0",
+                ]
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"kernel/build.sh fixture failed (ccache={with_ccache}): {proc.stdout}{proc.stderr}",
+            )
+            log_file = sandbox / "make.log"
+            self.assertTrue(log_file.is_file(), "kernel/build.sh never invoked make")
+            return self._parse_fake_make_log(log_file.read_text(encoding="utf-8"))
+        finally:
+            _remove_tree(sandbox)
+
+    def test_kernel_build_script_hostcc_ccache_and_reproducible_timestamp(self) -> None:
+        cases = (
+            (False, "arm-linux-gnueabihf-gcc", "gcc"),
+            (True, "ccache arm-linux-gnueabihf-gcc", "ccache gcc"),
+        )
+        for with_ccache, expected_cc, expected_hostcc in cases:
+            with self.subTest(ccache=with_ccache):
+                calls = self._run_kernel_build_fixture(with_ccache=with_ccache)
+                self.assertEqual(
+                    len(calls),
+                    3,
+                    f"expected defconfig, olddefconfig, and dtb make calls: {calls}",
+                )
+                for index, call in enumerate(calls):
+                    args = call["args"]
+                    cc_args = [arg[len("CC="):] for arg in args if arg.startswith("CC=")]
+                    hostcc_args = [
+                        arg[len("HOSTCC="):] for arg in args if arg.startswith("HOSTCC=")
+                    ]
+                    self.assertEqual(
+                        len(cc_args),
+                        1,
+                        f"make call #{index} must receive CC=: {args}",
+                    )
+                    self.assertEqual(
+                        len(hostcc_args),
+                        1,
+                        f"make call #{index} must receive HOSTCC= alongside CC=: {args}",
+                    )
+                    self.assertEqual(cc_args[0], expected_cc, f"unexpected CC in make call #{index}")
+                    self.assertEqual(
+                        hostcc_args[0],
+                        expected_hostcc,
+                        f"unexpected HOSTCC in make call #{index}",
+                    )
+                    self.assertEqual(
+                        call["timestamp"],
+                        "1970-01-01 00:00:00 UTC",
+                        f"kernel/build.sh must export default KBUILD_BUILD_TIMESTAMP to make call #{index}",
+                    )
+
+    @staticmethod
+    def _dockerfile_apt_packages(dockerfile_text: str) -> set[str]:
+        logical_lines: list[str] = []
+        current = ""
+        for raw_line in dockerfile_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.endswith("\\"):
+                current += stripped[:-1].strip() + " "
+                continue
+            current += stripped
+            logical_lines.append(current)
+            current = ""
+        if current.strip():
+            logical_lines.append(current)
+
+        packages: set[str] = set()
+        for line in logical_lines:
+            if not re.match(r"^RUN\b", line, re.IGNORECASE):
+                continue
+            for segment in re.split(r"&&|\|\||;", line):
+                tokens = segment.split()
+                if "apt-get" not in tokens or "install" not in tokens:
+                    continue
+                install_index = tokens.index("install")
+                for token in tokens[install_index + 1:]:
+                    if token.startswith("-"):
+                        continue
+                    packages.add(token)
+        return packages
+
+    def test_toolchain_dockerfiles_install_required_build_packages(self) -> None:
+        expectations = {
+            "stock-3.0.101": {"curl", "git", "patch"},
+            "mainline-6.12": {"clang", "curl", "git", "patch"},
+        }
+        for tc_name, required in expectations.items():
+            with self.subTest(toolchain=tc_name):
+                df_path = TOOLCHAIN_DIR / tc_name / "Dockerfile"
+                self.assertTrue(df_path.is_file(), f"Missing Dockerfile: {df_path}")
+                installed = self._dockerfile_apt_packages(
+                    df_path.read_text(encoding="utf-8")
+                )
+                missing = sorted(required - installed)
+                self.assertEqual(
+                    missing,
+                    [],
+                    f"{tc_name}/Dockerfile missing required apt packages: {missing}",
+                )
+
     def test_path_gates_env_passes_push_before_and_push_after(self) -> None:
         step = self._path_gates_step()
         env = step.get("env", {}) or {}
@@ -1416,3 +1703,286 @@ exec sh path_gates.sh
         self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
         self.assertEqual(calls, [], "workflow_dispatch must not call gh")
         self.assertIn("Reason:", summary)
+
+    # --- CI Phase 1: weekly hardening schedule, tests-job dedup, ci-gate ---
+
+    CI_GATE_JOBS: tuple[str, ...] = (
+        "lint",
+        "cleanroom",
+        "tests",
+        "sanitizers",
+        "stock-kbuild",
+        "loader",
+        "kernel-6-12",
+        "qemu-smoke",
+        "artifact-verify",
+    )
+
+    # Positional args are the 9 job results in CI_GATE_JOBS order. The driver
+    # maps them onto the RES_* env vars the shipped ci-gate job declares, then
+    # executes the extracted run script verbatim under bash.
+    CI_GATE_DRIVER_SH = '''#!/bin/sh
+set -eu
+SANDBOX="$1"
+RES_LINT="$2"
+RES_CLEANROOM="$3"
+RES_TESTS="$4"
+RES_SANITIZERS="$5"
+RES_STOCK_KBUILD="$6"
+RES_LOADER="$7"
+RES_KERNEL_6_12="$8"
+RES_QEMU_SMOKE="$9"
+RES_ARTIFACT_VERIFY="${10}"
+cd "$SANDBOX"
+GITHUB_STEP_SUMMARY="$SANDBOX/github_step_summary"
+export RES_LINT RES_CLEANROOM RES_TESTS RES_SANITIZERS RES_STOCK_KBUILD
+export RES_LOADER RES_KERNEL_6_12 RES_QEMU_SMOKE RES_ARTIFACT_VERIFY
+export GITHUB_STEP_SUMMARY
+exec bash ci_gate.sh
+'''
+
+    def test_nightly_hardening_schedule_is_weekly_and_keeps_workflow_dispatch(self) -> None:
+        nightly_path = WORKFLOWS_DIR / "nightly-hardening.yml"
+        self.assertTrue(nightly_path.is_file(), f"Missing {nightly_path}")
+        doc = _load_workflow(nightly_path)
+        self.assertIsInstance(doc, dict)
+        triggers = _triggers(doc)
+        self.assertIsInstance(triggers, dict)
+        self.assertIn(
+            "workflow_dispatch",
+            triggers,
+            "nightly-hardening.yml must keep manual workflow_dispatch",
+        )
+        schedule = triggers.get("schedule")
+        self.assertIsInstance(schedule, list, "nightly-hardening schedule must be a list")
+        self.assertEqual(len(schedule), 1, f"nightly-hardening must have exactly one cron entry: {schedule}")
+        entry = schedule[0]
+        self.assertIsInstance(entry, dict, f"nightly-hardening schedule entry must be a map: {entry!r}")
+        self.assertEqual(
+            entry.get("cron"),
+            "0 5 * * 0",
+            "nightly-hardening cron must be weekly (Sunday 05:00), not daily",
+        )
+
+    def test_tests_job_skipped_only_when_both_heavy_outputs_true(self) -> None:
+        doc = _load_workflow(self.WORKFLOW)
+        jobs = doc.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+        tests_job = jobs.get("tests")
+        self.assertIsInstance(tests_job, dict, "ci.yml must define a tests job")
+
+        raw_condition = tests_job.get("if")
+        self.assertIsInstance(raw_condition, str, "tests job must declare an if: dedup condition")
+        condition = " ".join(str(raw_condition).split())
+        self.assertEqual(
+            condition,
+            "needs.lint.outputs.run_stock_and_loader != 'true' || "
+            "needs.lint.outputs.run_kernel_6_12 != 'true'",
+            "tests job must run unless both heavy outputs are 'true'",
+        )
+
+        # Semantic truth table: evaluate the shipped condition for all four
+        # output combinations. The job is skipped (condition false) ONLY when
+        # run_stock_and_loader and run_kernel_6_12 are both 'true'.
+        evaluable = (
+            condition.replace(
+                "needs.lint.outputs.run_stock_and_loader", "STOCK"
+            )
+            .replace("needs.lint.outputs.run_kernel_6_12", "KERNEL")
+            .replace("&&", " and ")
+            .replace("||", " or ")
+        )
+        expected_runs = {
+            (True, True): False,
+            (True, False): True,
+            (False, True): True,
+            (False, False): True,
+        }
+        for (stock, kernel), should_run in expected_runs.items():
+            with self.subTest(run_stock_and_loader=stock, run_kernel_6_12=kernel):
+                result = eval(
+                    evaluable,
+                    {"__builtins__": {}},
+                    {
+                        "STOCK": "true" if stock else "false",
+                        "KERNEL": "true" if kernel else "false",
+                    },
+                )
+                self.assertIs(
+                    bool(result),
+                    should_run,
+                    f"tests if: {should_run=} for stock={stock} kernel={kernel}",
+                )
+
+    def _ci_gate_job(self) -> dict:
+        doc = _load_workflow(self.WORKFLOW)
+        self.assertIsInstance(doc, dict)
+        jobs = doc.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+        for job_name in self.CI_GATE_JOBS:
+            self.assertIn(job_name, jobs, f"ci.yml missing upstream job {job_name}")
+        gate = jobs.get("ci-gate")
+        self.assertIsInstance(gate, dict, "ci.yml must define a ci-gate job")
+        return gate
+
+    def _ci_gate_run_block(self) -> str:
+        gate = self._ci_gate_job()
+        steps = gate.get("steps", [])
+        self.assertIsInstance(steps, list)
+        run_blocks = [
+            step["run"]
+            for step in steps
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and step["run"].strip()
+        ]
+        self.assertTrue(run_blocks, "ci-gate job must contain a run step")
+        return run_blocks[0]
+
+    def test_ci_gate_contract_always_needs_all_upstream_and_no_run_interpolation(self) -> None:
+        gate = self._ci_gate_job()
+
+        condition = " ".join(str(gate.get("if", "")).split())
+        self.assertEqual(condition, "always()", "ci-gate must run with if: always()")
+
+        needs = gate.get("needs")
+        needs_list = needs if isinstance(needs, list) else ([needs] if needs is not None else [])
+        needs_list = [str(item) for item in needs_list]
+        self.assertEqual(len(needs_list), len(self.CI_GATE_JOBS), f"ci-gate needs must have no duplicates: {needs_list}")
+        self.assertEqual(
+            set(needs_list),
+            set(self.CI_GATE_JOBS),
+            f"ci-gate needs must cover all 9 upstream jobs: {needs_list}",
+        )
+
+        # Synthetic RES_* names used by the executable test must match the
+        # shipped env mapping job-for-job, otherwise the sandbox run would
+        # exercise variables the real job never sets.
+        env = gate.get("env", {}) or {}
+        self.assertIsInstance(env, dict)
+        expected_env = {
+            "RES_LINT": "lint",
+            "RES_CLEANROOM": "cleanroom",
+            "RES_TESTS": "tests",
+            "RES_SANITIZERS": "sanitizers",
+            "RES_STOCK_KBUILD": "stock-kbuild",
+            "RES_LOADER": "loader",
+            "RES_KERNEL_6_12": "kernel-6-12",
+            "RES_QEMU_SMOKE": "qemu-smoke",
+            "RES_ARTIFACT_VERIFY": "artifact-verify",
+        }
+        for var, job_name in expected_env.items():
+            with self.subTest(env_var=var, job=job_name):
+                self.assertEqual(env.get(var), "${{ needs.%s.result }}" % job_name)
+
+        run_block = self._ci_gate_run_block()
+        self.assertNotIn(
+            "${{",
+            run_block,
+            "ci-gate run: must never interpolate GitHub expressions (CWE-78)",
+        )
+        self.assertNotIn("}}", run_block)
+
+    @staticmethod
+    def _sandbox_snapshot(sandbox: Path) -> dict[str, str]:
+        snapshot: dict[str, str] = {}
+        for path in sorted(sandbox.rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(sandbox).as_posix()
+                snapshot[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return snapshot
+
+    def _run_ci_gate(self, results: dict[str, str]) -> tuple[int, str, str]:
+        """Execute the shipped ci-gate run script under bash in a sandbox.
+
+        Returns (exit_code, combined output, step summary). Asserts sandbox
+        immutability apart from the intended GITHUB_STEP_SUMMARY append:
+        no other file may appear, disappear, or change, and no .tmp residue.
+        """
+        if not _POSIX.available:
+            self.skipTest("POSIX shell (or WSL on Windows) is required to execute the ci-gate logic")
+        self.assertEqual(set(results), set(self.CI_GATE_JOBS))
+
+        run_block = self._ci_gate_run_block()
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_ci_gate_"))
+        try:
+            (sandbox / "ci_gate.sh").write_text(run_block + "\n", encoding="utf-8", newline="\n")
+            (sandbox / "driver.sh").write_text(self.CI_GATE_DRIVER_SH, encoding="utf-8", newline="\n")
+            (sandbox / "github_step_summary").write_text("", encoding="utf-8", newline="\n")
+            before = self._sandbox_snapshot(sandbox)
+
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(sandbox / "driver.sh"),
+                    _POSIX.to_posix(sandbox),
+                    *[results[job] for job in self.CI_GATE_JOBS],
+                ]
+            )
+
+            after = self._sandbox_snapshot(sandbox)
+            self.assertEqual(set(after), set(before), "ci-gate sandbox file listing must not change")
+            self.assertFalse(
+                [name for name in after if name.endswith(".tmp")],
+                f"ci-gate must leave no .tmp residue: {sorted(after)}",
+            )
+            for rel, digest in before.items():
+                if rel == "github_step_summary":
+                    continue
+                self.assertEqual(after[rel], digest, f"ci-gate must not mutate sandbox file {rel}")
+
+            summary_file = sandbox / "github_step_summary"
+            summary = summary_file.read_text(encoding="utf-8") if summary_file.is_file() else ""
+            return proc.returncode, proc.stdout + proc.stderr, summary
+        finally:
+            _remove_tree(sandbox)
+
+    def test_ci_gate_run_script_decision_matrix(self) -> None:
+        # (a) Docs-only: tests succeeded, every heavy job skipped -> pass.
+        docs_only = {
+            "lint": "success",
+            "cleanroom": "success",
+            "tests": "success",
+            "sanitizers": "skipped",
+            "stock-kbuild": "skipped",
+            "loader": "skipped",
+            "kernel-6-12": "skipped",
+            "qemu-smoke": "skipped",
+            "artifact-verify": "skipped",
+        }
+        # (b) Full build: duplicate tests job skipped, artifact-verify
+        # succeeded (it re-runs the whole suite over staged artifacts).
+        full_build = {
+            "lint": "success",
+            "cleanroom": "success",
+            "tests": "skipped",
+            "sanitizers": "success",
+            "stock-kbuild": "success",
+            "loader": "success",
+            "kernel-6-12": "success",
+            "qemu-smoke": "success",
+            "artifact-verify": "success",
+        }
+        # (c) Any upstream failure fails the gate even when both the tests
+        # job and artifact-verify succeeded.
+        kernel_failure = dict(full_build, tests="success", **{"kernel-6-12": "failure"})
+        # (d) Neither tests nor artifact-verify succeeding fails the gate:
+        # nothing proved the suite passed.
+        neither_succeeded = dict(full_build, **{"artifact-verify": "skipped"})
+
+        cases = (
+            ("docs_only_tests_success_heavy_skipped", docs_only, 0),
+            ("full_build_tests_skipped_artifact_success", full_build, 0),
+            ("kernel_failure_fails_gate", kernel_failure, 1),
+            ("neither_tests_nor_artifact_success", neither_succeeded, 1),
+        )
+        for name, results, expected_rc in cases:
+            with self.subTest(case=name, results=results):
+                returncode, output, summary = self._run_ci_gate(results)
+                self.assertIsInstance(returncode, int)
+                self.assertEqual(
+                    returncode,
+                    expected_rc,
+                    msg=f"ci-gate case {name}: output={output!r} summary={summary!r}",
+                )
+                self.assertIn("### CI Gate", summary)
+                for job_name in self.CI_GATE_JOBS:
+                    self.assertIn(f"| {job_name} | {results[job_name]} |", summary)
