@@ -1,5 +1,7 @@
-"""GPU power held on (PR #28): pd_pu restored with pioneer,always-on, VDDPU in
-forced LDO bypass, etnaviv GPU cores enabled; kernel patches 0013 and 0014.
+"""GPU power (PR #28, then #36): pd_pu restored, VDDPU in forced LDO bypass,
+etnaviv GPU cores enabled (patches 0013/0014); #36 gates pd_pu as stock does
+(patch 0019: pioneer,stock-gating, brownout detector off) instead of holding it
+on, so &reg_pu is no longer always-on.
 
 Executable sandbox tests: the patches are applied with patch(1) to a
 reconstructed pre-image in a temporary tree (and to the real 6.12.120 file when
@@ -25,6 +27,7 @@ DTS_PATH = KERNEL_DIR / "dts" / "imx6q-toraiz-sp16.dts"
 
 ANATOP_PATCH = "0013-regulator-anatop-pioneer-force-ldo-bypass.patch"
 GPC_PATCH = "0014-pmdomain-imx-gpc-pioneer-always-on.patch"
+GATING_PATCH = "0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch"
 
 
 @contextlib.contextmanager
@@ -213,18 +216,51 @@ class TestGpuPowerPatches(PatchSandboxMixin, unittest.TestCase):
             self._assert_gpc(real["drivers/pmdomain/imx/gpc.c"])
 
 
+class TestGpuStockGatingPatch(PatchSandboxMixin, unittest.TestCase):
+    def _assert_gating(self, files: dict[str, str]) -> None:
+        gpc = files["drivers/pmdomain/imx/gpc.c"]
+        off = gpc[gpc.index("static int imx6_pm_domain_power_off"):gpc.index("static int imx6_pm_domain_power_on")]
+        poll = off.find("regmap_read_poll_timeout_atomic(pd->regmap, GPC_CNTR, val,")
+        cut = off.find("regulator_disable(pd->supply);")
+        self.assertGreater(poll, 0, "no wait for the PGC power-down request")
+        self.assertGreater(cut, poll, "VDDPU must be cut only after the PGC finished")
+        self.assertIn("!(val & req)", off)
+        self.assertRegex(
+            gpc, r'of_property_read_bool\(dev->of_node, "pioneer,stock-gating"\)'
+        )
+        self.assertIn('"pioneer_%s_stats"', gpc)
+        self.assertIn("DEFINE_SHOW_ATTRIBUTE(imx_pgc_stats);", gpc)
+        anatop = files["drivers/regulator/anatop-regulator.c"]
+        bo = anatop.find('of_property_read_u32(np, "pioneer,brownout-enable-bit"')
+        self.assertGreater(bo, 0)
+        self.assertIn("regmap_update_bits(regmap, 0x170, BIT(val), 0);", anatop)
+        # before the first possible LDO switch at probe (the selector check)
+        self.assertLess(bo, anatop.find("if (!sreg->bypass && !sreg->sel)"))
+
+    def test_0019_applies_in_sandbox_and_waits_before_cut(self) -> None:
+        self._assert_gating(self.apply_in_sandbox(GATING_PATCH))
+        real = self.apply_to_upstream_when_present(GATING_PATCH)
+        if real is not None:
+            self._assert_gating(real)
+
+
 class TestGpuPowerDts(unittest.TestCase):
-    def test_source_restores_pd_pu_and_enables_gpu_cores(self) -> None:
+    def test_source_gates_pd_pu_and_enables_gpu_cores(self) -> None:
         dts = DTS_PATH.read_text(encoding="utf-8")
         self.assertNotRegex(dts, r"/delete-node/\s+power-domain@1\s*;")
-        self.assertIn("pioneer,always-on;", extract_block(dts, "&pd_pu {"))
+        pd_pu = extract_block(dts, "&pd_pu {")
+        self.assertIn("pioneer,stock-gating;", pd_pu)
+        self.assertNotIn("pioneer,always-on;", pd_pu)
         for node in ("&gpu_3d {", "&gpu_2d {", "&gpu_vg {"):
             block = extract_block(dts, node)
             self.assertIn('status = "okay";', block)
             self.assertNotIn("/delete-property/ power-domains", block)
         reg_pu = extract_block(dts, "&reg_pu {")
-        for prop in ("regulator-always-on;", "pioneer,force-ldo-bypass;", "regulator-allow-bypass;"):
+        for prop in ("pioneer,force-ldo-bypass;", "regulator-allow-bypass;"):
             self.assertIn(prop, reg_pu)
+        # gated with the domain (its only consumer), so never always-on here
+        self.assertNotIn("regulator-always-on;", reg_pu)
+        self.assertRegex(reg_pu, r"pioneer,brownout-enable-bit\s*=\s*<13>;")
 
     def test_compiled_dtb_when_headers_present(self) -> None:
         linux = find_linux_src()
@@ -246,7 +282,8 @@ class TestGpuPowerDts(unittest.TestCase):
             tree = dec.stdout
         pgc = extract_block(extract_block(tree, "gpc@20dc000 {"), "pgc {")
         pd1 = extract_block(pgc, "power-domain@1 {")
-        self.assertIn("pioneer,always-on;", pd1)
+        self.assertIn("pioneer,stock-gating;", pd1)
+        self.assertNotIn("pioneer,always-on;", pd1)
         self.assertIn("power-supply = <", pd1)
         for unit in ("gpu@130000 {", "gpu@134000 {", "gpu@2204000 {"):
             gpu = extract_block(tree, unit)
@@ -254,7 +291,8 @@ class TestGpuPowerDts(unittest.TestCase):
             self.assertIn("power-domains = <", gpu)
         vddpu = extract_block(tree, "regulator-vddpu {")
         self.assertIn("pioneer,force-ldo-bypass;", vddpu)
-        self.assertIn("regulator-always-on;", vddpu)
+        self.assertNotIn("regulator-always-on;", vddpu)
+        self.assertIn("pioneer,brownout-enable-bit = <0x0d>;", vddpu)
 
 
 if __name__ == "__main__":

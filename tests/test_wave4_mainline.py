@@ -726,11 +726,11 @@ class TestWave4ConfigAndDtsWave7BContract(unittest.TestCase):
             self.assertEqual(parse_dts_cells(min_line), [1250000])
             self.assertEqual(parse_dts_cells(max_line), [1250000])
 
-        # PR #28: pd_pu is restored (no /delete-node/) and held on by
-        # pioneer,always-on (patch 0014); see tests/test_board_gpu_power.py.
+        # PR #28/#36: pd_pu is restored (no /delete-node/) and gated as stock
+        # (pioneer,stock-gating, patch 0019); see tests/test_board_gpu_power.py.
         self.assertNotRegex(dts_text, r"/delete-node/\s+power-domain@1\s*;")
         pd_pu_block = extract_dts_block(dts_text, "&pd_pu {")
-        self.assertIn("pioneer,always-on;", pd_pu_block)
+        self.assertIn("pioneer,stock-gating;", pd_pu_block)
 
         clks_block = extract_dts_block(dts_text, "&clks {")
         clks_match = re.search(r"assigned-clocks\s*=\s*([^;]+);", clks_block, re.S)
@@ -950,7 +950,7 @@ class TestWave4DtbAndImageArtifacts(unittest.TestCase):
                 pgc_out = extract_dts_block(gpc_out, "pgc {")
                 self.assertIn("power-domain@0 {", pgc_out)
                 pd_pu_out = extract_dts_block(pgc_out, "power-domain@1 {")
-                self.assertIn("pioneer,always-on;", pd_pu_out)
+                self.assertIn("pioneer,stock-gating;", pd_pu_out)
 
                 ccm_out = extract_dts_block(dts_out, "clock-controller@20c4000 {")
                 clks_line = next(
