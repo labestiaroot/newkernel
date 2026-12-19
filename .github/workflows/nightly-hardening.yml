@@ -2,7 +2,7 @@ name: Nightly Hardening
 
 on:
   schedule:
-    - cron: '0 5 * * *'
+    - cron: '0 5 * * 0'
   workflow_dispatch:
 
 permissions:
