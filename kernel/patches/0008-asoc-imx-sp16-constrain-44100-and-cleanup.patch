@@ -1,0 +1,129 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] ASoC: imx-sp16: constrain PCM rate to 44100 Hz and release OF nodes on remove
+
+All three SP-16 SSIs share an undivided 45.1584 MHz bypass clock (1024 fs at
+44.1 kHz) with pioneer,fixed-baudclk. Without a rate constraint, ak4458/ak4452
+advertise SNDRV_PCM_RATE_KNOT and fsl_ssi_set_bclk() accepts approximate
+integer PM divisors for other rates (e.g. 48 kHz runs ~5% fast on SSI2 and
+~8.1% slow on SSI3 slave). Constrain every link to 44100 Hz in startup so
+ALSA plug resamples cleanly.
+
+Also register devm_add_action_or_reset() before devm_snd_soc_register_card()
+so parsed DT node references are released in LIFO order on driver unbind.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+diff --git a/sound/soc/fsl/imx-sp16.c b/sound/soc/fsl/imx-sp16.c
+--- a/sound/soc/fsl/imx-sp16.c
++++ b/sound/soc/fsl/imx-sp16.c
+@@ -22,6 +22,7 @@
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <sound/pcm.h>
+ #include <sound/soc.h>
+ 
+ #define SP16_MAX_LINKS	2
+@@ -94,6 +95,41 @@
+ 	}
+ 
+ 	return 0;
++}
++
++static int sp16_pcm_startup(struct snd_pcm_substream *substream)
++{
++	int ret;
++
++	/*
++	 * All three SSIs share an undivided 45.1584 MHz bypass clock (1024 fs
++	 * at 44.1 kHz) with pioneer,fixed-baudclk. Lock the hardware rate to
++	 * 44.1 kHz so ALSA plug resamples other rates cleanly instead of
++	 * letting fsl_ssi pick an off-pitch integer PM divider.
++	 */
++	ret = snd_pcm_hw_constraint_single(substream->runtime,
++					   SNDRV_PCM_HW_PARAM_RATE, 44100);
++	return ret < 0 ? ret : 0;
++}
++
++static const struct snd_soc_ops sp16_pcm_ops = {
++	.startup = sp16_pcm_startup,
++};
++
++static void sp16_put_card_nodes(void *data)
++{
++	struct snd_soc_card *card = data;
++	unsigned int i;
++
++	for (i = 0; i < card->num_links; i++) {
++		unsigned int j;
++
++		if (!card->dai_link[i].cpus)
++			continue;
++		of_node_put(card->dai_link[i].cpus[0].of_node);
++		for (j = 0; j < card->dai_link[i].num_codecs; j++)
++			of_node_put(card->dai_link[i].codecs[j].of_node);
++	}
+ }
+ 
+ /* Fill a codec link component (of_node + DAI name) from a phandle list */
+@@ -133,6 +169,11 @@
+ 	if (!card || !links)
+ 		return -ENOMEM;
+ 
++	card->dev = dev;
++	card->owner = THIS_MODULE;
++	card->dai_link = links;
++	card->num_links = desc->num_links;
++
+ 	for (i = 0; i < desc->num_links; i++) {
+ 		const struct sp16_link_desc *ld = &desc->links[i];
+ 		struct snd_soc_dai_link *link = &links[i];
+@@ -171,6 +212,7 @@
+ 		link->num_platforms = 1;
+ 		link->codecs = &comp[1];
+ 		link->num_codecs = ncodecs;
++		link->ops = &sp16_pcm_ops;
+ 
+ 		switch (ld->type) {
+ 		case SP16_LINK_TDM:
+@@ -193,33 +235,25 @@
+ 		}
+ 	}
+ 
+-	card->dev = dev;
+-	card->owner = THIS_MODULE;
+-	card->dai_link = links;
+-	card->num_links = desc->num_links;
+-
+ 	ret = snd_soc_of_parse_card_name(card, "model");
+ 	if (ret)
+ 		goto put_nodes;
+ 
++	/* Register node release before card registration so devres frees in LIFO order. */
++	ret = devm_add_action_or_reset(dev, sp16_put_card_nodes, card);
++	if (ret)
++		return ret;
++
+ 	ret = devm_snd_soc_register_card(dev, card);
+ 	if (ret) {
+ 		dev_err_probe(dev, ret, "failed to register card\n");
+-		goto put_nodes;
++		return ret;
+ 	}
+ 
+ 	return 0;
+ 
+ put_nodes:
+-	for (i = 0; i < desc->num_links; i++) {
+-		int j;
+-
+-		if (!links[i].cpus)
+-			continue;
+-		of_node_put(links[i].cpus[0].of_node);
+-		for (j = 0; j < links[i].num_codecs; j++)
+-			of_node_put(links[i].codecs[j].of_node);
+-	}
++	sp16_put_card_nodes(card);
+ 	return ret;
+ }
+ 

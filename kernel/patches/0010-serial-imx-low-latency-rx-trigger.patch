@@ -1,0 +1,51 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] serial: imx: allow per-port fsl,rx-trigger-level for low-latency MIDI
+
+Non-console i.MX UART ports default to RXTL=8 (up to 8-character aging
+timer latency, ~2.56 ms at 31250 baud DIN MIDI). Allow device tree nodes
+to specify fsl,rx-trigger-level (1..32) so 31250-baud serial-midi ports can
+trigger immediately on every incoming byte (RXTL=1).
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+diff --git a/drivers/tty/serial/imx.c b/drivers/tty/serial/imx.c
+--- a/drivers/tty/serial/imx.c
++++ b/drivers/tty/serial/imx.c
+@@ -235,6 +235,7 @@
+ 	struct hrtimer		trigger_start_tx;
+ 	struct hrtimer		trigger_stop_tx;
+ 	unsigned int		rxtl;
++	unsigned int		rxtl_dt;
+ };
+ 
+ struct imx_port_ucrs {
+@@ -1473,7 +1474,9 @@
+ 		return retval;
+ 	}
+ 
+-	if (uart_console(&sport->port))
++	if (sport->rxtl_dt)
++		sport->rxtl = sport->rxtl_dt;
++	else if (uart_console(&sport->port))
+ 		sport->rxtl = RXTL_CONSOLE_DEFAULT;
+ 	else
+ 		sport->rxtl = RXTL_DEFAULT;
+@@ -2323,6 +2326,7 @@
+ 	struct imx_port *sport;
+ 	void __iomem *base;
+ 	u32 dma_buf_conf[2];
++	u32 rxtl;
+ 	int ret = 0;
+ 	u32 ucr1, ucr2, uts;
+ 	struct resource *res;
+@@ -2360,6 +2364,10 @@
+ 		sport->rx_periods = RX_DMA_PERIODS;
+ 	}
+ 
++	if (!of_property_read_u32(np, "fsl,rx-trigger-level", &rxtl) &&
++	    rxtl >= 1 && rxtl <= 32)
++		sport->rxtl_dt = rxtl;
++
+ 	if (sport->port.line >= ARRAY_SIZE(imx_uart_ports)) {
+ 		dev_err(&pdev->dev, "serial%d out of range\n",
+ 			sport->port.line);
