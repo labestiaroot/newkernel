@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Host-only fault injection for the i.MX6Q temperature callbacks. */
+/* Host-only fault injection for i.MX6Q temperature callbacks and probe cleanup. */
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,16 +15,18 @@
 
 typedef uint32_t u32;
 enum { IMX_TRIP_PASSIVE, IMX_TRIP_CRITICAL };
+enum thermal_device_mode { THERMAL_DEVICE_DISABLED, THERMAL_DEVICE_ENABLED };
 enum { TEMPMON_IMX6Q, TEMPMON_IMX7D };
 enum { PASSIVE = 80000, CRITICAL = 90000, VALID = 1 };
 struct thermal_trip { int temperature; };
 static struct thermal_trip trips[] = { { PASSIVE }, { CRITICAL } };
-struct device { int error, gets, puts; };
+struct device { int error, gets, puts, active, enabled, disabled, mode_gets, noidle; };
 struct regmap { struct device *dev; int error, reads; u32 sample; };
 struct thermal_soc_data {
 	u32 version, temp_data, temp_valid_mask, temp_value_mask, temp_value_shift;
 };
 struct imx_thermal_data {
+	struct thermal_zone_device *tz;
 	struct device *dev;
 	struct regmap *tempmon;
 	const struct thermal_soc_data *socdata;
@@ -74,7 +76,89 @@ static void enable_irq(int irq)
 	enables++;
 }
 
+static struct {
+	int enable_error, irq_error;
+	int zone_enables, unregisters, irq_requests, irq_disables, clock_off, cooling_off;
+} probe;
+
+#define pm_runtime_get(dev) ((dev)->mode_gets++)
+#define disable_irq(irq) probe.irq_disables++
 #include <callbacks.h>
+
+/* A ready 6.12 zone changes mode then samples once. Read errors do not
+ * propagate through enable. Unregistration does not call change_mode. */
+static int thermal_zone_device_enable(struct thermal_zone_device *zone)
+{
+	int temp, ret;
+
+	probe.zone_enables++;
+	if (probe.enable_error)
+		return probe.enable_error;
+	ret = imx_change_mode(zone, THERMAL_DEVICE_ENABLED);
+	if (!ret)
+		imx_get_temp(zone, &temp);
+	return ret;
+}
+
+#define pm_runtime_set_active(dev) ((dev)->active++)
+#define pm_runtime_enable(dev) ((dev)->enabled++)
+#define pm_runtime_disable(dev) ((dev)->disabled++)
+#define pm_runtime_put_noidle(dev) ((dev)->noidle++)
+#define devm_request_threaded_irq(...) (probe.irq_requests++, probe.irq_error)
+#define dev_err(...) ((void)0)
+#define thermal_zone_device_unregister(tz) probe.unregisters++
+#define clk_disable_unprepare(clk) probe.clock_off++
+#define imx_thermal_unregister_legacy_cooling(data) probe.cooling_off++
+
+static int probe_tail(struct imx_thermal_data *data)
+{
+	struct device *dev = data->dev;
+	int ret;
+
+#include <probe-tail.h>
+}
+
+static int check_probe(char **argv, struct imx_thermal_data *data)
+{
+	struct device *pm = data->dev;
+	int expected;
+
+	if (!strcmp(argv[1], "probe-resume"))
+		expected = pm->error = -EIO;
+	else if (!strcmp(argv[1], "probe-enable"))
+		expected = probe.enable_error = -ENODEV;
+	else if (!strcmp(argv[1], "probe-irq"))
+		expected = probe.irq_error = -EBUSY;
+	else if (!strcmp(argv[1], "probe-success"))
+		expected = 0;
+	else
+		return 2;
+
+	bool failed = expected != 0;
+	bool sampled = !pm->error && !probe.enable_error;
+
+	CHECK(probe_tail(data) == expected);
+	CHECK(pm->active == 1 && pm->enabled == 1 && pm->disabled == failed);
+	CHECK(probe.zone_enables == !pm->error && probe.irq_requests == sampled);
+	CHECK(probe.unregisters == failed && probe.clock_off == failed && probe.cooling_off == failed);
+	CHECK(data->tempmon->reads == sampled && pm->mode_gets == sampled);
+	/* Count explicit driver calls. Failed resume returns without a reference.
+	 * A ready zone's first sample adds one balanced get/put pair. */
+	CHECK(pm->gets == 1 + sampled && pm->puts == sampled + !failed);
+	if (probe.enable_error)
+		CHECK(pm->noidle == 1);
+	else if (probe.irq_error)
+		CHECK(pm->noidle == 2);
+	else
+		CHECK(pm->noidle == 0);
+	CHECK(enables == 0 && probe.irq_disables == 0);
+	if (!failed) {
+		CHECK(data->irq_enabled);
+		CHECK(imx_change_mode(data->tz, THERMAL_DEVICE_DISABLED) == 0);
+		CHECK(!data->irq_enabled && probe.irq_disables == 1 && pm->puts == 3);
+	}
+	return 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -92,6 +176,11 @@ int main(int argc, char **argv)
 
 	if (argc != 2)
 		return 2;
+	if (!strncmp(argv[1], "probe-", 6)) {
+		map.sample = VALID | (60 << 8);
+		data.tz = &tz;
+		return check_probe(argv, &data);
+	}
 	if (!strcmp(argv[1], "unfinished")) {
 		for (int i = 0; i < 64; i++) {
 			map.sample = i % 2 ? 0 : (10 << 8);
