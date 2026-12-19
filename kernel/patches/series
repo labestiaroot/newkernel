@@ -17,3 +17,8 @@
 0015-spi-spidev-allow-cs-word.patch
 0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch
 0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch
+0021-dma-imx-sdma-count-cyclic-faults.patch
+0025-dma-imx-sdma-guard-cyclic-completion.patch
+0028-alsa-avoid-common-period-divisions.patch
+
+# ALSA cyclic callbacks and pointer reporting
