@@ -1,0 +1,46 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] ASoC: fsl_ssi: allow DT fsl,fifo-watermark override for low-latency headroom
+
+On i.MX6Q SSI 15-word FIFOs, SFCSR.TFWM0 fires a TX DMA request when at least
+wm FIFO slots are empty and SFCSR.RFWM0 fires an RX DMA request when at least
+wm words are full. The driver's hardcoded wm = 8 leaves only 7 words (9.9 us
+on 16ch x 16-bit TDM256 at 44.1 kHz) of hardware FIFO margin before underrun.
+
+Allow board Device Trees to specify an optional fsl,fifo-watermark property
+(clamped to 1..(fifo_depth - 2), updating both fifo_watermark and
+dma_maxburst). Setting fsl,fifo-watermark = <4> on SP-16 increases TX underrun
+and RX overrun margin to 11 words (15.6 us on SSI1, 124.7 us on SSI2/3, +57%
+headroom), uses power-of-2 4-word bursts that divide 16ch TDM evenly, lowers
+ALSA period_bytes_min from 64 B to 32 B, and preserves single-FIFO ROM-script
+SDMA compatibility.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+diff --git a/sound/soc/fsl/fsl_ssi.c b/sound/soc/fsl/fsl_ssi.c
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -1633,7 +1633,24 @@
+ 		ssi->dma_maxburst = ssi->fifo_depth - 2;
+ 		break;
+ 	}
++
++	{
++		u32 wm;
+ 
++		if (ssi->fifo_depth > 2 &&
++		    !of_property_read_u32(dev->of_node, "fsl,fifo-watermark", &wm)) {
++			if (wm >= 1 && wm <= ssi->fifo_depth - 2) {
++				ssi->fifo_watermark = wm;
++				ssi->dma_maxburst = wm;
++			} else {
++				dev_warn(dev,
++					 "invalid fsl,fifo-watermark %u (valid 1..%u), using %u\n",
++					 wm, ssi->fifo_depth - 2,
++					 ssi->fifo_watermark);
++			}
++		}
++	}
++
+ 	dev_set_drvdata(dev, ssi);
+ 
+ 	if (ssi->soc->imx) {

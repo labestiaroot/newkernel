@@ -18,6 +18,7 @@
 | `docs/02-qa/` | Wave 6 Forensic QA, Chaos, Mutation, and Red Team certification report | Tier S QA / Security | [`WAVE6-CERTIFICATION-REPORT.md`](./02-qa/WAVE6-CERTIFICATION-REPORT.md) |
 | `docs/HIL-WAVE7-REPORT.md` | Wave 7A/7B real-hardware SP-16 HIL chronicle, 11 silicon fixes (`41a3187`), & collaborator handoff | Tier B `docs-architect` | [`HIL-WAVE7-REPORT.md`](./HIL-WAVE7-REPORT.md) |
 | `docs/DEV-GROUP-ROADMAP.md` | Shareable English dev-group roadmap (done/proven, claimed Stage 5B scope, parallel zero-overlap workstreams, safety guardrails) | Tier B `docs-architect` | [`DEV-GROUP-ROADMAP.md`](./DEV-GROUP-ROADMAP.md) |
+| `docs/KERNEL-PROCESSES.md` | BOOT-CONTRACT v0.2 processes P0–P4 expanded against the merged tree (keeper-first init, mute-before-stop, devaccess, crash/fallback matrix); kernel-only companion to the driver review | Tier B `docs-architect` | [`KERNEL-PROCESSES.md`](./KERNEL-PROCESSES.md) |
 | `docs/atlas/` | Code-First Architecture Atlas (`INDEX.md`, `01..04.md`, `newkernel-atlas-index.json`) & adjudicated gap ledger | Tier B `docs-architect` | [`docs/atlas/INDEX.md`](./atlas/INDEX.md) |
 | `.github/` | SHA-pinned CI, HIL stub, Release SBOM/provenance, and CD Auto-Merge workflows (`ci.yml`, `cd-automerge.yml`, `hil.yml`, `release.yml`) | Governance / CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) · [`.github/workflows/cd-automerge.yml`](../.github/workflows/cd-automerge.yml) |
 | `docs/ROADMAP.md` | Wave 0–6 execution plan and exit gates | Tier 1 Architect | [`ROADMAP.md`](./ROADMAP.md) |
@@ -49,6 +50,7 @@
 | `kernel/patches/0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch` | `imx-sp16` machine driver (`CONFIG_SND_SOC_IMX_SP16`): cards `ak4458audio` and `ak4452audio`, SSI3 as clock consumer of SSI2 | `coreDirs` (Production) |
 | `kernel/patches/0013-regulator-anatop-pioneer-force-ldo-bypass.patch` | anatop `pioneer,force-ldo-bypass`: hold the PU LDO in bypass (FET full on) whenever enabled | `coreDirs` (Production) |
 | `kernel/patches/0014-pmdomain-imx-gpc-pioneer-always-on.patch` | gpc `pioneer,always-on`: the PU domain is powered once at probe and never gated (GENPD_FLAG_ALWAYS_ON) | `coreDirs` (Production) |
+| `kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch` | Epson S1R72V27 USB-B device controller (`CONFIG_USB_S1R72V27=y`), adopted from PR #20 with F40 hardening (bounded IRQ budget, locked err_quiet), DTS dormant until EIM HIL | `coreDirs` (Production) |
 | `initramfs/rt_audio/sp16-dsf-probe.c` | Prophet-6 `DAC7811` safe bring-up & Triple-SSI CLI (`--encode-code`, `--write-sim`, `--check-relay`, `--check-teardown`), installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` | `coreDirs` (Production) |
 | `tests/test_wave8_silicon_audio.py` | Wave 8 & Wave 7B patch/DTS forensic suite (`97/97` total tests across `tests/run-all.sh`) | `testDirs` (QA Only — SoD) |
 | `knowledge-vault/01-playbooks/pb-imx6q-mainline-kexec-zero-uart.md` | Wave 7B Zero-UART silicon handoff & `0x18000000` Virtual-UART debugging playbook | Institutional Memory |
