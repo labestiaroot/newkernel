@@ -167,6 +167,32 @@ Code: [`initramfs/init`](../initramfs/init) + [`initramfs/wdt_keeper/sp16_wdt_ke
 - **DriftOS adoption:** whether contract 0.2 fits DriftOS as-is is an open inventory question
   (WP07 gate in the master-plan tracking); this document makes no claim either way.
 
+## Agent timing log (append-only)
+
+Timings for this map are logged in the knowledge-base companion to this document
+(page 34, "Timing map" → "Agent timing log"), **not** in this file — this file states
+processes and budgets; the log records measurements. The rules that bind every row,
+whichever agent appends it:
+
+1. **Append-only.** One new row per run; never edit/delete earlier rows. Corrections are
+   new rows citing the row they supersede. Sequential `#`, never reused.
+2. **Worst-case first, with counts.** p99/max **and** n, never averages alone. Every
+   percentage states its denominator (e.g. "% of 1.451 ms budget", "% of core").
+3. **Pins travel with the number:** app + commit, kernel branch/commit, project/settings,
+   rate/period, helper/core mode, method/instrument. Missing pin = `UNKNOWN`, not a guess.
+4. **Grades:** `H` first-hand on hardware this session · `H2` second-hand claim (reporter
+   + pin) · `EMU` emulator/QEMU · `S` static budget constant. Never upgrade without new
+   evidence.
+5. **Evidence filed, then linked:** full record under the workspace evidence tree
+   (`<date>-<topic>/summary.txt`), indexed, then linked from the row. No update files or
+   key material anywhere in the log.
+6. **One tuning change per run.** Tracer-on runs carry a tracing-off control (WP21), so
+   the measurement never manufactures the stall it reports.
+
+Columns: `#` · Date · Timing ID (A1–F2 / P0–P4) · Measure · Value · N/denominator ·
+Conditions & pins · Grade · Evidence. The first rows by ID promote a budget constant
+above to a measurement; empty IDs are backlog, not zeroes.
+
 ---
 
 **EXIT** — `git diff --stat origin/main...HEAD` reviewed: `initramfs/init` and
