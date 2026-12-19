@@ -11,18 +11,17 @@ The build compiles both boards. Only the SP-16 tree is packaged with the kernel.
 The DJS-1000 tree is for compile checks only. It has no verified memory layout or boot path.
 Keep the SP-16 launcher guard in place.
 
-Use [the shared include](dts/imx6q-pioneer-sampler.dtsi) for matching pin assignments
-and bus wiring. Both boards use the panel on ECSPI1 CS1 and the strip on ECSPI3 CS0.
-The SP-16 selects the strip through a GPIO. The DJS stock mux uses native SS0.
-Keep chip select and DMA policy in the board files. Neither tree exposes the panel updater.
+The [shared include](dts/imx6q-pioneer-sampler.dtsi) describes matching pin assignments
+and bus settings. Each board enables its own controllers. Keep power, DMA policy, clock
+routing and memory reservations in the board files.
 
-Both processors use FEC in RMII mode. The SP-16 connects to a LAN8720A PHY.
-The DJS-1000 connects to an RTL8304E switch. Its USB Ethernet bridge is a separate
-path to that switch. The shared include leaves FEC disabled.
-
-The [SP-16](dts/imx6q-toraiz-sp16.dts) enables its controllers and owns
-its clock, power, audio, PHY and memory settings. The [DJS-1000](dts/imx6q-djs1000.dts)
-inherits disabled buses and leaves internal storage disabled.
+| Interface | [SP-16](dts/imx6q-toraiz-sp16.dts) | [DJS-1000](dts/imx6q-djs1000.dts) |
+|---|---|---|
+| Panel and touch strip | ECSPI1 CS1 for the panel, ECSPI3 CS0 through a GPIO for the strip | Same buses. Stock uses native SS0 for the strip. Neither tree exposes the panel updater. |
+| Ethernet | FEC over RMII to a LAN8720A PHY | FEC over RMII to an RTL8304E switch. The USB Ethernet bridge is a separate path to the switch. |
+| USB | OTG hosts USB-A. USB-B uses an external controller. | H1 hosts USB-A. OTG serves USB-B through a hub. Both controllers stay disabled. |
+| Audio and display | AUD4 drives the multichannel DAC. | The backlight uses an AUD4 pad. Keep the SP-16 audio mux and backlight policy off this board. |
+| Power | The board sets its own regulator and clock sequence. | Matching PMIC hardware does not establish safe voltages or startup timing. |
 
 ## Responsibilities
 - **Pinned Upstream (`upstream-ref.lock.json`):** Locks upstream `kernel.org` `6.12.y` (`6.12.120`) LTS series, architecture, and fragment/DTS pointers without vendoring kernel source trees (`kernel/build.sh` always applies `patches/series` cleanly even on cached source trees).

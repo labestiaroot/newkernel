@@ -588,8 +588,6 @@
 };
 
 &i2c1 {
-	/* Stock DAC I2C bitrate (board-mx6q_sabresd.c:1293, within AK4458/AK4452 400 kHz max) */
-	clock-frequency = <300000>;
 	status = "okay";
 
 	ak4458: dac@10 {
@@ -630,7 +628,6 @@
 };
 
 &i2c2 {
-	clock-frequency = <100000>;
 	status = "okay";
 
 	pmic: pfuze100@8 {

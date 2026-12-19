@@ -15,3 +15,15 @@
 &gpmi {
 	status = "disabled";
 };
+
+/* USB-A uses H1. Leave power and overcurrent handling to DJS bring-up. */
+&usbh1 {
+	dr_mode = "host";
+	status = "disabled";
+};
+
+/* USB-B reaches the OTG controller through the onboard hub. */
+&usbotg {
+	dr_mode = "peripheral";
+	status = "disabled";
+};
