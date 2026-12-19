@@ -1,5 +1,6 @@
 # Quilt patch series for Pioneer DJ TORAIZ SP-16 Mainline Linux 6.12.120 LTS
 # Stage 3+ board/postcode patches are appended here in apply order.
+0044-hrtimer-trace-recovery-after-retry-exhaustion.patch
 0001-asoc-ak4458-add-ak4452-compatible.patch
 0034-arm-smp-hint-while-waiting-for-stoppers.patch
 0002-watchdog-imx2-wdt-ping-when-running.patch
@@ -21,6 +22,7 @@
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0022-asoc-imx-sp16-enforce-wire-geometry.patch
 0023-arm-init-static-keys-before-early-irq-options.patch
+0045-arm-jump-label-use-early-patch-before-irqs.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
 0013-regulator-anatop-pioneer-force-ldo-bypass.patch
 0014-pmdomain-imx-gpc-pioneer-always-on.patch
@@ -36,8 +38,10 @@
 0028-alsa-avoid-common-period-divisions.patch
 0037-dma-imx-sdma-reuse-synchronized-ssi-rings.patch
 0041-dma-imx-sdma-allow-local-ssi-drain-timer.patch
+0047-dma-imx-sdma-avoid-slack-on-synchronous-ssi-drains.patch
 
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
+0046-dma-imx-sdma-prioritize-ssi-retirement.patch
 # ALSA cyclic callbacks and pointer reporting
 0040-alsa-pcm-trim-period-callback-work.patch
 0042-alsa-reuse-cyclic-pointer-geometry.patch
