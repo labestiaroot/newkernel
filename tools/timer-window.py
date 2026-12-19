@@ -49,9 +49,17 @@ def compare(before, after):
             raise ValueError(f"CPU {cpu} counter reset or wrap")
         if peak_change and not hangs:
             raise ValueError(f"CPU {cpu} peak changed without hang count, repeat capture")
+        # hrtimer_interrupt() tries up to three times. A completed
+        # non-hang can account for at most two failed programming attempts.
+        # timer_list reads the fields separately, including mid-interrupt.
+        if hangs > events or not 3 * hangs <= retries <= 2 * events + hangs:
+            raise ValueError(f"CPU {cpu} inconsistent event/retry/hang deltas, repeat capture")
+        detail = ""
+        if hangs:
+            detail = " (new peak)" if peak_change else " (unchanged peak)"
         total += hangs
         report.append(f"CPU {cpu}  events +{events}  retries +{retries}  hangs +{hangs}"
-                      f"  boot peak {last[cpu][3]} ns")
+                      f"  boot peak {last[cpu][3]} ns{detail}")
     print(f"Window {end - start} s")
     print("\n".join(report))
     print(f"New hrtimer hangs {total}")
