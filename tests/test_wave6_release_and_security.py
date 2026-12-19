@@ -1986,3 +1986,107 @@ exec bash ci_gate.sh
                 self.assertIn("### CI Gate", summary)
                 for job_name in self.CI_GATE_JOBS:
                     self.assertIn(f"| {job_name} | {results[job_name]} |", summary)
+
+    # --- CI Phase 2B: GHCR container images, pull credentials, least privilege ---
+
+    STOCK_CONTAINER_JOBS: tuple[str, ...] = ("stock-kbuild", "loader")
+    MAINLINE_CONTAINER_JOBS: tuple[str, ...] = (
+        "tests",
+        "kernel-6-12",
+        "artifact-verify",
+        "qemu-smoke",
+    )
+    RUNNER_NATIVE_JOBS: tuple[str, ...] = ("lint", "cleanroom", "sanitizers", "ci-gate")
+    STOCK_IMAGE = "ghcr.io/labestiaroot/newkernel-stock-3-0-101:latest"
+    MAINLINE_IMAGE = "ghcr.io/labestiaroot/newkernel-mainline-6-12:latest"
+
+    def test_ci_phase2b_container_images_credentials_and_apt_free_jobs(self) -> None:
+        """Phase 2B contract: pinned GHCR images + credentials, zero in-job apt-get.
+
+        ci.yml is loaded through the structured workflow loader (never raw text
+        matching), so every assertion validates the parsed job graph that the
+        GitHub runner actually executes.
+        """
+        doc = _load_workflow(self.WORKFLOW)
+        self.assertIsInstance(doc, dict)
+
+        # (1) Pulling GHCR images with GITHUB_TOKEN requires packages: read at
+        # the workflow level, otherwise every container job fails with 403.
+        permissions = doc.get("permissions")
+        self.assertIsInstance(permissions, dict, "ci.yml must declare top-level permissions")
+        self.assertEqual(
+            permissions.get("packages"),
+            "read",
+            "ci.yml top-level permissions must include packages: read (GHCR pull)",
+        )
+
+        jobs = doc.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+
+        expected_images: dict[str, str] = dict.fromkeys(
+            self.STOCK_CONTAINER_JOBS, self.STOCK_IMAGE
+        )
+        expected_images.update(
+            dict.fromkeys(self.MAINLINE_CONTAINER_JOBS, self.MAINLINE_IMAGE)
+        )
+
+        # (2)+(3) Each containerized job pins its image and authenticates to GHCR.
+        for job_name, image in expected_images.items():
+            with self.subTest(job=job_name, guard="container-image"):
+                job = jobs.get(job_name)
+                self.assertIsInstance(job, dict, f"ci.yml missing job {job_name}")
+                container = job.get("container")
+                self.assertIsInstance(
+                    container, dict, f"{job_name} must declare a container: mapping"
+                )
+                self.assertEqual(
+                    container.get("image"),
+                    image,
+                    f"{job_name} must run inside {image}",
+                )
+                credentials = container.get("credentials")
+                self.assertIsInstance(
+                    credentials, dict, f"{job_name} must pass GHCR pull credentials"
+                )
+                self.assertTrue(
+                    str(credentials.get("username", "")).strip(),
+                    f"{job_name} container credentials.username must be non-empty",
+                )
+                self.assertTrue(
+                    str(credentials.get("password", "")).strip(),
+                    f"{job_name} container credentials.password must be non-empty",
+                )
+
+        # (4) Toolchains are baked into the images: no step of a containerized
+        # job may mutate it with apt-get (that would defeat image pinning and
+        # make the job depend on live Debian mirrors).
+        for job_name in expected_images:
+            with self.subTest(job=job_name, guard="no-apt-get"):
+                steps = jobs[job_name].get("steps")
+                self.assertIsInstance(steps, list, f"{job_name} must declare steps")
+                self.assertGreater(len(steps), 0, f"{job_name} must declare steps")
+                for index, step in enumerate(steps):
+                    if not isinstance(step, dict):
+                        continue
+                    run_block = step.get("run")
+                    if run_block is None:
+                        continue
+                    self.assertNotIn(
+                        "apt-get",
+                        str(run_block),
+                        f"{job_name} step #{index} ({step.get('name', 'unnamed')}) must not "
+                        "run apt-get inside its pinned container image",
+                    )
+
+        # (5) lint, cleanroom, sanitizers, and ci-gate stay on the hosted runner:
+        # they must not declare container: (sanitizers' apt-get is runner-side
+        # and therefore intentionally outside the containerized job set).
+        for job_name in self.RUNNER_NATIVE_JOBS:
+            with self.subTest(job=job_name, guard="no-container"):
+                job = jobs.get(job_name)
+                self.assertIsInstance(job, dict, f"ci.yml missing job {job_name}")
+                self.assertNotIn(
+                    "container",
+                    job,
+                    f"{job_name} must not declare container: (runs on the hosted runner)",
+                )
