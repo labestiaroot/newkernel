@@ -2,14 +2,14 @@
 id: newkernel-audio-cpu-evidence
 title: "Audio-thread CPU on the SP-16: stock 3.0.101 vs Linux 6.12 - builds, project, method, raw data"
 type: evidence-report
-version: "1.0.0"
+version: "1.1.0"
 status: active
 date: "2026-12-18"
 repository: "labestiaroot/newkernel"
 author: Tristantinus
 measured_kernels:
   - "stock 3.0.101-2790-gc248ed7"
-  - "6.12.120-sp16 (zImage-gpu6, -gpu9, -gpu9h, -tune1, -tune2, -aperf-ctl, -aperf-l2, -aperf-nohz)"
+  - "6.12.120-sp16 (zImage-gpu6, -gpu9, -gpu9h, -tune1, -tune2, -aperf-ctl, -aperf-l2, -aperf-nohz, -gpuopt1, -gpuopt2)"
 ---
 
 # Audio-thread CPU on the SP-16: stock 3.0.101 vs Linux 6.12
@@ -389,3 +389,48 @@ Use `${SP16_IP}` for the unit.
 4. **Whole chip:** `s_all.sh` (above), or diff two `/proc/stat` snapshots 20 s apart.
 
 Expect about 25 µs of boot-to-boot spread on stock. Compare arms over at least 2 boots each before calling a difference under 30 µs.
+
+## 8. Final state 2026-12-18
+
+Everything below was measured on the same SP-16, with the same project ("Jammin With Jeff"), playing by itself (`SP16_AUTOPLAY`), 3 audio cores unless a row says 1. Numbers are the profiler's raw `aprof PLAYING` totals in µs of audio-thread CPU per 64-frame block (section 3.3), full 10 s windows only. The raw files are in [`docs/evidence/audio-cpu-2026-12-18/final/`](./evidence/audio-cpu-2026-12-18/README.md).
+
+### 8.1 Audio thread per block, playing
+
+| System | Build | µs per block (raw) | Raw file |
+| :--- | :--- | :---: | :--- |
+| Stock 3.0.101 | app before the lazy helpers ("shipping" code path), GPU drawing | **690-695** (two app starts) | `final/lazy-stock-base-3core-{a,b}.txt` |
+| Stock 3.0.101 | app with the lazy helpers + syscall cuts | **653-667** (about 660; two app starts: 653-656 and 664-667) | `final/lazy-stock-after-3core-{a,b}.txt` |
+| 6.12, GPU drawing | lazy-helper app, `zImage-gpuopt2`, patched Mesa | **680-682** | `final/gpu-final-gpuopt2-rB.txt` |
+| 6.12, CPU drawing | same app and image, `SP16_GPU=0`, next boot | **673-677** | `final/cpu-final-gpuopt2-rC.txt` |
+| 6.12, before / after the lazy helpers | `aprof` base vs after, same boot, `tune2`-class image (mark cost 1.25-1.27 µs; the image name is not in the capture) | **743-751 → 704-716** (about 747 → 710) | `final/lazy-612-runs.txt` |
+
+- **The app changes** (in the EMBER16 tree, not in this repository): 3979aff wakes the multi-core helpers only when a block needs them (the old code woke the core-3 helper on every block); c145cb0 reads the clock once per block; b53a4dd uses one raw ioctl per PCM transfer. Clock reads per block went from about 22 to 9 on stock and from about 17.6 to 9 on 6.12; ALSA ioctls from 10 to 6. No block over 100 % and 0 underruns in these runs.
+- **1 core** (stock): 664-666 base → 646-648 after (`final/lazy-stock-{base,after}-1core.txt`). On 6.12 the same runs are in `final/lazy-612-runs.txt` (`b1`: 713-723, `a1`: 698-708).
+- **Where 6.12 now stands:** with GPU drawing it is at or below the old stock build (680-682 vs 690-695), but still about 20 µs above stock running the same new app code (about 660).
+
+### 8.2 GPU drawing cost on 6.12
+
+| | Before | Now | Stock (galcore) |
+| :--- | :---: | :---: | :---: |
+| GL time per frame (EMBER16 UI) | 5.1 ms | **0.96 ms** (`final/gpu-final-gpuopt2-rB.txt`) | 0.7 ms |
+| Audio penalty of GPU vs CPU drawing, µs per block | about +30 to +36 (section 4.3) | **about +6** (680-682 vs 673-677, two consecutive boots) | about 20 (inside stock's spread) |
+| DDR traffic while playing (MMDC read / write) | 398 / 146 MB/s (Mesa copies the whole frame every swap) | **300-304 / 70-73 MB/s** | not measured |
+
+- **GL 5.1 → 1.4 ms** came from one vertex upload per frame (EMBER16 f2261e8: etnaviv stalled on reusing a busy buffer); **1.4 → 0.96 ms** from the Mesa patch below.
+- **The Mesa patch** (not kernel, so not in this repository): `0001-etnaviv-sp16-render-shadow-copy-drawn-boxes-only.patch` (sha256 `ddda0fe6e2333b779bcaa63a9c0081602e98e15e40aa53eb1409dca4f317b4fb`, against Mesa 26.2.8). etnaviv copies its render shadow to the scanout buffer after each frame; the patch copies only the boxes that were drawn, not the whole 800×480 level. `ETNA_SP16_FULLCOPY=1` or the file `/tmp/etna_sp16_full` turns the old whole copy back on for A/B. The A/B on one boot (`final/gpu-box-vs-full-r6.txt`): boxes 736-737 / 727-730 µs and 315-321 / 72-73 MB/s, whole copy 752-765 µs and 398-408 / 146-151 MB/s. This repository carries no userspace graphics package, so the patch is only described here.
+- The remaining 0.96 vs 0.7 ms needs one render pass instead of two in the app's frame builder.
+- CPU drawing on the same image reads 254-270 / 47-50 MB/s (`final/cpu-final-gpuopt2-rC.txt`, `final/cpu-gpuopt1-r7.txt`).
+
+### 8.3 Kernel side
+
+- **Syscalls** (section 4.6, unchanged): null syscall 263 ns on stock; on 6.12 1837 ns on the `nohz_full` core with `NO_HZ_FULL`, 467-470 ns without it. The kernel PR for no full dynticks carries this.
+- **MMDC DDR power saving (`MAPSR.PSD`):** stock leaves it at 1 (MAPSR 0x1067), 6.12 cleared it (0x1046). Toggled at run time on one boot (`final/gpu-mmdc-psd-toggle-rA.txt`: PSD 0 → 681.7 / 686.3, PSD 1 → 684.6 / 683.1 µs) and then built in (`zImage-gpuopt2`, MAPSR reads 0x1067): **no measurable difference.** It is kept only to match stock.
+- **Perf counters on all cores:** the Cortex-A9 PMU without its shared interrupt counts on every core (`perf stat` on the audio thread works; sampling on hardware events does not).
+- **The panel** (numbers from the session notes; the raw panel captures are not stored in this folder): with a GPIO chip select per 32-bit word the panel reader cost 37.5 % of CPU 0 (about 10,000 SPI interrupts per second). The native ECSPI1 SS1 with `SPI_CS_WORD` makes a 128-byte frame one transfer: 6-8 %. With the panel on SDMA the A/B gave 7 / 0 / 4 audio xruns per 30 s; in PIO, 0.
+
+### 8.4 Method notes for this section
+
+- **GPU vs CPU** was compared on **two consecutive boots** of the same image and app (rB then rC, about 4 minutes apart), with the switch `SP16_GPU` as the only change.
+- **Boot-to-boot variation on 6.12 is about 7-10 µs** (for example the same app and settings read 681-686 on `zImage-gpuopt1` and 680-682 on `zImage-gpuopt2`). Within one boot, consecutive 10 s windows agree within 1-3 µs. Differences under about 10 µs between single boots are not established; the stock spread is larger (about 25 µs, section 5).
+- The `gpuopt` captures (`r*` files) print the last two `aprof` totals per phase; the tables give the newer one. The lazy-helper captures list every window; the first window after PLAY is partial and is left out.
+- The lazy-helper runs on stock started the app once per arm (`final/lazy-stock-proc-stat.txt` has the whole-chip `/proc/stat` pairs); the 6.12 runs ran base and after builds in turn on one boot (`b3`, `a3`, `b1`, `a1`, `b3`, `a3`).
