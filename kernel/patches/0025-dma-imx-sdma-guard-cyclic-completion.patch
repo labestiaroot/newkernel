@@ -6,6 +6,14 @@ millisecond drain only after confirming an SSI SP channel stopped.
 Leave the conservative worker delay for other channels and busy
 readbacks. Keep clock reads out of period processing.
 
+On a running SSI channel, avoid repeatedly consuming a re-filled
+ring ahead of other channels if hardware has already reasserted
+its interrupt. The SP-16 SDMA line is level high.
+
+On a running SSI channel, avoid repeatedly consuming a re-filled
+ring ahead of other channels if hardware has already reasserted
+its interrupt. The SP-16 SDMA line is level high.
+
 ---
 diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
 --- a/drivers/dma/imx-sdma.c
@@ -34,7 +42,20 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  	struct work_struct		terminate_worker;
  	struct list_head                terminated;
  	bool				is_ram_script;
-@@ -891,7 +894,8 @@
+@@ -858,8 +861,10 @@
+ 	sdma_enable_channel(sdma, sdmac->channel);
+ }
+ 
+-static void sdma_update_channel_loop(struct sdma_channel *sdmac)
+-{
++static void sdma_update_channel_loop(struct sdma_channel *sdmac,
++				     unsigned long pending)
++{
++	unsigned int first = sdmac->desc->buf_tail;
+ 	struct sdma_buffer_descriptor *bd;
+ 	int error = 0;
+ 	enum dma_status	old_status = sdmac->status;
+@@ -891,7 +896,8 @@
  		desc->chn_real_count = bd->mode.count;
  		bd->mode.count = desc->period_len;
  		desc->buf_ptail = desc->buf_tail;
@@ -44,18 +65,47 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  
  		/*
  		 * The callback is called from the interrupt context in order
-@@ -902,6 +906,10 @@
- 		spin_unlock(&sdmac->vc.lock);
+@@ -903,11 +909,30 @@
  		dmaengine_desc_get_callback_invoke(&desc->vd.tx, NULL);
  		spin_lock(&sdmac->vc.lock);
-+
+ 
 +		/* ALSA may have stopped or replaced the ring in the callback. */
 +		if (unlikely(sdmac->desc != desc))
 +			return;
- 
++
  		/* Assign buffer ownership to SDMA */
  		bd->mode.status |= BD_DONE;
-@@ -1192,15 +1200,39 @@
+ 
+ 		if (error)
+ 			sdmac->status = old_status;
++
++		/*
++		 * After a full lap the first BD can already be ready again.
++		 * Give the other channels their turn only if this running
++		 * SSI has raised another interrupt since the entry ack. Leave
++		 * that bit pending for the next level-triggered IRQ. A stopped
++		 * channel still needs the normal drain and restart below.
++		 */
++		if (unlikely(desc->buf_tail == first) && (pending & (pending - 1)) &&
++		    sdmac->peripheral_type == IMX_DMATYPE_SSI_SP &&
++		    !(desc->bd[first].mode.status & BD_DONE) &&
++		    (readl_relaxed(sdmac->sdma->regs + SDMA_H_INTR) &
++		     BIT(sdmac->channel)) &&
++		    is_sdma_channel_enabled(sdmac->sdma, sdmac->channel))
++			return;
+ 	}
+ 
+ 	/*
+@@ -967,7 +992,7 @@
+ 		if (desc) {
+ 			if (sdmac->flags & IMX_DMA_SG_LOOP) {
+ 				if (sdmac->peripheral_type != IMX_DMATYPE_HDMI)
+-					sdma_update_channel_loop(sdmac);
++					sdma_update_channel_loop(sdmac, stat);
+ 				else
+ 					vchan_cyclic_callback(&desc->vd);
+ 			} else {
+@@ -1192,15 +1217,39 @@
  {
  	struct sdma_channel *sdmac = container_of(work, struct sdma_channel,
  						  terminate_worker);
@@ -98,7 +148,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  }
  
  static int sdma_terminate_all(struct dma_chan *chan)
-@@ -1213,6 +1245,17 @@
+@@ -1213,6 +1262,17 @@
  	sdma_disable_channel(chan);
  
  	if (sdmac->desc) {
@@ -116,7 +166,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  		vchan_terminate_vdesc(&sdmac->desc->vd);
  		/*
  		 * move out current descriptor into terminated list so that
-@@ -1735,15 +1778,20 @@
+@@ -1735,15 +1795,20 @@
  {
  	struct sdma_channel *sdmac = to_sdma_chan(chan);
  	struct sdma_engine *sdma = sdmac->sdma;
@@ -140,7 +190,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  
  	sdma_config_write(chan, &sdmac->slave_config, direction);
  
-@@ -1764,7 +1812,7 @@
+@@ -1764,7 +1829,7 @@
  	if (sdmac->peripheral_type == IMX_DMATYPE_HDMI)
  		return vchan_tx_prep(&sdmac->vc, &desc->vd, flags);
  
@@ -149,7 +199,7 @@ diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
  		struct sdma_buffer_descriptor *bd = &desc->bd[i];
  		int param;
  
-@@ -1791,9 +1839,6 @@
+@@ -1791,9 +1856,6 @@
  		bd->mode.status = param;
  
  		dma_addr += period_len;
