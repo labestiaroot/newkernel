@@ -1,0 +1,66 @@
+Subject: ALSA: dmaengine: validate the frame shift on each position query
+
+Save the shift for power-of-two frame widths at cyclic start. Use it
+only if it still describes the current format. Always bound residue
+with the current buffer length. A status query before resubmission
+can otherwise apply stale geometry. Keep the generic conversion for
+packed frames and mismatches.
+
+---
+diff --git a/sound/core/pcm_dmaengine.c b/sound/core/pcm_dmaengine.c
+--- a/sound/core/pcm_dmaengine.c
++++ b/sound/core/pcm_dmaengine.c
+@@ -26,6 +26,7 @@
+ 	unsigned int pos;
+ 	size_t period_bytes;
+ 	size_t buffer_bytes;
++	unsigned int frame_shift;
+ };
+ 
+ static inline struct dmaengine_pcm_runtime_data *substream_to_prtd(
+@@ -153,6 +154,7 @@
+ 	struct dma_chan *chan = prtd->dma_chan;
+ 	struct dma_async_tx_descriptor *desc;
+ 	enum dma_transfer_direction direction;
++	unsigned int frame_bits = substream->runtime->frame_bits;
+ 	unsigned long flags = DMA_CTRL_ACK;
+ 
+ 	direction = snd_pcm_substream_to_dma_direction(substream);
+@@ -164,6 +166,8 @@
+ 	prtd->pos = 0;
+ 	prtd->period_bytes = snd_pcm_lib_period_bytes(substream);
+ 	prtd->buffer_bytes = snd_pcm_lib_buffer_bytes(substream);
++	/* Only a matching power-of-two width uses this shift. */
++	prtd->frame_shift = is_power_of_2(frame_bits) ? __ffs(frame_bits) : 0;
+ 	desc = dmaengine_prep_dma_cyclic(chan,
+ 		substream->runtime->dma_addr,
+ 		prtd->buffer_bytes, prtd->period_bytes, direction, flags);
+@@ -261,16 +265,21 @@
+ 
+ 	status = dmaengine_tx_status(prtd->dma_chan, prtd->cookie, &state);
+ 	if (status == DMA_IN_PROGRESS || status == DMA_PAUSED) {
++		unsigned int shift = prtd->frame_shift;
++
++		/* Buffer length may change before the next cyclic start. */
++		if (likely(runtime->frame_bits == (1U << shift))) {
++			buf_size = (runtime->buffer_size << shift) >> 3;
++			if (state.residue > 0 && state.residue <= buf_size)
++				pos = buf_size - state.residue;
++
++			runtime->delay = ((unsigned long)state.in_flight_bytes << 3) >> shift;
++			return ((unsigned long)pos << 3) >> shift;
++		}
++
+ 		buf_size = snd_pcm_lib_buffer_bytes(substream);
+ 		if (state.residue > 0 && state.residue <= buf_size)
+ 			pos = buf_size - state.residue;
+-
+-		if (is_power_of_2(runtime->frame_bits)) {
+-			unsigned int shift = __ffs(runtime->frame_bits);
+-
+-			runtime->delay = ((unsigned long)state.in_flight_bytes << 3) >> shift;
+-			return ((unsigned long)pos << 3) >> shift;
+-		}
+ 
+ 		runtime->delay = bytes_to_frames(runtime,
+ 						 state.in_flight_bytes);

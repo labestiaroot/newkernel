@@ -1,0 +1,90 @@
+Subject: [PATCH] dmaengine: imx-sdma: check the active cookie before walking the issued list
+
+Cyclic audio queries the active transfer on every period. The IRQ
+completes and replaces it under vc.lock. Check for a match there
+and sample its status, cookies and residue once. For other cookies,
+check completion under the same lock so a transfer that finished
+while locking cannot inherit the next transfer's status.
+
+Leave queries without a state buffer on the lockless cookie path.
+A completed cookie with a state buffer now takes the channel lock.
+
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -1876,40 +1876,52 @@
+ 				      struct dma_tx_state *txstate)
+ {
+ 	struct sdma_channel *sdmac = to_sdma_chan(chan);
+-	struct sdma_desc *desc = NULL;
++	struct sdma_desc *desc;
+ 	u32 residue;
+ 	struct virt_dma_desc *vd;
+ 	enum dma_status ret;
+ 	unsigned long flags;
+ 
+-	ret = dma_cookie_status(chan, cookie, txstate);
+-	if (ret == DMA_COMPLETE || !txstate)
+-		return ret;
+-
++	if (!txstate)
++		return dma_cookie_status(chan, cookie, NULL);
++
++	dma_set_in_flight_bytes(txstate, 0);
+ 	spin_lock_irqsave(&sdmac->vc.lock, flags);
+ 
+-	vd = vchan_find_desc(&sdmac->vc, cookie);
+-	if (vd)
++	/*
++	 * The IRQ completes the active cookie and replaces desc under
++	 * this same lock. A matching active transfer needs no list walk
++	 * or second cookie snapshot on each audio period.
++	 */
++	if (likely(sdmac->desc && sdmac->desc->vd.tx.cookie == cookie)) {
++		desc = sdmac->desc;
++	} else {
++		ret = dma_cookie_status(chan, cookie, txstate);
++		if (ret == DMA_COMPLETE)
++			goto unlock;
++
++		vd = vchan_find_desc(&sdmac->vc, cookie);
++		if (!vd) {
++			/* dma_cookie_status() already reported zero residue. */
++			ret = sdmac->status;
++			goto unlock;
++		}
+ 		desc = to_sdma_desc(&vd->tx);
+-	else if (sdmac->desc && sdmac->desc->vd.tx.cookie == cookie)
+-		desc = sdmac->desc;
+-
+-	if (desc) {
+-		if (sdmac->flags & IMX_DMA_SG_LOOP)
+-			residue = (desc->num_bd - desc->buf_ptail) *
+-				desc->period_len - desc->chn_real_count;
+-		else
+-			residue = desc->chn_count - desc->chn_real_count;
+-	} else {
+-		residue = 0;
+-	}
+-
+-	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+-
++	}
++
++	if (sdmac->flags & IMX_DMA_SG_LOOP)
++		residue = (desc->num_bd - desc->buf_ptail) *
++			desc->period_len - desc->chn_real_count;
++	else
++		residue = desc->chn_count - desc->chn_real_count;
++
++	ret = sdmac->status;
+ 	dma_set_tx_state(txstate, chan->completed_cookie, chan->cookie,
+ 			 residue);
+-
+-	return sdmac->status;
++unlock:
++	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
++
++	return ret;
+ }
+ 
+ static void sdma_issue_pending(struct dma_chan *chan)

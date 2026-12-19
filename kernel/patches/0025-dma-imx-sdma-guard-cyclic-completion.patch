@@ -1,0 +1,215 @@
+Subject: dmaengine: imx-sdma: guard cyclic ownership and time the SSI drain from stop
+
+Retire each cyclic batch under the channel lock and wait for IRQ
+callbacks before freeing it. Count queued time against the one
+millisecond drain only after confirming an SSI SP channel stopped.
+Leave the conservative worker delay for other channels and busy
+readbacks. Keep clock reads out of period processing.
+
+Use a monotonic deadline for the confirmed stop plus the full drain
+time. Keep that deadline across preemption and early wakeups.
+
+On a running SSI channel, avoid repeatedly consuming a re-filled
+ring ahead of other channels if hardware has already reasserted
+its interrupt. The SP-16 SDMA line is level high.
+
+---
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -20,6 +20,8 @@
+ #include <linux/interrupt.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/hrtimer.h>
++#include <linux/ktime.h>
+ #include <linux/sched.h>
+ #include <linux/semaphore.h>
+ #include <linux/spinlock.h>
+@@ -433,6 +435,7 @@
+  * @per_addr:		value for gReg[2]
+  * @status:		status of dma channel
+  * @data:		specific sdma interface structure
++ * @ssi_stopped:	Time of last confirmed cyclic SSI stop, or zero
+  * @terminate_worker:	used to call back into terminate work function
+  * @terminated:		terminated list
+  * @is_ram_script:	flag for script in ram
+@@ -464,6 +467,7 @@
+ 	u32				shp_addr, per_addr;
+ 	enum dma_status			status;
+ 	struct imx_dma_data		data;
++	ktime_t				ssi_stopped;
+ 	struct work_struct		terminate_worker;
+ 	struct list_head                terminated;
+ 	bool				is_ram_script;
+@@ -858,8 +862,10 @@
+ 	sdma_enable_channel(sdma, sdmac->channel);
+ }
+ 
+-static void sdma_update_channel_loop(struct sdma_channel *sdmac)
+-{
++static void sdma_update_channel_loop(struct sdma_channel *sdmac,
++				     unsigned long pending)
++{
++	unsigned int first = sdmac->desc->buf_tail;
+ 	struct sdma_buffer_descriptor *bd;
+ 	int error = 0;
+ 	enum dma_status	old_status = sdmac->status;
+@@ -891,7 +897,8 @@
+ 		desc->chn_real_count = bd->mode.count;
+ 		bd->mode.count = desc->period_len;
+ 		desc->buf_ptail = desc->buf_tail;
+-		desc->buf_tail = (desc->buf_tail + 1) % desc->num_bd;
++		if (++desc->buf_tail == desc->num_bd)
++			desc->buf_tail = 0;
+ 
+ 		/*
+ 		 * The callback is called from the interrupt context in order
+@@ -903,11 +910,30 @@
+ 		dmaengine_desc_get_callback_invoke(&desc->vd.tx, NULL);
+ 		spin_lock(&sdmac->vc.lock);
+ 
++		/* ALSA may have stopped or replaced the ring in the callback. */
++		if (unlikely(sdmac->desc != desc))
++			return;
++
+ 		/* Assign buffer ownership to SDMA */
+ 		bd->mode.status |= BD_DONE;
+ 
+ 		if (error)
+ 			sdmac->status = old_status;
++
++		/*
++		 * After a full lap the first BD can already be ready again.
++		 * Give the other channels their turn only if this running
++		 * SSI has raised another interrupt since the entry ack. Leave
++		 * that bit pending for the next level-triggered IRQ. A stopped
++		 * channel still needs the normal drain and restart below.
++		 */
++		if (unlikely(desc->buf_tail == first) && (pending & (pending - 1)) &&
++		    sdmac->peripheral_type == IMX_DMATYPE_SSI_SP &&
++		    !(desc->bd[first].mode.status & BD_DONE) &&
++		    (readl_relaxed(sdmac->sdma->regs + SDMA_H_INTR) &
++		     BIT(sdmac->channel)) &&
++		    is_sdma_channel_enabled(sdmac->sdma, sdmac->channel))
++			return;
+ 	}
+ 
+ 	/*
+@@ -967,7 +993,7 @@
+ 		if (desc) {
+ 			if (sdmac->flags & IMX_DMA_SG_LOOP) {
+ 				if (sdmac->peripheral_type != IMX_DMATYPE_HDMI)
+-					sdma_update_channel_loop(sdmac);
++					sdma_update_channel_loop(sdmac, stat);
+ 				else
+ 					vchan_cyclic_callback(&desc->vd);
+ 			} else {
+@@ -1192,15 +1218,43 @@
+ {
+ 	struct sdma_channel *sdmac = container_of(work, struct sdma_channel,
+ 						  terminate_worker);
++	LIST_HEAD(retired);
++	ktime_t stopped;
++	unsigned long flags;
++
++	/* A later stop needs its own full drain interval. */
++	spin_lock_irqsave(&sdmac->vc.lock, flags);
++	list_splice_tail_init(&sdmac->terminated, &retired);
++	stopped = sdmac->ssi_stopped;
++	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+ 	/*
+ 	 * According to NXP R&D team a delay of one BD SDMA cost time
+ 	 * (maximum is 1ms) should be added after disable of the channel
+ 	 * bit, to ensure SDMA core has really been stopped after SDMA
+ 	 * clients call .device_terminate_all.
+ 	 */
+-	usleep_range(1000, 2000);
+-
+-	vchan_dma_desc_free_list(&sdmac->vc, &sdmac->terminated);
++	if (list_empty(&retired))
++		return;
++
++	if (stopped) {
++		ktime_t deadline = ktime_add_us(stopped, 1000);
++
++		/* A preempted worker must not restart a relative wait. */
++		while (ktime_before(ktime_get(), deadline)) {
++			__set_current_state(TASK_UNINTERRUPTIBLE);
++			if (!schedule_hrtimeout_range(&deadline, 100 * NSEC_PER_USEC,
++						      HRTIMER_MODE_ABS))
++				break;
++		}
++	} else {
++		usleep_range(1000, 2000);
++	}
++
++	/* Cyclic callbacks run directly from the IRQ, outside vc.lock.
++	 * Do not recycle their descriptors until those callbacks return.
++	 */
++	synchronize_irq(sdmac->sdma->irq);
++	vchan_dma_desc_free_list(&sdmac->vc, &retired);
+ }
+ 
+ static int sdma_terminate_all(struct dma_chan *chan)
+@@ -1213,6 +1267,17 @@
+ 	sdma_disable_channel(chan);
+ 
+ 	if (sdmac->desc) {
++		/*
++		 * Flush the posted stop before starting the drain clock. Keep
++		 * the full worker delay if the channel is still enabled. The
++		 * latest stop covers every descriptor in this locked batch.
++		 */
++		sdmac->ssi_stopped = 0;
++		if (sdmac->peripheral_type == IMX_DMATYPE_SSI_SP &&
++		    (sdmac->flags & IMX_DMA_SG_LOOP) &&
++		    !is_sdma_channel_enabled(sdmac->sdma, sdmac->channel))
++			sdmac->ssi_stopped = ktime_get();
++
+ 		vchan_terminate_vdesc(&sdmac->desc->vd);
+ 		/*
+ 		 * move out current descriptor into terminated list so that
+@@ -1735,15 +1800,20 @@
+ {
+ 	struct sdma_channel *sdmac = to_sdma_chan(chan);
+ 	struct sdma_engine *sdma = sdmac->sdma;
+-	int num_periods = 0;
++	unsigned int num_periods = 0;
+ 	int channel = sdmac->channel;
+-	int i = 0, buf = 0;
++	unsigned int i;
+ 	struct sdma_desc *desc;
+ 
+ 	dev_dbg(sdma->dev, "%s channel: %d\n", __func__, channel);
+ 
+-	if (sdmac->peripheral_type != IMX_DMATYPE_HDMI)
++	if (sdmac->peripheral_type != IMX_DMATYPE_HDMI) {
++		if (!period_len || !buf_len || buf_len % period_len)
++			return NULL;
+ 		num_periods = buf_len / period_len;
++		if (num_periods > U32_MAX / sizeof(struct sdma_buffer_descriptor))
++			return NULL;
++	}
+ 
+ 	sdma_config_write(chan, &sdmac->slave_config, direction);
+ 
+@@ -1764,7 +1834,7 @@
+ 	if (sdmac->peripheral_type == IMX_DMATYPE_HDMI)
+ 		return vchan_tx_prep(&sdmac->vc, &desc->vd, flags);
+ 
+-	while (buf < buf_len) {
++	for (i = 0; i < num_periods; i++) {
+ 		struct sdma_buffer_descriptor *bd = &desc->bd[i];
+ 		int param;
+ 
+@@ -1791,9 +1861,6 @@
+ 		bd->mode.status = param;
+ 
+ 		dma_addr += period_len;
+-		buf += period_len;
+-
+-		i++;
+ 	}
+ 
+ 	return vchan_tx_prep(&sdmac->vc, &desc->vd, flags);

@@ -1,0 +1,52 @@
+Subject: [PATCH] ALSA: avoid software divides on the common PCM period path
+
+A Cortex-A9 has no integer divide instruction. Handle a power-of-two
+frame width with a shift, skip the trivial unit alignment and skip
+period rounding when exactly one period elapsed. Keep the original
+arithmetic for packed formats and partial or coalesced completions.
+
+--- a/sound/core/pcm_dmaengine.c
++++ b/sound/core/pcm_dmaengine.c
+@@ -261,11 +261,19 @@
+ 		if (state.residue > 0 && state.residue <= buf_size)
+ 			pos = buf_size - state.residue;
+ 
++		if (is_power_of_2(runtime->frame_bits)) {
++			unsigned int shift = __ffs(runtime->frame_bits);
++
++			runtime->delay = ((unsigned long)state.in_flight_bytes << 3) >> shift;
++			return ((unsigned long)pos << 3) >> shift;
++		}
++
+ 		runtime->delay = bytes_to_frames(runtime,
+ 						 state.in_flight_bytes);
++		return bytes_to_frames(runtime, pos);
+ 	}
+ 
+-	return bytes_to_frames(runtime, pos);
++	return 0;
+ }
+ EXPORT_SYMBOL_GPL(snd_dmaengine_pcm_pointer);
+ 
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -336,7 +336,8 @@
+ 		}
+ 		pos = 0;
+ 	}
+-	pos -= pos % runtime->min_align;
++	if (runtime->min_align != 1)
++		pos -= pos % runtime->min_align;
+ 	trace_hwptr(substream, pos, in_interrupt);
+ 	hw_base = runtime->hw_ptr_base;
+ 	new_hw_ptr = hw_base + pos;
+@@ -475,7 +476,8 @@
+ 		delta = new_hw_ptr - runtime->hw_ptr_interrupt;
+ 		if (delta < 0)
+ 			delta += runtime->boundary;
+-		delta -= (snd_pcm_uframes_t)delta % runtime->period_size;
++		if (delta != runtime->period_size)
++			delta -= (snd_pcm_uframes_t)delta % runtime->period_size;
+ 		runtime->hw_ptr_interrupt += delta;
+ 		if (runtime->hw_ptr_interrupt >= runtime->boundary)
+ 			runtime->hw_ptr_interrupt -= runtime->boundary;

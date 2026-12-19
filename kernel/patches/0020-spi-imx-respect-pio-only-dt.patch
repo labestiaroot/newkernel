@@ -1,0 +1,18 @@
+Subject: [PATCH] spi: imx: skip DMA requests on PIO-only DT controllers
+
+Avoid a failed DMA probe and error message per bus when the board
+intentionally omits DMA channels. Keep platform-data behavior and
+probe deferral when the device tree actually specifies DMA.
+
+--- a/drivers/spi/spi-imx.c
++++ b/drivers/spi/spi-imx.c
+@@ -1844,7 +1844,8 @@
+ 	 * Only validated on i.mx35 and i.mx6 now, can remove the constraint
+ 	 * if validated on other chips.
+ 	 */
+-	if (spi_imx->devtype_data->has_dmamode) {
++	if (spi_imx->devtype_data->has_dmamode &&
++	    (!pdev->dev.of_node || of_property_present(pdev->dev.of_node, "dmas"))) {
+ 		ret = spi_imx_sdma_init(&pdev->dev, spi_imx, controller);
+ 		if (ret == -EPROBE_DEFER)
+ 			goto out_runtime_pm_put;

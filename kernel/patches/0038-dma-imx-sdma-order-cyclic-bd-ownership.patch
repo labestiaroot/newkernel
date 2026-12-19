@@ -1,0 +1,31 @@
+Subject: dmaengine: imx-sdma: order cyclic descriptor ownership changes
+
+The channel lock serializes CPUs. The running SDMA script can consume
+a rearmed descriptor without another channel start. Order completion
+data after the ownership test and the restored count before BD_DONE.
+Do this only for a completed cyclic BD that the CPU actually processes.
+
+---
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -876,6 +876,9 @@
+ 		if (bd->mode.status & BD_DONE)
+ 			break;
+ 
++		/* Observe SDMA's count and data after it gave up ownership. */
++		dma_rmb();
++
+ 		if (bd->mode.status & BD_RROR) {
+ 			atomic_inc(&sdmac->sdma->cyclic_errors);
+ 			bd->mode.status &= ~BD_RROR;
+@@ -908,7 +911,8 @@
+ 		if (unlikely(sdmac->desc != desc))
+ 			return;
+ 
+-		/* Assign buffer ownership to SDMA */
++		/* Publish the restored count before SDMA can own this BD. */
++		dma_wmb();
+ 		bd->mode.status |= BD_DONE;
+ 
+ 		if (error)

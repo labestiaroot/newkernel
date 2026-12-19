@@ -1,0 +1,39 @@
+Subject: ARM: SMP: give other stoppers a turn on serialized vCPUs
+
+With serialized execution, waiting vCPUs can spend an entire instruction
+budget in multi_cpu_stop before the CPU performing boot permission changes
+can advance. Use the architecture hook to issue a non-blocking ARMv7 YIELD
+in this loop. Keep cpu_relax(), the state transitions and the RCU checks.
+Do not change the general spin path or any timeout.
+
+---
+--- a/arch/arm/kernel/smp.c
++++ b/arch/arm/kernel/smp.c
+@@ -8,6 +8,7 @@
+ #include <linux/delay.h>
+ #include <linux/init.h>
+ #include <linux/spinlock.h>
++#include <linux/stop_machine.h>
+ #include <linux/sched/mm.h>
+ #include <linux/sched/hotplug.h>
+ #include <linux/sched/task_stack.h>
+@@ -57,6 +58,19 @@
+  */
+ struct secondary_data secondary_data;
+ 
++#if __LINUX_ARM_ARCH__ >= 7
++/*
++ * Give a serialized vCPU scheduler a chance to run the other stoppers.
++ * Retain cpu_relax() for its ordering and errata workarounds. YIELD
++ * is only a hint and needs no matching event or enabled interrupt.
++ */
++void notrace stop_machine_yield(const struct cpumask *cpumask)
++{
++	cpu_relax();
++	asm volatile("yield" ::: "memory");
++}
++#endif
++
+ enum ipi_msg_type {
+ 	IPI_WAKEUP,
+ 	IPI_TIMER,

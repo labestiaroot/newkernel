@@ -455,6 +455,149 @@ class TestWave5RtAudioCompiledC(unittest.TestCase):
             self.assertIn("39 2028000.ssi -> mask=0x2", lines)
 
 
+class TestWave5AudioWindow(unittest.TestCase):
+    """Run both endpoint tools against fake procfs/sysfs, never live devices."""
+
+    def test_audio_window(self) -> None:
+        capture = POSIX.to_posix(RT_AUDIO_DIR / "sp16-audio-snapshot")
+        compare = POSIX.to_posix(REPO_ROOT / "tools" / "audio-window.py")
+        sdma = "sys/bus/platform/devices/20ec000.dma-controller"
+        stats = "sys/kernel/debug/202c000.ssi/stats"
+        fifo = "sys/bus/platform/devices/2028000.ssi/fifo_errors"
+        debug = "sys/kernel/debug/2028000.ssi/stats"
+        pcm = "proc/asound/ak4452audio/pcm1c/sub0/hw_params"
+        stereo = "format: S24_LE\nchannels: 2\nrate: 44100 (44100/1)\nperiod_size: 64\nbuffer_size: 256\n"
+        files: dict[str, str | None] = {
+            "proc/sys/kernel/random/boot_id": "boot-a\n",
+            "proc/uptime": "100.00 390.00\n",
+            "proc/interrupts": "266: 10 30 0 0 GPC 2 Level 20ec000.dma-controller\n",
+            sdma + "/cyclic_errors": "3\n",
+            sdma + "/cyclic_restarts": "0\n",
+            "proc/asound/ak4458audio/pcm0p/sub0/hw_params":
+                "format: S16_LE\nchannels: 16\nrate: 44100\nperiod_size: 64\nbuffer_size: 128\n",
+        }
+        # One port has both providers, one only debugfs, one only sysfs.
+        files.update({
+            fifo: "roe0=0\ntue0=1\n",
+            debug: "roe0=9\ntue0=9\n",
+            stats: "roe0=0\ntue0=1\n",
+            "sys/bus/platform/devices/2030000.ssi/fifo_errors": "roe0=0\ntue0=1\n",
+        })
+        for link in ("pcm0c", "pcm0p", "pcm1c", "pcm1p"):
+            files[f"proc/asound/ak4452audio/{link}/sub0/hw_params"] = stereo
+
+        def progress(frames=4862032, ns=110250000000, trigger="12.123456789") -> str:
+            return f"RUNNING {trigger} {frames} {ns}\n"
+
+        streams = [
+            path.removesuffix("hw_params") + "progress"
+            for path in files if path.endswith("/hw_params")
+        ]
+        files.update({path: progress(4410000, 100000000000) for path in streams})
+        probe = streams[-1]
+
+        with robust_tempdir() as sandbox:
+            root = sandbox / "fixture"
+
+            def snapshot():
+                return snapshot_tree(sandbox), set(sandbox.rglob("*"))
+
+            def run(*args: str, rc: int = 0) -> str:
+                before = snapshot()
+                result = POSIX.run(list(args), cwd=sandbox)
+                self.assertEqual(snapshot(), before)
+                self.assertEqual(result.returncode, rc, msg=result.stdout + result.stderr)
+                return result.stdout if rc == 0 else result.stdout + result.stderr
+
+            def sample(name: str, data: dict[str, str | None]) -> str:
+                for key, value in data.items():
+                    target = root / key
+                    if value is None:
+                        target.unlink(missing_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(value, encoding="utf-8", newline="\n")
+                dest = sandbox / name
+                dest.write_text(run("sh", capture, POSIX.to_posix(root)), encoding="utf-8")
+                return POSIX.to_posix(dest)
+
+            start = sample("start", files)
+            later = {
+                **files,
+                "proc/uptime": "110.25 421.00\n",
+                "proc/interrupts": "266: 10 48 2 0 GPC 2 Level 20ec000.dma-controller\n",
+                **{path: progress() for path in streams},
+            }
+
+            def check(case, change, rc, expected, initial=None):
+                with self.subTest(case=case):
+                    first = start if initial is None else sample("initial", {**files, **initial})
+                    end = sample("end", {**later, **change})
+                    result = run("python3", "-B", compare, first, end, rc=rc)
+                    self.assertIn(expected.casefold(), result.casefold(), msg=result)
+
+            clean = "SDMA IRQ deltas by CPU [0, 18, 2, 0]"
+            for case, change, rc, expected in (
+                ("clean", {}, 0, clean),
+                ("sdma error", {sdma + "/cyclic_errors": "5\n"}, 1, "errors +2"),
+                ("sdma restart", {sdma + "/cyclic_restarts": "1\n"}, 1, "restarts +1"),
+                ("ssi overrun", {stats: "roe0=1\ntue0=1\n"}, 1, "202c000.roe0 +1"),
+                ("ssi underrun", {stats: "roe0=0\ntue0=2\n"}, 1, "202c000.tue0 +1"),
+                ("sysfs fifo error", {fifo: "roe0=2\ntue0=1\n"}, 1, "2028000.roe0 +2"),
+                ("ignore stale debugfs", {debug: "roe0=20\ntue0=21\n"}, 0, clean),
+                ("missing stats", {stats: None}, 2, "Missing counters"),
+                ("frozen irq", {"proc/interrupts": "266: 10 30 0 0 GPC 2 Level 20ec000.dma-controller\n"}, 2, "no activity"),
+                ("counter reset", {sdma + "/cyclic_errors": "0\n"}, 2, "counter reset"),
+                ("reboot", {"proc/sys/kernel/random/boot_id": "boot-b\n"}, 2, "boot IDs"),
+                ("changed geometry", {pcm: stereo.replace("64", "32")}, 2, "PCM geometry"),
+                ("missing geometry", {pcm: "closed\n"}, 2, "ak4452audio/pcm1c"),
+            ):
+                check(case, change, rc, expected)
+
+            for path in streams:
+                check("missing " + path, {path: None}, 2, "progress")
+            for case, value in (
+                ("halted", progress().replace("RUNNING", "XRUN")),
+                ("restarted", progress(trigger="12.123456790")),
+                ("frozen frames", progress(4410000)),
+                ("reversed frames", progress(4409936)),
+                ("frozen clock", progress(ns=100000000000)),
+                ("reversed clock", progress(ns=99999999999)),
+                ("wrong frame rate", progress(4802000)),
+                ("malformed count", "RUNNING 12.123456789 junk 110250000000\n"),
+                ("truncated", "RUNNING 12.123456789 4862032\n"),
+            ):
+                check(case, {probe: value}, 2, "progress")
+
+            check("missing initial progress", {}, 2, "progress", {probe: None})
+            for trigger in ("0.000000000", "12.123"):
+                check(f"bad trigger {trigger}", {probe: progress(trigger=trigger)}, 2, "progress",
+                      {probe: progress(4410000, 100000000000, trigger)})
+
+            # Cross the 32-bit frame boundary on a long-running ARM session.
+            frames = (1 << 32) - 64
+            check("64-bit progress",
+                  {"proc/uptime": "100010.25 300010.00\n",
+                   **{path: progress(frames + 452032, 100010250000000) for path in streams}},
+                  0, clean,
+                  {"proc/uptime": "100000.00 300000.00\n",
+                   **{path: progress(frames, 100000000000000) for path in streams}})
+            check("counter overflow", {probe: progress(1 << 64)}, 2, "progress",
+                  {probe: progress((1 << 64) - 452032, 100000000000)})
+
+            # Use identical geometry at both ends to distinguish a partial
+            # period from a changed ring. Cumulative counters span many wraps.
+            for ring, rc in ((192, 0), (320, 0), (257, 2)):
+                geometry = {pcm: stereo.replace("256", str(ring))}
+                check(f"ring {ring}", geometry, rc, "PCM geometry" if rc else clean, geometry)
+
+            # 10.25 s * 44100 = 452025, tolerance 2 * 64 + 45.2025 frames.
+            for offset in (-174, -173, 173, 174):
+                rc = 0 if abs(offset) == 173 else 2
+                check(f"drift {offset}", {probe: progress(4410000 + 452025 + offset)},
+                      rc, "progress" if rc else clean)
+
+
 class TestWave5DtbPeripheralsWhenPresent(unittest.TestCase):
     """W5-02: Non-skipping compiled DTB peripheral & Zero-Flash verification."""
 
@@ -510,10 +653,45 @@ class TestWave5DtbPeripheralsWhenPresent(unittest.TestCase):
             self.assertIn("output-low;", dsf_block)
             self.assertNotIn("output-high;", dsf_block)
 
+            self._check_audio_routing(dtb_path)
             self.assertEqual(
                 hashlib.sha256(dtb_path.read_bytes()).hexdigest(),
                 before_sha,
             )
+
+    def _check_audio_routing(self, dtb_path: Path) -> None:
+        """Check the merged DTB, including inherited i.MX6Q DMA bindings."""
+        dtb = POSIX.to_posix(dtb_path)
+
+        def fdtget(*args: str) -> list[str]:
+            proc = POSIX.run(["fdtget", *args])
+            self.assertEqual(proc.returncode, 0, msg=f"{args}: {proc.stderr}")
+            return proc.stdout.split()
+
+        def cells(node: str, prop: str) -> list[int]:
+            return [int(c) for c in fdtget("-t", "u", dtb, node, prop)]
+
+        aips1 = "/soc/bus@2000000"
+        spba = aips1 + "/spba-bus@2000000"
+        uart2 = "/soc/bus@2100000/serial@21e8000"
+        for node in (spba + "/spi@2010000", spba + "/spi@2018000",
+                     spba + "/serial@2020000", uart2):
+            with self.subTest(pio=node):
+                self.assertEqual(fdtget("-t", "s", dtb, node, "status"), ["okay"])
+                props = fdtget("-p", dtb, node)
+                self.assertNotIn("dmas", props)
+                self.assertNotIn("dma-names", props)
+        self.assertEqual(cells(uart2, "fsl,rx-trigger-level"), [1])
+
+        # Each SSI request uses IMX_DMATYPE_SSI_SP (1) and DMA_PRIO_HIGH (0).
+        sdma = cells(aips1 + "/dma-controller@20ec000", "phandle")[0]
+        for addr, rx, tx in (("2028000", 37, 38), ("202c000", 41, 42), ("2030000", 45, 46)):
+            node = spba + "/ssi@" + addr
+            with self.subTest(ssi=node):
+                self.assertIn("pioneer,fixed-baudclk", fdtget("-p", dtb, node))
+                self.assertEqual(cells(node, "assigned-clock-rates"), [45158400])
+                self.assertEqual(fdtget("-t", "s", dtb, node, "dma-names"), ["rx", "tx"])
+                self.assertEqual(cells(node, "dmas"), [sdma, rx, 1, 0, sdma, tx, 1, 0])
 
 
 if __name__ == "__main__":
