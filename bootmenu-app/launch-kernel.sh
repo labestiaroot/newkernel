@@ -420,7 +420,7 @@ if [ ! -L "$FB_TOOL" ] && [ -x "$FB_TOOL" ]; then
                             else
                                 # Preserve DTB /chosen/bootargs Core 3 RT isolation when
                                 # kexec_ram.ko overrides bootargs to pass sp16_fb_paddr=.
-                                CMDLINE="nohz_full=3 rcu_nocbs=3 $fb_out"
+                                CMDLINE="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs $fb_out"
                             fi
                             ;;
                     esac
@@ -456,7 +456,7 @@ if [ -n "$SYS_NET_ROOT" ]; then
                     if [ -n "$CMDLINE" ]; then
                         CMDLINE="$CMDLINE $fec_mac_arg"
                     else
-                        CMDLINE="nohz_full=3 rcu_nocbs=3 $fec_mac_arg"
+                        CMDLINE="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs $fec_mac_arg"
                     fi
                     ;;
             esac
