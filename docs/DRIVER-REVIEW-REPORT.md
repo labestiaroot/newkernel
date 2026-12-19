@@ -14,15 +14,15 @@ clean_room_policy: "INV-FW-03"
 
 > **Scope:** every driver surface in [`kernel/dts/imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts),
 > [`kernel/configs/sp16.config`](../kernel/configs/sp16.config), the patch queue, and the runtime C —
-> verified for maximum stability and performance on the physical SP-16, then stored here per the review
+> verified for maximum stability and performance, then stored here per the review
 > branch contract. This pass re-verified the committed audio/SPI fixes, extended the sweep to every
 > surface the first pass did not cover, and in **Round 6** resolved the rebase patch conflict (`0001`/`0003`),
 > isolated the AK4452 Note-34 regmap cap (`0007`), constrained `imx-sp16` to 44.1 kHz with OF-node cleanup (`0008`),
-> upgraded `sp16.config`/DTS for 1 kHz RT tick, USB audio/MIDI, exFAT/HID/SysRq, Core-3 `irqaffinity`, and the
+> upgraded `sp16.config`/DTS for an RT tick (later settled at `HZ_250`, F59; see superseded notes), USB audio/MIDI, exFAT/HID/SysRq, Core-3 `irqaffinity`, and the
 > front USB-A VBUS regulator, added **Round 7** (`0009`–`0010`, `RXTL=1` PIO MIDI, stock `I2C1`/`LDB-WVGA`/`uSDHC3`,
 > `sp16-rt-tune --apply`), and in **Round 8** hardened end-to-end low-latency dropout-free audio (`0011` configurable
 > SSI FIFO watermark = `<4>`, active `threadirqs`, `RCU_BOOST_DELAY=50` + RT config trims, Core-2 USB IRQ routing,
-> and Core-1 audio IRQ thread prio-90 boosting + `sched_rt_runtime_us = -1`), documenting **F46–F50**, and in
+> and Core-1 audio IRQ thread prio-90 boosting + `sched_rt_runtime_us = -1` opt-in via `--unthrottle-rt` (default unchanged; see superseded notes)), documenting **F46–F50**, and in
 > **Rounds 9–17** folded PR #19/#20, reconciled Tristantinus's PR #24 hardware feedback, eliminated HIGHMEM via
 > `VMSPLIT_2G`, switched to pure ARMv7-A (`!ARCH_MULTI_V6`) codegen/barriers/`TPIDRURO`, trimmed unused SoC/driver
 > built-ins and USB console noise, audited SoC/DMA/FEC/SPI/audio/USB/I2C/MMC/RCU/VFP invariants (**F51–F57**),
@@ -46,10 +46,10 @@ clean_room_policy: "INV-FW-03"
 
 | Surface | Verdict | Basis |
 | :--- | :--- | :--- |
-| `dai-link@0` (AK4458 TDM256) | **ACCURATE (slot mask fixed in round 3, F21)** | `fsl_ssi.h` `DC(x)=(x-1)<<8` → 16-word frame = stock's field 15; BCLK search exact at pm=1 from the 45.1584 MHz pad (stock's live STCCR `0xEF01`); chip regs = stock `0x8D`/`0x8D`; patch 0001 writes `DIF_32BIT_LSB` when TDM (Table 13 Note 32); even-slot pairing matches the atlas's slot map; slot masks now `0xffff0000`-equivalent (F21) |
-| `dai-link@1` (stereo I/O) | **ACCURATE** | `DC(2)` → 2-word frame = stock; `WL(24)` field 11 = stock; forced-32 I2S-master rule → BCLK 64fs; chip `DIF_24BIT_I2S` = stock `0x87`; 2ch S24_LE contract preserved (upstream would `-EINVAL` it) |
-| `dai-link@2` (DSF) | **PENDING REBASE onto PR #14 (F4)** | Stock runs the AK4452 as clock master (`CBM_CFM`); mainline `ak4458.c` refuses `CBP_CFP` (no provider mode), so this DTS keeps SSI3 as the clock master (the same 45.1584 MHz root, same 64fs rate) — but the merged `imx-sp16` machine driver (PR #14, hardware-verified) makes SSI3 + codecs consumers slaved to SSI2, which supersedes this arrangement on rebase. Stock's audmux values recorded verbatim (F4) |
-| patch 0001 (AK4452 + hw_params) | **ACCURATE** | Regmap capped at 0x10 (Note 34), stock cache shape, DAC1-only controls; `ak4458.c` accepts `CBC_CFC` for all three links |
+| `dai-link@0` (AK4458 TDM256) — superseded by PR #14 machine driver; historical | **ACCURATE (slot mask fixed in round 3, F21)** | `fsl_ssi.h` `DC(x)=(x-1)<<8` → 16-word frame = stock's field 15; BCLK search exact at pm=1 from the 45.1584 MHz pad (stock's live STCCR `0xEF01`); chip regs = stock `0x8D`/`0x8D`; patch 0001 writes `DIF_32BIT_LSB` when TDM (Table 13 Note 32); even-slot pairing matches the atlas's slot map; slot masks now `0xffff0000`-equivalent (F21) |
+| `dai-link@1` (stereo I/O) — superseded by PR #14 machine driver; historical | **ACCURATE** | `DC(2)` → 2-word frame = stock; `WL(24)` field 11 = stock; forced-32 I2S-master rule → BCLK 64fs; chip `DIF_24BIT_I2S` = stock `0x87`; 2ch S24_LE contract preserved (upstream would `-EINVAL` it) |
+| `dai-link@2` (DSF) — superseded by PR #14 machine driver (SSI3 clock consumer); historical | **PENDING REBASE onto PR #14 (F4)** | Stock runs the AK4452 as clock master (`CBM_CFM`); mainline `ak4458.c` refuses `CBP_CFP` (no provider mode), so this DTS keeps SSI3 as the clock master (the same 45.1584 MHz root, same 64fs rate) — but the merged `imx-sp16` machine driver (PR #14, hardware-verified) makes SSI3 + codecs consumers slaved to SSI2, which supersedes this arrangement on rebase. Stock's audmux values recorded verbatim (F4) |
+| patch 0001 (AK4452 + hw_params) | **ACCURATE** | Regmap capped at 0x10 (in this branch via `0007`; Note 34), stock cache shape, DAC1-only controls; `ak4458.c` accepts `CBC_CFC` for all three links |
 | ECSPI1/3/5 (`subucom@1`, `strip@0`, `dac@0`) | **ACCURATE** | Stock speeds/modes; AD7147 Table 4; spidev binds: `{ .compatible = "rohm,dh2228fv" }` present in v6.12 `spidev.c` line 740; `cs-gpios = <0>, ...` native-CS pattern leaves CS0 unmapped (ZERO-FLASH-friendly) |
 | `sp16-dsf-probe` | **ACCURATE** | Preflight PASS ×2; stock chardev default preserved; `--msb-first` for spidev |
 | FEC + `ethphy1` (LAN8720A) | **ACCURATE** | RMII; `GPIO_16` refclk pad `0x4001b0a8` (SION) + `ENET_REF` = 50 MHz (matches live `enet_clk 50 MHz useCount=2`); PHYAD=1 = W7's `PHYAD=1`; PHY_POLL = stock `irq=-1`; 10 ms/1 ms reset; `smsc,disable-energy-detect` = no power-save link bounce; live-proven at W7 (`FEC_OPEN_1` fixed via CPU_IDLE=n + CLPCR=0x79) |
@@ -117,7 +117,7 @@ in `imx-ak452.c`), SSI3 as a slave, and these audmux ports (0-based field values
 
 Mainline `ak4458.c` **rejects `SND_SOC_DAIFMT_CBP_CFP`** (`set_dai_fmt` "Provider Mode is not
 supported"), so stock's codec-master arrangement is not reproducible without a codec-patch addition.
-**Decision (this branch):** keep SSI3 as the clock master — mainline-native, internally consistent with
+**Decision (this branch, superseded by PR #14 adoption):** keep SSI3 as the clock master — mainline-native, internally consistent with
 the master-pattern audmux, same 22.5792 MHz root, same 64fs rate, Prophet-6 return loop-synced on SSI3's
 own BICK. The stock-parity path (accept `CBP_CFP` + stock's audmux values verbatim) is recorded in the
 DTS comment for the HIL to invoke if the DSF path misbehaves. The KB mermaid's
@@ -181,7 +181,7 @@ stock-parity rate sits 33x below the ceiling. Raising the one node remains an is
 DSF slew simulation ever needs faster settles.
 
 ### F12 (NOTE — verified in v6.12.120 `arch/arm/Kconfig`) — PREEMPT=y, not PREEMPT_RT
-The cyclictest p99 < 150 µs target on Core 3 is plausible with `PREEMPT` + `HZ_1000` + `nohz_full=3 rcu_nocbs=3 irqaffinity=0-2`.
+The cyclictest p99 < 150 µs target on Core 3 is plausible with `PREEMPT` + `HZ_1000` (superseded by `HZ_250`, F59) + `nohz_full=3 rcu_nocbs=3 irqaffinity=0-2`.
 Mainline v6.12.120 `arch/arm/Kconfig` does not define `ARCH_SUPPORTS_RT` for 32-bit ARM (only x86/arm64/riscv in mainline 6.12), so `PREEMPT_RT` would require carrying the out-of-tree `-rt` patchset. Evaluate Stage 5B HIL `cyclictest` numbers before considering that churn.
 
 ### F13 (NOTE) — ramoops warm-reset window
@@ -311,7 +311,7 @@ See **F37** below for the exact blocking line (`udhcpc -i eth0` without `-q -n -
 ### F30 (NEW, round 5) — his two open PRs check out against the findings
 PR #19 (`tristan/panel-pads`, DTS-only + docs) is exactly the F26 correction — CSI0_DAT4-7 with
 CS1 = DISP0_DAT15 — and its branch tips confirm the SPI rate/mode fixes (1.5 MHz, mode 1) ride along.
-PR #20 (`tristan/usb-b`) adds the Epson S1R72V27 UDC (patch 0007, compatible `epson,s1r72v27`) —
+PR #20 (`tristan/usb-b`) adds the Epson S1R72V27 UDC (PR #20's patch 0007, renumbered `0012` here; compatible `epson,s1r72v27`) —
 which also settles F14's spelling against my S2R72V27 detour. Both are the right shape; see **F40**
 for Round 6's driver/build audit of PR #20.
 
@@ -337,7 +337,7 @@ adds `sp16_pcm_startup` (`snd_pcm_hw_constraint_single(..., SNDRV_PCM_HW_PARAM_R
 `devm_add_action_or_reset(dev, sp16_put_card_nodes, card)` before `devm_snd_soc_register_card()` for
 race-free LIFO release.
 
-### F33 (PERFORMANCE — FIXED in Round 6) — `CONFIG_HZ_1000=y` restored for 1 ms scheduler tick
+### F33 (PERFORMANCE — FIXED in Round 6; superseded by F59 `HZ_250`) — `CONFIG_HZ_1000=y` restored for 1 ms scheduler tick
 Mainline `imx_v6_v7_defconfig` defaults to `CONFIG_HZ_100` (10 ms tick), whereas stock `3.0.101` ran
 `CONFIG_HZ=1000` (1 ms). Under `PREEMPT=y`, a 10 ms tick coarsens sleep/poll wakeups for non-hrtimer
 paths and UI/SPI loops. Added `CONFIG_HZ_1000=y` to [`kernel/configs/sp16.config`](../kernel/configs/sp16.config).
@@ -632,7 +632,7 @@ Verified first-hand in `v6.12.120` `arch/arm/configs/imx_v6_v7_defconfig:15-26,2
    (HS 1024 B / FS 1023 B) and `imx_v6_v7_defconfig:349-366` builds `CONFIG_USB_CONFIGFS=y` +
    `F_UAC1`/`F_UAC2`/`F_MIDI`/`F_MASS_STORAGE`/`F_NCM`/`F_ACM` as `=y` (built-in); `&usbotg`/`&usbh1` both use
    `dr_mode = "host"`, so `ci_hdrc_gadget_init()` is skipped (`drivers/usb/chipidea/core.c:1162`) and `s1r72v27`
-   is the sole UDC.
+   would be the sole UDC once `&weim` is enabled (node currently `disabled`).
 4. `drivers/usb/chipidea/Kconfig:26`: `CONFIG_USB_CHIPIDEA_HOST` auto-selects `CONFIG_USB_EHCI_ROOT_HUB_TT=y`
    alongside `CONFIG_USB_EHCI_TT_NEWSCHED=y` for USB-A audio/MIDI hubs.
 5. `drivers/i2c/busses/i2c-imx.c:63`: `DMA_THRESHOLD = 16`, so 2-byte AK4458/AK4452/PFUZE100 writes stay PIO

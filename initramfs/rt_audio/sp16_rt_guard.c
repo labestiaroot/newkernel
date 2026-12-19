@@ -92,7 +92,13 @@ uint32_t sp16_irq_affinity_mask_for_name(const char *irq_name)
 	 * (none today) cannot be stolen by Core2; keep that order.
 	 */
 	static const char *const core1_names[] = {
-		"ssi", "audmux", "audio", "ak4458", "sdma"
+		"ssi", "audmux", "audio", "ak4458", "sdma",
+		/* v6.12.120 MMIO addresses (imx6qdl.dtsi): SSI1/2/3, SDMA,
+		 * AUDMUX. Required for the truncated comm matching in
+		 * sp16-rt-tune ("irq/71-2028000.s" keeps no "ssi"/"sdma")
+		 * and harmless for /proc/interrupts names, which match
+		 * by substring either way. */
+		"2028000", "202c000", "2030000", "20ec000", "21d8000"
 	};
 	static const char *const core2_names[] = {
 		"ecspi", "2008000", "2010000", "2018000", "uart2", "21e8000",

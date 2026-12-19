@@ -5,7 +5,8 @@ Adopted from tristantinus PR #20 (0007 there; renumbered 0012 here to
 avoid colliding with this branch's 0007 AK4452 regmap cap) with the
 F40 hardening applied: bounded IRQ loop (64-pass budget that yields and
 defers without permanently masking rcMainIntEnb) and locked/synced
-err_quiet cleanup. DTS &weim node enabled for stock USB-B hardware.
+err_quiet cleanup. DTS &weim node dormant (status = "disabled") until
+the EIM HIL checks run; driver built-in (=y) but no probe while disabled.
 
 The USB-B (device) port of the TORAIZ SP-16 is an Epson S1R72V27 high-speed
 USB 2.0 device controller on the i.MX6Q EIM bus (CS0, 16-bit data on
