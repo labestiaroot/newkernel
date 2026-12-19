@@ -984,6 +984,12 @@ exec sh path_gates.sh
         self.assertEqual(str(env.get("CCACHE_COMPRESS")), "1")
         self.assertEqual(str(env.get("CCACHE_COMPRESSLEVEL")), "6")
 
+    def test_path_gates_env_passes_push_before_and_push_after(self) -> None:
+        step = self._path_gates_step()
+        env = step.get("env", {}) or {}
+        self.assertEqual(env.get("PUSH_BEFORE"), "${{ github.event.before }}")
+        self.assertEqual(env.get("PUSH_AFTER"), "${{ github.sha }}")
+
     def test_docs_only_pr_disables_all_heavy_jobs(self) -> None:
         outputs, summary, calls = self._run_path_gates(
             event="pull_request", pages=[["README.md", "docs/ROADMAP.md"]]
@@ -1011,14 +1017,15 @@ exec sh path_gates.sh
         self.assertIn("run_sanitizers: **true**", summary)
 
     def test_non_pr_event_and_gh_api_failure_fail_safe(self) -> None:
-        for event in ("push", "workflow_dispatch"):
-            with self.subTest(event=event):
-                outputs, summary, calls = self._run_path_gates(
-                    event=event, pages=[["README.md"]]
-                )
-                self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
-                self.assertEqual(calls, [], "non-PR events must not call gh")
-                self.assertIn("Reason:", summary)
+        # workflow_dispatch runs full certification (all 3 true); push is now
+        # filtered via git diff (see push sandbox tests), not blindly fail-safe.
+        with self.subTest(event="workflow_dispatch"):
+            outputs, summary, calls = self._run_path_gates(
+                event="workflow_dispatch", pages=[["README.md"]]
+            )
+            self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
+            self.assertEqual(calls, [], "workflow_dispatch must not call gh")
+            self.assertIn("Reason:", summary)
 
         with self.subTest(event="pull_request", gh="failure"):
             outputs, summary, calls = self._run_path_gates(
@@ -1282,3 +1289,130 @@ exec sh path_gates.sh
             self.assertIn("gh api and git diff error", summary)
         finally:
             _remove_tree(sandbox)
+
+    DRIVER_PUSH_SH = '''#!/bin/sh
+set -eu
+SANDBOX="$1"
+EVENT_NAME_ARG="$2"
+PUSH_BEFORE_ARG="$3"
+PUSH_AFTER_ARG="$4"
+cd "$SANDBOX"
+chmod +x bin/gh
+PATH="$SANDBOX/bin:$PATH"
+export PATH
+EVENT_NAME="$EVENT_NAME_ARG"
+GH_TOKEN="fake-token"
+REPO="octo/demo"
+PR_NUMBER="42"
+GITHUB_OUTPUT="$SANDBOX/github_output"
+GITHUB_STEP_SUMMARY="$SANDBOX/github_step_summary"
+FAKE_GH_FIXTURE="$SANDBOX/gh_fixture.json"
+FAKE_GH_LOG="$SANDBOX/gh_calls.log"
+FAKE_GH_FAIL="0"
+PUSH_BEFORE="$PUSH_BEFORE_ARG"
+PUSH_AFTER="$PUSH_AFTER_ARG"
+export EVENT_NAME GH_TOKEN REPO PR_NUMBER GITHUB_OUTPUT GITHUB_STEP_SUMMARY
+export FAKE_GH_FIXTURE FAKE_GH_LOG FAKE_GH_FAIL PUSH_BEFORE PUSH_AFTER
+: > "$GITHUB_OUTPUT"
+: > "$GITHUB_STEP_SUMMARY"
+resolved=$(command -v gh)
+if [ "$resolved" != "$SANDBOX/bin/gh" ]; then
+    echo "fake gh is not first on PATH: $resolved" >&2
+    exit 99
+fi
+exec sh path_gates.sh
+'''
+
+    def _run_push_path_gates(self, *, base_files=None, head_files=None,
+                             push_before=None, push_after=None, broken=False):
+        if not _POSIX.available:
+            self.skipTest("POSIX shell (or WSL on Windows) is required to execute the path-gates logic")
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_path_gates_push_"))
+        try:
+            bin_dir = sandbox / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "gh").write_text(self.FAKE_GH_SHIM, encoding="utf-8", newline="\n")
+            (sandbox / "gh_fixture.json").write_text("[]", encoding="utf-8", newline="\n")
+
+            if broken:
+                before = "" if push_before is None else push_before
+                after = "not-a-valid-sha" if push_after is None else push_after
+            else:
+                if base_files is None:
+                    base_files = []
+                if head_files is None:
+                    head_files = []
+                b_sha, a_sha = self._setup_git_repo(
+                    sandbox, "", "", base_files, head_files
+                )
+                before = b_sha if push_before is None else push_before
+                after = a_sha if push_after is None else push_after
+
+            run_block = self._path_gates_run_block()
+            (sandbox / "path_gates.sh").write_text(run_block + "\n", encoding="utf-8", newline="\n")
+            driver = sandbox / "driver.sh"
+            driver.write_text(self.DRIVER_PUSH_SH, encoding="utf-8", newline="\n")
+
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(driver),
+                    _POSIX.to_posix(sandbox),
+                    "push",
+                    before,
+                    after,
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+            out_file = sandbox / "github_output"
+            out_lines = [
+                line for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            ] if out_file.is_file() else []
+            self.assertEqual(len(out_lines), 3, f"expected exactly 3 GITHUB_OUTPUT lines: {out_lines}")
+            outputs: dict[str, str] = {}
+            for line in out_lines:
+                key, _sep, value = line.partition("=")
+                outputs[key] = value
+
+            summary_file = sandbox / "github_step_summary"
+            summary = summary_file.read_text(encoding="utf-8") if summary_file.is_file() else ""
+
+            log_file = sandbox / "gh_calls.log"
+            calls = [
+                line for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            ] if log_file.is_file() else []
+            return outputs, summary, calls
+        finally:
+            _remove_tree(sandbox)
+
+    def test_push_docs_only_commit_disables_all_heavy_jobs(self) -> None:
+        outputs, summary, calls = self._run_push_path_gates(
+            base_files=[], head_files=["docs/AUDIO.md"]
+        )
+        self._assert_outputs(outputs, stock=False, kernel=False, sanitizers=False)
+        self.assertEqual(calls, [], "push must not call gh")
+        self.assertIn("run_stock_and_loader: **false**", summary)
+        self.assertIn("run_kernel_6_12: **false**", summary)
+        self.assertIn("run_sanitizers: **false**", summary)
+
+    def test_push_kernel_commit_runs_kernel_job_only(self) -> None:
+        outputs, summary, calls = self._run_push_path_gates(
+            base_files=[], head_files=["kernel/configs/sp16.config"]
+        )
+        self._assert_outputs(outputs, stock=False, kernel=True, sanitizers=False)
+        self.assertEqual(calls, [], "push must not call gh")
+        self.assertIn("run_kernel_6_12: **true**", summary)
+
+    def test_push_git_failure_fail_safe_all_true(self) -> None:
+        outputs, summary, calls = self._run_push_path_gates(broken=True)
+        self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
+        self.assertIn("push git diff error", summary)
+
+    def test_workflow_dispatch_event_runs_full_certification(self) -> None:
+        outputs, summary, calls = self._run_path_gates(
+            event="workflow_dispatch", pages=[["README.md"]]
+        )
+        self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
+        self.assertEqual(calls, [], "workflow_dispatch must not call gh")
+        self.assertIn("Reason:", summary)
