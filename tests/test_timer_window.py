@@ -1,0 +1,108 @@
+"""Run the SP-16 timer collector and window CLI on synthetic procfs only."""
+from __future__ import annotations
+
+import unittest
+from contextlib import ExitStack
+from uuid import UUID
+
+if __package__:
+    from .test_wave5_peripherals import POSIX, REPO_ROOT, RT_AUDIO_DIR, robust_tempdir, snapshot_tree
+else:
+    from test_wave5_peripherals import POSIX, REPO_ROOT, RT_AUDIO_DIR, robust_tempdir, snapshot_tree
+
+
+class TestTimerWindow(unittest.TestCase):
+    BOOT = str(UUID(int=1, version=4))
+
+    def setUp(self) -> None:
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = stack.enter_context(robust_tempdir())
+        self.proc = self.root / "proc"
+        (self.proc / "sys/kernel/random").mkdir(parents=True)
+        (self.proc / "sys/kernel/random/boot_id").write_bytes(f"{self.BOOT}\n".encode())
+        self.collect = ["sh", POSIX.to_posix(RT_AUDIO_DIR / "sp16-timer-snapshot"), POSIX.to_posix(self.root)]
+        self.compare = [
+            "python3", "-B", POSIX.to_posix(REPO_ROOT / "tools/timer-window.py"),
+            POSIX.to_posix(self.root / "before"), POSIX.to_posix(self.root / "after"),
+        ]
+
+    def invoke(self, command: list[str], rc: int) -> str:
+        before = snapshot_tree(self.root), set(self.root.rglob("*"))
+        result = POSIX.run(command, cwd=self.root)
+        self.assertEqual((snapshot_tree(self.root), set(self.root.rglob("*"))), before)
+        self.assertEqual(result.returncode, rc, msg=result.stdout + result.stderr)
+        return result.stdout
+
+    def capture(self, uptime: str, rows: dict[int, tuple[int, int, int, int]]) -> str:
+        (self.proc / "uptime").write_bytes(f"{uptime} 3.20\n".encode())
+        timer_list = ["Timer List Version: v0.9", "now at 123456789 nsecs"]
+        for cpu, (events, retries, hangs, maximum) in rows.items():
+            timer_list.extend((
+                f"cpu: {cpu}", " clock 0:", "  .resolution: 1 nsecs",
+                f"  .nr_events      : {events}", f"  .nr_retries     : {retries}",
+                f"  .nr_hangs       : {hangs}", f"  .max_hang_time  : {maximum}", "",
+            ))
+        (self.proc / "timer_list").write_bytes(("\n".join(timer_list) + "\n").encode())
+        text = self.invoke(self.collect, 0)
+        fields = [line.split() for line in text.splitlines()]
+        self.assertEqual(fields[:2], [["boot", self.BOOT], ["uptime", uptime]])
+        self.assertCountEqual(fields[2:], [["cpu", str(n), *map(str, counts)] for n, counts in rows.items()])
+        return text
+
+    def window(self, before: str, after: str, rc: int) -> None:
+        (self.root / "before").write_bytes(before.encode())
+        (self.root / "after").write_bytes(after.encode())
+        self.invoke(self.compare, rc)
+
+    def test_retries_and_existing_peak_are_not_new_hangs(self) -> None:
+        for cpus in ((0,), (0, 3), (0, 1, 2, 3)):
+            with self.subTest(cpus=cpus):
+                start = {n: (500 + n, 3, 1, 85000 + n) for n in cpus}
+                end = {n: (700 + n, 6, 1, 85000 + n) for n in reversed(cpus)}
+                before = self.capture("10.25", start)
+                self.window(before, self.capture("15.75", end), 0)
+                # A shorter hang increments nr_hangs without moving the all-time peak.
+                n = cpus[-1]
+                end[n] = (700 + n, 6, 2, 85000 + n)
+                self.window(before, self.capture("15.75", end), 1)
+
+    def test_first_hang_sets_a_peak(self) -> None:
+        before = self.capture("99.50", {0: (5, 0, 0, 0)})
+        after = self.capture("100.25", {0: (75, 3, 1, 43000)})
+        self.window(before, after, 1)
+
+    def test_invalid_windows_are_incomplete(self) -> None:
+        header = f"boot {self.BOOT}\nuptime 10.25\n"
+        later = f"boot {self.BOOT}\nuptime 15.75\n"
+        row = "cpu 0 100 4 1 85000\n"
+        for case, invalid in (
+            ("missing boot", "uptime 15.75\n" + row),
+            ("boot change", later.replace(self.BOOT, str(UUID(int=2, version=4))) + row),
+            ("equal time", header + row),
+            ("reverse time", later.replace("15.75", "9.25") + row),
+            ("invalid time", later.replace("15.75", "nan") + row),
+            ("missing cpu", later),
+            ("added cpu", later + row + "cpu 3 7 0 0 0\n"),
+            ("changed cpu", later + "cpu 2 100 4 1 85000\n"),
+            ("duplicate cpu", later + row + row),
+            ("short row", later + "cpu 0 101 5 1\n"),
+            ("bad count", later + "cpu 0 101 bad 1 85000\n"),
+            ("extra field", later + "cpu 0 101 5 1 85000 2\n"),
+            ("event reset", later + "cpu 0 99 5 1 85000\n"),
+            ("retry reset", later + "cpu 0 101 3 1 85000\n"),
+            ("hang reset", later + "cpu 0 101 5 0 0\n"),
+        ):
+            with self.subTest(case=case):
+                self.window(header + row, invalid, 2)
+
+        self.window(header + "cpu 0 4294967295 4 1 85000\n", later + row, 2)
+        # Invalid on both sides, so a CPU-set mismatch cannot mask bad IDs.
+        for cpu in (-1, 4):
+            with self.subTest(cpu=cpu):
+                invalid = f"cpu {cpu} 100 4 1 85000\n"
+                self.window(header + invalid, later + invalid, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
