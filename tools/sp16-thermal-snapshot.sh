@@ -10,12 +10,29 @@ fail() {
     exit 2
 }
 
+# Keep each sysfs read on one descriptor and reject ambiguous captures.
+read_one() {
+    [ -f "$1" ] || fail "missing attribute"
+    {
+        IFS= read -r field || fail "attribute read"
+        extra=
+        if IFS= read -r extra || [ -n "$extra" ]; then
+            fail "multiple attribute lines"
+        fi
+    } < "$1" || fail "attribute open"
+}
+
 # Accept bounded decimal sysfs values only, before any shell arithmetic.
 number() {
     case "$1" in
-        0) return ;;
+        0) return 0 ;;
         ''|-|0*|-0*|*[!0-9-]*|?*-*|????????*) fail "invalid number" ;;
     esac
+}
+
+check_index() {
+    number "$1"
+    [ "$1" -ge 0 ] || fail "invalid index"
 }
 
 [ "$#" -le 1 ] || fail "expected at most one root directory"
@@ -25,32 +42,38 @@ root=${root%/}
 zone=
 for dir in "$root"/sys/class/thermal/thermal_zone[0-9]*; do
     [ -d "$dir" ] || continue
-    IFS= read -r name < "$dir/type" || fail "zone type"
+    check_index "${dir##*/thermal_zone}"
+    read_one "$dir/type"
+    name=$field
     [ "$name" = imx_thermal_zone ] || continue
     [ -z "$zone" ] || fail "multiple i.MX zones"
     zone=$dir
 done
 [ -n "$zone" ] || fail "no i.MX zone"
-IFS= read -r mode < "$zone/mode" || fail "zone mode"
+read_one "$zone/mode"
+mode=$field
 [ "$mode" = enabled ] || fail "zone disabled"
 
 passive=
 critical=
 for file in "$zone"/trip_point_[0-9]*_type; do
     [ -f "$file" ] || continue
-    IFS= read -r type < "$file" || fail "trip type"
+    id=${file##*/trip_point_}
+    id=${id%_type}
+    check_index "$id"
+    read_one "$file"
+    type=$field
     case "$type" in
         passive|critical) ;;
         *) continue ;;
     esac
-    IFS= read -r value < "${file%_type}_temp" || fail "trip temperature"
+    read_one "${file%_type}_temp"
+    value=$field
     number "$value"
     if [ "$type" = passive ]; then
         [ -z "$passive" ] || fail "duplicate passive trip"
         passive=$value
-        index=${file##*/trip_point_}
-        index=${index%_type}
-        number "$index"
+        index=$id
     else
         [ -z "$critical" ] || fail "duplicate critical trip"
         critical=$value
@@ -63,20 +86,26 @@ done
 bindings=0
 for file in "$zone"/cdev[0-9]*_trip_point; do
     [ -f "$file" ] || continue
-    IFS= read -r trip < "$file" || fail "cooling trip"
+    id=${file##*/cdev}
+    check_index "${id%_trip_point}"
+    read_one "$file"
+    trip=$field
     number "$trip"
     if [ "$trip" = "$index" ]; then
         bindings=$((bindings + 1))
     fi
 done
 
-IFS= read -r temp < "$zone/temp" || fail "sensor read"
+read_one "$zone/temp"
+temp=$field
 number "$temp"
 # The lowest i.MX6 grade starts at -40 C. Reject invalid cold readings.
 [ "$temp" -ge -40000 ] || fail "invalid temperature"
-IFS= read -r mode < "$zone/mode" || fail "zone mode"
+read_one "$zone/mode"
+mode=$field
 [ "$mode" = enabled ] || fail "zone disabled during sample"
-IFS= read -r value < "$zone/trip_point_${index}_temp" || fail "passive trip"
+read_one "$zone/trip_point_${index}_temp"
+value=$field
 [ "$passive" = "$value" ] || fail "passive trip changed during sample"
 
 state=below
