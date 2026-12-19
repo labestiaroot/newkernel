@@ -355,6 +355,9 @@
 };
 
 &ecspi3 {
+	/* Keep control traffic off the DMA engine serving the five PCMs. */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
 	cs-gpios = <&gpio4 24 GPIO_ACTIVE_LOW>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_ecspi3>;
@@ -381,6 +384,9 @@
 };
 
 &ecspi5 {
+	/* Keep control traffic off the DMA engine serving the five PCMs. */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
 	cs-gpios = <&gpio1 17 GPIO_ACTIVE_LOW>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_ecspi5>;
@@ -779,6 +785,9 @@
 };
 
 &uart1 {
+	/* Keep control traffic off the DMA engine serving the five PCMs. */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_uart1>;
 	status = "okay";

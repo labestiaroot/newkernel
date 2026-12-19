@@ -510,10 +510,45 @@ class TestWave5DtbPeripheralsWhenPresent(unittest.TestCase):
             self.assertIn("output-low;", dsf_block)
             self.assertNotIn("output-high;", dsf_block)
 
+            self._check_audio_routing(dtb_path)
             self.assertEqual(
                 hashlib.sha256(dtb_path.read_bytes()).hexdigest(),
                 before_sha,
             )
+
+    def _check_audio_routing(self, dtb_path: Path) -> None:
+        """Check the merged DTB, including inherited i.MX6Q DMA bindings."""
+        dtb = POSIX.to_posix(dtb_path)
+
+        def fdtget(*args: str) -> list[str]:
+            proc = POSIX.run(["fdtget", *args])
+            self.assertEqual(proc.returncode, 0, msg=f"{args}: {proc.stderr}")
+            return proc.stdout.split()
+
+        def cells(node: str, prop: str) -> list[int]:
+            return [int(c) for c in fdtget("-t", "u", dtb, node, prop)]
+
+        aips1 = "/soc/bus@2000000"
+        spba = aips1 + "/spba-bus@2000000"
+        uart2 = "/soc/bus@2100000/serial@21e8000"
+        for node in (spba + "/spi@2010000", spba + "/spi@2018000",
+                     spba + "/serial@2020000", uart2):
+            with self.subTest(pio=node):
+                self.assertEqual(fdtget("-t", "s", dtb, node, "status"), ["okay"])
+                props = fdtget("-p", dtb, node)
+                self.assertNotIn("dmas", props)
+                self.assertNotIn("dma-names", props)
+        self.assertEqual(cells(uart2, "fsl,rx-trigger-level"), [1])
+
+        # Each SSI request uses IMX_DMATYPE_SSI_SP (1) and DMA_PRIO_HIGH (0).
+        sdma = cells(aips1 + "/dma-controller@20ec000", "phandle")[0]
+        for addr, rx, tx in (("2028000", 37, 38), ("202c000", 41, 42), ("2030000", 45, 46)):
+            node = spba + "/ssi@" + addr
+            with self.subTest(ssi=node):
+                self.assertIn("pioneer,fixed-baudclk", fdtget("-p", dtb, node))
+                self.assertEqual(cells(node, "assigned-clock-rates"), [45158400])
+                self.assertEqual(fdtget("-t", "s", dtb, node, "dma-names"), ["rx", "tx"])
+                self.assertEqual(cells(node, "dmas"), [sdma, rx, 1, 0, sdma, tx, 1, 0])
 
 
 if __name__ == "__main__":
