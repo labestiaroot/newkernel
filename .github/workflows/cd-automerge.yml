@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
+      actions: write
       contents: write
       pull-requests: write
       checks: read
@@ -173,4 +174,26 @@ jobs:
               raise SystemExit(merge.returncode)
 
           print(f"PR #{pr_num} merged successfully.")
+
+          # Merges performed with GITHUB_TOKEN do not trigger push workflows on
+          # main, which would leave refs/heads/main without updated shared
+          # caches (such as mainline-6.12-ccache-*). Dispatch CI on main when
+          # the merged PR ran the 6.12 kernel build.
+          ran_kernel_6_12 = any(
+              str(cr.get("name", "")).strip() == "Wave 4 Mainline 6.12 LTS kernel & DTB"
+              and cr.get("conclusion") == "success"
+              for cr in relevant
+          )
+          if ran_kernel_6_12:
+              print("Merged PR built Mainline 6.12; dispatching warm-ccache-6-12 on main...")
+              dispatch = run([
+                  "gh", "workflow", "run", "ci.yml",
+                  "--repo", repo,
+                  "--ref", "main",
+                  "-f", "mode=warm-ccache-6-12",
+              ], check=False)
+              sys.stdout.write(dispatch.stdout)
+              sys.stderr.write(dispatch.stderr)
+              if dispatch.returncode != 0:
+                  print("::warning::Failed to dispatch ci.yml on main after merge; shared ccache may stay stale.")
           PY

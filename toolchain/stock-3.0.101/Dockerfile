@@ -14,15 +14,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       bison \
       ca-certificates \
       cpio \
+      curl \
       file \
       flex \
       gcc \
       gcc-arm-linux-gnueabi \
+      git \
       kmod \
       libc6-dev \
       libelf-dev \
       libssl-dev \
       make \
+      patch \
       python3 \
       u-boot-tools \
       xz-utils \
