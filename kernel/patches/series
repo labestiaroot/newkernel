@@ -12,3 +12,6 @@
 0010-serial-imx-low-latency-rx-trigger.patch
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
+0020-usb-gadget-u_audio-larger-pcm-buffer.patch
+0021-usb-gadget-f_uac2-more-than-27-playback-channels.patch
+0022-usb-gadget-s1r72v27-iso-in-rearm-stats.patch

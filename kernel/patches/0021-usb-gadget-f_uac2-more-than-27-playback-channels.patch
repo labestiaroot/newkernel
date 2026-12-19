@@ -1,0 +1,214 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0021] usb: gadget: f_uac2: p_nchannels, more than 27 playback channels
+
+f_uac2 takes the channel count from the bits of p_chmask, and the mask
+may only use the 27 spatial positions of UAC2 (0x07FFFFFF), so a gadget
+can send at most 27 channels. SP-16 USB AUDIO OUT STEMS sends 40 (master,
+16 stereo tracks, 3 stereo buses: EMBERLINE's TRACKS layout).
+
+Add a configfs attribute p_nchannels (0 = as before). When set (1..255)
+it is the playback stream's channel count (bNrChannels of the input
+terminal and the AS interface header, the endpoint size, the ALSA PCM's
+channels) and bmChannelConfig is 0: no predefined spatial positions,
+which UAC2 4.1 allows. p_chmask must still be non-zero to enable the
+stream; its bits no longer count. Capture (host -> device) is unchanged.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+--- a/drivers/usb/gadget/function/f_uac2.c
++++ b/drivers/usb/gadget/function/f_uac2.c
+@@ -20,6 +20,16 @@
+ 
+ /* UAC2 spec: 4.1 Audio Channel Cluster Descriptor */
+ #define UAC2_CHANNEL_MASK 0x07FFFFFF
++
++/*
++ * Playback (device -> host) channels: p_nchannels when set (1..255, more
++ * than the 27 spatial positions; bmChannelConfig 0 = no predefined
++ * positions, UAC2 4.1), else the bits of p_chmask. p_chmask must still be
++ * non-zero to enable the stream.
++ */
++#define p_channels(_opts) ((_opts)->p_nchannels > 0 ? (_opts)->p_nchannels \
++					     : num_channels((_opts)->p_chmask))
++#define p_chconfig(_opts) ((_opts)->p_nchannels > 0 ? 0 : (_opts)->p_chmask)
+ 
+ /*
+  * The driver implements a simple UAC_2 topology.
+@@ -671,17 +681,19 @@
+ static int get_max_bw_for_bint(const struct f_uac2_opts *uac2_opts,
+ 	u8 bint, unsigned int factor, bool is_playback)
+ {
+-	int chmask, srate, ssize;
++	int chmask, srate, ssize, nch;
+ 	u16 max_size_bw;
+ 
+ 	if (is_playback) {
+ 		chmask = uac2_opts->p_chmask;
+ 		srate = get_max_srate(uac2_opts->p_srates);
+ 		ssize = uac2_opts->p_ssize;
++		nch = p_channels(uac2_opts);
+ 	} else {
+ 		chmask = uac2_opts->c_chmask;
+ 		srate = get_max_srate(uac2_opts->c_srates);
+ 		ssize = uac2_opts->c_ssize;
++		nch = num_channels(chmask);
+ 	}
+ 
+ 	if (is_playback || (uac2_opts->c_sync == USB_ENDPOINT_SYNC_ASYNC)) {
+@@ -689,11 +701,11 @@
+ 		// Win10 requires max packet size + 1 frame
+ 		srate = srate * (1000 + uac2_opts->fb_max) / 1000;
+ 		// updated srate is always bigger, therefore DIV_ROUND_UP always yields +1
+-		max_size_bw = num_channels(chmask) * ssize *
++		max_size_bw = nch * ssize *
+ 			(DIV_ROUND_UP(srate, factor / (1 << (bint - 1))));
+ 	} else {
+ 		// adding 1 frame provision for Win10
+-		max_size_bw = num_channels(chmask) * ssize *
++		max_size_bw = nch * ssize *
+ 			(DIV_ROUND_UP(srate, factor / (1 << (bint - 1))) + 1);
+ 	}
+ 	return max_size_bw;
+@@ -764,10 +776,9 @@
+ 	return 0;
+ }
+ 
+-static struct uac2_feature_unit_descriptor *build_fu_desc(int chmask)
++static struct uac2_feature_unit_descriptor *build_fu_desc(int channels)
+ {
+ 	struct uac2_feature_unit_descriptor *fu_desc;
+-	int channels = num_channels(chmask);
+ 	int fu_desc_size = UAC2_DT_FEATURE_UNIT_SIZE(channels);
+ 
+ 	fu_desc = kzalloc(fu_desc_size, GFP_KERNEL);
+@@ -979,10 +990,12 @@
+ 
+ 	if (!opts->p_chmask && !opts->c_chmask)
+ 		msg = "no playback and capture channels";
+-	else if (opts->p_chmask & ~UAC2_CHANNEL_MASK)
++	else if (!opts->p_nchannels && (opts->p_chmask & ~UAC2_CHANNEL_MASK))
+ 		msg = "unsupported playback channels mask";
+ 	else if (opts->c_chmask & ~UAC2_CHANNEL_MASK)
+ 		msg = "unsupported capture channels mask";
++	else if (opts->p_nchannels < 0 || opts->p_nchannels > 255)
++		msg = "incorrect playback channel count";
+ 	else if ((opts->p_ssize < 1) || (opts->p_ssize > 4))
+ 		msg = "incorrect playback sample size";
+ 	else if ((opts->c_ssize < 1) || (opts->c_ssize > 4))
+@@ -1059,12 +1072,12 @@
+ 		return PTR_ERR(us);
+ 
+ 	if (FUOUT_EN(uac2_opts)) {
+-		out_feature_unit_desc = build_fu_desc(uac2_opts->c_chmask);
++		out_feature_unit_desc = build_fu_desc(num_channels(uac2_opts->c_chmask));
+ 		if (!out_feature_unit_desc)
+ 			return -ENOMEM;
+ 	}
+ 	if (FUIN_EN(uac2_opts)) {
+-		in_feature_unit_desc = build_fu_desc(uac2_opts->p_chmask);
++		in_feature_unit_desc = build_fu_desc(p_channels(uac2_opts));
+ 		if (!in_feature_unit_desc) {
+ 			ret = -ENOMEM;
+ 			goto err_free_fu;
+@@ -1101,12 +1114,12 @@
+ 	/* Initialize the configurable parameters */
+ 	usb_out_it_desc.bNrChannels = num_channels(uac2_opts->c_chmask);
+ 	usb_out_it_desc.bmChannelConfig = cpu_to_le32(uac2_opts->c_chmask);
+-	io_in_it_desc.bNrChannels = num_channels(uac2_opts->p_chmask);
+-	io_in_it_desc.bmChannelConfig = cpu_to_le32(uac2_opts->p_chmask);
++	io_in_it_desc.bNrChannels = p_channels(uac2_opts);
++	io_in_it_desc.bmChannelConfig = cpu_to_le32(p_chconfig(uac2_opts));
+ 	as_out_hdr_desc.bNrChannels = num_channels(uac2_opts->c_chmask);
+ 	as_out_hdr_desc.bmChannelConfig = cpu_to_le32(uac2_opts->c_chmask);
+-	as_in_hdr_desc.bNrChannels = num_channels(uac2_opts->p_chmask);
+-	as_in_hdr_desc.bmChannelConfig = cpu_to_le32(uac2_opts->p_chmask);
++	as_in_hdr_desc.bNrChannels = p_channels(uac2_opts);
++	as_in_hdr_desc.bmChannelConfig = cpu_to_le32(p_chconfig(uac2_opts));
+ 	as_out_fmt1_desc.bSubslotSize = uac2_opts->c_ssize;
+ 	as_out_fmt1_desc.bBitResolution = uac2_opts->c_ssize * 8;
+ 	as_in_fmt1_desc.bSubslotSize = uac2_opts->p_ssize;
+@@ -1308,6 +1321,7 @@
+ 	agdev->gadget = gadget;
+ 
+ 	agdev->params.p_chmask = uac2_opts->p_chmask;
++	agdev->params.p_nch = uac2_opts->p_nchannels;
+ 	memcpy(agdev->params.p_srates, uac2_opts->p_srates,
+ 			sizeof(agdev->params.p_srates));
+ 	agdev->params.p_ssize = uac2_opts->p_ssize;
+@@ -2091,6 +2105,7 @@
+ UAC2_ATTRIBUTE(u32, p_chmask);
+ UAC2_RATE_ATTRIBUTE(p_srate);
+ UAC2_ATTRIBUTE(u32, p_ssize);
++UAC2_ATTRIBUTE(u32, p_nchannels);
+ UAC2_ATTRIBUTE(u8, p_hs_bint);
+ UAC2_ATTRIBUTE(u32, c_chmask);
+ UAC2_RATE_ATTRIBUTE(c_srate);
+@@ -2134,6 +2149,7 @@
+ 	&f_uac2_opts_attr_p_chmask,
+ 	&f_uac2_opts_attr_p_srate,
+ 	&f_uac2_opts_attr_p_ssize,
++	&f_uac2_opts_attr_p_nchannels,
+ 	&f_uac2_opts_attr_p_hs_bint,
+ 	&f_uac2_opts_attr_c_chmask,
+ 	&f_uac2_opts_attr_c_srate,
+@@ -2207,6 +2223,7 @@
+ 	opts->p_chmask = UAC2_DEF_PCHMASK;
+ 	opts->p_srates[0] = UAC2_DEF_PSRATE;
+ 	opts->p_ssize = UAC2_DEF_PSSIZE;
++	opts->p_nchannels = 0;
+ 	opts->p_hs_bint = UAC2_DEF_PHSBINT;
+ 	opts->c_chmask = UAC2_DEF_CCHMASK;
+ 	opts->c_srates[0] = UAC2_DEF_CSRATE;
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -404,7 +404,7 @@
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+ 		runtime->hw.formats = uac_ssize_to_fmt(p_ssize);
+-		runtime->hw.channels_min = num_channels(p_chmask);
++		runtime->hw.channels_min = uac_p_channels(params);
+ 		prm = &uac->p_prm;
+ 	} else {
+ 		runtime->hw.formats = uac_ssize_to_fmt(c_ssize);
+@@ -737,7 +737,7 @@
+ 
+ 	/* pre-compute some values for iso_complete() */
+ 	uac->p_framesize = params->p_ssize *
+-			    num_channels(params->p_chmask);
++			    uac_p_channels(params);
+ 	uac->p_interval = factor / (1 << (ep_desc->bInterval - 1));
+ 	p_pktsize = min_t(unsigned int,
+ 				uac->p_framesize *
+--- a/drivers/usb/gadget/function/u_audio.h
++++ b/drivers/usb/gadget/function/u_audio.h
+@@ -41,6 +41,7 @@
+ struct uac_params {
+ 	/* playback */
+ 	int p_chmask;	/* channel mask */
++	int p_nch;	/* channel count when > 0 (bmChannelConfig 0), else from p_chmask */
+ 	int p_srates[UAC_MAX_RATES];	/* available rates in Hz (0 terminated list) */
+ 	int p_ssize;	/* sample size */
+ 	struct uac_fu_params p_fu;	/* Feature Unit parameters */
+@@ -98,6 +99,12 @@
+ 	return num;
+ }
+ 
++/* playback (device -> host) channel count: p_nch, else the bits of p_chmask */
++static inline uint uac_p_channels(const struct uac_params *params)
++{
++	return params->p_nch > 0 ? params->p_nch : num_channels(params->p_chmask);
++}
++
+ /*
+  * g_audio_setup - initialize one virtual ALSA sound card
+  * @g_audio: struct with filled params, in_ep_maxpsize, out_ep_maxpsize
+--- a/drivers/usb/gadget/function/u_uac2.h
++++ b/drivers/usb/gadget/function/u_uac2.h
+@@ -43,6 +43,7 @@
+ struct f_uac2_opts {
+ 	struct usb_function_instance	func_inst;
+ 	int				p_chmask;
++	int				p_nchannels;
+ 	int				p_srates[UAC_MAX_RATES];
+ 	int				p_ssize;
+ 	u8				p_hs_bint;
