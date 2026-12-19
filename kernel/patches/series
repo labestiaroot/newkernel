@@ -31,5 +31,6 @@
 0025-dma-imx-sdma-guard-cyclic-completion.patch
 0029-dma-imx-sdma-check-startup-errors.patch
 0028-alsa-avoid-common-period-divisions.patch
+0037-dma-imx-sdma-reuse-synchronized-ssi-rings.patch
 
 # ALSA cyclic callbacks and pointer reporting
