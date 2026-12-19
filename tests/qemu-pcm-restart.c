@@ -21,7 +21,7 @@
 #error Build only through qemu-pcm-restart.py
 #endif
 
-enum { PERIOD = 64, RING = PERIOD * PERIODS, STREAMS = 5 };
+enum { PERIOD = 64, STREAMS = 5 };
 static int pcm[STREAMS];
 static bool guest_verified;
 static int current = -1, round_id = -1;
@@ -82,11 +82,12 @@ static void set_interval(struct snd_pcm_hw_params *hw, int key, unsigned int val
 	range->min = range->max = value;
 }
 
-static void configure(int fd, bool main_out)
+static void configure(int fd, bool main_out, unsigned int periods)
 {
+	const unsigned int ring = PERIOD * periods;
 	struct snd_pcm_hw_params hw = { .rmask = UINT_MAX };
 	struct snd_pcm_sw_params sw = { .period_step = 1, .avail_min = PERIOD,
-					 .stop_threshold = RING, .start_threshold = RING };
+					 .stop_threshold = ring, .start_threshold = ring };
 
 	for (unsigned i = 0; i < sizeof(hw.intervals) / sizeof(hw.intervals[0]); i++)
 		hw.intervals[i].max = UINT_MAX;
@@ -97,11 +98,12 @@ static void configure(int fd, bool main_out)
 	set_interval(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, main_out ? 16 : 2);
 	set_interval(&hw, SNDRV_PCM_HW_PARAM_RATE, 44100);
 	set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, PERIOD);
-	set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIODS, PERIODS);
+	set_interval(&hw, SNDRV_PCM_HW_PARAM_PERIODS, periods);
+	set_interval(&hw, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, ring);
 	REQUIRE(ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) == 0);
 
 	/* Match ALSA's boundary, preventing playback autostart while priming. */
-	while (sw.start_threshold <= (LONG_MAX - RING) / 2)
+	while (sw.start_threshold <= (LONG_MAX - ring) / 2)
 		sw.start_threshold *= 2;
 	REQUIRE(ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw) == 0);
 	REQUIRE(sw.boundary == sw.start_threshold);
@@ -119,7 +121,7 @@ static int card_id(const char *alias)
 	return id;
 }
 
-static void open_streams(void)
+static void open_streams(unsigned int periods)
 {
 	int main_card = card_id("/proc/asound/ak4458audio");
 	int io_card = card_id("/proc/asound/ak4452audio");
@@ -137,7 +139,7 @@ static void open_streams(void)
 	}
 	for (int i = 0; i < STREAMS; i++) {
 		current = i;
-		configure(pcm[i], i == 0);
+		configure(pcm[i], i == 0, periods);
 	}
 }
 
@@ -169,7 +171,7 @@ static void drop_all(void)
 	}
 }
 
-static void cycle(uint64_t elapsed[5])
+static void cycle(uint64_t elapsed[5], unsigned int periods)
 {
 	static const int order[] = { 0, 1, 3, 2, 4 };
 	static unsigned char zeros[PERIOD * 16 * 2];
@@ -187,7 +189,7 @@ static void cycle(uint64_t elapsed[5])
 	t = timestamp();
 	for (int i = 0; i < 3; i++) {
 		current = order[i];
-		for (int n = 0; n < RING / PERIOD; n++) {
+		for (unsigned int n = 0; n < periods; n++) {
 			struct snd_xferi xfer = { .buf = zeros, .frames = PERIOD };
 
 			REQUIRE(ioctl(pcm[current], SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xfer) == 0);
@@ -216,7 +218,7 @@ static void trace_set(const char *path, const char *value)
 	REQUIRE(close(fd) == 0);
 }
 
-static void begin_trace(void)
+static void setup_trace(void)
 {
 	/* A kernel without the worker symbol cannot provide a useful zero. */
 	FILE *symbols = fopen("/proc/kallsyms", "r");
@@ -237,15 +239,19 @@ static void begin_trace(void)
 	trace_set("tracing_on", "0");
 	trace_set("buffer_size_kb", "1024");
 	trace_set("events/workqueue/workqueue_execute_start/enable", "1");
+}
+
+static void begin_trace(void)
+{
 	trace_set("trace", "\n");
 	trace_set("tracing_on", "1");
 	trace_set("trace_marker", "pcm-restart-begin");
 }
 
-static void end_trace(void)
+static void end_trace(unsigned int periods)
 {
 	char line[512];
-	unsigned int starts[4] = { 0 }, total = 0, markers = 0;
+	unsigned int starts[4] = { 0 }, total = 0, begins = 0, ends = 0;
 	FILE *stream;
 
 	trace_set("trace_marker", "pcm-restart-end");
@@ -274,9 +280,9 @@ static void end_trace(void)
 	while (fgets(line, sizeof(line), stream)) {
 		/* A cache hit on every ring can legitimately leave the trace quiet. */
 		if (strstr(line, "pcm-restart-begin"))
-			markers |= 1;
+			begins++;
 		if (strstr(line, "pcm-restart-end"))
-			markers |= 2;
+			ends++;
 		if (!strstr(line, "workqueue_execute_start:"))
 			continue;
 		total++;
@@ -288,37 +294,56 @@ static void end_trace(void)
 			starts[cpu]++;
 		}
 	}
-	REQUIRE(feof(stream) && markers == 3);
+	REQUIRE(feof(stream) && begins == 1 && ends == 1);
 	fclose(stream);
 	printf("PCM_WORK %u %u %u %u %u\n", total, starts[0], starts[1], starts[2], starts[3]);
 	REQUIRE(!starts[3]);
 	/* The four-period ring must exercise the uncached fallback. */
-	REQUIRE((RING_CACHE && PERIODS == 2) || starts[0] + starts[1] + starts[2] > 0);
+	REQUIRE((RING_CACHE && periods == 2) || starts[0] + starts[1] + starts[2] > 0);
+}
+
+static void run_stage(unsigned int periods)
+{
+	static uint64_t times[RESTARTS + 1][5];
+
+	round_id = 0;
+	open_streams(periods);
+	cycle(times[0], periods);
+	if (CHECK_WORK)
+		begin_trace();
+	for (round_id = 1; round_id <= RESTARTS; round_id++)
+		cycle(times[round_id], periods);
+	if (CHECK_WORK)
+		end_trace(periods);
+	drop_all();
+	for (int i = STREAMS - 1; i >= 0; i--) {
+		current = i;
+		REQUIRE(close(pcm[i]) == 0);
+	}
+	for (int i = 1; i <= RESTARTS; i++)
+		printf("PCM_NS %d %llu %llu %llu %llu %llu\n", i, times[i][0],
+		       times[i][1], times[i][2], times[i][3], times[i][4]);
+	printf("PCM_PASS streams=5 restarts=%d cache=%d cpu=%d periods=%u\n",
+	       RESTARTS, RING_CACHE, CONTROL_CPU, periods);
 }
 
 int main(void)
 {
-	static uint64_t times[RESTARTS + 1][5];
-
 	setvbuf(stdout, NULL, _IONBF, 0);
 	guest_setup();
-	open_streams();
-	round_id = 0;
-	cycle(times[0]);
 	if (CHECK_WORK)
-		begin_trace();
-	for (round_id = 1; round_id <= RESTARTS; round_id++)
-		cycle(times[round_id]);
-	if (CHECK_WORK)
-		end_trace();
-	drop_all();
-	for (int i = STREAMS - 1; i >= 0; i--)
-		REQUIRE(close(pcm[i]) == 0);
-	for (int i = 1; i <= RESTARTS; i++)
-		printf("PCM_NS %d %llu %llu %llu %llu %llu\n", i, times[i][0],
-		       times[i][1], times[i][2], times[i][3], times[i][4]);
-	printf("PCM_PASS streams=5 restarts=%d cache=%d cpu=%d periods=%d\n",
-	       RESTARTS, RING_CACHE, CONTROL_CPU, PERIODS);
+		setup_trace();
+	if (REOPEN) {
+		static const unsigned int plan[] = { 2, 4, 2 };
+
+		for (unsigned int i = 0; i < sizeof(plan) / sizeof(plan[0]); i++) {
+			printf("PCM_STAGE %u periods=%u\n", i + 1, plan[i]);
+			run_stage(plan[i]);
+		}
+		puts("PCM_REOPEN_PASS");
+	} else {
+		run_stage(PERIODS);
+	}
 	reboot(RB_AUTOBOOT);
 	return 1;
 }

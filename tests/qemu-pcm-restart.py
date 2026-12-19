@@ -6,6 +6,8 @@ Run with Python 3, qemu-system-arm, arm-linux-gnueabihf-gcc, cpio and dtc tools:
   python3 tests/qemu-pcm-restart.py out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb
   Add --check-workqueue and optionally --ring-cache on a supporting kernel.
   With --periods 4 the driver should still schedule termination work.
+  Use --reopen for three stages (2, 4, 2 periods), closing all five PCMs
+  between stages. Each stage runs --restarts hot cycles in its own trace window.
 
 The volatile I2C responders acknowledge transactions without modeling codecs.
 Guest timings measure kernel control paths. Real audio latency, DMA progress
@@ -39,7 +41,7 @@ def run_guest(args, tmp):
     subprocess.run([
         "arm-linux-gnueabihf-gcc", "-std=c11", "-static", "-O2", "-Wall", "-Wextra", "-Werror",
         f'-DGUEST_TAG="{tag}"', f"-DRESTARTS={args.restarts}",
-        f"-DCONTROL_CPU={args.cpu}", f"-DPERIODS={args.periods}",
+        f"-DCONTROL_CPU={args.cpu}", f"-DPERIODS={args.periods}", f"-DREOPEN={int(args.reopen)}",
         f"-DRING_CACHE={int(args.ring_cache)}", f"-DCHECK_WORK={int(args.check_workqueue)}",
         Path(__file__).with_suffix(".c"), "-o", tmp / "pcm-restart",
     ], check=True)
@@ -71,16 +73,12 @@ def run_guest(args, tmp):
     return console
 
 
-def report(args, lines):
+def report_stage(args, lines, periods, output):
     success = (f"PCM_PASS streams=5 restarts={args.restarts} cache={int(args.ring_cache)} "
-               f"cpu={args.cpu} periods={args.periods}")
+               f"cpu={args.cpu} periods={periods}")
     rows = [line.split()[1:] for line in lines if line.startswith("PCM_NS ")]
     if lines.count(success) != 1 or len(rows) != args.restarts:
         raise ValueError("incomplete guest run\n" + "\n".join(lines))
-    cache = [line.split()[-1] for line in lines if line.startswith("PCM_CACHE ")]
-    if len(cache) != 1 or cache[0] not in (("Y",) if args.ring_cache else ("N", "absent")):
-        raise ValueError(f"unexpected imx_sdma.ssi_ring_cache state {cache}")
-    print(f"imx_sdma.ssi_ring_cache (sysfs) {cache[0]}")
     timings = []
     for n, row in enumerate(rows, 1):
         if len(row) != 6 or row[0] != str(n) or not all(v.isdecimal() for v in row):
@@ -91,19 +89,43 @@ def report(args, lines):
         if len(work) != 1 or len(work[0]) != 5 or not all(v.isdecimal() for v in work[0]):
             raise ValueError("missing or incomplete workqueue counters")
         total, *starts = map(int, work[0])
-        print(f"Work starts {total}, SDMA termination starts per CPU {starts}")
-        eligible = args.ring_cache and args.periods == 2
+        output.append(f"Work starts {total}, SDMA termination starts per CPU {starts}")
+        eligible = args.ring_cache and periods == 2
         if starts[3] or sum(starts) > total or (not eligible and not sum(starts)):
             raise ValueError("unexpected SDMA termination counts")
-    print(success)
-    print("QEMU guest time across five PCMs (us), control path only")
-    print("Phase              Median       P99       Max")
+    output.append(success)
+    output.append("QEMU guest time across five PCMs (us), control path only")
+    output.append("Phase              Median       P99       Max")
     phases = dict(zip(("DROP", "PREPARE", "PRIME", "START", "STATUS"), zip(*timings)))
     # Sum individual rounds before computing quantiles. Exclude state checks.
     phases["DROP to START"] = [sum(row[:4]) for row in timings]
     for phase, values in phases.items():
         p99 = sorted(values)[(99 * len(values) - 1) // 100]  # nearest rank
-        print(f"{phase:14} {statistics.median(values) / 1000:10.2f} {p99 / 1000:9.2f} {max(values) / 1000:9.2f}")
+        output.append(f"{phase:14} {statistics.median(values) / 1000:10.2f} {p99 / 1000:9.2f} {max(values) / 1000:9.2f}")
+
+
+def report(args, lines):
+    cache = [line.split()[-1] for line in lines if line.startswith("PCM_CACHE ")]
+    if len(cache) != 1 or cache[0] not in (("Y",) if args.ring_cache else ("N", "absent")):
+        raise ValueError(f"unexpected imx_sdma.ssi_ring_cache state {cache}")
+    output = [f"imx_sdma.ssi_ring_cache (sysfs) {cache[0]}"]
+    if args.reopen:
+        records = [line for line in lines if line.startswith("PCM_") and not line.startswith("PCM_CACHE ")]
+        # Each stage has a numbered header, optional work counters, samples and a pass.
+        width = 2 + int(args.check_workqueue) + args.restarts
+        if len(records) != 3 * width + 1 or records[-1] != "PCM_REOPEN_PASS":
+            raise ValueError("incomplete reopen sequence\n" + "\n".join(lines))
+        for i, periods in enumerate((2, 4, 2)):
+            block = records[i * width:(i + 1) * width]
+            header = f"PCM_STAGE {i + 1} periods={periods}"
+            if block[0] != header or not block[-1].startswith("PCM_PASS "):
+                raise ValueError(f"expected completed {header}")
+            output.append(header)
+            report_stage(args, block[1:], periods, output)
+        output.append("PCM_REOPEN_PASS")
+    else:
+        report_stage(args, lines, args.periods, output)
+    print("\n".join(output))
 
 
 def main():
@@ -112,7 +134,9 @@ def main():
     parser.add_argument("dtb", type=Path)
     parser.add_argument("--restarts", type=int, default=16)
     parser.add_argument("--cpu", type=int, choices=range(4), default=3, help="guest control CPU (default 3)")
-    parser.add_argument("--periods", type=int, choices=(2, 4), default=2, help="64-frame periods per ring")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--periods", type=int, choices=(2, 4), default=2, help="64-frame periods per ring")
+    mode.add_argument("--reopen", action="store_true", help="close and reopen with 2, 4, then 2 periods")
     parser.add_argument("--ring-cache", action="store_true", help="enable and verify imx_sdma.ssi_ring_cache")
     parser.add_argument("--check-workqueue", action="store_true", help="reject SDMA termination work on CPU 3")
     args = parser.parse_args()
