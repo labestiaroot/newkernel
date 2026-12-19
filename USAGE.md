@@ -17,7 +17,7 @@
   - `apps/live-kernel/zImage-sp16-dtb` (`<= 16 MiB` Mainline `6.12.120-sp16` with appended DTB and embedded `initramfs`)
   - `apps/live-kernel/imx6q-toraiz-sp16.dtb` (standalone Device Tree blob)
   - `apps/live-kernel/locks/` (`stock-kbuild` and `kernel` upstream lockfiles) and `apps/live-kernel/SHA256SUMS.txt`
-- **Built-In Diagnostic CLI Binaries (inside `initramfs` `/bin`):** `sp16-fb-postcode`, `sp16-ramoops-probe`, `sp16-rt-tune`, plus static C PID 1 `/init` (`stage3_init.c`).
+- **Built-In Diagnostic CLI Binaries (inside `initramfs` `/bin` & `/sbin`):** `sp16-fb-postcode`, `sp16-ramoops-probe`, `sp16-rt-tune`, `sp16-dsf-probe`, `sp16-wdt-keeper`, plus static C PID 1 `/init` (`stage3_init.c`).
 - **Windows Host USB Stager:** [`tools/stage-usb.ps1`](tools/stage-usb.ps1) (`DriveType=2`, `FAT32`, `BusType=USB` enforced).
 
 ### 1.2 What You Provide Separately
@@ -25,7 +25,7 @@
 2. **Optional Static ARMv7 `busybox` + `dropbear` + `authorized_keys`:** Only needed if you want an interactive `eth0` SSH shell on top of the built-in minimal `initramfs` and diagnostic binaries (via `SP16_ARM_BUSYBOX` and `SP16_ARM_DROPBEAR` during `initramfs` build).
 
 > [!NOTE]
-> **Verification Scope (`v1.0.0` + Wave 7A/7B `41a3187` / `e229c32`):** Host/CI QA passes **`97/97` tests** (`sh tests/run-all.sh`), QEMU ARMv7 `sabrelite` boots 4-core SMP `6.12.120-sp16` cleanly (`2.09 s`), and Wave 7A/7B achieved the **first-ever Mainline `6.12.120-sp16` kernel + `/init` boot on physical SP-16 hardware** (`SP16_ZERO_FLASH_OK` -> `INIT_S1: lo up` -> `INIT_S2: eth0 up`, Tux + Bands `4/5` on real LCD). See [`docs/HIL-WAVE7-REPORT.md`](docs/HIL-WAVE7-REPORT.md) for the 11 physical-silicon fixes in `41a3187` and the open next-boot checklist (live SSH, 4-core SMP, and Triple-SSI audio).
+> **Verification Scope (`v1.0.0` + Wave 7–9 on `main`):** Host/CI QA runs `10/10` CI checks (`109/109`+ executable host/contract tests via `sh tests/run-all.sh`, plus Wave 9 `sp16boot` contract tests), QEMU ARMv7 `sabrelite` boots 4-core SMP `6.12.120-sp16` cleanly (`2.09 s`), and physical SP-16 HIL (`[OBSERVED-HW-LIVE]`) verified RAM-only `6.12.120-sp16` boot, 4-core SMP (`nohz_full=3 rcu_nocbs=3`), `WDOG1` soak (`73.15 s`), `eth0` Dropbear SSH (`4.47 s`), `imx-drm`/`pwm-backlight`, and `PFUZE100` `1.25 V` LDO-bypass rails. See [`docs/HIL-WAVE7-REPORT.md`](docs/HIL-WAVE7-REPORT.md) and [`docs/DEV-GROUP-ROADMAP.md`](docs/DEV-GROUP-ROADMAP.md).
 
 ---
 
@@ -96,14 +96,37 @@ ls -lh out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb
 sh tests/qemu-smoke.sh
 ```
 
+### 4.1 `SP16_SDMA_FW` Firmware Build Option (`kernel/build.sh`)
+
+To keep zero proprietary blobs in git (`INV-FW-03`), [`kernel/build.sh`](kernel/build.sh) provisions `imx/sdma/sdma-imx6q.bin` (`v3.6`) at build time into `CONFIG_EXTRA_FIRMWARE` for `CONFIG_IMX_SDMA=y`:
+
+- **Default (automatic verified fetch):** Fetches `sdma-imx6q.bin` from the pinned `linux-firmware.git` commit and validates its SHA-256 digest before embedding into the kernel image.
+- **`SP16_SDMA_FW=/path/to/sdma-imx6q.bin`:** Uses an offline local copy (still verified against the expected SHA-256 digest; mismatches abort the build).
+- **`SP16_SDMA_FW=none`:** Skips bundling the RAM script so `imx-sdma` uses i.MX6Q ROM scripts only (SSI audio DMA uses ROM scripts; ECSPI TX DMA falls back to PIO without the `mcu_2_ecspi` RAM script).
+
 > [!TIP]
-> Setting `WORK_DIR=/tmp/sp16-nk-work` keeps Linux kernel build trees on a fast native POSIX filesystem when building under WSL2 while outputting final binaries into `out/`.
+> Setting `WORK_DIR=/tmp/sp16-nk-work` (or `$HOME/builds/...` in WSL2) keeps Linux kernel build trees on a fast native POSIX ext4 filesystem while outputting final binaries into `out/`.
 
 ---
 
-## 5. Optional Interactive `eth0` SSH Setup
+## 5. Mainline 6.12 Hardware Interfaces: Audio, USB-A vs. USB-B & SSH
 
-The default [`initramfs/build-initramfs.sh`](initramfs/build-initramfs.sh) builds static `/init` (`stage3_init.c`) and the diagnostic CLI tools (`sp16-fb-postcode`, `sp16-ramoops-probe`, `sp16-rt-tune`). To embed an interactive shell and key-only SSH server inside `zImage-sp16-dtb`:
+### 5.1 Triple-SSI Audio & Clocking (`anaclk1`, `imx-sp16`)
+
+- **Root Clock (`anaclk1`):** `IC3502` (`CY2302SXI-1`, gated by `GPIO7_IO12` `CLK_CONT`) supplies **`anaclk1 = 45.1584 MHz`** (`45158400 Hz`, `1024 fs`) with `pioneer,fixed-baudclk` (`SSI1 PM=1`, `SSI2 PM=7`, matching stock).
+- **Machine Driver (`imx-sp16`, `CONFIG_SND_SOC_IMX_SP16=y`):** Exposes two stock-compatible ALSA sound cards matching the stock codec register setup (`pioneer,stock-codec-setup`), with shared active-LOW `ADDA_xRST` (`GPIO4_IO30`) hogged `output-high` on `&gpio4`:
+  - **`ak4458audio`** (`hw:ak4458audio,0`) — `SSI1 -> AK4458VN` (`DSP_B`, CPU `16x16` / codec `TDM256` `8x32`).
+  - **`ak4452audio`** (`hw:ak4452audio,0`, `hw:ak4452audio,1`) — `SSI2 -> AK4452 #0 + AK5386VT` (clock provider) and `SSI3 -> AK4452 #1 + AK5386VT` (strictly clock consumer of `SSI2` via AUDMUX port 7 -> port 2).
+- **Open ALSA Devices by Card ID (Not Card Index):** Always open **`hw:ak4458audio,0`**, **`hw:ak4452audio,0`**, and **`hw:ak4452audio,1`** by card ID rather than hardcoded numeric card indices (`hw:0,0` / `hw:1,0`), since probe order can vary. Do not call `snd_pcm_link()`, and tear down Triple-SSI streams slave-first (`RED-09`: `pcmC1D1c -> pcmC1D1p -> pcmC1D0c -> pcmC1D0p -> pcmC0D0p`).
+
+### 5.2 USB-A Host vs. USB-B Device Mapping
+
+- **Front USB-A Stick Port (`&usbotg`):** Mapped to the i.MX6Q OTG core (`0x02184000`, `dr_mode = "host"`, `disable-over-current`). `&usbh1` (`0x02184200`) configures `IC502` (`TPS2557DRB`) `USBPWR_EN` (`GPIO4_IO15`) and `USBPWR_OC` (`GPIO4_IO14`, retained on `pinctrl_usbh1` with `disable-over-current`).
+- **Rear USB-B Computer Port (Epson `S2R72V27`):** Wired to the external **Epson `S2R72V27`** (`IC4100`) USB device controller on the 16-bit **EIM** bus (`stock s1r72v27`), **not** i.MX OTG ConfigFS — so setting `&usbotg` to `host` has zero conflict with rear USB-B device mode.
+
+### 5.3 Optional Interactive `eth0` SSH Setup
+
+The default [`initramfs/build-initramfs.sh`](initramfs/build-initramfs.sh) builds static `/init` (`stage3_init.c`) and the diagnostic CLI tools (`sp16-fb-postcode`, `sp16-ramoops-probe`, `sp16-rt-tune`, `sp16-dsf-probe`, `sp16-wdt-keeper`). To embed an interactive shell and key-only SSH server inside `zImage-sp16-dtb`:
 
 1. Supply static 32-bit ARM EABI (`armhf`) binaries for BusyBox and Dropbear (`dropbearmulti` / `dropbear`):
    ```sh
@@ -131,7 +154,7 @@ Execute stages sequentially on the SP-16, verifying each stage before advancing:
    ```
 3. **Stage 2 (Zero-UART Watchdog & `ramoops` Verification):** Run with `SP16_WDT_TIMEOUT_SEC=60` and `SP16_RAMOOPS_PROBE=1`, confirm `/dev/fb0` bands, verify `<= 60 s` `WDOG1` reset back to unmodified stock `v1.60`, and validate `0x4FF00000` retention — follow [`docs/01-bringup/STAGE2-ZERO-UART-RUNBOOK.md`](docs/01-bringup/STAGE2-ZERO-UART-RUNBOOK.md).
 4. **Stage 3 (Mainline `6.12.120-sp16` + `eth0` SSH):** Launch `zImage-sp16-dtb`, observe `/dev/fb0` transition to Band `5` (`Green`), and log in over `eth0` (`LAN8720A-CP` RMII) — follow [`docs/01-bringup/STAGE3-MAINLINE-6-12-RUNBOOK.md`](docs/01-bringup/STAGE3-MAINLINE-6-12-RUNBOOK.md).
-5. **Stage 4–5 (RT SLA & Peripherals):** Certify `cyclictest` `p99 < 150 us`, `etnaviv` DRM/KMS, Triple-SSI `22.5792 MHz` audio (`RED-09`), and `spidev`/`libgpiod`/`UART2` — follow [`docs/01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md`](docs/01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md).
+5. **Stage 4–5 (RT SLA & Peripherals):** Certify `cyclictest` `p99 < 150 us`, `etnaviv` DRM/KMS, Triple-SSI `45.1584 MHz` (`anaclk1`) audio (`hw:ak4458audio,0` / `hw:ak4452audio,0`/`1`, `RED-09`), and `spidev`/`libgpiod`/`UART2` — follow [`docs/01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md`](docs/01-bringup/STAGE4-5-PERIPHERALS-RT-RUNBOOK.md).
 
 ---
 
@@ -164,3 +187,12 @@ Execute stages sequentially on the SP-16, verifying each stage before advancing:
 If any experiment stalls or you wish to return to Pioneer DJ stock `v1.60`:
 1. If `SP16_WDT_TIMEOUT_SEC=60` was armed, wait **`<= 60 s`** for `imx2-wdt` (`WDOG1` `0x020BC000`) to reset the unit automatically.
 2. Otherwise disconnect the `12 V` DC power adapter, **unplug the USB stick**, and power the SP-16 back on — stock `U-Boot 2009.08` boots unmodified `mtd3` NAND `v1.60` immediately.
+
+---
+
+## 8. Related Documentation
+
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Branching, 10-job CI/CD, CD auto-merge, and contributor workflow
+- [`SECURITY.md`](SECURITY.md) — Hardware survival traps, CI/CD security model, and vulnerability reporting
+- [`docs/DEV-GROUP-ROADMAP.md`](docs/DEV-GROUP-ROADMAP.md) — Shared `sp16-hal` (`6.12`-only), `sp16boot`, and driver workstreams for **SP16:LIVE**, **DriftOS**, and **Ember16 / sp16-app**
+- [`docs/HIL-WAVE7-REPORT.md`](docs/HIL-WAVE7-REPORT.md) — Physical SP-16 HIL telemetry and silicon root causes
