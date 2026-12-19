@@ -119,6 +119,9 @@ chmod 0755 "$ROOTFS_DIR/bin/sp16-audio-snapshot"
     -o "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
 chmod 0755 "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
 
+cp "$SCRIPT_DIR/rt_audio/sp16-audio-irqs" "$ROOTFS_DIR/bin/sp16-audio-irqs"
+chmod 0755 "$ROOTFS_DIR/bin/sp16-audio-irqs"
+
 # Boot contract 0.2 app start: WDOG1 keeper and splash (BMP -> /dev/fb0)
 "$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
     "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" \
