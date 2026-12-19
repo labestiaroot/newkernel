@@ -16,3 +16,5 @@
 0021-dma-imx-sdma-count-cyclic-faults.patch
 0025-dma-imx-sdma-guard-cyclic-completion.patch
 0028-alsa-avoid-common-period-divisions.patch
+
+# ALSA cyclic callbacks and pointer reporting
