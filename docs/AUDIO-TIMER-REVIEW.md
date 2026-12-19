@@ -1,19 +1,19 @@
 # Audio driver merge and timer review, 19 December 2026
 
-**Ready for code review. Hold the merge.** Keep ring retention, caller-local timers, forced CPU 1 IRQ routing and strict FIFO prefill opt-in. Nothing here qualifies physical audio continuity, sustainable DSP load, power consumption, or thermal headroom.
+**Review and validation record.** Keep ring retention, caller-local timers, forced CPU 1 IRQ routing and strict FIFO prefill opt-in. Nothing here qualifies physical audio continuity, sustainable DSP load, power consumption, or thermal headroom.
 
 This review supersedes the integration order in the [restart review](AUDIO-RESTART-REVIEW.md) and [sustained audio review](AUDIO-SUSTAIN-REVIEW.md). Their results remain tied to the builds named there.
 
 ## Rehearsal
 
-The combined build of 32 code, QA and tools PRs uses Linux 6.12.120 on main `849806e5`. [Final CI](https://github.com/labestiaroot/newkernel/actions/runs/50522347405) uses commit `09de4b0b`, tree `f61cd84c30000f1ec671c55fcc54f99f1b2cb64f`. #64 carries these notes separately. The integration branches are verification builds only. Keep every PR on hold.
+The combined build of 32 code, QA and tools PRs uses Linux 6.12.120 on main `849806e5`. [Final CI](https://github.com/labestiaroot/newkernel/actions/runs/50522347405) uses commit `09de4b0b`, tree `f61cd84c30000f1ec671c55fcc54f99f1b2cb64f`. #64 carries these notes separately. The integration branches are verification builds only. The results are tied to this rehearsal.
 
 Two earlier CI builds passed artifact certification and QEMU smoke. [Idle dynticks](https://github.com/labestiaroot/newkernel/actions/runs/50519127997) used tree `cf2b815b`, base `61d67abd` and #40 at `3eecc119`. [GPU gating](https://github.com/labestiaroot/newkernel/actions/runs/50521440689) added #36 from main with the refreshed #40, tree `78477ee4`. The difference from the latter to the final build is patch 0019 and the two optional shutdown test files.
 
 * Use the rows below in numerical order for a three-way rehearsal, retaining parent ancestry. Each row combined locally without a manual edit. The resulting series applied all 38 patches at zero fuzz. Earlier layouts collided at the end of the series and moving 0029 ahead of 0025 failed on cyclic validation. Keep those dependencies even when cherry-picking.
 * #40 retains the SPI CS-per-word, MMDC and PU patches. Place 0019 ahead of 0021. #65 has its own insertion point. #48 stages the IRQ tool alongside the keeper and splash. The optional route runs after the stage 3 mount check, before app and plain startup diverge. The boot flag is absent by default.
 * For squash merges, refresh each dependent branch against its landed parent and retarget it before review. Re-run tests on the actual resulting commit. The tree below includes experiments that can be held back independently.
-* The repository auto-merge workflow honors `do-not-merge`. Retain it pending an explicit decision, including after retargeting. Readiness here means the code is available for review.
+* The repository auto-merge workflow honors `do-not-merge`. Holds were applied during the review. This was the merge plan at the time of the rehearsal.
 
 ## Follow the seven timer events
 

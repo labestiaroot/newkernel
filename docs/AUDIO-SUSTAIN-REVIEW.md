@@ -132,4 +132,4 @@ The [snapshot utility](https://github.com/labestiaroot/newkernel/blob/54d655fe5a
 | Power and temperature | Record ambient conditions, actual clock, power draw, zone mode, trips and bindings at idle and throughout the same sustained load. Reject invalid sensor data, a disabled zone or a reached trip. Compare usable DSP throughput at the same thermal conditions and audio quality. A short run cannot establish thermal equilibrium. |
 | Broader driver review | Keep the earlier board, panel, storage, startup and shutdown checks open. Confirm safe handover and failure handling independently. The linked inventory cannot certify every driver or substitute for hardware operation. |
 
-The review branch contains the findings. The kernel, diagnostic and test changes remain on their individual PR branches. No merge to main, firmware installation, persistent device change or release was performed.
+At the time of this review, the kernel, diagnostic and test changes remained on their individual PR branches. No firmware installation, persistent device change or release was performed.
