@@ -449,6 +449,24 @@
 	};
 };
 
+/*
+ * Cortex-A9 PMU: i.MX6Q wires the four cores' PMU interrupts into ONE SPI
+ * (94). With one SPI and no interrupt-affinity, arm_pmu_platform gives the
+ * PMU to CPU 0 only, so hardware counters on cores 1-3 (the audio threads)
+ * read "<not counted>". Without an interrupt the PMU covers every CPU for
+ * counting (perf stat); sampling on hardware events is then unsupported
+ * (cpu-clock sampling is unaffected).
+ */
+&pmu {
+	/delete-property/ interrupts;
+	/delete-property/ interrupt-parent;
+};
+
+/* DDR automatic power saving off, as stock leaves it (kernel/patches/0017) */
+&mmdc0 {
+	pioneer,mmdc-no-power-saving;
+};
+
 &gpu_3d {
 	/delete-property/ power-domains;
 	status = "disabled";

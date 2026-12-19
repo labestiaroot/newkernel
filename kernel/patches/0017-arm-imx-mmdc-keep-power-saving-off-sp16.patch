@@ -1,0 +1,24 @@
+From: sp16 <sp16@localhost>
+Subject: ARM: imx: mmdc: keep DDR automatic power saving off when the DT asks (stock SP-16 setting)
+
+Stock (3.0.101) leaves MMDC0 MAPSR.PSD = 1 (automatic power saving disabled, read on the unit: 0x00001067); 6.12's
+imx_mmdc_probe clears PSD, so the DDR enters power saving when idle and wakes on the next access (MAPSR 0x00001046
+on 6.12). With "pioneer,mmdc-no-power-saving" on the mmdc node PSD is set instead.
+
+--- a/arch/arm/mach-imx/mmdc.c	2026-12-19 01:31:30.520560088 +0000
++++ b/arch/arm/mach-imx/mmdc.c	2026-12-19 01:31:30.527713338 +0000
+@@ -571,9 +571,12 @@
+ 
+ 	reg = mmdc_base + MMDC_MAPSR;
+ 
+-	/* Enable automatic power saving */
++	/* Enable automatic power saving (sp16: keep it off, as stock, when the DT asks) */
+ 	val = readl_relaxed(reg);
+-	val &= ~(1 << BP_MMDC_MAPSR_PSD);
++	if (of_property_read_bool(np, "pioneer,mmdc-no-power-saving"))
++		val |= (1 << BP_MMDC_MAPSR_PSD);
++	else
++		val &= ~(1 << BP_MMDC_MAPSR_PSD);
+ 	writel_relaxed(val, reg);
+ 
+ 	err = imx_mmdc_perf_init(pdev, mmdc_base, mmdc_ipg_clk);
