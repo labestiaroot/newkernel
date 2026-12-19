@@ -1,0 +1,86 @@
+Subject: ALSA: pcm: trim DMA period work and avoid empty wakeups
+
+Save the byte geometry passed to DMA at each start instead of
+recomputing it on every period. Preserve software pointer updates
+for users of the no-residue API.
+
+Avoid locking an empty poll queue. Use the barrier paired with
+poll_wait(), keeping blocking I/O, threshold checks and XRUNs
+unchanged. Avoid calling snd_kill_fasync() with a null listener.
+
+---
+diff --git a/sound/core/pcm_dmaengine.c b/sound/core/pcm_dmaengine.c
+--- a/sound/core/pcm_dmaengine.c
++++ b/sound/core/pcm_dmaengine.c
+@@ -24,6 +24,8 @@
+ 	dma_cookie_t cookie;
+ 
+ 	unsigned int pos;
++	size_t period_bytes;
++	size_t buffer_bytes;
+ };
+ 
+ static inline struct dmaengine_pcm_runtime_data *substream_to_prtd(
+@@ -137,8 +139,8 @@
+ 	struct snd_pcm_substream *substream = arg;
+ 	struct dmaengine_pcm_runtime_data *prtd = substream_to_prtd(substream);
+ 
+-	new_pos = prtd->pos + snd_pcm_lib_period_bytes(substream);
+-	if (new_pos >= snd_pcm_lib_buffer_bytes(substream))
++	new_pos = prtd->pos + prtd->period_bytes;
++	if (new_pos >= prtd->buffer_bytes)
+ 		new_pos = 0;
+ 	prtd->pos = new_pos;
+ 
+@@ -158,11 +160,13 @@
+ 	if (!substream->runtime->no_period_wakeup)
+ 		flags |= DMA_PREP_INTERRUPT;
+ 
++	/* The geometry is fixed for the lifetime of this cyclic transfer. */
+ 	prtd->pos = 0;
++	prtd->period_bytes = snd_pcm_lib_period_bytes(substream);
++	prtd->buffer_bytes = snd_pcm_lib_buffer_bytes(substream);
+ 	desc = dmaengine_prep_dma_cyclic(chan,
+ 		substream->runtime->dma_addr,
+-		snd_pcm_lib_buffer_bytes(substream),
+-		snd_pcm_lib_period_bytes(substream), direction, flags);
++		prtd->buffer_bytes, prtd->period_bytes, direction, flags);
+ 
+ 	if (!desc)
+ 		return -ENOMEM;
+diff --git a/sound/core/pcm_lib.c b/sound/core/pcm_lib.c
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -228,8 +228,11 @@
+ 	if (runtime->twake) {
+ 		if (avail >= runtime->twake)
+ 			wake_up(&runtime->tsleep);
+-	} else if (avail >= runtime->control->avail_min)
+-		wake_up(&runtime->sleep);
++	} else if (avail >= runtime->control->avail_min) {
++		/* Pairs with poll_wait() before the poller's availability test. */
++		if (wq_has_sleeper(&runtime->sleep))
++			wake_up(&runtime->sleep);
++	}
+ 	return 0;
+ }
+ 
+@@ -1902,6 +1905,7 @@
+ void snd_pcm_period_elapsed_under_stream_lock(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_pcm_runtime *runtime;
++	struct snd_fasync *fasync;
+ 
+ 	if (PCM_RUNTIME_CHECK(substream))
+ 		return;
+@@ -1916,7 +1920,9 @@
+ 		snd_timer_interrupt(substream->timer, 1);
+ #endif
+  _end:
+-	snd_kill_fasync(runtime->fasync, SIGIO, POLL_IN);
++	fasync = READ_ONCE(runtime->fasync);
++	if (unlikely(fasync))
++		snd_kill_fasync(fasync, SIGIO, POLL_IN);
+ }
+ EXPORT_SYMBOL(snd_pcm_period_elapsed_under_stream_lock);
+ 
