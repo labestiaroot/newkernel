@@ -23,8 +23,121 @@ jobs:
       has_loader: ${{ steps.wave-gates.outputs.has_loader }}
       has_kernel: ${{ steps.wave-gates.outputs.has_kernel }}
       has_qemu_smoke: ${{ steps.wave-gates.outputs.has_qemu_smoke }}
+      run_stock_and_loader: ${{ steps.path-gates.outputs.run_stock_and_loader }}
+      run_kernel_6_12: ${{ steps.path-gates.outputs.run_kernel_6_12 }}
+      run_sanitizers: ${{ steps.path-gates.outputs.run_sanitizers }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Detect changed domains for CI path filtering
+        id: path-gates
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def out(key, value):
+              val = "true" if value else "false"
+              print(f"{key}={val}")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}={val}\n")
+
+          def summary(lines):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(lines) + "\n")
+
+          def set_all(value, reason):
+              for key in ("run_stock_and_loader", "run_kernel_6_12", "run_sanitizers"):
+                  out(key, value)
+              lines = [
+                  "### CI path gates",
+                  f"- Changed files: **unknown**",
+                  f"- run_stock_and_loader: **{str(value).lower()}**",
+                  f"- run_kernel_6_12: **{str(value).lower()}**",
+                  f"- run_sanitizers: **{str(value).lower()}**",
+                  f"- Reason: {reason}",
+              ]
+              print("\n".join(lines))
+              summary(lines)
+
+          def main():
+              event = os.environ.get("EVENT_NAME", "")
+              if event != "pull_request":
+                  set_all(True, f"event `{event}` is not pull_request")
+                  return
+
+              repo = os.environ.get("REPO", "")
+              pr_number = os.environ.get("PR_NUMBER", "")
+              if not repo or not pr_number:
+                  set_all(True, "missing pull request context")
+                  return
+
+              try:
+                  result = subprocess.run(
+                      ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_number}/files"],
+                      check=True,
+                      capture_output=True,
+                      text=True,
+                  )
+                  pages = json.loads(result.stdout)
+                  files = []
+                  for page in pages:
+                      if isinstance(page, list):
+                          for item in page:
+                              if isinstance(item, dict):
+                                  name = item.get("filename")
+                                  if isinstance(name, str) and name:
+                                      files.append(name)
+              except Exception as exc:
+                  print(f"path-gates fallback (API/error): {exc}", file=sys.stderr)
+                  set_all(True, "gh api error; fail-safe run all heavy jobs")
+                  return
+
+              stock_re = re.compile(r"^(stock-kbuild/|loader/|stub/|bootmenu-app/|\.github/workflows/ci\.yml|VERSION)")
+              kernel_re = re.compile(r"^(kernel/|initramfs/|bootmenu-app/|tests/qemu-smoke\.sh|\.github/workflows/ci\.yml|VERSION)")
+              san_re = re.compile(r"^(loader/|stub/|initramfs/|\.github/workflows/ci\.yml)")
+              san_suffixes = (".c", ".h", "Makefile")
+
+              run_stock_and_loader = any(stock_re.match(name) for name in files)
+              run_kernel_6_12 = any(kernel_re.match(name) for name in files)
+              run_sanitizers = any(san_re.match(name) or name.endswith(san_suffixes) for name in files)
+
+              out("run_stock_and_loader", run_stock_and_loader)
+              out("run_kernel_6_12", run_kernel_6_12)
+              out("run_sanitizers", run_sanitizers)
+
+              lines = [
+                  "### CI path gates",
+                  f"- Changed files: **{len(files)}**",
+                  f"- run_stock_and_loader: **{str(run_stock_and_loader).lower()}**",
+                  f"- run_kernel_6_12: **{str(run_kernel_6_12).lower()}**",
+                  f"- run_sanitizers: **{str(run_sanitizers).lower()}**",
+              ]
+              print("\n".join(lines))
+              summary(lines)
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as exc:
+                  print(f"path-gates ultimate fallback: {exc}", file=sys.stderr)
+                  out_path = os.environ.get("GITHUB_OUTPUT")
+                  if out_path:
+                      with open(out_path, "a", encoding="utf-8") as fh:
+                          for key in ("run_stock_and_loader", "run_kernel_6_12", "run_sanitizers"):
+                              fh.write(f"{key}=true\n")
+                  sys.exit(0)
+          PY
 
       - name: Verify VERSION and CHANGELOG
         run: |
@@ -121,6 +234,7 @@ jobs:
   sanitizers:
     name: ASan + UBSan C99 (${{ matrix.compiler }})
     needs: [lint, cleanroom]
+    if: needs.lint.outputs.run_sanitizers == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -174,7 +288,7 @@ jobs:
   stock-kbuild:
     name: Wave 1 Stock 3.0.101 kbuild
     needs: [lint, cleanroom]
-    if: needs.lint.outputs.has_stock_kbuild == 'true'
+    if: needs.lint.outputs.has_stock_kbuild == 'true' && needs.lint.outputs.run_stock_and_loader == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -263,7 +377,7 @@ jobs:
   kernel-6-12:
     name: Wave 4 Mainline 6.12 LTS kernel & DTB
     needs: [lint, cleanroom]
-    if: needs.lint.outputs.has_kernel == 'true'
+    if: needs.lint.outputs.has_kernel == 'true' && needs.lint.outputs.run_kernel_6_12 == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -271,6 +385,8 @@ jobs:
       CCACHE_NOHASHDIR: '1'
       CCACHE_BASEDIR: /tmp/sp16-nk-work
       CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '6'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install ARMv7 hard-float toolchain and kernel build dependencies
