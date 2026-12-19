@@ -39,6 +39,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
         run: |
           python3 - <<'PY'
           import json
@@ -75,62 +77,107 @@ jobs:
 
           def main():
               event = os.environ.get("EVENT_NAME", "")
-              if event != "pull_request":
-                  set_all(True, f"event `{event}` is not pull_request")
+              if event not in ("pull_request", "push"):
+                  set_all(True, f"event {event} runs full certification")
                   return
-
-              repo = os.environ.get("REPO", "")
-              pr_number = os.environ.get("PR_NUMBER", "")
-              if not repo or not pr_number:
-                  set_all(True, "missing pull request context")
-                  return
-
-              base_sha = os.environ.get("BASE_SHA", "")
-              head_sha = os.environ.get("HEAD_SHA", "")
 
               files = None
-              try:
-                  result = subprocess.run(
-                      ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_number}/files"],
-                      check=True,
-                      capture_output=True,
-                      text=True,
-                  )
-                  pages = json.loads(result.stdout)
-                  files = []
-                  for page in pages:
-                      if isinstance(page, list):
-                          for item in page:
-                              if isinstance(item, dict):
-                                  name = item.get("filename")
-                                  if isinstance(name, str) and name:
-                                      files.append(name)
-              except Exception as exc:
-                  print(f"path-gates gh api failed, trying git diff fallback: {exc}", file=sys.stderr)
 
-              if files is None:
-                  # gh api failed (403/timeout/parse): fall back to a shallow
-                  # BASE_SHA..HEAD_SHA git diff before failing safe.
+              if event == "pull_request":
+                  repo = os.environ.get("REPO", "")
+                  pr_number = os.environ.get("PR_NUMBER", "")
+                  if not repo or not pr_number:
+                      set_all(True, "missing pull request context")
+                      return
+
+                  base_sha = os.environ.get("BASE_SHA", "")
+                  head_sha = os.environ.get("HEAD_SHA", "")
+
                   try:
-                      if not base_sha or not head_sha:
-                          raise RuntimeError("missing BASE_SHA or HEAD_SHA")
-                      subprocess.run(
-                          ["git", "fetch", "--no-tags", "--depth=1", "origin", base_sha, head_sha],
-                          check=False,
-                          capture_output=True,
-                          text=True,
-                      )
-                      diff = subprocess.run(
-                          ["git", "diff", "--name-only", base_sha, head_sha],
+                      result = subprocess.run(
+                          ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_number}/files"],
                           check=True,
                           capture_output=True,
                           text=True,
                       )
-                      files = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
-                      print(f"path-gates git diff fallback: {len(files)} changed file(s)", file=sys.stderr)
+                      pages = json.loads(result.stdout)
+                      files = []
+                      for page in pages:
+                          if isinstance(page, list):
+                              for item in page:
+                                  if isinstance(item, dict):
+                                      name = item.get("filename")
+                                      if isinstance(name, str) and name:
+                                          files.append(name)
                   except Exception as exc:
-                      print(f"path-gates git diff fallback failed: {exc}", file=sys.stderr)
-                      set_all(True, "gh api and git diff error; fail-safe run all heavy jobs")
+                      print(f"path-gates gh api failed, trying git diff fallback: {exc}", file=sys.stderr)
+
+                  if files is None:
+                      # gh api failed (403/timeout/parse): fall back to a shallow
+                      # BASE_SHA..HEAD_SHA git diff before failing safe.
+                      try:
+                          if not base_sha or not head_sha:
+                              raise RuntimeError("missing BASE_SHA or HEAD_SHA")
+                          subprocess.run(
+                              ["git", "fetch", "--no-tags", "--depth=1", "origin", base_sha, head_sha],
+                              check=False,
+                              capture_output=True,
+                              text=True,
+                          )
+                          diff = subprocess.run(
+                              ["git", "diff", "--name-only", base_sha, head_sha],
+                              check=True,
+                              capture_output=True,
+                              text=True,
+                          )
+                          files = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
+                          print(f"path-gates git diff fallback: {len(files)} changed file(s)", file=sys.stderr)
+                      except Exception as exc:
+                          print(f"path-gates git diff fallback failed: {exc}", file=sys.stderr)
+                          set_all(True, "gh api and git diff error; fail-safe run all heavy jobs")
+                          return
+
+              elif event == "push":
+                  push_before = os.environ.get("PUSH_BEFORE", "")
+                  push_after = os.environ.get("PUSH_AFTER", "")
+                  if not push_after:
+                      push_after = "HEAD"
+                  zero_sha = "0" * 40
+                  try:
+                      if not push_before or push_before == zero_sha:
+                          # Branch creation (or unavailable before-sha): diff the
+                          # pushed commit itself against its parent(s).
+                          subprocess.run(
+                              ["git", "fetch", "--no-tags", "--depth=1", "origin", push_after],
+                              check=False,
+                              capture_output=True,
+                              text=True,
+                          )
+                          diff = subprocess.run(
+                              ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", push_after],
+                              check=True,
+                              capture_output=True,
+                              text=True,
+                          )
+                      else:
+                          # ignore fetch errors: refs may already be local
+                          subprocess.run(
+                              ["git", "fetch", "--no-tags", "--depth=1", "origin", push_before, push_after],
+                              check=False,
+                              capture_output=True,
+                              text=True,
+                          )
+                          diff = subprocess.run(
+                              ["git", "diff", "--name-only", push_before, push_after],
+                              check=True,
+                              capture_output=True,
+                              text=True,
+                          )
+                      files = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
+                      print(f"path-gates push diff: {len(files)} changed file(s)", file=sys.stderr)
+                  except Exception as exc:
+                      print(f"path-gates push git diff failed: {exc}", file=sys.stderr)
+                      set_all(True, "push git diff error; fail-safe run all heavy jobs")
                       return
 
               stock_re = re.compile(r"^(stock-kbuild/|loader/|stub/|bootmenu-app/|\.github/workflows/ci\.yml|VERSION)")
