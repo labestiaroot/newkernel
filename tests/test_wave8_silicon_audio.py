@@ -554,11 +554,15 @@ class TestWave8PatchesConfig(unittest.TestCase):
             "CONFIG_SND_SOC_FSL_SSI",
             "CONFIG_SND_SOC_IMX_AUDMUX",
             "CONFIG_PREEMPT",
-            "CONFIG_NO_HZ_FULL",
+            "CONFIG_NO_HZ_IDLE",
             "CONFIG_DRM_PANEL_LVDS",
         ]
         for key in required_y:
             self.assertEqual(config.get(key), "y", f"{key} not enabled")
+        # PR #31: idle dynticks only (NO_HZ_FULL made every syscall pay for
+        # context tracking); see tests/test_config_dynticks.py.
+        self.assertIn("CONFIG_NO_HZ_FULL", config)
+        self.assertIsNone(config["CONFIG_NO_HZ_FULL"])
 
         mtd_val = config.get("CONFIG_MTD")
         self.assertNotIn(mtd_val, ("y", "m"), "CONFIG_MTD must not be enabled (ZERO-FLASH)")
