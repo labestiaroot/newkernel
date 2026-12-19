@@ -16,3 +16,4 @@
 0025-dma-imx-sdma-guard-cyclic-completion.patch
 0028-alsa-avoid-common-period-divisions.patch
 0037-dma-imx-sdma-reuse-synchronized-ssi-rings.patch
+0041-dma-imx-sdma-allow-local-ssi-drain-timer.patch
