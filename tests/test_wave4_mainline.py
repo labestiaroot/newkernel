@@ -563,6 +563,7 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
 
         with robust_tempdir() as sandbox:
             missing_img = sandbox / "does-not-exist-zImage"
+            before = snapshot_tree(sandbox), set(sandbox.rglob("*"))
             fail_proc = POSIX.run(
                 [
                     "sh",
@@ -574,6 +575,7 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
             )
             self.assertEqual(fail_proc.returncode, 1)
             self.assertIn("not found", fail_proc.stderr)
+            self.assertEqual((snapshot_tree(sandbox), set(sandbox.rglob("*"))), before)
 
     @contextlib.contextmanager
     def _mock_qemu(self) -> Iterator[tuple[Path, Path, dict[str, str]]]:
@@ -592,6 +594,7 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
                         "#!/bin/sh",
                         'printf "%s\\n" "$@" > "$MOCK_QEMU_ARGS"',
                         'printf "%s\\n" "$MOCK_QEMU_CONSOLE"',
+                        'if [ -n "$MOCK_QEMU_RC" ]; then exit "$MOCK_QEMU_RC"; fi',
                         'printf "%s\\n" \\',
                         '  "Linux version 6.12.120-sp16" \\',
                         '  "Machine model: Pioneer DJ TORAIZ SP-16 (DWX3864)" \\',
@@ -642,11 +645,13 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
             self.assertIn("-append", argv_lines)
             append_val = argv_lines[argv_lines.index("-append") + 1]
             self.assertIn("drm_kms_helper.fbdev_emulation=0", append_val)
+            self.assertEqual(append_val.split().count("threadirqs"), 1)
             self.assertNotIn("initcall_blacklist", append_val)
             self.assertEqual(
                 hashlib.sha256(dummy_img.read_bytes()).hexdigest(), before_img_sha
             )
 
+            before = snapshot_tree(dummy_img.parent), set(dummy_img.parent.rglob("*"))
             fail_env = dict(env_vars, MOCK_QEMU_OMIT_PASS="1")
             fail_proc = POSIX.run(
                 [
@@ -660,6 +665,57 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
             )
             self.assertEqual(fail_proc.returncode, 1)
             self.assertIn("missing console milestone: SP16_QEMU_SMOKE_PASS", fail_proc.stderr)
+            self.assertEqual((snapshot_tree(dummy_img.parent), set(dummy_img.parent.rglob("*"))), before)
+
+    def test_qemu_smoke_forces_irqs_with_appended_and_explicit_dtb(self) -> None:
+        with self._mock_qemu() as (image, args_log, env):
+            kernel = bytearray(64)
+            struct.pack_into("<III", kernel, 0x24, 0x016F2818, 0, len(kernel))
+            dtb = image.with_suffix(".dtb")
+            dtb.write_bytes(struct.pack(">II", 0xD00DFEED, 8))
+            command = ["sh", POSIX.to_posix(QEMU_SMOKE_SCRIPT), "--image", POSIX.to_posix(image)]
+            for explicit in (False, True):
+                with self.subTest(explicit=explicit):
+                    image.write_bytes(kernel if explicit else kernel + dtb.read_bytes())
+                    extra = ["--dtb", POSIX.to_posix(dtb)] if explicit else []
+                    proc = POSIX.run(command + extra, env_vars=env, cwd=image.parent)
+                    self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                    args = args_log.read_text(encoding="utf-8").splitlines()
+                    self.assertIn("-dtb", args)
+                    boot = args[args.index("-append") + 1].split()
+                    self.assertEqual(boot.count("threadirqs"), 1)
+                    self.assertIn("sp16_qemu_smoke=1", boot)
+                    self.assertIn("earlycon", boot)
+
+    def test_qemu_smoke_retains_early_forced_irq_warning_and_timeout_console(self) -> None:
+        with self._mock_qemu() as (image, _, env):
+            sandbox = image.parent
+            command = ["sh", POSIX.to_posix(QEMU_SMOKE_SCRIPT), "--image", POSIX.to_posix(image)]
+            warning = "WARNING: CPU: 0 PID: 0 at arch/arm/mm/mmu.c:407 __patch_text_real+0x90/0xf0"
+            caller = "static_key_enable from setup_forced_irqthreads+0x10/0x18"
+            end = "---[ end trace 0000000000000000 ]---"
+            # A separate warning and a later, unrelated log mentioning the routine are benign.
+            benign = f"{warning}\n{end}\n{caller}"
+            ok = POSIX.run(command, env_vars=dict(env, MOCK_QEMU_CONSOLE=benign), cwd=sandbox)
+            self.assertEqual(ok.returncode, 0, msg=ok.stdout + ok.stderr)
+
+            trace = f"{warning}\n__patch_text_real from patch_text_stop_machine+0x10/0x18\n{caller}\n{end}"
+            for status, diagnostic, message in (
+                ("", "forced IRQ setup warning", trace),
+                ("", "forced IRQ setup warning", "WARNING: CPU: 0 at setup_forced_irqthreads+0x10/0x18"),
+                ("124", "timed out", trace),
+            ):
+                with self.subTest(status=status, message=message):
+                    console = message + "\n" + "more output\n" * 65 + "last serial message"
+                    case = dict(env, MOCK_QEMU_RC=status, MOCK_QEMU_CONSOLE=console)
+                    before = snapshot_tree(sandbox), set(sandbox.rglob("*"))
+                    fail = POSIX.run(command, env_vars=case, cwd=sandbox)
+                    self.assertEqual((snapshot_tree(sandbox), set(sandbox.rglob("*"))), before)
+                    self.assertEqual(fail.returncode, 1, msg=fail.stdout + fail.stderr)
+                    self.assertIn(diagnostic, fail.stderr)
+                    self.assertIn(message, fail.stderr)
+                    self.assertIn("last serial message", fail.stderr)
+                    self.assertNotIn("qemu-smoke PASS", fail.stdout)
 
     def test_qemu_smoke_rejects_rcu_failures_despite_all_milestones(self) -> None:
         with self._mock_qemu() as (image, _, env):

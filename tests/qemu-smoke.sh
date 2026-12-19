@@ -57,12 +57,13 @@ if [ -n "$DTB_PATH" ] && [ ! -f "$DTB_PATH" ]; then
 fi
 
 TMP_DIR=$(mktemp -d)
-LOG_FILE=$(mktemp)
+LOG_FILE="$TMP_DIR/console"
 cleanup() {
-    rm -f "$LOG_FILE"
-    rm -rf "$TMP_DIR"
+    rm -f "$LOG_FILE" "$TMP_DIR/zImage" "$TMP_DIR/sp16.dtb"
+    rmdir "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'if [ -s "$LOG_FILE" ]; then cat "$LOG_FILE" >&2; fi; exit 1' INT TERM
 
 QEMU_KERNEL="$IMAGE"
 QEMU_DTB=""
@@ -75,7 +76,7 @@ else
         echo "qemu-smoke: python3 is required to inspect zImage header when --dtb is not provided" >&2
         exit 1
     fi
-    SPLIT_RESULT=$(python3 -c '
+    SPLIT_RESULT=$(python3 - "$IMAGE" "$TMP_DIR" <<'PY'
 import struct, sys
 
 image_path = sys.argv[1]
@@ -111,7 +112,8 @@ if len(data) > zsize:
         sys.exit(0)
 
 print("needs-dtb")
-' "$IMAGE" "$TMP_DIR") || {
+PY
+    ) || {
         echo "qemu-smoke: failed to inspect kernel image header" >&2
         exit 1
     }
@@ -135,23 +137,37 @@ print("needs-dtb")
     esac
 fi
 
-QEMU_RC=0
+# QEMU replaces /chosen/bootargs. Exercise early forced IRQ setup on every
+# smoke boot without importing the board's isolation or affinity policy.
+set -- -M sabrelite -m 1024 -smp 4 -kernel "$QEMU_KERNEL"
 if [ -n "$QEMU_DTB" ]; then
-    timeout 60 qemu-system-arm -M sabrelite -m 1024 -smp 4 \
-        -kernel "$QEMU_KERNEL" \
-        -dtb "$QEMU_DTB" \
-        -append "console=ttymxc0,115200 earlycon drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1" \
-        -nographic -no-reboot -monitor none -serial stdio >"$LOG_FILE" 2>&1 || QEMU_RC=$?
-else
-    timeout 60 qemu-system-arm -M sabrelite -m 1024 -smp 4 \
-        -kernel "$QEMU_KERNEL" \
-        -append "console=ttymxc0,115200 earlycon drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1" \
-        -nographic -no-reboot -monitor none -serial stdio >"$LOG_FILE" 2>&1 || QEMU_RC=$?
+    set -- "$@" -dtb "$QEMU_DTB"
 fi
 
+QEMU_RC=0
+timeout 60 qemu-system-arm "$@" \
+    -append "console=ttymxc0,115200 earlycon threadirqs drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1" \
+    -nographic -no-reboot -monitor none -serial stdio >"$LOG_FILE" 2>&1 || QEMU_RC=$?
+
 if [ "$QEMU_RC" -ne 0 ]; then
-    echo "qemu-smoke: FAIL (qemu-system-arm exited $QEMU_RC)" >&2
-    tail -n 60 "$LOG_FILE" >&2 || true
+    if [ "$QEMU_RC" -eq 124 ]; then
+        echo "qemu-smoke: FAIL (timed out after 60 seconds)" >&2
+    else
+        echo "qemu-smoke: FAIL (qemu-system-arm exited $QEMU_RC)" >&2
+    fi
+    cat "$LOG_FILE" >&2
+    exit 1
+fi
+
+# A warning can occur well before /init and still allow all milestones.
+# Match the forcing routine itself or its presence in the ARM patch trace.
+if ! LC_ALL=C awk '
+    /WARNING:/ { patch = /__patch_text_real/ }
+    /---\[ end trace/ { patch = 0 }
+    (patch || /WARNING:/) && /(^|[[:space:]])setup_forced_irqthreads([^[:alnum:]_]|$)/ { exit 1 }
+' "$LOG_FILE"; then
+    echo "qemu-smoke: FAIL (forced IRQ setup warning)" >&2
+    cat "$LOG_FILE" >&2
     exit 1
 fi
 
