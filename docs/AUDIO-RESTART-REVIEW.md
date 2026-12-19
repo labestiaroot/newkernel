@@ -1,5 +1,7 @@
 # SP-16 audio driver review, 19 December 2026
 
+The [sustained audio and thermal review](AUDIO-SUSTAIN-REVIEW.md) continues this series through #72, with the updated kernel map, paired restarts and remaining hardware gates.
+
 **Keep the candidate in review.** In these QEMU runs a retained two-period DMA ring reduced five-stream restart times. One capture path still had a worse maximum. No change to the default ring policy, DSP quality, period size or polyphony is justified by these measurements alone.
 
 This is the follow-up to [the driver report](DRIVER-REVIEW-REPORT.md) and [the kernel process review](KERNEL-PROCESSES.md). It tracks experiments against Linux 6.12.120 on main `dbe71075`. The earlier #24 was squashed into main. This branch records the review separately from the proposed code. The [hardware report](HIL-WAVE7-REPORT.md) and [prior CPU measurements](AUDIO_CPU_EVIDENCE.md) concern different builds.
