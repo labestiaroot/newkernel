@@ -1,0 +1,13 @@
+ 52.8 % (user 45.0 sys  7.8) sp16-audio
+ 27.6 % (user 20.5 sys  7.2) sp16-ui
+  7.4 % (user  1.1 sys  6.2) sp16-panel_rx
+  6.8 % (user  2.8 sys  4.1) sp16-gpu
+  4.2 % (user  0.5 sys  3.7) sp16-strip
+  3.4 % (user  0.6 sys  2.9) sp16-capture
+  3.3 % (user  1.0 sys  2.3) sp16-ui
+xruns in 20 s: 0
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7591: render > 50 % 1400, > 100 % 0, > 200 % 0, worst 1272 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playi
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7546: render > 50 % 1261, > 100 % 0, > 200 % 0, worst 1333 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playi
+[sp16-mod] app: strip: HOLD off
+[sp16-mod] app: strip: released
+temp: 46821
