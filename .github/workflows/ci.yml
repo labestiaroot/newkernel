@@ -12,6 +12,7 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   lint:
@@ -36,6 +37,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           python3 - <<'PY'
           import json
@@ -82,6 +85,10 @@ jobs:
                   set_all(True, "missing pull request context")
                   return
 
+              base_sha = os.environ.get("BASE_SHA", "")
+              head_sha = os.environ.get("HEAD_SHA", "")
+
+              files = None
               try:
                   result = subprocess.run(
                       ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/pulls/{pr_number}/files"],
@@ -99,9 +106,32 @@ jobs:
                                   if isinstance(name, str) and name:
                                       files.append(name)
               except Exception as exc:
-                  print(f"path-gates fallback (API/error): {exc}", file=sys.stderr)
-                  set_all(True, "gh api error; fail-safe run all heavy jobs")
-                  return
+                  print(f"path-gates gh api failed, trying git diff fallback: {exc}", file=sys.stderr)
+
+              if files is None:
+                  # gh api failed (403/timeout/parse): fall back to a shallow
+                  # BASE_SHA..HEAD_SHA git diff before failing safe.
+                  try:
+                      if not base_sha or not head_sha:
+                          raise RuntimeError("missing BASE_SHA or HEAD_SHA")
+                      subprocess.run(
+                          ["git", "fetch", "--no-tags", "--depth=1", "origin", base_sha, head_sha],
+                          check=False,
+                          capture_output=True,
+                          text=True,
+                      )
+                      diff = subprocess.run(
+                          ["git", "diff", "--name-only", base_sha, head_sha],
+                          check=True,
+                          capture_output=True,
+                          text=True,
+                      )
+                      files = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
+                      print(f"path-gates git diff fallback: {len(files)} changed file(s)", file=sys.stderr)
+                  except Exception as exc:
+                      print(f"path-gates git diff fallback failed: {exc}", file=sys.stderr)
+                      set_all(True, "gh api and git diff error; fail-safe run all heavy jobs")
+                      return
 
               stock_re = re.compile(r"^(stock-kbuild/|loader/|stub/|bootmenu-app/|\.github/workflows/ci\.yml|VERSION)")
               kernel_re = re.compile(r"^(kernel/|initramfs/|bootmenu-app/|tests/qemu-smoke\.sh|\.github/workflows/ci\.yml|VERSION)")
