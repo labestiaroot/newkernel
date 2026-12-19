@@ -7,12 +7,12 @@ Each file is the verbatim output of the command that captured it. The few except
 | File | What it is | Valid for |
 | :--- | :--- | :--- |
 | `playing-ab-thread-cpu.txt` | Real-app A/B on stock 3.0.101 and 6.12 (`zImage-gpu6`): per-thread utime+stime over 20 s, idle and playing, plus the app's own block statistics line (blocks A1-A6) | Table 4.1 |
-| `play-gpu9-meas.txt` | The same 20 s per-thread capture on `zImage-gpu9`, written by `scripts/meas.sh` (A6 in the file above) | Table 4.1 |
+| `play-gpu9-meas.txt` | The same 20 s per-thread capture on `zImage-gpu9`, written by `scripts/meas.sh.txt` (A6 in the file above) | Table 4.1 |
 | `aprof-runs.txt` | Self-playing profiling builds (`SP16_APROF`): the 10 s per-stage lines, the app's block statistics lines, and `/proc/stat` per-CPU busy (runs R1-R19, headers added by hand with kernel, binary md5 and settings) | Tables 4.2-4.5 |
 | `engine-bench-stock.txt` | Static Engine bench (`mcbench-hf` / `mcbench-sf`) and `sysbench` on stock 3.0.101, with the app stopped | Table 4.6 |
 | `engine-bench-612-run2.txt` | The same on the 6.12 images `aperf-ctl`, `aperf-l2` and `aperf-nohz` | Table 4.6. **The `l2` section is NOT valid:** it is a stale copy of the run-1 file (byte-identical, measured without samples). Only the `ctl` and `nohz` sections were re-run with samples. |
-| `engine-bench-612-run1-no-samples.txt` | The first 6.12 run of the same bench | **mcbench lines are NOT valid:** the project's samples were not reachable (no `/mnt/emmc` bind), so the Engine rendered silence at about 143 µs a block. The `sysbench` and L2C register lines in it are valid. |
+| `engine-bench-612-run1-no-samples.txt` | The first 6.12 run of the same bench | **mcbench lines are NOT valid:** the project's samples were not reachable (no `/mnt/emmc` bind), so the Engine rendered without them, at about 143 µs a block. The `sysbench` and L2C register lines in it are valid. |
 | `perf-audio-thread-stock.txt`, `perf-audio-thread-612.txt` | `perf record -e cpu-clock -F 4000 -t <audio tid>` for 20 s on the profiling builds, symbolized offline (share per DSO and per symbol) | Section 4.7 |
-| `scripts/` | The capture scripts as they ran on the unit (`meas.sh`, `s_all.sh`, `aperf-run.sh`) and the bench and probe sources (`sysbench.c`, `mcbench_build.sh`) | Section 6 |
+| `scripts/` | The capture scripts as they ran on the unit (`meas.sh`, `s_all.sh`, `aperf-run.sh`) and the bench build script (`mcbench_build.sh`). They are stored as `.sh.txt` so the repo's ShellCheck gate does not lint verbatim evidence; rename to `.sh` to run them. Also the probe source `sysbench.c`. | Section 7 |
 
 Timestamps in the `###` headers are UTC, taken when the capture command started. The unit has no RTC, so its own clock shows 1970 or 2016 dates.

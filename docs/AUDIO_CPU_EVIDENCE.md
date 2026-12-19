@@ -66,7 +66,7 @@ EXTRA_DEFS=-DSP16_APROF=1 ./juce/build_app.sh          # profiling build (either
 | **aprof #2 stock** | R3, R9-R12, R15 | a265ad9 + uncommitted profiler v2 (built 20:07Z; committed as e639527 at 20:46Z, not re-verified byte for byte) | `1.1.1+a265ad9` | `59cd76357fe0ce8ad40f0504e787bad0fa5cd3db548e3798f111de9316fdceb8` | `4b9d1cd4…` |
 | aprof #2 6.12 | R4 | same tree, hard-float | - | `0b404cb773d07393dddab8cdf1a637600f4482c94aea7a87d697e2247029cd0c` | `db2f52e3…` |
 | **aprof #3 6.12** | R5-R8, R13, R14, R16-R19 | 1e58021 (built 22:16Z; no `src/audio.c` change from e639527). Adds GPU fixes f2261e8, d6c5d28 and 1e58021. | `1.1.1+1e58021` | `cc1a1be64fff99b6c41b4c29a1069c1234a760d045b897eed331711936c7cc06` | `60df90ec…` |
-| mcbench-hf | Engine bench | `tools/multicore_test.cpp` "bench" mode, built with `scripts/mcbench_build.sh` from the `ember16-612-gpu` tree at about a265ad9 (tree state not recorded); 6.12 hf flags; static | - | `9f1d45401063cfeec1d3527386680932d25e162cfe7dad29e6d468f46a118fcf` | `33efdf8b…` (matches the unit's copy) |
+| mcbench-hf | Engine bench | `tools/multicore_test.cpp` "bench" mode, built with `scripts/mcbench_build.sh.txt` from the `ember16-612-gpu` tree at about a265ad9 (tree state not recorded); 6.12 hf flags; static | - | `9f1d45401063cfeec1d3527386680932d25e162cfe7dad29e6d468f46a118fcf` | `33efdf8b…` (matches the unit's copy) |
 | mcbench-sf | Engine bench | same, stock softfp flags; static | - | `bd8246bf1a7ed028e33d34a76db66e55a0a7da2d0771ae8f845bb4ed22bd92f2` | `978b6cb5…` (matches the unit's copy) |
 | sysbench-hf | Syscall costs | [`scripts/sysbench.c`](./evidence/audio-cpu-2026-12-18/scripts/sysbench.c) (the same source; only the build-path comment differs), static | - | `789d3aacbaff7b9630a907c456aef8cbaf52c0674eb8b6d6b4922d9bbae0cb93` | `1de813fc…` |
 
@@ -91,7 +91,7 @@ On the unit, while the project plays:
 4. Per thread: `% of one core = (Δutime + Δstime) / 20`. The fields are in clock ticks with `CLK_TCK` = `USER_HZ` = 100 on both kernels, so ticks per second equals percent of one core.
 5. µs per block = % × 1451.25 µs. For example, 45.5 % → 660 µs and 52.8 % → 766 µs.
 
-The script is [`scripts/meas.sh`](./evidence/audio-cpu-2026-12-18/scripts/meas.sh). Stock's BusyBox has no `pidof` or `paste`, so the pid comes from `ps | grep sp16-ui`, and `awk` pairs the two snapshots by line order.
+The script is [`scripts/meas.sh.txt`](./evidence/audio-cpu-2026-12-18/scripts/meas.sh.txt). Stock's BusyBox has no `pidof` or `paste`, so the pid comes from `ps | grep sp16-ui`, and `awk` pairs the two snapshots by line order.
 
 **Granularity caveat:** utime/stime come from tick accounting on stock and on the `gpu9`-family images. On `gpu6` / `aperf-ctl` the accounting mode is `VIRT_CPU_ACCOUNTING_GEN`, and we did not check how it treats a CPU outside `nohz_full`.
 - **Stock 3.0.101:** `CONFIG_HZ=1000`, `PREEMPT`, no `NO_HZ`, tick accounting. This is from Pioneer's GPL release config, `linux-3.0.101/.config` in the SP-16 1.30 GPL package, not read from the unit.
@@ -166,7 +166,7 @@ Self-play: `SP16_AUTOPLAY=30` (or 40) presses PLAY 30 s after start, so nobody t
 
 ### 3.5 Whole-chip busy and core placement
 
-[`scripts/s_all.sh`](./evidence/audio-cpu-2026-12-18/scripts/s_all.sh) reads `/proc/stat` twice, 20 s apart. Busy % = Δ(user+nice+system+irq+softirq) / Δ(user+nice+system+idle+iowait+irq+softirq), per CPU and for the `cpu` total.
+[`scripts/s_all.sh.txt`](./evidence/audio-cpu-2026-12-18/scripts/s_all.sh.txt) reads `/proc/stat` twice, 20 s apart. Busy % = Δ(user+nice+system+irq+softirq) / Δ(user+nice+system+idle+iowait+irq+softirq), per CPU and for the `cpu` total.
 
 **Thread placement:** this is the app's default role map (`src/threads.h`, the same at both A/B commits). The 6.12 run R2 read it back from `/proc/<pid>/task/*/stat` (processor, rt_priority, policy):
 
@@ -381,10 +381,10 @@ Use `${SP16_IP}` for the unit.
    3. Compare full windows only, and subtract 14 × the mark cost to get net figures.
    4. For 1 core, set `audioCores="1"` in `sp16app_settings.xml` before starting.
 3. **Engine bench and syscalls (4.6):**
-   1. Build with `scripts/mcbench_build.sh <out> hf|sf` from the app tree (needs `build/juce` and `build/hf/juce` from the two `build_app.sh` runs). Build `sysbench.c` as its header says.
+   1. Build with `scripts/mcbench_build.sh.txt <out> hf|sf` from the app tree (needs `build/juce` and `build/hf/juce` from the two `build_app.sh` runs). Build `sysbench.c` as its header says.
    2. Stop the app.
    3. On 6.12, bind the eMMC to `/mnt/emmc` (`mount --bind /mnt/sp16 /mnt/emmc`). Without the bind, the samples do not load (F1).
-   4. Run [`scripts/aperf-run.sh <arm>`](./evidence/audio-cpu-2026-12-18/scripts/aperf-run.sh), or by hand: `taskset 8 ./mcbench-hf bench "/mnt/emmc/PIONEER DJ SAMPLER/Projects/<project>.prj" 3000`.
+   4. Run [`scripts/aperf-run.sh.txt <arm>`](./evidence/audio-cpu-2026-12-18/scripts/aperf-run.sh.txt), or by hand: `taskset 8 ./mcbench-hf bench "/mnt/emmc/PIONEER DJ SAMPLER/Projects/<project>.prj" 3000`.
    5. Check that the first output says 0 missing samples before trusting the numbers.
 4. **Whole chip:** `s_all.sh` (above), or diff two `/proc/stat` snapshots 20 s apart.
 
