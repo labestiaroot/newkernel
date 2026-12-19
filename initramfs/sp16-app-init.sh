@@ -627,15 +627,6 @@ log "SP16_ZERO_FLASH_OK"
 case "$SRC" in emmc|usb) ;; *) finish menu "sp16_source='$SRC' is not emmc or usb" 1 ;; esac
 sp16_valid_folder "$FOLDER" || finish menu "sp16_folder is not a plain relative path" 1
 
-# Only opt in after the zero-flash check. Keep the normal boot on failure.
-case " $CMDLINE " in
-    *" sp16_audio_irqs=1 "*)
-        if [ "$SANDBOX" = 0 ] && [ "$PROC_ROOT" = /proc ]; then
-            /bin/sp16-audio-irqs --apply || echo 'SP16_AUDIO_IRQ_WARN: check affinity' >&2
-        fi
-        ;;
-esac
-
 # ---- 2. storage, then the splash --------------------------------------------
 mount_storage || finish menu "the $SRC volume could not be mounted" 1
 FOLDER=${FOLDER%/}
