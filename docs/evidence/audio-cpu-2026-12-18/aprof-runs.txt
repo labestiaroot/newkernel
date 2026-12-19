@@ -1,0 +1,295 @@
+# Raw on-unit output, 2026-12-18 (UTC timestamps = when the capture command was started).
+# Verbatim tool output, except: IPv4 addresses removed, lines that only echoed lock/runner state dropped.
+# Each block header (### Rn) is added by hand: kernel image, app binary (md5 as printed by md5sum on the unit at install), settings, env.
+# Binary sha256 values are in ../../AUDIO_CPU_EVIDENCE.md section 2.
+
+### R1 stock 3.0.101 | aprof build #1 stock softfp (md5 3bb9473d, a265ad9+uncommitted aprof) | 3 cores, GPU AUTO (galcore) | self-play SP16_AUTOPLAY=30  [2026-12-18T18:41:10.538Z]
+[sp16-mod] app: ANALOG FILTER state: variant LOOP, ACTIVE on, project route TRACK 1, route TRACK, line 133 0 (filter on loop, MAIN direct), loop ok return LIVE, HP CUE MASTER | peaks MAIN 0.0002 PHONES 0.0000 SEND 0.0000 RETURN 0.00029 | DRIVE x1.00 pot40 raw 377 level 376 | MIXER HEADPHONES 127
+[sp16-mod] app: aprof idle blocks 6897, cpu us per block: loopread 19.9 prep 43.8 seq 3.3 mix 144.2 post 7.6 rtail 33.7 aux 15.6 outs 2.7 conv 10.7 mainwrite 24.8 book 9.0 phones 19.9 loopwrite 17.3 peaks 5.6 | total 358.0 (24.7 % of a 1451 us period; 14 marks of 1.074 us inside)
+[sp16-mod] app: ANALOG FILTER state: variant LOOP, ACTIVE on, project route TRACK 1, route TRACK, line 133 0 (filter on loop, MAIN direct), loop ok return LIVE, HP CUE MASTER | peaks MAIN 0.0002 PHONES 0.0000 SEND 0.0000 RETURN 0.00031 | DRIVE x1.00 pot40 raw 378 level 376 | MIXER HEADPHONES 127
+[sp16-mod] app: aprof idle blocks 6898, cpu us per block: loopread 19.9 prep 43.7 seq 3.3 mix 143.9 post 7.6 rtail 33.7 aux 15.6 outs 2.7 conv 10.7 mainwrite 24.8 book 9.0 phones 19.9 loopwrite 17.3 peaks 5.6 | total 357.7 (24.6 % of a 1451 us period; 14 marks of 1.074 us inside)
+[sp16-mod] app: aprof: PLAY
+[sp16-mod] app: ANALOG FILTER state: variant LOOP, ACTIVE on, project route TRACK 1, route TRACK, line 133 0 (filter on loop, MAIN direct), loop ok return LIVE, HP CUE MASTER | peaks MAIN 0.5601 PHONES 0.0691 SEND 0.8288 RETURN 0.77386 | DRIVE x1.00 pot40 raw 378 level 376 | MIXER HEADPHONES 127
+[sp16-mod] app: aprof PLAYING blocks 2729, cpu us per block: loopread 23.0 prep 57.9 seq 24.2 mix 406.9 post 9.1 rtail 36.7 aux 16.9 outs 2.8 conv 10.6 mainwrite 28.6 book 10.2 phones 21.9 loopwrite 19.3 peaks 5.9 | total 674.0 (46.4 % of a 1451 us period; 14 marks of 1.074 us inside)
+[sp16-mod] app: aprof idle blocks 4169, cpu us per block: loopread 19.9 prep 43.7 seq 3.3 mix 144.1 post 7.6 rtail 33.6 aux 15.6 outs 2.7 conv 10.7 mainwrite 24.7 book 9.0 phones 19.8 loopwrite 17.3 peaks 5.6 | total 357.6 (24.6 % of a 1451 us period; 14 marks of 1.074 us inside)
+
+### R1 (cont.) same boot as above  [2026-12-18T18:41:53.718Z]
+[sp16-mod] app: aprof PLAYING blocks 2729, cpu us per block: loopread 23.0 prep 57.9 seq 24.2 mix 406.9 post 9.1 rtail 36.7 aux 16.9 outs 2.8 conv 10.6 mainwrite 28.6 book 10.2 phones 21.9 loopwrite 19.3 peaks 5.9 | total 674.0 (46.4 % of a 1451 us period; 14 marks of 1.074 us inside)
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7618: render > 50 % 713, > 100 % 0, > 200 % 0, worst 1222 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 128 of 7618 blocks handed out; audio-thread track work avg 359 max 635 us per block; per handed-out block: helper 1 busy avg 7 max 126 us, helper 2 busy avg 139 max 384 us, pieces 129, wake avg 23 max 65 us, steals 0, late waits 1, helper faults 0; blocks overflowed 128 of 7618, tracks of
+[sp16-mod] app: aprof PLAYING blocks 6898, cpu us per block: loopread 22.8 prep 58.6 seq 25.1 mix 418.5 post 9.1 rtail 36.6 aux 16.9 outs 2.8 conv 10.6 mainwrite 28.6 book 10.2 phones 21.7 loopwrite 19.1 peaks 5.9 | total 686.5 (47.3 % of a 1451 us period; 14 marks of 1.074 us inside)
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7584: render > 50 % 699, > 100 % 0, > 200 % 0, worst 1219 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 111 of 7584 blocks handed out; audio-thread track work avg 361 max 624 us per block; per handed-out block: helper 1 busy avg 15 max 162 us, helper 2 busy avg 165 max 341 us, pieces 111, wake avg 23 max 66 us, steals 0, late waits 2, helper faults 0; blocks overflowed 111 of 7584, tracks o
+[sp16-mod] app: aprof PLAYING blocks 6898, cpu us per block: loopread 22.8 prep 58.4 seq 25.2 mix 417.6 post 9.1 rtail 36.5 aux 16.9 outs 2.8 conv 10.5 mainwrite 28.5 book 10.2 phones 21.7 loopwrite 19.1 peaks 5.9 | total 685.2 (47.2 % of a 1451 us period; 14 marks of 1.074 us inside)
+[sp16-mod] app: aprof PLAYING blocks 6898, cpu us per block: loopread 22.7 prep 58.4 seq 25.1 mix 417.8 post 9.0 rtail 36.4 aux 16.8 outs 2.8 conv 10.5 mainwrite 28.4 book 10.1 phones 21.8 loopwrite 19.1 peaks 5.9 | total 684.8 (47.2 % of a 1451 us period; 14 marks of 1.074 us inside)
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7590: render > 50 % 678, > 100 % 0, > 200 % 0, worst 1284 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 110 of 7590 blocks handed out; audio-thread track work avg 358 max 640 us per block; per handed-out block: helper 1 busy avg 5 max 117 us, helper 2 busy avg 143 max 372 us, pieces 110, wake avg 25 max 49 us, steals 0, late waits 0, helper faults 0; blocks overflowed 110 of 7590, tracks of
+[sp16-mod] app: aprof PLAYING blocks 6899, cpu us per block: loopread 22.8 prep 58.8 seq 25.3 mix 418.5 post 9.0 rtail 36.5 aux 16.8 outs 2.8 conv 10.6 mainwrite 28.6 book 10.2 phones 21.8 loopwrite 19.1 peaks 5.9 | total 686.7 (47.3 % of a 1451 us period; 14 marks of 1.074 us inside)
+[sp16-mod] app: project Jammin With Jeff.prj: bpm 123.0, 9 sample tracks, pattern length 64, 16 scenes, 9 samples decoded, missing samples 0
+[sp16-mod] app: project Jammin With Jeff.prj: bpm 123.0, 9 sample tracks, pattern length 64, 16 scenes, 9 samples decoded, missing samples 0
+
+### R2 6.12 zImage-gpu9 | aprof build #1 6.12 hf (md5 adb3f561) | 3 cores, GPU (Mesa etnaviv, packaged) | self-play SP16_AUTOPLAY=40; tail = per-thread cpu/rtprio/policy table and /proc/interrupts  [2026-12-18T18:46:33.176Z]
+[sp16-mod] app: aprof: PLAY in 40 s
+[sp16-mod] app: aprof idle blocks 6897, cpu us per block: loopread 25.7 prep 52.6 seq 4.7 mix 161.1 post 10.4 rtail 34.1 aux 17.5 outs 3.2 conv 11.7 mainwrite 43.3 book 14.9 phones 28.3 loopwrite 24.8 peaks 6.7 | total 438.9 (30.2 % of a 1451 us period; 14 marks of 1.640 us inside)
+[sp16-mod] app: aprof idle blocks 6900, cpu us per block: loopread 24.0 prep 44.9 seq 4.4 mix 148.7 post 9.4 rtail 30.9 aux 16.4 outs 3.0 conv 11.3 mainwrite 38.5 book 13.6 phones 26.7 loopwrite 23.8 peaks 6.5 | total 402.4 (27.7 % of a 1451 us period; 14 marks of 1.640 us inside)
+[sp16-mod] app: aprof idle blocks 6900, cpu us per block: loopread 24.1 prep 45.1 seq 4.5 mix 149.2 post 9.4 rtail 30.9 aux 16.4 outs 3.0 conv 11.4 mainwrite 39.1 book 13.9 phones 26.8 loopwrite 23.8 peaks 6.6 | total 404.1 (27.8 % of a 1451 us period; 14 marks of 1.640 us inside)
+[sp16-mod] app: aprof idle blocks 6901, cpu us per block: loopread 24.0 prep 44.9 seq 4.5 mix 148.7 post 9.4 rtail 30.8 aux 16.3 outs 3.0 conv 11.4 mainwrite 39.1 book 13.8 phones 26.8 loopwrite 23.8 peaks 6.6 | total 403.1 (27.8 % of a 1451 us period; 14 marks of 1.640 us inside)
+[sp16-mod] app: aprof: PLAY
+[sp16-mod] app: aprof PLAYING blocks 5625, cpu us per block: loopread 28.1 prep 68.8 seq 28.8 mix 441.7 post 12.3 rtail 38.0 aux 18.7 outs 3.3 conv 11.6 mainwrite 47.0 book 16.4 phones 29.7 loopwrite 26.5 peaks 6.8 | total 777.8 (53.6 % of a 1451 us period; 14 marks of 1.640 us inside)
+[sp16-mod] app: aprof idle blocks 1277, cpu us per block: loopread 24.1 prep 45.1 seq 4.5 mix 149.0 post 9.4 rtail 30.9 aux 16.3 outs 3.0 conv 11.4 mainwrite 36.4 book 13.8 phones 26.9 loopwrite 23.8 peaks 6.5 | total 401.1 (27.6 % of a 1451 us period; 14 marks of 1.640 us inside)
+326 sp16-panel_rx 0 90 1 0 0
+327 sp16-panel_tx 3 0 0 0 0
+328 sp16-strip 0 0 0 0 0
+330 sp16-audio 1 80 1 0 0
+331 sp16-audio_watc 3 0 0 0 0
+332 sp16-ahelp1 2 79 1 0 0
+333 sp16-ahelp2 3 79 1 0 0
+336 sp16-capture 2 80 1 0 0
+338 sp16 vban 2 60 1 0 0
+           CPU0       CPU1       CPU2       CPU3
+ 24:      72908       6937      23935      52948 GIC-0  29 Edge      twd
+ 25:          0          0          0          0       GPC  55 Level     i.MX Timer Tick
+264:         54          0          0          0       GPC  36 Level     21a0000.i2c
+265:         83          0          0          0       GPC  37 Level     21a4000.i2c
+266:     224516          0          0          0       GPC   2 Level     20ec000.dma-controller
+267:         49          0          0          0       GPC  26 Level     2020000.serial
+268:          0          0          0          0       GPC  27 Level     21e8000.serial
+273:      31135          0          0          0       GPC  31 Level     2008000.spi
+274:      49567          0          0          0       GPC  33 Level     2010000.spi
+275:          0          0          0          0       GPC  35 Level     2018000.spi
+276:          0          0          0          0       GPC  43 Level     2184000.usb
+277:          0          0          0          0       GPC  40 Level     2184200.usb
+278:          0          0          0          0       GPC  19 Level     rtc alarm
+279:          0          0          0          0       GPC  80 Level     20bc000.watchdog
+280:       8140          0          0          0       GPC  24 Level     mmc0
+281:         12          0          0          0       GPC 105 Level     2101000.jr
+282:          0          0          0          0       GPC 106 Level     2102000.jr
+283:          0          0          0          0       GPC  94 Level     arm-pmu
+284:          0          0          0          0       GPC  50 Level     2034000.asrc
+285:          0          0          0          0       GPC  46 Level     2028000.ssi
+286:          0          0          0          0       GPC  47 Level     202c000.ssi
+287:          0          0          0          0       GPC  48 Level     2030000.ssi
+288:       3894          0          0          0       IPU  23 Edge      imx_drm
+289:          0          0          0          0       IPU  28 Edge      imx_drm
+290:          0          0          0          0       IPU  23 Edge      imx_drm
+291:          0          0          0          0       IPU  28 Edge      imx_drm
+292:     359572          0          0          0       GPC 118 Level     2188000.ethernet
+293:          0          0          0          0       GPC 119 Level     2188000.ethernet
+294:          0          0          0          0       GPC  49 Level     imx_thermal
+295:       3272          0          0          0       GPC   9 Level     130000.gpu
+296:          0          0          0          0       GPC  10 Level     134000.gpu
+297:          0          0          0          0       GPC  11 Level     2204000.gpu
+IPI0:          0          0          0          0  CPU wakeup interrupts
+IPI1:          0          0          0          0  Timer broadcast interrupts
+IPI2:        298        567       1541       1314  Rescheduling interrupts
+IPI3:       1686      47178      52587      13302  Function call interrupts
+IPI4:          0          0          0          0  CPU stop interrupts
+IPI5:          1          0          0          0  IRQ work interrupts
+IPI6:          0          0          0          0  completion interrupts
+Err:          0
+
+### R2 (cont.) same boot, later windows (the build has an in-boot full/lean block-record switch; which windows ran with which is not recorded here)  [2026-12-18T18:50:45.462Z]
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7563: render > 50 % 1445, > 100 % 0, > 200 % 0, worst 1280 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 204 of 7562 blocks handed out; audio-thread track work avg 377 max 639 us per block; per handed-ou
+[sp16-mod] app: aprof PLAYING blocks 6902, cpu us per block: loopread 27.0 prep 68.7 seq 29.0 mix 441.0 post 11.8 rtail 35.7 aux 18.1 outs 3.2 conv 11.4 mainwrite 45.8 book 16.2 phones 29.7 loopwrite 25.4 peaks 6.8 | total 769.8 (53.0 % of a 1451 us period; 14 marks of 1.640 us inside)
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7574: render > 50 % 1370, > 100 % 0, > 200 % 0, worst 1320 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 189 of 7574 blocks handed out; audio-thread track work avg 375 max 647 us per block; per handed-ou
+[sp16-mod] app: aprof PLAYING blocks 6900, cpu us per block: loopread 27.2 prep 69.2 seq 29.1 mix 441.9 post 11.8 rtail 35.6 aux 18.0 outs 3.2 conv 11.4 mainwrite 46.2 book 16.3 phones 29.8 loopwrite 25.5 peaks 6.8 | total 772.0 (53.2 % of a 1451 us period; 14 marks of 1.640 us inside)
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7474: render > 50 % 1431, > 100 % 4, > 200 % 0, worst 1605 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 275 of 7473 blocks handed out; audio-thread track work avg 377 max 812 us per block; per handed-ou
+[sp16-mod] app: aprof PLAYING blocks 6899, cpu us per block: loopread 26.8 prep 68.9 seq 29.0 mix 443.0 post 11.9 rtail 36.2 aux 18.3 outs 3.3 conv 11.6 mainwrite 49.1 book 16.4 phones 29.3 loopwrite 25.0 peaks 6.7 | total 775.5 (53.4 % of a 1451 us period; 14 marks of 1.640 us inside)
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7503: render > 50 % 1404, > 100 % 3, > 200 % 0, worst 1825 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 192 of 7504 blocks handed out; audio-thread track work avg 377 max 901 us per block; per handed-ou
+[sp16-mod] app: aprof PLAYING blocks 6900, cpu us per block: loopread 26.7 prep 68.8 seq 29.0 mix 441.8 post 12.0 rtail 36.2 aux 18.3 outs 3.3 conv 11.6 mainwrite 49.4 book 16.4 phones 29.3 loopwrite 25.1 peaks 6.7 | total 774.5 (53.4 % of a 1451 us period; 14 marks of 1.640 us inside)
+266:     927122     108066          0          0       GPC   2 Level     20ec000.dma-controller
+IPI2:       1047       1858      31679      28230  Rescheduling interrupts
+IPI3:       4603     289922     243495     321779  Function call interrupts
+
+### R3 stock 3.0.101 | aprof build #2 stock softfp (md5 4b9d1cd4) | 3 cores, GPU AUTO | self-play 30 s  [2026-12-18T20:16:09.448Z]
+[sp16-mod] app: audio: period 64 x 2, playing blocks 967: render > 50 % 61, > 100 % 0, > 200 % 0, worst 1011 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 7 of 7185 blocks handed out; audio-thread track work avg 146 max 582 us per block; per handed-out block: helper 1 busy avg 0 max 0 us, helper 2 busy avg 150 max 216 us, pieces 7, wake avg 32 max 63 us, steals 0, late waits 0, helper faults 0; blocks overflowed 7 of 7185, tracks offloaded avg 13.3 max 15, helper wakes 786, arms 1 disarms 0
+[sp16-mod] app: aprof PLAYING blocks 2953, cpu us per block: loopread 21.7 prep 60.5 seq 23.4 mix 408.9 post 9.0 rtail 36.8 aux 17.4 outs 3.4 conv 11.1 mainwrite 28.1 book 10.1 phones 21.7 loopwrite 18.9 peaks 5.9 | total 676.8 (46.6 % of a 1451 us period; 14 marks of 1.066 us inside) | syscalls per block: clock 22.33 (+14 marks), getrusage 1.00, ALSA writei 3.00 (failed 0.00) avail 2.00 readi 0.92 (EAGAIN/err 0.08) = ~9.92 ioctls; record FULL
+[sp16-mod] app: aprof idle blocks 3944, cpu us per block: loopread 18.8 prep 45.8 seq 3.4 mix 142.4 post 7.4 rtail 32.7 aux 15.7 outs 3.0 conv 10.8 mainwrite 25.3 book 9.0 phones 19.9 loopwrite 17.4 peaks 5.7 | total 357.5 (24.6 % of a 1451 us period; 14 marks of 1.066 us inside) | syscalls per block: clock 22.00 (+14 marks), getrusage 1.00, ALSA writei 3.00 (failed 0.00) avail 2.00 readi 0.97 (EAGAIN/err 0.03) = ~9.97 ioctls; record FULL
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7630: render > 50 % 743, > 100 % 0, > 200 % 0, worst 1117 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 123 of 7631 blocks handed out; audio-thread track work avg 362 max 627 us per block; per handed-out block: helper 1 busy avg 3 max 62 us, helper 2 busy avg 155 max 336 us, pieces 123, wake avg 24 max 84 us, steals 0, late waits 0, helper faults 0; blocks overflowed 123 of 7631, tracks offloaded avg 12.1 max 15, helper wakes 7766, arms 0 disarms 0
+[sp16-mod] app: aprof PLAYING blocks 6897, cpu us per block: loopread 21.8 prep 61.2 seq 24.2 mix 420.4 post 9.1 rtail 36.9 aux 17.3 outs 3.4 conv 10.9 mainwrite 28.1 book 10.0 phones 21.8 loopwrite 18.9 peaks 5.9 | total 689.8 (47.5 % of a 1451 us period; 14 marks of 1.066 us inside) | syscalls per block: clock 22.40 (+14 marks), getrusage 1.00, ALSA writei 3.00 (failed 0.00) avail 2.00 readi 0.92 (EAGAIN/err 0.08) = ~9.92 ioctls; record FULL
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7594: render > 50 % 721, > 100 % 0, > 200 % 0, worst 1197 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 156 of 7593 blocks handed out; audio-thread track work avg 363 max 607 us per block; per handed-out block: helper 1 busy avg 8 max 243 us, helper 2 busy avg 152 max 345 us, pieces 156, wake avg 31 max 68 us, steals 0, late waits 2, helper faults 0; blocks overflowed 156 of 7593, tracks offloaded avg 12.1 max 15, helper wakes 7781, arms 0 disarms 0
+[sp16-mod] app: aprof PLAYING blocks 6898, cpu us per block: loopread 21.7 prep 61.3 seq 24.4 mix 420.8 post 9.1 rtail 36.8 aux 17.3 outs 3.3 conv 10.9 mainwrite 28.2 book 10.0 phones 21.8 loopwrite 18.9 peaks 5.9 | total 690.4 (47.6 % of a 1451 us period; 14 marks of 1.066 us inside) | syscalls per block: clock 22.40 (+14 marks), getrusage 1.00, ALSA writei 3.00 (failed 0.00) avail 2.00 readi 0.93 (EAGAIN/err 0.08) = ~9.93 ioctls; record FULL
+[sp16-mod] app: aprof PLAYING blocks 6896, cpu us per block: loopread 21.7 prep 61.4 seq 24.4 mix 421.8 post 9.1 rtail 36.8 aux 17.2 outs 3.3 conv 11.0 mainwrite 28.1 book 10.0 phones 21.7 loopwrite 18.8 peaks 5.9 | total 691.3 (47.6 % of a 1451 us period; 14 marks of 1.066 us inside) | syscalls per block: clock 22.49 (+14 marks), getrusage 1.00, ALSA writei 3.00 (failed 0.00) avail 2.00 readi 0.92 (EAGAIN/err 0.08) = ~9.92 ioctls; record FULL
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7623: render > 50 % 788, > 100 % 0, > 200 % 0, worst 1194 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 155 of 7624 blocks handed out; audio-thread track work avg 363 max 653 us per block; per handed-out block: helper 1 busy avg 9 max 137 us, helper 2 busy avg 162 max 324 us, pieces 155, wake avg 31 max 95 us, steals 0, late waits 0, helper faults 0; blocks overflowed 155 of 7624, tracks offloaded avg 12.2 max 15, helper wakes 7809, arms 0 disarms 0
+
+### R4 6.12 zImage-gpu9 | aprof build #2 6.12 hf (md5 db2f52e3) | 3 cores, SP16_GPU=0 = CPU drawing (page flip) | self-play  [2026-12-18T20:25:27.676Z]
+[sp16-mod] app: gpu: SP16_GPU=0 -> CPU drawing
+[sp16-mod] app: display: CPU drawing straight to /dev/dri/card0 800x480 16 bpp (R11:5 G5:6 B0:5), stride 1600, 2 pages, page flip at vblank, console in graphics mode (screen kept from the splash)
+[sp16-mod] app: frame cpu-fb 5.0s: HOME n 195 paint 5.46/8.40/11.24 present 0.35/0.60/3.36 ms (avg/p95/max) | imx_thermal_zone 46.8 C | reopens main 0 phones 0 loop 0 capture 0
+[sp16-mod] app: frame cpu-fb 5.0s: HOME n 190 paint 5.33/6.80/11.61 present 0.34/0.70/1.47 ms (avg/p95/max) | imx_thermal_zone 45.7 C | reopens main 0 phones 0 loop 0 capture 0
+[sp16-mod] app: aprof PLAYING blocks 6901, cpu us per block: loopread 25.6 prep 61.1 seq 25.5 mix 422.1 post 9.8 rtail 32.6 aux 17.3 outs 3.4 conv 11.5 mainwrite 43.1 book 13.9 phones 28.9 loopwrite 24.4 peaks 7.0 | total 726.1 (50.0 % of a 1451 us period; 14 marks of 1.709 us inside) | syscalls per block: clock 17.16 (+14 marks), getrusage 1.00, ALSA writei 3.00 (failed 0.00) avail 2.00 readi 1.00 (EAGAIN/err 0.00) = ~10.00 ioctls; record LEAN
+[sp16-mod] app: frame cpu-fb 5.0s: HOME n 193 paint 5.30/6.70/10.99 present 0.34/0.60/1.01 ms (avg/p95/max) | imx_thermal_zone 47.4 C | reopens main 0 phones 0 loop 0 capture 0
+[sp16-mod] app: frame cpu-fb 5.0s: HOME n 191 paint 5.32/6.70/12.80 present 0.32/0.60/0.93 ms (avg/p95/max) | imx_thermal_zone 45.7 C | reopens main 0 phones 0 loop 0 capture 0
+[sp16-mod] app: aprof PLAYING blocks 6901, cpu us per block: loopread 25.6 prep 62.3 seq 25.6 mix 422.9 post 9.7 rtail 32.7 aux 17.3 outs 3.4 conv 11.5 mainwrite 43.2 book 13.9 phones 28.9 loopwrite 24.4 peaks 7.0 | total 728.7 (50.2 % of a 1451 us period; 14 marks of 1.709 us inside) | syscalls per block: clock 17.09 (+14 marks), getrusage 1.00, ALSA writei 3.00 (failed 0.00) avail 2.00 readi 1.00 (EAGAIN/err 0.00) = ~10.00 ioctls; record LEAN
+
+### R5 6.12 zImage-gpu9 | aprof build #3 6.12 hf (md5 60df90ec) + instrumented Mesa rebuild (md5 ecdff21d) | 3 cores, GPU | self-play 30 s  [2026-12-18T22:38:00.709Z]
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_VARIANT=base
+[sp16-mod] app: aprof PLAYING blocks 6909, cpu us per block: loopread 27.5 prep 68.2 seq 27.8 mix 435.4 post 10.2 rtail 35.0 aux 18.3 outs 3.6 conv 11.6 mainwrite 47.1 book 14.9 phones 30.2 loopwrite 25.3 peaks 7.1 | total 762.2 (52.5 % of a 1451 us period; 14 marks of 1.702 us inside) | syscalls per block: clock 17.44 (+14 mark
+[sp16-mod] app: aprof PLAYING blocks 6902, cpu us per block: loopread 27.6 prep 68.7 seq 27.8 mix 434.8 post 10.3 rtail 35.1 aux 18.3 outs 3.6 conv 11.6 mainwrite 46.7 book 14.9 phones 30.2 loopwrite 25.4 peaks 7.1 | total 762.1 (52.5 % of a 1451 us period; 14 marks of 1.702 us inside) | syscalls per block: clock 17.57 (+14 mark
+[sp16-mod] app: gpu: 191 frames in 5 s, per frame build 5.59 ms (max 12.85), GL 1.60 (max 4.98), swap 1.05 (max 6.38), SoC 50.2 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.38 flip 0.33 wait 0.42 ms/frame, lost 0; GL split upload 0.00 vbo 0.42 kept 0.52 copy 0.53 finish 0.01 ms, per frame 235 quads 1.0 batches 1.1 rects
+temp 50811
+
+### R6 as R5 + ETNA_MESA_DEBUG=no_supertile  [2026-12-18T22:39:55.685Z]
+export SP16_APROF=1 SP16_AUTOPLAY=30 ETNA_MESA_DEBUG=no_supertile
+ETNA_MESA_DEBUG=no_supertile
+ETNA_MESA_DEBUG=no_supertile
+[sp16-mod] app: aprof PLAYING blocks 6910, cpu us per block: loopread 26.9 prep 67.0 seq 27.6 mix 435.8 post 10.4 rtail 36.5 aux 18.2 outs 3.5 conv 11.6 mainwrite 46.7 book 14.6 phones 30.3 loopwrite 24.9 peaks 7.0 | total 760.9 (52.4 % of a 1451 us period; 14 marks of 1.708 us inside) | syscalls per block: clock 17.40 (+14 mark
+[sp16-mod] app: aprof PLAYING blocks 6904, cpu us per block: loopread 26.8 prep 67.0 seq 27.5 mix 435.6 post 10.3 rtail 36.4 aux 18.2 outs 3.5 conv 11.6 mainwrite 45.9 book 14.4 phones 30.1 loopwrite 24.8 peaks 7.0 | total 759.0 (52.3 % of a 1451 us period; 14 marks of 1.708 us inside) | syscalls per block: clock 17.46 (+14 mark
+[sp16-mod] app: gpu: 192 frames in 5 s, per frame build 5.59 ms (max 11.42), GL 1.36 (max 3.51), swap 0.86 (max 5.60), SoC 49.7 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.31 flip 0.25 wait 0.28 ms/frame, lost 0; GL split upload 0.00 vbo 0.40 kept 0.46 copy 0.47 finish 0.00 ms, per frame 239 quads 1.0 batches 1.1 rects
+temp 50811
+
+### R7 as R5 + ETNA_MESA_DEBUG=no_supertile,no_ts  [2026-12-18T22:42:03.733Z]
+export SP16_APROF=1 SP16_AUTOPLAY=30 ETNA_MESA_DEBUG=no_supertile,no_ts
+[sp16-mod] app: aprof PLAYING blocks 6899, cpu us per block: loopread 27.2 prep 67.8 seq 28.1 mix 432.7 post 10.1 rtail 35.0 aux 18.1 outs 3.4 conv 11.5 mainwrite 45.9 book 14.8 phones 30.0 loopwrite 25.5 peaks 7.2 | total 757.2 (52.2 % of a 1451 us period; 14 marks of 1.719 us inside) | syscalls per block: clock 17.41 (+14 mark
+[sp16-mod] app: aprof PLAYING blocks 6904, cpu us per block: loopread 27.1 prep 67.7 seq 28.0 mix 432.7 post 10.1 rtail 35.3 aux 18.2 outs 3.4 conv 11.5 mainwrite 46.4 book 14.7 phones 29.9 loopwrite 25.5 peaks 7.1 | total 757.6 (52.2 % of a 1451 us period; 14 marks of 1.719 us inside) | syscalls per block: clock 17.40 (+14 mark
+[sp16-mod] app: gpu: 192 frames in 5 s, per frame build 5.88 ms (max 17.63), GL 1.53 (max 3.66), swap 1.18 (max 8.01), SoC 49.7 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.41 flip 0.22 wait 0.47 ms/frame, lost 0; GL split upload 0.00 vbo 0.39 kept 0.54 copy 0.55 finish 0.00 ms, per frame 238 quads 1.0 batches 1.1 rects
+temp 50811
+
+### R8 as R5 + SP16_GPU=0 (CPU drawing)  [2026-12-18T22:44:12.578Z]
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_GPU=0
+SP16_GPU=0
+SP16_GPU=0
+[sp16-mod] app: aprof PLAYING blocks 6900, cpu us per block: loopread 25.6 prep 62.8 seq 25.5 mix 421.7 post 9.4 rtail 32.8 aux 17.6 outs 3.4 conv 11.4 mainwrite 43.3 book 13.9 phones 28.7 loopwrite 24.7 peaks 7.0 | total 727.7 (50.1 % of a 1451 us period; 14 marks of 1.728 us inside) | syscalls per block: clock 17.12 (+14 marks
+[sp16-mod] app: aprof PLAYING blocks 6903, cpu us per block: loopread 25.7 prep 62.8 seq 25.5 mix 422.2 post 9.5 rtail 32.8 aux 17.7 outs 3.4 conv 11.4 mainwrite 43.5 book 13.9 phones 28.7 loopwrite 24.7 peaks 7.0 | total 728.6 (50.2 % of a 1451 us period; 14 marks of 1.728 us inside) | syscalls per block: clock 17.12 (+14 marks
+[sp16-mod] app: frame cpu-fb 5.0s: HOME n 195 paint 5.37/6.60/15.46 present 0.34/0.60/2.02 ms (avg/p95/max) | imx_thermal_zone 47.4 C | reopens main 0 phones 0 loop 0 capture 0
+temp 49101
+
+### R9 stock 3.0.101 | aprof build #2 stock (md5 4b9d1cd4) | 3 cores, GPU AUTO | self-play 30 s  [2026-12-18T22:55:22.496Z]
+env=SP16_APROF=1
+env=SP16_AUTOPLAY=30
+[sp16-mod] app: aprof PLAYING blocks 6899, cpu us per block: loopread 21.9 prep 60.2 seq 24.7 mix 420.4 post 9.2 rtail 38.3 aux 17.5 outs 3.6 conv 10.9 mainwrite 28.6 book 10.4 phones 21.7 loopwrite 18.9 peaks 5.9 | total 692.1 (47.7 % of a 1451 us period; 14 marks of 1.092 us inside) | syscalls per
+[sp16-mod] app: aprof PLAYING blocks 6899, cpu us per block: loopread 21.8 prep 60.5 seq 24.9 mix 421.6 post 9.3 rtail 38.5 aux 17.5 outs 3.6 conv 10.9 mainwrite 28.7 book 10.4 phones 21.7 loopwrite 18.9 peaks 6.0 | total 694.5 (47.9 % of a 1451 us period; 14 marks of 1.092 us inside) | syscalls per
+[sp16-mod] app: frame gpu 5.0s: HOME n 196 paint 5.50/5.90/6.86 present 5.34/16.40/18.43 ms (avg/p95/max) | anatoptz 43.0 C, cpu0 996 MHz | reopens main 0 phones 0 loop 0 capture 0
+[sp16-mod] app: gpu: 392 frames in 10 s, per frame build 5.53 ms (max 7.21), GL 0.72 (max 1.19), swap 3.22 (max 15.89), temperature 0.0 C, uploads 0 (0 px)
+
+### R10 as R9 + env SP16_GPU=0. NOTE: the stock build ignores SP16_GPU (6.12-only switch); the frame line still says "frame gpu", so this is a GPU-on REPEAT of R9  [2026-12-18T22:56:29.872Z]
+env=SP16_APROF=1
+env=SP16_AUTOPLAY=30
+env=SP16_GPU=0
+[sp16-mod] app: aprof PLAYING blocks 6897, cpu us per block: loopread 21.7 prep 58.8 seq 29.6 mix 433.1 post 8.9 rtail 35.8 aux 16.8 outs 3.4 conv 10.7 mainwrite 28.4 book 10.2 phones 21.8 loopwrite 18.7 peaks 5.8 | total 703.9 (48.5 % of a 1451 us period; 14 marks of 1.032 us inside) | syscalls per
+[sp16-mod] app: aprof PLAYING blocks 6899, cpu us per block: loopread 21.8 prep 59.3 seq 29.9 mix 433.6 post 8.9 rtail 35.9 aux 16.9 outs 3.3 conv 10.7 mainwrite 28.5 book 10.2 phones 21.9 loopwrite 18.7 peaks 5.8 | total 705.5 (48.6 % of a 1451 us period; 14 marks of 1.032 us inside) | syscalls per
+[sp16-mod] app: gpu: 381 frames in 10 s, per frame build 5.49 ms (max 6.92), GL 0.72 (max 1.46), swap 3.19 (max 15.38), temperature 0.0 C, uploads 0 (0 px)
+[sp16-mod] app: frame gpu 5.0s: HOME n 187 paint 5.45/5.90/6.59 present 5.57/16.40/22.05 ms (avg/p95/max) | anatoptz 44.0 C, cpu0 996 MHz | reopens main 0 phones 0 loop 0 capture 0
+
+### R11 as R9 with setting gpuGraphics="OFF" = CPU drawing (frame cpu, ~9 fps). The two "gpu: N frames" lines below are stale (from R10, tail of the shared log)  [2026-12-18T22:57:47.474Z]
+gpuGraphics="OFF"
+env=SP16_APROF=1
+env=SP16_AUTOPLAY=30
+[sp16-mod] app: aprof PLAYING blocks 6899, cpu us per block: loopread 22.3 prep 56.0 seq 24.3 mix 410.9 post 8.9 rtail 34.8 aux 16.7 outs 3.4 conv 10.8 mainwrite 27.3 book 10.0 phones 21.2 loopwrite 18.6 peaks 6.0 | total 671.2 (46.3 % of a 1451 us period; 14 marks of 1.039 us inside) | syscalls per
+[sp16-mod] app: aprof PLAYING blocks 6897, cpu us per block: loopread 22.3 prep 56.6 seq 24.5 mix 410.8 post 8.9 rtail 34.7 aux 16.7 outs 3.4 conv 10.8 mainwrite 27.3 book 10.0 phones 21.3 loopwrite 18.7 peaks 6.0 | total 672.2 (46.3 % of a 1451 us period; 14 marks of 1.039 us inside) | syscalls per
+[sp16-mod] app: frame cpu 5.0s: HOME n 45 paint 71.70/51.20/140.68 present 37.92/51.20/78.84 ms (avg/p95/max) | anatoptz 42.0 C, cpu0 996 MHz | reopens main 0 phones 0 loop 0 capture 0
+[sp16-mod] app: frame cpu 5.1s: HOME n 47 paint 69.94/51.20/136.19 present 35.51/47.90/66.58 ms (avg/p95/max) | anatoptz 42.0 C, cpu0 996 MHz | reopens main 0 phones 0 loop 0 capture 0
+[sp16-mod] app: gpu: 384 frames in 10 s, per frame build 5.50 ms (max 7.83), GL 0.72 (max 1.34), swap 3.32 (max 17.01), temperature 0.0 C, uploads 0 (0 px)
+[sp16-mod] app: gpu: 397 frames in 10 s, per frame build 5.49 ms (max 7.26), GL 0.70 (max 1.17), swap 3.56 (max 15.05), temperature 0.0 C, uploads 0 (0 px)
+[sp16-mod] app: gpu: GPU GRAPHICS OFF
+
+### R12 stock 3.0.101 | aprof build #2 stock (md5 4b9d1cd4) | audioCores 3, GPU AUTO | self-play 30 s | s_all.sh: per-CPU busy from /proc/stat over 20 s  [2026-12-18T23:28:23.897Z]
+== 3.0.101-2790-gc248ed7
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7586: render > 50 % 687, > 100 % 0, > 200 % 0, worst 1159 us; faults in slow blocks 0, NaN/Inf flushed 0, x
+== per CPU over 20 s (busy % = user+nice+sys+irq+softirq)
+cpu busy  28.2% (user 19.8 sys  7.4 irq+soft  1.0)
+cpu0 busy  39.9% (user 28.7 sys  7.2 irq+soft  3.9)
+cpu1 busy  46.1% (user 39.8 sys  6.3 irq+soft  0.0)
+cpu2 busy  13.5% (user  5.4 sys  8.1 irq+soft  0.0)
+cpu3 busy  13.3% (user  5.2 sys  8.0 irq+soft  0.1)
+total 679.3 (46.8 % of a 1451 us period; 14 marks of 1.117 us inside)
+playing blocks 0; multicore 3 cores, 125 of 7575 blocks handed out; audio-thread track work avg 354 max 697 us per block; per handed-out block: helper 1 busy avg 15 max 161 us, helper 2 busy avg 153 max 320 us, pieces 126, wake avg 23 max 56 us, steals 0, late waits 0, helper faults 0; blocks overflowed 125 of 7575, tracks offlo
+temp 45
+
+### R13 6.12 zImage-gpu9 | aprof build #3 6.12 hf (md5 60df90ec), packaged Mesa | audioCores 3, GPU | self-play 30 s | s_all.sh  [2026-12-18T23:29:51.021Z]
+== 6.12.120-sp16
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7631: render > 50 % 1316, > 100 % 0, > 200 % 0, worst 1397 us; faults in slow blocks 0, NaN/Inf flushed 0,
+== per CPU over 20 s (busy % = user+nice+sys+irq+softirq)
+cpu busy  34.0% (user 21.3 sys 11.6 irq+soft  1.0)
+cpu0 busy  47.8% (user 29.8 sys 13.5 irq+soft  4.4)
+cpu1 busy  53.4% (user 43.6 sys  9.7 irq+soft  0.0)
+cpu2 busy  18.0% (user  5.5 sys 12.5 irq+soft  0.0)
+cpu3 busy  18.2% (user  7.2 sys 10.7 irq+soft  0.0)
+total 764.2 (52.7 % of a 1451 us period; 14 marks of 1.708 us inside)
+playing blocks 0; multicore 3 cores, 195 of 7568 blocks handed out; audio-thread track work avg 375 max 674 us per block; per handed-out block: helper 1 busy avg 9 max 255 us, helper 2 busy avg 160 max 334 us, pieces 195, wake avg 40 max 105 us, steals 0, late waits 7, helper faults 0; blocks overflowed 195 of 7568, tracks offlo
+temp 50241
+
+### R14 as R13 with audioCores="1"  [2026-12-18T23:32:03.808Z]
+audioCores="1"
+== 6.12.120-sp16
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7624: render > 50 % 919, > 100 % 0, > 200 % 0, worst 1322 us; faults in slow blocks 0, NaN/Inf flushed 0, x
+== per CPU over 20 s (busy % = user+nice+sys+irq+softirq)
+cpu busy  33.0% (user 21.5 sys 10.6 irq+soft  0.8)
+cpu0 busy  48.2% (user 32.4 sys 12.0 irq+soft  3.7)
+cpu1 busy  51.6% (user 42.6 sys  9.0 irq+soft  0.0)
+cpu2 busy   5.7% (user  2.1 sys  3.5 irq+soft  0.0)
+cpu3 busy  28.3% (user 10.3 sys 17.8 irq+soft  0.0)
+total 735.1 (50.7 % of a 1451 us period; 14 marks of 1.726 us inside)
+playing blocks 0; multicore off (1 core)
+temp 49671
+
+### R15 as R12 with audioCores="1"  [2026-12-18T23:34:22.002Z]
+== 3.0.101-2790-gc248ed7
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7591: render > 50 % 566, > 100 % 0, > 200 % 0, worst 1215 us; faults in slow blocks 0, NaN/Inf flushed 0, x
+== per CPU over 20 s (busy % = user+nice+sys+irq+softirq)
+cpu busy  27.9% (user 19.8 sys  7.1 irq+soft  0.9)
+cpu0 busy  40.1% (user 29.0 sys  7.5 irq+soft  3.6)
+cpu1 busy  45.1% (user 39.3 sys  5.7 irq+soft  0.0)
+cpu2 busy   3.7% (user  1.2 sys  2.5 irq+soft  0.0)
+cpu3 busy  22.7% (user  9.6 sys 12.8 irq+soft  0.0)
+total 660.7 (45.5 % of a 1451 us period; 14 marks of 1.120 us inside)
+playing blocks 0; multicore off (1 core)
+temp 45
+
+### R16 as R13 (audioCores 3), image named explicitly: zImage-gpu9  [2026-12-18T23:44:42.873Z]
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_VARIANT=gpu9
+image=zImage-gpu9
+== 6.12.120-sp16
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7622: render > 50 % 1395, > 100 % 0, > 200 % 0, worst 1353 us; faults in slow blocks 0, NaN/Inf flushed 0,
+== per CPU over 20 s (busy % = user+nice+sys+irq+softirq)
+cpu busy  34.7% (user 22.1 sys 11.5 irq+soft  1.0)
+cpu0 busy  50.5% (user 32.4 sys 13.7 irq+soft  4.3)
+cpu1 busy  53.3% (user 43.6 sys  9.7 irq+soft  0.0)
+cpu2 busy  25.6% (user  8.9 sys 16.6 irq+soft  0.0)
+cpu3 busy   9.7% (user  3.6 sys  5.9 irq+soft  0.0)
+total 763.7 (52.6 % of a 1451 us period; 14 marks of 1.736 us inside)
+playing blocks 0; multicore 3 cores, 267 of 7642 blocks handed out; audio-thread track work avg 379 max 835 us per block; per handed-out block: helper 1 busy avg 8 max 246 us, helper 2 busy avg 173 max 380 us, pieces 269, wake avg 40 max 123 us, steals 0, late waits 8, helper faults 0; blocks overflowed 267 of 7642, tracks offlo
+temp 50241
+
+### R17 as R16 on zImage-tune1 (tune2 minus ARM_PAN off; not committed)  [2026-12-18T23:46:42.428Z]
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_VARIANT=tune1
+image=zImage-tune1
+== 6.12.120-sp16
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7508: render > 50 % 1197, > 100 % 1, > 200 % 0, worst 1557 us; faults in slow blocks 0, NaN/Inf flushed 0,
+== per CPU over 20 s (busy % = user+nice+sys+irq+softirq)
+cpu busy  32.9% (user 21.1 sys 10.9 irq+soft  0.8)
+cpu0 busy  46.9% (user 29.4 sys 13.8 irq+soft  3.5)
+cpu1 busy  52.5% (user 43.6 sys  8.9 irq+soft  0.0)
+cpu2 busy  14.3% (user  4.4 sys  9.9 irq+soft  0.0)
+cpu3 busy  18.9% (user  7.7 sys 11.2 irq+soft  0.0)
+total 747.8 (51.5 % of a 1451 us period; 14 marks of 1.619 us inside)
+playing blocks 0; multicore 3 cores, 243 of 7516 blocks handed out; audio-thread track work avg 372 max 683 us per block; per handed-out block: helper 1 busy avg 4 max 136 us, helper 2 busy avg 175 max 419 us, pieces 244, wake avg 33 max 102 us, steals 0, late waits 6, helper faults 0; blocks overflowed 243 of 7516, tracks offlo
+temp 50241
+
+### R18 as R16 on zImage-gpu9h (HZ 1000)  [2026-12-18T23:49:02.635Z]
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_VARIANT=gpu9h
+image=zImage-gpu9h
+== 6.12.120-sp16
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7627: render > 50 % 1524, > 100 % 0, > 200 % 0, worst 1451 us; faults in slow blocks 0, NaN/Inf flushed 0,
+== per CPU over 20 s (busy % = user+nice+sys+irq+softirq)
+cpu busy  36.4% (user 21.1 sys 14.2 irq+soft  1.0)
+cpu0 busy  53.1% (user 26.1 sys 23.0 irq+soft  3.9)
+cpu1 busy  55.0% (user 45.0 sys 10.1 irq+soft  0.0)
+cpu2 busy  25.5% (user  9.0 sys 16.5 irq+soft  0.0)
+cpu3 busy  11.9% (user  4.2 sys  7.4 irq+soft  0.0)
+total 784.6 (54.1 % of a 1451 us period; 14 marks of 1.648 us inside)
+playing blocks 0; multicore 3 cores, 265 of 7628 blocks handed out; audio-thread track work avg 387 max 676 us per block; per handed-out block: helper 1 busy avg 3 max 153 us, helper 2 busy avg 169 max 386 us, pieces 266, wake avg 38 max 107 us, steals 0, late waits 7, helper faults 0; blocks overflowed 265 of 7628, tracks offlo
+temp 50811
+
+### R19 as R16 on zImage-tune2 (2d83708)  [2026-12-18T23:53:04.282Z]
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_VARIANT=tune2
+image=zImage-tune2
+== 6.12.120-sp16
+[sp16-mod] app: audio: period 64 x 2, playing blocks 7462: render > 50 % 1097, > 100 % 0, > 200 % 0, worst 1448 us; faults in slow blocks 0, NaN/Inf flushed 0,
+== per CPU over 20 s (busy % = user+nice+sys+irq+softirq)
+cpu busy  32.8% (user 21.5 sys 10.1 irq+soft  1.1)
+cpu0 busy  46.9% (user 31.1 sys 11.1 irq+soft  4.6)
+cpu1 busy  52.1% (user 43.4 sys  8.7 irq+soft  0.0)
+cpu2 busy  19.7% (user  6.7 sys 13.0 irq+soft  0.0)
+cpu3 busy  13.4% (user  5.3 sys  7.8 irq+soft  0.0)
+total 741.9 (51.1 % of a 1451 us period; 14 marks of 1.242 us inside)
+playing blocks 0; multicore 3 cores, 244 of 7474 blocks handed out; audio-thread track work avg 371 max 648 us per block; per handed-out block: helper 1 busy avg 11 max 311 us, helper 2 busy avg 158 max 381 us, pieces 244, wake avg 34 max 106 us, steals 0, late waits 2, helper faults 0; blocks overflowed 244 of 7474, tracks offl
+temp 49671
+
