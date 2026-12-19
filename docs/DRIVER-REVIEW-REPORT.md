@@ -12,6 +12,12 @@ clean_room_policy: "INV-FW-03"
 
 # Driver Review Report (`review/driver-stability`)
 
+**Latest review, 19 December 2026** — [Merge order, CPU 2 restarts, timer hangs and SDMA concurrency](AUDIO-TIMER-REVIEW.md). The current baseline uses idle dynticks. The linked review records the tested proposal revisions and remaining hardware checks.
+
+**Earlier review, 19 December 2026** — [DMA position and wakeups, CPU placement, thermal margins and follow-up tests](AUDIO-SUSTAIN-REVIEW.md). Keep both restart options off pending hardware verification.
+
+**19 December 2026 follow-up** — [Restart results, linked map, proposal dependencies and remaining gates](AUDIO-RESTART-REVIEW.md) cover the new draft stack on `dbe71075`. The findings below describe the earlier review.
+
 > **Scope:** every driver surface in [`kernel/dts/imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts),
 > [`kernel/configs/sp16.config`](../kernel/configs/sp16.config), the patch queue, and the runtime C —
 > verified for maximum stability and performance, then stored here per the review

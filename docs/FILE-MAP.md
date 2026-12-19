@@ -19,6 +19,9 @@
 | `docs/HIL-WAVE7-REPORT.md` | Wave 7A/7B real-hardware SP-16 HIL chronicle, 11 silicon fixes (`41a3187`), & collaborator handoff | Tier B `docs-architect` | [`HIL-WAVE7-REPORT.md`](./HIL-WAVE7-REPORT.md) |
 | `docs/DEV-GROUP-ROADMAP.md` | Shareable English dev-group roadmap (done/proven, claimed Stage 5B scope, parallel zero-overlap workstreams, safety guardrails) | Tier B `docs-architect` | [`DEV-GROUP-ROADMAP.md`](./DEV-GROUP-ROADMAP.md) |
 | `docs/AUDIO_CPU_EVIDENCE.md`, `docs/evidence/audio-cpu-2026-12-18/` | Audio-thread CPU evidence, stock 3.0.101 vs 6.12: builds, images, project, method, raw data | Contributor evidence (Tristantinus) | [`AUDIO_CPU_EVIDENCE.md`](./AUDIO_CPU_EVIDENCE.md) |
+| `docs/AUDIO-TIMER-REVIEW.md` | Combined PR checks, CPU 2 timer traces, SDMA handoffs and remaining gates | Driver review | [Timer review](AUDIO-TIMER-REVIEW.md) |
+| `docs/AUDIO-SUSTAIN-REVIEW.md` | PCM work, timer placement, thermal protection and updated kernel map | Driver review | [Sustained audio review](AUDIO-SUSTAIN-REVIEW.md) |
+| `docs/AUDIO-RESTART-REVIEW.md` | Audio restart experiments, DMA ordering, linked map and remaining hardware checks | Driver review | [Audio restart review](AUDIO-RESTART-REVIEW.md) |
 | `docs/KERNEL-PROCESSES.md` | BOOT-CONTRACT v0.2 processes P0–P4 expanded against the merged tree (keeper-first init, mute-before-stop, devaccess, crash/fallback matrix); kernel-only companion to the driver review | Tier B `docs-architect` | [`KERNEL-PROCESSES.md`](./KERNEL-PROCESSES.md) |
 | `docs/sp16-field-notes/` | SP-16 on 6.12 field notes: hardware facts, gotchas, measurements and lessons per subsystem, mistakes log, corrections to repo docs | Docs / Bring-Up (Tristantinus) | [`README.md`](./sp16-field-notes/README.md) |
 | `docs/atlas/` | Code-First Architecture Atlas (`INDEX.md`, `01..04.md`, `newkernel-atlas-index.json`) & adjudicated gap ledger | Tier B `docs-architect` | [`docs/atlas/INDEX.md`](./atlas/INDEX.md) |
