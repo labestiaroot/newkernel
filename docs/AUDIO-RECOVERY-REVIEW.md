@@ -205,6 +205,56 @@ While the first combined kernel built, [#47](https://github.com/labestiaroot/new
 * Patch 0051 lets the playback channel count differ from a bitmask. Check endpoint bandwidth, sample width, alternate settings, channel order, packetization and PCM negotiation together when using the extended count.
 * Patch 0052 re-arms an idle IN endpoint and adds completion statistics. The timed handler reads the clock on entry and return even outside an active audio stream. A gap over 200 µs between software completions is a lead for investigation. Confirm missing packets on the host and compare XRUNs. The reset writes multiple fields separately, including a 64-bit timestamp on 32-bit ARM. Reset with the stream idle and avoid interpreting a read during reset as a coherent snapshot.
 
-* Main moved again at `fee0cfcb` after the timer and corrected static-branch builds. #32 changed kernel protection settings independently. Treat it as a different configuration in any comparison. Also read the resolved config before trusting the full-dynticks note in `kernel/upstream-ref.lock.json`. The builds here use idle dynticks, high-resolution timers, HZ 250 and preemption.
+All 46 patches applied without fuzz. The 15 ARM objects above and in the USB path compiled, and 184 local tests passed. The second DTB is 43,887 bytes, SHA-256 `afbad5683a97fa256dbf36fcf0fd635422f3a7c62b5624304ae424598aa09b4a`. On image `15cd4027` the SDMA locations and interrupt timer entry above still matched. The ALSA period function moved to 0x80838610, the SSI handler to 0x8089407c and the recovery helper to 0x809dc6fc.
+
+Three additional split runs each completed 720 measurements without a new hang or detected RCU stall. Serialized execution produced a 104.382 ms immediate PREPARE at index 46, with 0.521 ms thread CPU for the enclosing 104.779 ms. Keep serialized time out of performance estimates. The guest's external USB controller did not answer the probe. All USB packet results below concern calculations, with no on-wire timing claim.
+
+### USB playback packet cost
+
+[PR #85](https://github.com/labestiaroot/newkernel/pull/85) at `7487c3ef` targets `drivers/usb/gadget/function/u_audio.c` lines 193–237. Each playback completion computes the base packet, handles the endpoint cap and adds a scaled fractional byte count. Previously a second pair of divisions converted the accumulator back to bytes just to test for an extra frame. For nonnegative residue R, positive service rate I and frame size F, the integer test floor(floor(R / I) / 1,000,000) ≥ F is equivalent to R ≥ F × I × 1,000,000. The new comparison uses the same 64-bit threshold as subtraction. Starting from zero, each supported packet adds less than that threshold, so one subtraction suffices. At 1,020 bytes per frame and 8,000 intervals per second even twice the threshold fits in 64 bits. The check does not establish that a given channel layout fits the endpoint.
+
+Matched ARM objects reduced `u_audio_iso_complete` from 988 to 868 bytes. Calls to each of `__aeabi_uidiv` and `__do_div64` have one relocation site instead of two. The compiler can choose different paths based on the value. The ring and period remainder operations remain. At an interval of 125 µs this branch can execute 8,000 times per second. The data path also copies audio and writes the endpoint FIFO a halfword at a time in `s1r72v27_udc.c` lines 3677–3695. The nominal 40-channel format above requires 2,646,000 halfword writes per second if filled that way. Measure FIFO access time and IRQ occupancy before changing the sequence or ordering.
+
+A temporary arithmetic replay used the before and after playback packet blocks with unsigned division for do_div. Native Linux with undefined-behavior checks and ARM under QEMU each matched 32,400,000 packet lengths and successive residues across 2,700 geometries, including pitch changes and endpoint caps. Another 42,840 threshold cases covered one byte through 1,020 bytes per frame at seven service rates. At 40 channels, three bytes per sample and 44.1 kHz the first 8,000 requests carried 5,292,000 bytes with zero remaining fraction. No USB traffic, DSP benchmark or thermal result follows from arithmetic equivalence.
+
+### All seven proposals
+
+The [47-patch build](https://github.com/labestiaroot/newkernel/actions/runs/50533084223) uses commit `d04da47a`, tree `6e43bf3b`, and includes #85. Appended image SHA-256 `9960aafcb691c9f6ad20fbb6e2e4b7e101440cbe978f148963a698a93841dfcf`. The DTB matched the USB-enabled build. The ALSA period entry was 0x80838598, the SSI handler 0x80894004 and the timer recovery helper 0x809dc67c. The SDMA and high-resolution interrupt entries were unchanged. The [period budget review](AUDIO-PERIOD-BUDGET.md) covers the steady-state measurement plan and the ALSA status ABI.
+
+**Keep the restart gate open.** The ordinary worker path with the board timer declaration produced a 545.718 ms immediate SSI3 PREPARE on CPU 2 at index 37. DROP took 107 µs and the measured gap was 5 µs. Across the whole 545.830 ms interval the caller used 199 µs thread CPU and made one voluntary switch, with no recorded involuntary switch. The raw monotonic interval was 545.836 ms. All four timer hang deltas were zero. Only recovery and IRQ entry events were selected, so this sample cannot identify a particular delayed worker or wakeup. The long wait occurred without the USB controller present and without the opt-in queue or cache. Do not infer a USB regression from one observation.
+
+The default, opt-in and serialized runs completed 720 observations each. No new hangs or RCU stalls in those windows. A separate 100 MHz control with the #81 probe reached 2.380 ms for grouped DROP through START over 180 cycles. CPU 3 reopen tests kept all 640 marked retirement starts off CPU 3. A shift-5 serialized grouped restart still reached 114.707 ms in virtual time. A third status ABI boot confirmed the same ENXIO and synchronized readback behavior as on the 46-patch image.
+
+### Where another long restart waited
+
+In three follow-up boots on that last image, trace the SDMA queue, execution start and end, absolute wakeup timer starts, scheduler wakeups and context switches, private timer IRQ entry and exhausted timer retries on the same monotonic clock. The five-stream phase contributes 900 workers per boot and the two single-stream phases 360. All 3,780 sets had matching counts, zero trace losses and no termination starts on CPU 3. No new timer hangs or RCU stall messages. The immediate SSI3 DROP through PREPARE maxima were 6.007, 7.637 and **1,053.502 ms** over 180 returns in each boot.
+
+The third boot's index 136 has one channel in flight and a single worker. The caller used 253 µs of thread CPU, with one voluntary switch. DROP took 45 µs, the gap 2 µs and PREPARE 1,053,455 µs. Times below are seconds from the same guest clock.
+
+| Time | Observation |
+|---:|---|
+| 4.188555 | CPU 2 caller begins DROP |
+| 4.188578 | Retirement queued on the normal unbound pool |
+| 4.188645 | CPU 2 caller blocks |
+| 4.188727 | CPU 1 starts the worker, 149 µs after queueing |
+| 4.188733 | Worker starts absolute timer, soft deadline 4.189571665, hard deadline 4.189671665 |
+| 4.188746 | Worker sleeps and CPU 1 switches to idle |
+| 5.240341 | Next observed CPU 1 private timer IRQ entry |
+| 5.240434 | Worker wakeup |
+| 5.240732 | Worker runs again |
+| 5.240762 | Worker ends |
+| 5.241896 | CPU 2 caller wakeup |
+| 5.241995 | CPU 2 caller runs |
+| 5.242057 | PREPARE returns |
+
+The next observed CPU 1 timer IRQ entry was about 1,050.669 ms past the requested hard deadline. That gap is not explained by 100 µs of coalescing or the initial dispatch. CPU 0 and CPU 2 had intervening timer IRQs. The trace shows the CPU that started the timer. The eventual timer base and host scheduling of that virtual CPU are unknown. No IRQ acknowledgement or physical timer was measured. Check timer migration, expiry, clock programming and host vCPU run intervals together. Do not assume this explains a separate earlier failure. Raising worker priority or shortening the safe drain cannot recover time already spent waiting for delivery.
+
+Four more boots each completed 180 immediate returns with 1,260 matching worker sequences across all phases and no trace loss. The maximum immediate PREPARE was 1.881 ms with the guest timer declared at 100 MHz, 5.929 ms with periodic ticks alone, 1.648 ms with both and 8.923 ms with neither. No marked cleanup started on CPU 3. No new timer hang or RCU stall was recorded in those windows. The unmodified repeat also avoided the earlier delay. Single boots with different host load cannot establish a fix. These controls do not justify changing the board timer frequency or the default tick policy.
+
+All 47 entries built together. CI Gate, the ARM build, boot smoke, certification and both sanitizer jobs passed for the last rehearsal. The repository test job was skipped on dispatch. The exact combined commit passed 184 local tests, clean-room checks and Markdown links.
+
+### Remaining gates
+
+* The earlier `fee0cfcb` base postdates the timer and corrected static-branch builds. #32 changed kernel protection settings independently. Treat it as a different configuration in any comparison. Also read the resolved config before trusting the full-dynticks note in `kernel/upstream-ref.lock.json`. The builds here use idle dynticks, high-resolution timers, HZ 250 and preemption.
 * Before a hardware trial, verify the exact candidate ARM build, DTB, linked map and boot policy. Retest first advancing frame, XRUNs, FIFO errors, cyclic restarts, IRQ and workqueue placement under competing MIDI, disk, panel and network activity. Leave the wait interval and IRQ synchronization intact.
 * Run dense DSP and sustained power and heat tests at fixed sample rate and period size. Measure CPU use per period, late callbacks, thermals, power and post-soak restart maxima. The emulator has no representative electrical load, FIFO service, cooling or audio stream. Keep the opt-in experiments disabled in any release until qualified.

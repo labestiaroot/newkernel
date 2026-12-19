@@ -12,7 +12,7 @@ clean_room_policy: "INV-FW-03"
 
 # Driver Review Report (`review/driver-stability`)
 
-**Latest review, 19 December 2026** — [Timer recovery, ARM startup, SSI retirement and restart timing](AUDIO-RECOVERY-REVIEW.md). Keep the experimental options off pending physical measurements.
+**Latest review, 19 December 2026** — [Timer recovery, ARM startup, SSI retirement and restart timing](AUDIO-RECOVERY-REVIEW.md). Use the [period budget](AUDIO-PERIOD-BUDGET.md) for the next controlled comparisons. Keep the experimental options off pending physical measurements.
 
 **Earlier review, 19 December 2026** — [Merge order, CPU 2 restarts, timer hangs and SDMA concurrency](AUDIO-TIMER-REVIEW.md). The current baseline uses idle dynticks. The linked review records the tested proposal revisions and remaining hardware checks.
 
