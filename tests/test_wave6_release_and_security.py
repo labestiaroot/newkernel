@@ -7,15 +7,18 @@ release readiness without external Python dependencies or sibling repo assumptio
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -665,7 +668,7 @@ exec "$PYTHON" decision.py
         self.assertIsInstance(job, dict)
         self.assertEqual(
             job.get("permissions"),
-            {"contents": "write", "pull-requests": "write", "checks": "read"},
+            {"actions": "write", "contents": "write", "pull-requests": "write", "checks": "read"},
         )
         # Top-level permissions must stay empty (least privilege).
         self.assertEqual(doc.get("permissions"), {})
@@ -1026,7 +1029,7 @@ write_wrapper() {
     printf '#!/bin/sh\nexec "%s" "$@"\n' "$real" > "$SANDBOX/bin/$name"
     chmod +x "$SANDBOX/bin/$name"
 }
-for tool in python3 sed awk mkdir cp rm cat grep sha256sum dirname; do
+for tool in python3 sed awk mkdir cp rm cat grep sha256sum dirname tar xz patch; do
     real=$(command -v "$tool")
     write_wrapper "$tool" "$real"
 done
@@ -1037,7 +1040,6 @@ if [ "$WITH_CCACHE" = "1" ]; then
 else
     rm -f "$SANDBOX/bin/ccache"
 fi
-chmod +x "$SANDBOX/work/src/linux-6.12.120/scripts/kconfig/merge_config.sh"
 unset KBUILD_BUILD_TIMESTAMP KBUILD_BUILD_USER KBUILD_BUILD_HOST || true
 export PATH="$SANDBOX/bin"
 export FAKE_MAKE_LOG="$SANDBOX/make.log"
@@ -1095,7 +1097,11 @@ exit 0
                 current["timestamp"] = line[7:]
         return calls
 
-    def _run_kernel_build_fixture(self, *, with_ccache: bool) -> list[dict]:
+    ARCHIVE_MTIME = 946684800  # 2000-01-01
+    OBJECT_MTIME = 1262304000  # 2010-01-01
+
+    @contextmanager
+    def _kernel_build_fixture(self):
         if not _POSIX.available:
             self.skipTest("POSIX shell (or WSL on Windows) is required to execute kernel/build.sh")
         sandbox = Path(tempfile.mkdtemp(prefix="sp16_kernel_build_"))
@@ -1128,12 +1134,23 @@ exit 0
 
             tarball = sandbox / "work" / "cache" / "linux-6.12.120.tar.xz"
             tarball.parent.mkdir(parents=True, exist_ok=True)
-            tarball_bytes = b"sp16-kernel-build-fixture\n"
-            tarball.write_bytes(tarball_bytes)
+            # Exercise the wrapper's real extraction and stamp handling.
+            with tarfile.open(tarball, "w:xz") as archive:
+                for name, data in (
+                    ("arch/arm/boot/dts/nxp/imx/Makefile", b""),
+                    ("arch/arm/configs/imx_v7_defconfig", b""),
+                    ("scripts/kconfig/merge_config.sh", b"#!/bin/sh\nexit 0\n"),
+                    ("arch/arm/kernel/init.in", b"original\n"),
+                ):
+                    entry = tarfile.TarInfo("linux-6.12.120/" + name)
+                    entry.size = len(data)
+                    entry.mode = 0o755 if name.endswith(".sh") else 0o644
+                    entry.mtime = self.ARCHIVE_MTIME
+                    archive.addfile(entry, io.BytesIO(data))
             lock = {
                 "version": "6.12.120",
                 "tarballUrl": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz",
-                "tarballSha256": hashlib.sha256(tarball_bytes).hexdigest(),
+                "tarballSha256": hashlib.sha256(tarball.read_bytes()).hexdigest(),
                 "arch": "arm",
                 "defconfig": "imx_v7_defconfig",
             }
@@ -1141,43 +1158,75 @@ exit 0
                 json.dumps(lock), encoding="utf-8", newline="\n"
             )
 
-            ksrc = sandbox / "work" / "src" / "linux-6.12.120"
-            (ksrc / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx").mkdir(
-                parents=True, exist_ok=True
-            )
-            (ksrc / "arch" / "arm" / "configs").mkdir(parents=True, exist_ok=True)
-            (ksrc / "scripts" / "kconfig").mkdir(parents=True, exist_ok=True)
-            (ksrc / "arch" / "arm" / "configs" / "imx_v7_defconfig").write_text(
-                "", encoding="utf-8", newline="\n"
-            )
-            (ksrc / "scripts" / "kconfig" / "merge_config.sh").write_text(
-                "#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n"
-            )
-            (ksrc / ".extracted.ok").write_text("", encoding="utf-8", newline="\n")
-            (ksrc / ".sp16-patches.ok").write_text(
-                hashlib.sha256(b"").hexdigest() + "\n", encoding="utf-8", newline="\n"
-            )
-
             driver = sandbox / "driver.sh"
             driver.write_text(self.KERNEL_BUILD_DRIVER_SH, encoding="utf-8", newline="\n")
-            proc = _POSIX.run(
-                [
-                    "sh",
-                    _POSIX.to_posix(driver),
-                    _POSIX.to_posix(sandbox),
-                    "1" if with_ccache else "0",
-                ]
-            )
-            self.assertEqual(
-                proc.returncode,
-                0,
-                msg=f"kernel/build.sh fixture failed (ccache={with_ccache}): {proc.stdout}{proc.stderr}",
-            )
-            log_file = sandbox / "make.log"
-            self.assertTrue(log_file.is_file(), "kernel/build.sh never invoked make")
-            return self._parse_fake_make_log(log_file.read_text(encoding="utf-8"))
+            yield sandbox
         finally:
             _remove_tree(sandbox)
+
+    def _run_kernel_build_fixture(self, sandbox: Path, *, with_ccache: bool) -> list[dict]:
+        proc = _POSIX.run(
+            [
+                "sh",
+                _POSIX.to_posix(sandbox / "driver.sh"),
+                _POSIX.to_posix(sandbox),
+                "1" if with_ccache else "0",
+            ]
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"kernel/build.sh fixture failed (ccache={with_ccache}): {proc.stdout}{proc.stderr}",
+        )
+        log_file = sandbox / "make.log"
+        self.assertTrue(log_file.is_file(), "kernel/build.sh never invoked make")
+        return self._parse_fake_make_log(log_file.read_text(encoding="utf-8"))
+
+    def test_kernel_build_rebuilds_object_after_patch_removal(self) -> None:
+        with self._kernel_build_fixture() as sandbox:
+            patches = sandbox / "kernel/patches"
+            series = patches / "series"
+            series.write_bytes(b"change.patch\n")
+            (patches / "change.patch").write_bytes(
+                b"--- a/arch/arm/kernel/init.in\n+++ b/arch/arm/kernel/init.in\n"
+                b"@@ -1 +1 @@\n-original\n+patched\n"
+            )
+            source = sandbox / "work/src/linux-6.12.120/arch/arm/kernel/init.in"
+            obj = sandbox / "work/build-kernel-6.12/init.o"
+            # Use real make for one out-of-tree dependency, without a kernel build.
+            makefile = sandbox / "object.mk"
+            makefile.write_bytes(b'init.o: ../src/linux-6.12.120/arch/arm/kernel/init.in\n\tcp "$<" "$@"\n')
+
+            def build() -> bytes:
+                self._run_kernel_build_fixture(sandbox, with_ccache=True)
+                make = _POSIX.run(["make", "-C", _POSIX.to_posix(obj.parent),
+                                   "-f", _POSIX.to_posix(makefile), "init.o"])
+                self.assertEqual(make.returncode, 0, msg=make.stdout + make.stderr)
+                return obj.read_bytes()
+
+            self.assertEqual(build(), b"patched\n")
+            # Emulate a previous object newer than the archive but older than
+            # a fresh extraction, without relying on sub-second timestamps.
+            os.utime(obj, (self.OBJECT_MTIME,) * 2)
+            series.write_bytes(b"")
+            self.assertEqual(build(), b"original\n")
+
+            # A pre-fix cache can already have the current, empty series and
+            # still contain the stale object. It must be invalidated once.
+            stamp = sandbox / "work/src/linux-6.12.120/.sp16-patches.ok"
+            stamp.write_bytes(hashlib.sha256(series.read_bytes()).hexdigest().encode() + b"\n")
+            os.utime(source, (self.ARCHIVE_MTIME,) * 2)
+            obj.write_bytes(b"patched\n")
+            os.utime(obj, (self.OBJECT_MTIME,) * 2)
+            self.assertEqual(build(), b"original\n")
+
+            # Use distinct old timestamps so a needless extraction cannot
+            # hide behind the resolution of the sandbox filesystem.
+            os.utime(source, (self.ARCHIVE_MTIME,) * 2)
+            os.utime(obj, (self.OBJECT_MTIME,) * 2)
+            before = (source.stat().st_mtime_ns, obj.stat().st_mtime_ns)
+            self.assertEqual(build(), b"original\n")
+            self.assertEqual((source.stat().st_mtime_ns, obj.stat().st_mtime_ns), before)
 
     def test_kernel_build_script_hostcc_ccache_and_reproducible_timestamp(self) -> None:
         cases = (
@@ -1185,8 +1234,8 @@ exit 0
             (True, "ccache arm-linux-gnueabihf-gcc", "ccache gcc"),
         )
         for with_ccache, expected_cc, expected_hostcc in cases:
-            with self.subTest(ccache=with_ccache):
-                calls = self._run_kernel_build_fixture(with_ccache=with_ccache)
+            with self.subTest(ccache=with_ccache), self._kernel_build_fixture() as sandbox:
+                calls = self._run_kernel_build_fixture(sandbox, with_ccache=with_ccache)
                 self.assertEqual(
                     len(calls),
                     3,

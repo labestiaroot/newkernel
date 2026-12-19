@@ -554,11 +554,15 @@ class TestWave8PatchesConfig(unittest.TestCase):
             "CONFIG_SND_SOC_FSL_SSI",
             "CONFIG_SND_SOC_IMX_AUDMUX",
             "CONFIG_PREEMPT",
-            "CONFIG_NO_HZ_FULL",
+            "CONFIG_NO_HZ_IDLE",
             "CONFIG_DRM_PANEL_LVDS",
         ]
         for key in required_y:
             self.assertEqual(config.get(key), "y", f"{key} not enabled")
+        # PR #31: idle dynticks only (NO_HZ_FULL made every syscall pay for
+        # context tracking); see tests/test_config_dynticks.py.
+        self.assertIn("CONFIG_NO_HZ_FULL", config)
+        self.assertIsNone(config["CONFIG_NO_HZ_FULL"])
 
         mtd_val = config.get("CONFIG_MTD")
         self.assertNotIn(mtd_val, ("y", "m"), "CONFIG_MTD must not be enabled (ZERO-FLASH)")
@@ -657,9 +661,12 @@ class TestWave8DtsAudio(unittest.TestCase):
         self.assertIn("pwm_backlight: pwm-backlight {", self.dts_text)
         self.assertNotIn("backlight: backlight {", self.dts_text)
 
-        dsf_block = extract_dts_block(self.dts_text, "dsf-thru-hog {")
+        # PR #30: SEL_xDSF/THRU is set to 0 at probe and then released to the
+        # app (patch 0016); see tests/test_board_hw_pins.py.
+        dsf_block = extract_dts_block(self.dts_text, "dsf-thru-init {")
         self.assertIn("output-low;", dsf_block)
         self.assertNotIn("output-high;", dsf_block)
+        self.assertIn("pioneer,release-after-init;", dsf_block)
 
     def test_dtb_wave8_audio_when_present(self) -> None:
         dtb_path = REPO_ROOT / "out" / "imx6q-toraiz-sp16.dtb"

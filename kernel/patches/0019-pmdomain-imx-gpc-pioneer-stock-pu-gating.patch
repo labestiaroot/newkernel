@@ -1,0 +1,245 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] pmdomain: imx: gpc, regulator: anatop: stock-style PU gating
+
+Lets the SP-16 power-gate the PU domain (GPU/VPU) when etnaviv
+runtime-suspends, in the order the vendor 3.0.101 kernel uses
+(mx6_anatop_regulator.c pu_disable()/pu_enable()), on hardware where the
+PU LDO runs in bypass from a fixed PMIC rail.
+
+anatop: pioneer,brownout-enable-bit = <n> clears ANADIG_MISC2 bit n
+(13 = REG1_ENABLE_BO) at probe, before mainline ever switches the LDO.
+Stock clears it before every PU power-down; a kexec with the GPU on hands
+it over set and nothing in mainline touches it.
+
+gpc: pioneer,stock-gating on a pgc domain node
+ - waits for the PGC to clear the power-down request (isolation, then the
+   switch) before the supply is cut, as stock does (mainline only waits
+   ISO + ISO2SW cycles). If setup or confirmation fails, return
+   the error without dropping the supply or reporting a power-off.
+   The check applies even if the statistics allocation fails;
+ - counts power-ups/downs and times them in debugfs pioneer_<name>_stats
+   (the wake latency the GPU pays after an idle power-down).
+
+Without the properties nothing changes.
+
+---
+--- a/drivers/regulator/anatop-regulator.c
++++ b/drivers/regulator/anatop-regulator.c
+@@ -294,6 +294,20 @@
+ 		 */
+ 		if (of_property_read_bool(np, "pioneer,force-ldo-bypass"))
+ 			sreg->bypass = true;
++
++		/*
++		 * pioneer,brownout-enable-bit = <n>: clear the LDO's brownout
++		 * detector enable (ANADIG_MISC2 bit n, e.g. 13 = REG1_ENABLE_BO
++		 * for vddpu) before this kernel ever switches the LDO. The
++		 * vendor kernel clears it before every PU power-down and only
++		 * sets it again after a power-up; a kexec while the GPU was on
++		 * hands it over set, and nothing in mainline clears it. In
++		 * bypass the vendor kernel keeps the brownout interrupt masked,
++		 * so nothing depends on the detector: keep it off for good.
++		 */
++		if (!of_property_read_u32(np, "pioneer,brownout-enable-bit",
++					  &val) && val < 32)
++			regmap_update_bits(regmap, 0x170, BIT(val), 0);
+ 
+ 		if (!sreg->bypass && !sreg->sel) {
+ 			dev_err(&pdev->dev, "Failed to read a valid default voltage selector.\n");
+--- a/drivers/pmdomain/imx/gpc.c
++++ b/drivers/pmdomain/imx/gpc.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/debugfs.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/of.h>
+@@ -13,6 +14,8 @@
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/seq_file.h>
++#include <linux/ktime.h>
+ 
+ #define GPC_CNTR		0x000
+ 
+@@ -40,6 +43,15 @@
+ 
+ #define PGC_DOMAIN_FLAG_NO_PD		BIT(0)
+ 
++/* pioneer,stock-gating: power-cycle counters of a pgc domain (debugfs pioneer_<name>_stats) */
++struct imx_pm_domain_stats {
++	bool on;
++	u64 on_count, off_count, pdn_timeouts;
++	u64 on_last_ns, on_max_ns, on_total_ns;
++	u64 off_last_ns, off_max_ns;
++	u64 off_since_ns, off_total_ns;
++};
++
+ struct imx_pm_domain {
+ 	struct generic_pm_domain base;
+ 	struct regmap *regmap;
+@@ -49,6 +61,8 @@
+ 	unsigned int reg_offs;
+ 	signed char cntr_pdn_bit;
+ 	unsigned int ipg_rate_mhz;
++	bool stock_gating;
++	struct imx_pm_domain_stats *stats;
+ };
+ 
+ static inline struct imx_pm_domain *
+@@ -60,34 +74,73 @@
+ static int imx6_pm_domain_power_off(struct generic_pm_domain *genpd)
+ {
+ 	struct imx_pm_domain *pd = to_imx_pm_domain(genpd);
+-	int iso, iso2sw;
+-	u32 val;
++	u64 t0 = ktime_get_ns();
++	int iso, iso2sw, ret;
++	u32 val = 0, req;
+ 
+ 	/* Read ISO and ISO2SW power down delays */
+-	regmap_read(pd->regmap, pd->reg_offs + GPC_PGC_PDNSCR_OFFS, &val);
++	ret = regmap_read(pd->regmap, pd->reg_offs + GPC_PGC_PDNSCR_OFFS, &val);
++	if (ret && pd->stock_gating)
++		return ret;
+ 	iso = val & 0x3f;
+ 	iso2sw = (val >> 8) & 0x3f;
+ 
+ 	/* Gate off domain when powered down */
+-	regmap_update_bits(pd->regmap, pd->reg_offs + GPC_PGC_CTRL_OFFS,
+-			   0x1, 0x1);
++	ret = regmap_update_bits(pd->regmap, pd->reg_offs + GPC_PGC_CTRL_OFFS,
++				 0x1, 0x1);
++	if (ret && pd->stock_gating)
++		return ret;
+ 
+ 	/* Request GPC to power down domain */
+-	val = BIT(pd->cntr_pdn_bit);
+-	regmap_update_bits(pd->regmap, GPC_CNTR, val, val);
++	req = BIT(pd->cntr_pdn_bit);
++	ret = regmap_update_bits(pd->regmap, GPC_CNTR, req, req);
++	if (ret && pd->stock_gating)
++		return ret;
+ 
+ 	/* Wait ISO + ISO2SW IPG clock cycles */
+ 	udelay(DIV_ROUND_UP(iso + iso2sw, pd->ipg_rate_mhz));
+ 
++	/*
++	 * Like the vendor kernel (mx6_anatop_regulator.c pu_disable()), cut
++	 * the supply only once the PGC has finished the power-down sequence
++	 * (isolation, then the switch) and cleared the request bit. GPC_CNTR
++	 * is in the always-on domain.
++	 */
++	if (pd->stock_gating) {
++		ret = regmap_read_poll_timeout_atomic(pd->regmap, GPC_CNTR, val,
++						      !(val & req), 1, 1000);
++		if (ret) {
++			/* No confirmed isolation. Keep the supply reference. */
++			if (pd->stats && ret == -ETIMEDOUT)
++				pd->stats->pdn_timeouts++;
++			pr_err_ratelimited("%s: powerdown unconfirmed: %d\n",
++					   genpd->name, ret);
++			return ret;
++		}
++	}
++
+ 	if (pd->supply)
+ 		regulator_disable(pd->supply);
+ 
++	if (pd->stats) {
++		struct imx_pm_domain_stats *st = pd->stats;
++		u64 t1 = ktime_get_ns();
++
++		st->off_count++;
++		st->off_last_ns = t1 - t0;
++		if (st->off_last_ns > st->off_max_ns)
++			st->off_max_ns = st->off_last_ns;
++		st->on = false;
++		st->off_since_ns = t1;
++	}
++
+ 	return 0;
+ }
+ 
+ static int imx6_pm_domain_power_on(struct generic_pm_domain *genpd)
+ {
+ 	struct imx_pm_domain *pd = to_imx_pm_domain(genpd);
++	u64 t0 = ktime_get_ns();
+ 	int i, ret;
+ 	u32 val, req;
+ 
+@@ -125,9 +178,45 @@
+ 	for (i = 0; i < pd->num_clks; i++)
+ 		clk_disable_unprepare(pd->clk[i]);
+ 
++	if (pd->stats) {
++		struct imx_pm_domain_stats *st = pd->stats;
++		u64 t1 = ktime_get_ns();
++
++		st->on_count++;
++		st->on_last_ns = t1 - t0;
++		st->on_total_ns += st->on_last_ns;
++		if (st->on_last_ns > st->on_max_ns)
++			st->on_max_ns = st->on_last_ns;
++		if (!st->on && st->off_since_ns)
++			st->off_total_ns += t0 - st->off_since_ns;
++		st->on = true;
++	}
++
+ 	return 0;
+ }
+ 
++static int imx_pgc_stats_show(struct seq_file *s, void *unused)
++{
++	struct imx_pm_domain *pd = s->private;
++	struct imx_pm_domain_stats st = *pd->stats;	/* racy snapshot, fine */
++	u64 now = ktime_get_ns();
++
++	if (!st.on && st.off_since_ns)
++		st.off_total_ns += now - st.off_since_ns;
++	seq_printf(s, "state %s on %llu off %llu pdn_timeouts %llu\n",
++		   st.on ? "on" : "off", st.on_count, st.off_count,
++		   st.pdn_timeouts);
++	seq_printf(s, "power_on_us last %llu max %llu avg %llu\n",
++		   div_u64(st.on_last_ns, 1000), div_u64(st.on_max_ns, 1000),
++		   st.on_count ? div64_u64(st.on_total_ns, st.on_count * 1000) : 0);
++	seq_printf(s, "power_off_us last %llu max %llu\n",
++		   div_u64(st.off_last_ns, 1000), div_u64(st.off_max_ns, 1000));
++	seq_printf(s, "off_ms %llu uptime_ms %llu\n",
++		   div_u64(st.off_total_ns, 1000000), div_u64(now, 1000000));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(imx_pgc_stats);
++
+ static int imx_pgc_get_clocks(struct device *dev, struct imx_pm_domain *domain)
+ {
+ 	int i, ret;
+@@ -188,6 +277,25 @@
+ 		ret = imx_pgc_parse_dt(dev, domain);
+ 		if (ret)
+ 			return ret;
++	}
++
++	/*
++	 * pioneer,stock-gating: count the domain's power cycles and time the
++	 * power-up (rail ramp + clocks + PGC request) in debugfs, and wait for
++	 * the PGC to finish a power-down before the supply is cut.
++	 */
++	if (dev->of_node && of_property_read_bool(dev->of_node, "pioneer,stock-gating")) {
++		/* Check isolation even when statistics are unavailable. */
++		domain->stock_gating = true;
++		domain->stats = devm_kzalloc(dev, sizeof(*domain->stats), GFP_KERNEL);
++		if (domain->stats) {
++			char name[40];
++
++			snprintf(name, sizeof(name), "pioneer_%s_stats",
++				 domain->base.name);
++			debugfs_create_file(name, 0444, NULL, domain,
++					    &imx_pgc_stats_fops);
++		}
+ 	}
+ 
+ 	/* initially power on the domain */

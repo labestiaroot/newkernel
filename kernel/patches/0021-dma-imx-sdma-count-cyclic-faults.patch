@@ -1,0 +1,75 @@
+Subject: [PATCH] dmaengine: imx-sdma: count cyclic faults and restart before diagnostics
+
+Expose two read-only controller totals since probe. Count each errored
+buffer descriptor and each cyclic restart. A disabled channel needs
+service before any console work. Keep the successful cyclic path free
+of timestamps, extra atomics and logging.
+
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -521,6 +521,8 @@
+ };
+ 
+ struct sdma_engine {
++	atomic_t			cyclic_errors;
++	atomic_t			cyclic_restarts;
+ 	struct device			*dev;
+ 	struct sdma_channel		channel[MAX_DMA_CHANNELS];
+ 	struct sdma_channel_control	*channel_control;
+@@ -875,6 +877,7 @@
+ 			break;
+ 
+ 		if (bd->mode.status & BD_RROR) {
++			atomic_inc(&sdmac->sdma->cyclic_errors);
+ 			bd->mode.status &= ~BD_RROR;
+ 			sdmac->status = DMA_ERROR;
+ 			error = -EIO;
+@@ -912,8 +915,10 @@
+ 	 * owned buffer is available (i.e. BD_DONE was set too late).
+ 	 */
+ 	if (sdmac->desc && !is_sdma_channel_enabled(sdmac->sdma, sdmac->channel)) {
+-		dev_warn(sdmac->sdma->dev, "restart cyclic channel %d\n", sdmac->channel);
+ 		sdma_enable_channel(sdmac->sdma, sdmac->channel);
++		atomic_inc(&sdmac->sdma->cyclic_restarts);
++		dev_dbg_ratelimited(sdmac->sdma->dev, "restart cyclic channel %d\n",
++				    sdmac->channel);
+ 	}
+ }
+ 
+@@ -2437,10 +2442,36 @@
+ 	platform_set_drvdata(pdev, NULL);
+ }
+ 
++static ssize_t cyclic_errors_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct sdma_engine *sdma = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", (u32)atomic_read(&sdma->cyclic_errors));
++}
++static DEVICE_ATTR_RO(cyclic_errors);
++
++static ssize_t cyclic_restarts_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct sdma_engine *sdma = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", (u32)atomic_read(&sdma->cyclic_restarts));
++}
++static DEVICE_ATTR_RO(cyclic_restarts);
++
++static struct attribute *sdma_attrs[] = {
++	&dev_attr_cyclic_errors.attr,
++	&dev_attr_cyclic_restarts.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(sdma);
++
+ static struct platform_driver sdma_driver = {
+ 	.driver		= {
+ 		.name	= "imx-sdma",
+ 		.of_match_table = sdma_dt_ids,
++		.dev_groups = sdma_groups,
+ 	},
+ 	.remove_new	= sdma_remove,
+ 	.probe		= sdma_probe,
