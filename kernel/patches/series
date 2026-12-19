@@ -48,3 +48,4 @@
 0050-usb-gadget-u_audio-larger-pcm-buffer.patch
 0051-usb-gadget-f_uac2-more-than-27-playback-channels.patch
 0052-usb-gadget-s1r72v27-iso-in-rearm-stats.patch
+0053-usb-gadget-u_audio-compare-scaled-residue.patch
