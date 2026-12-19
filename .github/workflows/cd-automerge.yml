@@ -185,11 +185,12 @@ jobs:
               for cr in relevant
           )
           if ran_kernel_6_12:
-              print("Merged PR built Mainline 6.12; dispatching CI on main to refresh shared caches...")
+              print("Merged PR built Mainline 6.12; dispatching warm-ccache-6-12 on main...")
               dispatch = run([
                   "gh", "workflow", "run", "ci.yml",
                   "--repo", repo,
                   "--ref", "main",
+                  "-f", "mode=warm-ccache-6-12",
               ], check=False)
               sys.stdout.write(dispatch.stdout)
               sys.stderr.write(dispatch.stderr)
