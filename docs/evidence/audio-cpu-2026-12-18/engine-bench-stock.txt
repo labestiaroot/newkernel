@@ -1,0 +1,28 @@
+-- stock mcbench-hf core3 run 1 (app stopped)
+bench 1 core(s): per 64-frame block avg 373.3 us, p50 386.0, p90 425.3, p99 505.0, max 645.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 372.0 us, p50 385.7, p90 426.3, p99 459.7, max 561.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 371.4 us, p50 384.7, p90 426.3, p99 459.7, max 572.7 (2800 blocks)
+-- stock mcbench-hf core3 run 2 (app stopped)
+bench 1 core(s): per 64-frame block avg 372.6 us, p50 385.0, p90 426.3, p99 480.0, max 630.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 371.0 us, p50 383.3, p90 424.3, p99 458.7, max 576.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 370.4 us, p50 383.3, p90 423.7, p99 459.0, max 577.3 (2800 blocks)
+-- stock mcbench-sf core3 run 1
+bench 1 core(s): per 64-frame block avg 448.3 us, p50 460.0, p90 503.7, p99 606.3, max 803.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 447.4 us, p50 457.7, p90 504.0, p99 564.3, max 723.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 449.7 us, p50 459.3, p90 503.0, p99 609.7, max 715.0 (2800 blocks)
+-- stock mcbench-sf core3 run 2
+bench 1 core(s): per 64-frame block avg 445.6 us, p50 457.3, p90 500.3, p99 572.0, max 710.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 447.1 us, p50 457.3, p90 503.3, p99 559.3, max 722.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 450.1 us, p50 461.0, p90 505.0, p99 611.7, max 712.7 (2800 blocks)
+-- stock sysbench core3
+clock_gettime(MONOTONIC)             627 ns
+clock_gettime(THREAD_CPUTIME)        933 ns
+getrusage(RUSAGE_THREAD)             680 ns
+null syscall (getppid)               263 ns
+ALU 50M dependent mul-add          4.04 ns/iter
+64 KB read, per line              14.11 ns
+4 MB stream read, per line        53.68 ns
+chase 16 KB (L1), per load          5.06 ns
+chase 256 KB (L2), per load        39.73 ns
+chase 4 MB (DDR), per load        169.30 ns
+ctl: run sp16app@stick -> app sp16app
