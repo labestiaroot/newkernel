@@ -72,6 +72,33 @@ class TestTimerWindow(unittest.TestCase):
         after = self.capture("100.25", {0: (75, 3, 1, 43000)})
         self.window(before, after, 1)
 
+    def test_collector_rejects_partial_or_duplicate_cpu_fields(self) -> None:
+        self.capture("10.25", {0: (5, 0, 0, 0), 2: (90, 3, 1, 63000)})
+        timer_list = self.proc / "timer_list"
+        lines = timer_list.read_bytes().splitlines(keepends=True)
+        # Corrupt the second CPU. Even the complete first row must not leak.
+        for field in (b".nr_events", b".nr_retries", b".nr_hangs", b".max_hang_time"):
+            index = max(i for i, line in enumerate(lines) if field in line)
+            for copies in (0, 2):
+                with self.subTest(field=field, copies=copies):
+                    damaged = lines[:index] + [lines[index]] * copies + lines[index + 1:]
+                    timer_list.write_bytes(b"".join(damaged))
+                    self.assertEqual(self.invoke(self.collect, 2), "")
+
+    def test_kernel_counter_widths(self) -> None:
+        before = self.capture("10.25", {0: (4294967294, 65535, 65535, 4294967295)})
+        # Events and peak are u32. Retries and hangs are u16.
+        limits = [4294967295, 65535, 65535, 4294967295]
+        self.window(before, self.capture("15.75", {0: tuple(limits)}), 0)
+        for index, field in enumerate(("events", "retries", "hangs", "peak")):
+            with self.subTest(field=field):
+                counters = limits.copy()
+                counters[index] += 1
+                row = " ".join(map(str, counters))
+                # Equal counters isolate width validation from the delta checks.
+                self.window(f"boot {self.BOOT}\nuptime 10.25\ncpu 0 {row}\n",
+                            f"boot {self.BOOT}\nuptime 15.75\ncpu 0 {row}\n", 2)
+
     def test_invalid_windows_are_incomplete(self) -> None:
         header = f"boot {self.BOOT}\nuptime 10.25\n"
         later = f"boot {self.BOOT}\nuptime 15.75\n"
@@ -92,6 +119,7 @@ class TestTimerWindow(unittest.TestCase):
             ("event reset", later + "cpu 0 99 5 1 85000\n"),
             ("retry reset", later + "cpu 0 101 3 1 85000\n"),
             ("hang reset", later + "cpu 0 101 5 0 0\n"),
+            ("peak change without new hang", later + "cpu 0 101 5 1 85001\n"),
         ):
             with self.subTest(case=case):
                 self.window(header + row, invalid, 2)
