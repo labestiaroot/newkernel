@@ -373,16 +373,17 @@
 };
 
 /*
- * Remove pd_pu (power-domain@1) while operating on fixed SW1C = 1.25 V
- * LDO-bypass rails: drivers/pmdomain/imx/gpc.c iterates pgc children via
- * for_each_child_of_node_scoped() (ignoring status = "disabled"), and toggling
- * PU power/LDO froze real SP-16 hardware. Stage 5A will re-enable pd_pu safely
- * alongside Etnaviv bring-up.
+ * PU power domain (GPU 3D/2D/VG + VPU), restored. It was deleted after an
+ * SP-16 boot froze with pd_pu, imx6q-cpufreq, variable SW1AB/SW1C and
+ * cpuidle all enabled at once (docs: HIL-WAVE7-REPORT #8). Now: SW1AB/SW1C
+ * are fixed at 1.25 V, cpufreq and cpuidle are off, &reg_pu only ever
+ * writes 0x1f/0x00 like stock, and pioneer,always-on (kernel/patches/0014)
+ * powers the domain up once at probe and never gates it, so the PU rail is
+ * not cycled at runtime. Gating, as stock galcore does after 300 ms idle,
+ * is a later, separate hardware test.
  */
-&gpc {
-	pgc {
-		/delete-node/ power-domain@1;
-	};
+&pd_pu {
+	pioneer,always-on;
 };
 
 &gpu_3d {
