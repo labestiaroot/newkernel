@@ -6,3 +6,9 @@
 0004-asoc-fsl-ssi-fixed-baudclk.patch
 0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
+0007-asoc-ak4458-cap-ak4452-regmap.patch
+0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
+0009-asoc-fsl-ssi-clean-kexec-state.patch
+0010-serial-imx-low-latency-rx-trigger.patch
+0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
+0012-usb-gadget-udc-add-epson-s1r72v27.patch
