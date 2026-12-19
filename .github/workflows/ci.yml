@@ -465,6 +465,8 @@ jobs:
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPRESS: '1'
       CCACHE_COMPRESSLEVEL: '6'
+      CCACHE_SLOPPINESS: time_macros,file_macro
+      KBUILD_BUILD_TIMESTAMP: '1970-01-01 00:00:00 UTC'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install ARMv7 hard-float toolchain and kernel build dependencies
