@@ -1,0 +1,51 @@
+export SP16_APROF=1 SP16_AUTOPLAY=30 SP16_GPU=1 ETNA_SP16_RSSTATS=1
+image=zImage-gpuopt2
+6.12.120-sp16
+MMDC0 MDMISC   0x018 = 40011740
+MMDC0 MAARCR   0x400 = 514201f0
+MMDC0 MAPSR    0x404 = 00001067
+MMDC0 MAEXIDR0 0x408 = 00200000
+MMDC0 MAEXIDR1 0x40c = 00600040
+IOMUXC GPR4  0x10 = f00000cf
+IOMUXC GPR6  0x18 = 007f007f
+IOMUXC GPR7  0x1c = 007f007f
+env: ETNA_SP16_RSSTATS=1 SP16_AUTOPLAY=30 SP16_GPU=1 SP16_APROF=1  gpu 402 audio 314
+temp 49671
+mmdc 4s: busy 44.7% of 2112 M cycles, read 303.7 MB/s, write 73.3 MB/s
+1879622914 cycles  924644022 instructions  12474376 cache-misses  
+  irq 24: cpu0 9228 cpu1 818 cpu2 2536 cpu3 7077 Edge twd
+  irq IPI2: cpu0 13 cpu1 38 cpu2 68 cpu3 65 Rescheduling interrupts
+  irq IPI3: cpu0 36 cpu1 5709 cpu2 6901 cpu3 144 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-44192    audio ctxsw nonvoluntary_ctxt_switches: +-27  
+== gpu1
+cpu 34.5  cpu0 54.3  cpu1 47.9  cpu2 9.6  cpu3 23.8  | gl thread 5.0% of a core
+total 690.0 total 680.4 
+gpu: 198 frames in 5 s, per frame build 5.24 ms (max 11.28), GL 0.96 (max 1.83), swap 0.59 (max 3.92), SoC 50.8 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.31 flip 0.21 wait 0.08 ms/frame, lost 0; GL split upload 0.00 vbo 0.20 kept 0.35 copy 0.38 finish 0.00 ms, per frame 235 quads 1.0 batches 1.1 rects 1.1 draws 40913 copy px
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 195 (3338176 px), flush whole 0 (0 px) boxed 195 (14255872 px)
+temp 51381
+mmdc 4s: busy 44.5% of 2112 M cycles, read 300.4 MB/s, write 70.0 MB/s
+1888394404 cycles  927508444 instructions  12506846 cache-misses  
+  irq 24: cpu0 9185 cpu1 818 cpu2 2529 cpu3 7044 Edge twd
+  irq IPI2: cpu0 25 cpu1 38 cpu2 60 cpu3 74 Rescheduling interrupts
+  irq IPI3: cpu0 62 cpu1 5710 cpu2 6863 cpu3 158 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-65868    audio ctxsw nonvoluntary_ctxt_switches: +-45  
+== gpu2
+cpu 34.4  cpu0 53.9  cpu1 48.2  cpu2 10.9  cpu3 22.8  | gl thread 5.1% of a core
+total 684.9 total 681.9 
+gpu: 202 frames in 5 s, per frame build 5.33 ms (max 11.28), GL 0.96 (max 2.12), swap 0.63 (max 5.06), SoC 49.7 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.28 flip 0.20 wait 0.14 ms/frame, lost 0; GL split upload 0.00 vbo 0.19 kept 0.35 copy 0.39 finish 0.00 ms, per frame 231 quads 1.0 batches 1.1 rects 1.1 draws 39537 copy px
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 193 (3320640 px), flush whole 0 (0 px) boxed 193 (10853376 px)
+temp 51951
+mmdc 4s: busy 44.6% of 2112 M cycles, read 300.6 MB/s, write 71.1 MB/s
+1879918900 cycles  924397663 instructions  12490185 cache-misses  
+  irq 24: cpu0 9086 cpu1 816 cpu2 2316 cpu3 7370 Edge twd
+  irq IPI2: cpu0 12 cpu1 49 cpu2 62 cpu3 78 Rescheduling interrupts
+  irq IPI3: cpu0 50 cpu1 5715 cpu2 6242 cpu3 744 call interrupts
+  audio ctxsw voluntary_ctxt_switches: +-92125    audio ctxsw nonvoluntary_ctxt_switches: +-69  
+== gpu3
+cpu 34.3  cpu0 54.6  cpu1 48.2  cpu2 8.8  cpu3 23.6  | gl thread 5.0% of a core
+total 689.2 total 680.8 
+gpu: 197 frames in 5 s, per frame build 5.58 ms (max 12.53), GL 0.97 (max 2.41), swap 0.85 (max 9.22), SoC 49.7 C (thermal_zone0), uploads 0 (0 px), swap async egl 0.26 flip 0.21 wait 0.06 ms/frame, lost 0; GL split upload 0.00 vbo 0.20 kept 0.32 copy 0.41 finish 0.00 ms, per frame 231 quads 1.0 batches 1.1 rects 1.1 draws 35720 copy px
+etnaviv rsstats 5 s: sampler whole 0 (0 px) boxed 196 (3363136 px), flush whole 0 (0 px) boxed 196 (13035264 px)
+temp 51951
+runner    1820 alive, state: app sp16app
+3.0.101-2790-gc248ed7
