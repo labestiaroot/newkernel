@@ -1,0 +1,87 @@
+samples 46753
+ 71.96%  sp16-juce-app
+ 19.82%  kernel
+  4.53%  libc.so.6
+  2.94%  libm.so.6
+  0.75%  libasound.so.2
+---
+ 10.70%  sp16-juce-app: vc::Voice::render
+  8.10%  sp16-juce-app: fx::ours::tape::te_process
+  4.34%  sp16-juce-app: Engine::mixPiece
+  3.58%  sp16-juce-app: loop
+  3.32%  kernel: _raw_spin_unlock_irqrestore
+  3.30%  sp16-juce-app: Engine::renderJob
+  3.15%  kernel: _raw_spin_unlock_irq
+  3.13%  sp16-juce-app: Engine::process
+  2.96%  sp16-juce-app: vban::Tap::push
+  2.75%  sp16-juce-app: fx::stock::InsertDelayUnit::process
+  2.41%  sp16-juce-app: grn::render
+  2.31%  sp16-juce-app: aux_write.part.0
+  2.22%  sp16-juce-app: mod::Bus::block
+  2.13%  libc.so.6: memset@@GLIBC_2.4
+  1.94%  sp16-juce-app: fx::Host::applyParams
+  1.85%  sp16-juce-app: fx::stock::MultiModeFilterUnit::process
+  1.57%  sp16-juce-app: vc::TrackVoices::applyTrackGain
+  1.56%  sp16-juce-app: fx::Host::runLive
+  1.30%  sp16-juce-app: mfx::Host::beginBlock
+  1.27%  kernel: ktime_get_ts64
+  1.27%  kernel: arm_copy_from_user
+  1.27%  sp16-juce-app: Engine::aux
+  1.14%  sp16-juce-app: seq::Clock::collect
+  1.09%  kernel: vector_swi
+  1.07%  sp16-juce-app: vc::TrackVoices::renderTrackDry
+  1.04%  sp16-juce-app: _init
+  1.02%  libm.so.6: floorl@@GLIBC_2.4
+  0.93%  sp16-juce-app: mod::Bus::applyFx
+  0.91%  sp16-juce-app: vc::Envelope::render
+  0.87%  sp16-juce-app: .divsi3_skip_div0_test
+  0.86%  sp16-juce-app: vc::TrackVoices::busIn
+  0.85%  libc.so.6: gnu_get_libc_version@@GLIBC_2.4
+  0.80%  kernel: finish_task_switch
+  0.77%  kernel: arm_copy_to_user
+  0.74%  sp16-juce-app: Engine::render
+  0.64%  kernel: put_timespec64
+  0.58%  libc.so.6: __xpg_strerror_r@@GLIBC_2.4
+  0.57%  kernel: snd_pcm_ioctl
+  0.55%  sp16-juce-app: grn::resample
+  0.51%  kernel: sys_clock_gettime
+  0.51%  sp16-juce-app: fx::Host::runSlot
+  0.50%  libc.so.6: __clock_gettime64@@GLIBC_2.34
+  0.45%  libm.so.6: sinf@@GLIBC_2.4
+  0.43%  libasound.so.2: snd_spcm_init_get_params@@ALSA_0.9
+  0.40%  kernel: sys_ioctl
+  0.40%  libm.so.6: floorf@@GLIBC_2.4
+  0.36%  sp16-juce-app: vc::TrackVoices::takeParams
+  0.34%  kernel: __snd_pcm_lib_xfer
+  0.33%  sp16-juce-app: mod::kindOf
+  0.33%  sp16-juce-app: vc::Voice::renderGrain
+  0.31%  sp16-juce-app: Engine::mfxBegin
+  0.31%  libm.so.6: powf@@GLIBC_2.27
+  0.31%  kernel: ret_fast_syscall
+  0.30%  kernel: fdget
+  0.29%  sp16-juce-app: audio_capture_pull
+  0.28%  sp16-juce-app: __aeabi_idivmod
+  0.28%  kernel: snd_pcm_sync_ptr
+  0.28%  sp16-juce-app: audio_stage
+  0.27%  kernel: snd_power_ref_and_wait
+  0.27%  sp16-juce-app: __udivmoddi4
+  0.26%  kernel: snd_power_wait
+  0.23%  sp16-juce-app: ableton::BasicLink<ableton::platforms::linux_::Clock<4> >::captureAudioSessionState
+  0.23%  sp16-juce-app: __aeabi_dadd
+  0.22%  sp16-juce-app: juce::AbstractFifo::prepareToWrite
+  0.22%  kernel: __rseq_handle_notify_resume
+  0.22%  sp16-juce-app: smp::InputTap::process
+  0.22%  kernel: posix_cpu_clock_get
+  0.22%  sp16-juce-app: mc::Pool::inlineWatch
+  0.21%  sp16-juce-app: __floatdidf
+  0.21%  sp16-juce-app: vc::Voice::setDecay
+  0.20%  kernel: fput
+  0.19%  libc.so.6: strcmp@@GLIBC_2.4
+  0.18%  sp16-juce-app: mix::MixBus::finish
+  0.18%  sp16-juce-app: fx::stock::StockUnit::setTempo
+  0.18%  sp16-juce-app: mc::Pool::run
+  0.16%  sp16-juce-app: motion::Player::block
+  0.16%  sp16-juce-app: fx::stock::MultiModeFilterUnit::control
+  0.16%  sp16-juce-app: juce::AbstractFifo::finishedWrite
+  0.16%  libm.so.6: expf@@GLIBC_2.27
+  0.15%  sp16-juce-app: midi::OutCore::mixSend
