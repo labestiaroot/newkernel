@@ -1,0 +1,180 @@
+######## aperf-ctl.txt
+== ctl 6.12.120-sp16 nohz_full=3
+[    0.000000] L2C: DT/platform modifies aux control register: 0x32070000 -> 0x32470000
+[    0.000000] L2C-310 errata 752271 769419 enabled
+[    0.000000] L2C-310 enabling early BRESP for Cortex-A9
+L2C CACHE_ID           0x00A02000 = 0x410000C7
+L2C CACHE_TYPE         0x00A02004 = 0x9E340340
+L2C CTRL               0x00A02100 = 0x00000001
+L2C AUX_CTRL           0x00A02104 = 0x76470001
+L2C TAG_LATENCY        0x00A02108 = 0x00000132
+L2C DATA_LATENCY       0x00A0210C = 0x00000132
+L2C ADDR_FILTER_START  0x00A02C00 = 0x00000000
+L2C ADDR_FILTER_END    0x00A02C04 = 0x00000000
+-- mcbench-hf core3 run 1
+bench 1 core(s): per 64-frame block avg 143.6 us, p50 135.7, p90 209.3, p99 216.0, max 984.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.3 us, p50 135.0, p90 209.3, p99 214.7, max 1045.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.5 us, p50 135.0, p90 209.3, p99 215.0, max 1067.7 (2800 blocks)
+-- mcbench-hf core3 run 2
+bench 1 core(s): per 64-frame block avg 142.8 us, p50 134.7, p90 208.3, p99 214.7, max 1055.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.6 us, p50 135.3, p90 209.7, p99 216.0, max 1015.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.5 us, p50 135.3, p90 209.3, p99 216.0, max 1050.3 (2800 blocks)
+-- mcbench-hf core3 run 3
+bench 1 core(s): per 64-frame block avg 143.6 us, p50 135.7, p90 209.3, p99 215.3, max 1028.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.7 us, p50 135.3, p90 209.7, p99 215.0, max 1057.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.4 us, p50 135.3, p90 209.3, p99 215.0, max 1062.7 (2800 blocks)
+-- mcbench-sf core3 run 1
+bench 1 core(s): per 64-frame block avg 203.5 us, p50 197.7, p90 276.7, p99 296.7, max 1085.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 207.3 us, p50 199.0, p90 278.3, p99 297.0, max 1070.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 206.3 us, p50 198.3, p90 278.3, p99 321.0, max 1117.7 (2800 blocks)
+-- mcbench-sf core3 run 2
+bench 1 core(s): per 64-frame block avg 206.4 us, p50 198.3, p90 278.7, p99 393.3, max 844.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 204.7 us, p50 198.7, p90 278.0, p99 297.3, max 1056.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 204.2 us, p50 198.3, p90 277.3, p99 298.0, max 1079.3 (2800 blocks)
+-- mcbench-hf core1
+bench 1 core(s): per 64-frame block avg 138.5 us, p50 130.0, p90 203.7, p99 211.3, max 1115.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 139.2 us, p50 130.7, p90 205.0, p99 213.0, max 994.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 139.1 us, p50 130.3, p90 205.0, p99 212.3, max 988.0 (2800 blocks)
+-- sysbench core1
+clock_gettime(MONOTONIC)            1253 ns
+clock_gettime(THREAD_CPUTIME)       1940 ns
+getrusage(RUSAGE_THREAD)            1537 ns
+null syscall (getppid)               743 ns
+ALU 50M dependent mul-add          4.02 ns/iter
+64 KB read, per line              13.35 ns
+4 MB stream read, per line        25.46 ns
+chase 16 KB (L1), per load          7.05 ns
+chase 256 KB (L2), per load        37.88 ns
+chase 4 MB (DDR), per load        159.57 ns
+-- sysbench core3
+clock_gettime(MONOTONIC)            2350 ns
+clock_gettime(THREAD_CPUTIME)       3050 ns
+getrusage(RUSAGE_THREAD)            4297 ns
+null syscall (getppid)              1830 ns
+ALU 50M dependent mul-add          4.02 ns/iter
+64 KB read, per line              13.38 ns
+4 MB stream read, per line        25.28 ns
+chase 16 KB (L1), per load          7.08 ns
+chase 256 KB (L2), per load        37.81 ns
+chase 4 MB (DDR), per load        159.01 ns
+temp 41691
+######## aperf-l2.txt
+== l2 6.12.120-sp16 nohz_full=3
+[    0.000000] L2C-310 erratum 769419 enabled
+[    0.000000] L2C-310 ID prefetch enabled, offset 1 lines
+[    0.000000] L2C-310 dynamic clock gating enabled, standby mode enabled
+L2C CACHE_ID           0x00A02000 = 0x410000C7
+L2C CACHE_TYPE         0x00A02004 = 0x9E340340
+L2C CTRL               0x00A02100 = 0x00000001
+L2C AUX_CTRL           0x00A02104 = 0x36070000
+L2C TAG_LATENCY        0x00A02108 = 0x00000132
+L2C DATA_LATENCY       0x00A0210C = 0x00000132
+L2C ADDR_FILTER_START  0x00A02C00 = 0x00000000
+L2C ADDR_FILTER_END    0x00A02C04 = 0x00000000
+-- mcbench-hf core3 run 1
+bench 1 core(s): per 64-frame block avg 143.6 us, p50 135.7, p90 208.7, p99 214.3, max 995.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.5 us, p50 135.3, p90 208.7, p99 214.0, max 1058.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 144.2 us, p50 136.3, p90 210.0, p99 214.3, max 1054.0 (2800 blocks)
+-- mcbench-hf core3 run 2
+bench 1 core(s): per 64-frame block avg 143.0 us, p50 135.0, p90 208.3, p99 214.0, max 974.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.6 us, p50 135.3, p90 209.0, p99 214.0, max 1065.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 144.6 us, p50 136.7, p90 210.0, p99 215.7, max 1036.7 (2800 blocks)
+-- mcbench-hf core3 run 3
+bench 1 core(s): per 64-frame block avg 143.4 us, p50 135.7, p90 208.7, p99 213.7, max 1021.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 143.7 us, p50 135.7, p90 209.3, p99 214.3, max 1050.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 144.1 us, p50 136.0, p90 209.7, p99 215.0, max 1074.0 (2800 blocks)
+-- mcbench-sf core3 run 1
+bench 1 core(s): per 64-frame block avg 204.0 us, p50 198.3, p90 276.3, p99 300.3, max 1028.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 207.7 us, p50 200.0, p90 279.7, p99 320.0, max 1089.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 207.5 us, p50 199.7, p90 279.3, p99 315.7, max 1141.0 (2800 blocks)
+-- mcbench-sf core3 run 2
+bench 1 core(s): per 64-frame block avg 204.3 us, p50 198.7, p90 277.0, p99 296.0, max 1117.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 205.3 us, p50 199.3, p90 278.3, p99 298.3, max 1090.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 207.2 us, p50 199.3, p90 279.7, p99 321.3, max 1078.7 (2800 blocks)
+-- mcbench-hf core1
+bench 1 core(s): per 64-frame block avg 141.1 us, p50 130.3, p90 203.7, p99 213.3, max 1043.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 139.5 us, p50 131.0, p90 205.0, p99 212.0, max 1011.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 139.9 us, p50 131.3, p90 205.0, p99 211.7, max 1002.7 (2800 blocks)
+-- sysbench core1
+clock_gettime(MONOTONIC)            1253 ns
+clock_gettime(THREAD_CPUTIME)       1943 ns
+getrusage(RUSAGE_THREAD)            1533 ns
+null syscall (getppid)               750 ns
+ALU 50M dependent mul-add          4.02 ns/iter
+64 KB read, per line              13.32 ns
+4 MB stream read, per line        44.94 ns
+chase 16 KB (L1), per load          7.06 ns
+chase 256 KB (L2), per load        37.72 ns
+chase 4 MB (DDR), per load        158.64 ns
+-- sysbench core3
+clock_gettime(MONOTONIC)            2330 ns
+clock_gettime(THREAD_CPUTIME)       3053 ns
+getrusage(RUSAGE_THREAD)            4307 ns
+null syscall (getppid)              1837 ns
+ALU 50M dependent mul-add          4.02 ns/iter
+64 KB read, per line              13.36 ns
+4 MB stream read, per line        44.63 ns
+chase 16 KB (L1), per load          7.03 ns
+chase 256 KB (L2), per load        37.69 ns
+chase 4 MB (DDR), per load        157.20 ns
+temp 40551
+######## aperf-nohz.txt
+== nohz 6.12.120-sp16 nohz_full=3
+[    0.000000] L2C-310 erratum 769419 enabled
+[    0.000000] L2C-310 ID prefetch enabled, offset 1 lines
+[    0.000000] L2C-310 dynamic clock gating enabled, standby mode enabled
+L2C CACHE_ID           0x00A02000 = 0x410000C7
+L2C CACHE_TYPE         0x00A02004 = 0x9E340340
+L2C CTRL               0x00A02100 = 0x00000001
+L2C AUX_CTRL           0x00A02104 = 0x36070000
+L2C TAG_LATENCY        0x00A02108 = 0x00000132
+L2C DATA_LATENCY       0x00A0210C = 0x00000132
+L2C ADDR_FILTER_START  0x00A02C00 = 0x00000000
+L2C ADDR_FILTER_END    0x00A02C04 = 0x00000000
+-- mcbench-hf core3 run 1
+bench 1 core(s): per 64-frame block avg 137.4 us, p50 129.0, p90 202.3, p99 209.7, max 1000.7 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 138.1 us, p50 129.3, p90 203.7, p99 210.3, max 1057.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 137.9 us, p50 129.0, p90 203.3, p99 210.3, max 1031.3 (2800 blocks)
+-- mcbench-hf core3 run 2
+bench 1 core(s): per 64-frame block avg 137.7 us, p50 129.0, p90 203.0, p99 209.3, max 1024.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 138.3 us, p50 129.7, p90 203.7, p99 211.7, max 1046.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 138.3 us, p50 129.7, p90 203.7, p99 210.3, max 1056.0 (2800 blocks)
+-- mcbench-hf core3 run 3
+bench 1 core(s): per 64-frame block avg 138.2 us, p50 129.7, p90 203.3, p99 211.3, max 1092.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 138.1 us, p50 129.3, p90 203.3, p99 210.0, max 1046.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 138.2 us, p50 129.3, p90 203.7, p99 212.0, max 987.0 (2800 blocks)
+-- mcbench-sf core3 run 1
+bench 1 core(s): per 64-frame block avg 198.7 us, p50 192.7, p90 270.7, p99 300.0, max 1097.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 199.0 us, p50 192.3, p90 271.7, p99 299.3, max 1206.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 200.7 us, p50 192.0, p90 272.3, p99 321.0, max 1078.3 (2800 blocks)
+-- mcbench-sf core3 run 2
+bench 1 core(s): per 64-frame block avg 201.6 us, p50 193.0, p90 272.3, p99 321.7, max 1108.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 201.1 us, p50 192.7, p90 271.3, p99 389.3, max 829.3 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 198.2 us, p50 191.7, p90 271.0, p99 300.3, max 1105.7 (2800 blocks)
+-- mcbench-hf core1
+bench 1 core(s): per 64-frame block avg 137.7 us, p50 129.0, p90 202.7, p99 210.7, max 1038.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 138.2 us, p50 129.7, p90 203.7, p99 210.3, max 1042.0 (2800 blocks)
+bench 1 core(s): per 64-frame block avg 138.0 us, p50 129.3, p90 203.3, p99 211.0, max 1037.7 (2800 blocks)
+-- sysbench core1
+clock_gettime(MONOTONIC)             980 ns
+clock_gettime(THREAD_CPUTIME)       1663 ns
+getrusage(RUSAGE_THREAD)            1237 ns
+null syscall (getppid)               477 ns
+ALU 50M dependent mul-add          4.02 ns/iter
+64 KB read, per line              13.35 ns
+4 MB stream read, per line        48.34 ns
+chase 16 KB (L1), per load          7.06 ns
+chase 256 KB (L2), per load        37.74 ns
+chase 4 MB (DDR), per load        158.74 ns
+-- sysbench core3
+clock_gettime(MONOTONIC)             980 ns
+clock_gettime(THREAD_CPUTIME)       1663 ns
+getrusage(RUSAGE_THREAD)            1240 ns
+null syscall (getppid)               477 ns
+ALU 50M dependent mul-add          4.02 ns/iter
+64 KB read, per line              11.26 ns
+4 MB stream read, per line        44.84 ns
+chase 16 KB (L1), per load          7.28 ns
+chase 256 KB (L2), per load        40.72 ns
+chase 4 MB (DDR), per load        158.95 ns
+temp 41691
