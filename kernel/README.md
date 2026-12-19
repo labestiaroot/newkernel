@@ -12,8 +12,16 @@ The DJS-1000 tree is for compile checks only. It has no verified memory layout o
 Keep the SP-16 launcher guard in place.
 
 Use [the shared include](dts/imx6q-pioneer-sampler.dtsi) for matching pin assignments
-and bus wiring. The [SP-16](dts/imx6q-toraiz-sp16.dts) enables its controllers and owns
-its clock, power, audio, Ethernet and memory settings. The [DJS-1000](dts/imx6q-djs1000.dts)
+and bus wiring. Both boards use the panel on ECSPI1 CS1 and the strip on ECSPI3 CS0.
+The SP-16 selects the strip through a GPIO. The DJS stock mux uses native SS0.
+Keep chip select and DMA policy in the board files. Neither tree exposes the panel updater.
+
+Both processors use FEC in RMII mode. The SP-16 connects to a LAN8720A PHY.
+The DJS-1000 connects to an RTL8304E switch. Its USB Ethernet bridge is a separate
+path to that switch. The shared include leaves FEC disabled.
+
+The [SP-16](dts/imx6q-toraiz-sp16.dts) enables its controllers and owns
+its clock, power, audio, PHY and memory settings. The [DJS-1000](dts/imx6q-djs1000.dts)
 inherits disabled buses and leaves internal storage disabled.
 
 ## Responsibilities
