@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Endpoint sample only. No daemon, MMIO, device opens or mixer operations.
+# Reading ALSA status clears avail_max and overrange, so use cached progress.
+set -eu
+root=${1:-}
+one() {
+    IFS=' ' read -r value rest < "$root/$2"
+    printf '%s %s\n' "$1" "$value"
+}
+one boot proc/sys/kernel/random/boot_id
+one uptime proc/uptime
+one errors sys/bus/platform/devices/20ec000.dma-controller/cyclic_errors
+one restarts sys/bus/platform/devices/20ec000.dma-controller/cyclic_restarts
+awk '$NF == "20ec000.dma-controller" {print "irq", $2, $3, $4, $5}' "$root/proc/interrupts"
+for id in 2028000 202c000 2030000; do
+    file="$root/sys/bus/platform/devices/$id.ssi/fifo_errors"
+    if [ ! -r "$file" ]; then
+        file="$root/sys/kernel/debug/$id.ssi/stats"
+    fi
+    if [ -r "$file" ]; then
+        awk -v id="$id" -F= '/^(tue0|roe0)=/ {print id "." $1, $2}' "$file"
+    fi
+done
+for pcm in ak4458audio/pcm0p ak4452audio/pcm0p ak4452audio/pcm0c ak4452audio/pcm1p ak4452audio/pcm1c; do
+    awk -v id="$pcm" '
+        /^(format|channels|rate|period_size|buffer_size):/ {v[$1]=$2}
+        END {print id, v["format:"], v["channels:"], v["rate:"], v["period_size:"], v["buffer_size:"]}
+    ' "$root/proc/asound/$pcm/sub0/hw_params"
+    file="$root/proc/asound/$pcm/sub0/progress"
+    if [ -r "$file" ]; then
+        awk -v id="$pcm" '{print id ".progress", $0}' "$file"
+    fi
+done

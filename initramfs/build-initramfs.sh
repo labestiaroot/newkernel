@@ -109,6 +109,8 @@ chmod 0755 "$ROOTFS_DIR/bin/sp16-ramoops-probe"
     "$SCRIPT_DIR/rt_audio/sp16-rt-tune.c" \
     -o "$ROOTFS_DIR/bin/sp16-rt-tune"
 chmod 0755 "$ROOTFS_DIR/bin/sp16-rt-tune"
+cp "$SCRIPT_DIR/rt_audio/sp16-audio-snapshot" "$ROOTFS_DIR/bin/"
+chmod 0755 "$ROOTFS_DIR/bin/sp16-audio-snapshot"
 
 "$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
     -I"$SCRIPT_DIR/rt_audio" \
