@@ -1,0 +1,265 @@
+Subject: dmaengine: imx-sdma: reuse one drained two-period SSI ring on SP-16
+
+Add a default-off option to keep a lone stopped SSI SP ring through
+synchronization. Avoid a workqueue handoff and allocation on each
+restart. Keep the absolute one millisecond drain and the IRQ barrier.
+Rebuild all transfer state before reusing the allocation. Return the
+last ring via unbound work before disabling the channel clocks.
+
+---
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -45,6 +45,10 @@
+ 
+ #include "dmaengine.h"
+ #include "virt-dma.h"
++
++static bool ssi_ring_cache;
++module_param(ssi_ring_cache, bool, 0444);
++MODULE_PARM_DESC(ssi_ring_cache, "Reuse drained two-period SSI rings on SP-16");
+ 
+ /* SDMA registers */
+ #define SDMA_H_C0PTR		0x000
+@@ -436,6 +440,9 @@
+  * @status:		status of dma channel
+  * @data:		specific sdma interface structure
+  * @ssi_stopped:	Time of last confirmed cyclic SSI stop, or zero
++ * @cache_ssi:		allow a single cached two-period ring on this channel
++ * @ssi_ring:		detached cyclic descriptor owned by this channel
++ * @ring_stopped:	stop timestamp until drained, zero when ready for reuse
+  * @terminate_worker:	used to call back into terminate work function
+  * @terminated:		terminated list
+  * @is_ram_script:	flag for script in ram
+@@ -468,6 +475,9 @@
+ 	enum dma_status			status;
+ 	struct imx_dma_data		data;
+ 	ktime_t				ssi_stopped;
++	struct sdma_desc		*ssi_ring;
++	ktime_t				ring_stopped;
++	bool				cache_ssi;
+ 	struct work_struct		terminate_worker;
+ 	struct list_head                terminated;
+ 	bool				is_ram_script;
+@@ -1214,6 +1224,20 @@
+ 
+ 	return 0;
+ }
++
++static void sdma_wait_ssi_stop(ktime_t stopped)
++{
++	ktime_t deadline = ktime_add_us(stopped, 1000);
++
++	/* Keep the full one BD drain, including across early wakeups. */
++	while (ktime_before(ktime_get(), deadline)) {
++		__set_current_state(TASK_UNINTERRUPTIBLE);
++		if (!schedule_hrtimeout_range(&deadline, 100 * NSEC_PER_USEC,
++					      HRTIMER_MODE_ABS))
++			break;
++	}
++}
++
+ static void sdma_channel_terminate_work(struct work_struct *work)
+ {
+ 	struct sdma_channel *sdmac = container_of(work, struct sdma_channel,
+@@ -1236,25 +1260,31 @@
+ 	if (list_empty(&retired))
+ 		return;
+ 
+-	if (stopped) {
+-		ktime_t deadline = ktime_add_us(stopped, 1000);
+-
+-		/* A preempted worker must not restart a relative wait. */
+-		while (ktime_before(ktime_get(), deadline)) {
+-			__set_current_state(TASK_UNINTERRUPTIBLE);
+-			if (!schedule_hrtimeout_range(&deadline, 100 * NSEC_PER_USEC,
+-						      HRTIMER_MODE_ABS))
+-				break;
+-		}
+-	} else {
++	if (stopped)
++		sdma_wait_ssi_stop(stopped);
++	else
+ 		usleep_range(1000, 2000);
+-	}
+ 
+ 	/* Cyclic callbacks run directly from the IRQ, outside vc.lock.
+ 	 * Do not recycle their descriptors until those callbacks return.
+ 	 */
+ 	synchronize_irq(sdmac->sdma->irq);
+ 	vchan_dma_desc_free_list(&sdmac->vc, &retired);
++}
++
++static bool sdma_can_cache_ring(struct sdma_channel *sdmac)
++{
++	struct virt_dma_chan *vc = &sdmac->vc;
++
++	lockdep_assert_held(&vc->lock);
++	/* Leave mixed batches and client-owned descriptors to virt-dma. */
++	return sdmac->ssi_stopped && !sdmac->ssi_ring &&
++	       sdmac->desc->num_bd == 2 &&
++	       !dmaengine_desc_test_reuse(&sdmac->desc->vd.tx) &&
++	       !vc->cyclic && list_empty(&sdmac->terminated) &&
++	       list_empty(&vc->desc_allocated) && list_empty(&vc->desc_submitted) &&
++	       list_empty(&vc->desc_issued) && list_empty(&vc->desc_completed) &&
++	       list_empty(&vc->desc_terminated);
+ }
+ 
+ static int sdma_terminate_all(struct dma_chan *chan)
+@@ -1278,6 +1308,15 @@
+ 		    !is_sdma_channel_enabled(sdmac->sdma, sdmac->channel))
+ 			sdmac->ssi_stopped = ktime_get();
+ 
++		if (sdmac->cache_ssi && sdma_can_cache_ring(sdmac)) {
++			/* sdma_start_desc already unlinked the active descriptor. */
++			sdmac->ssi_ring = sdmac->desc;
++			sdmac->ring_stopped = sdmac->ssi_stopped;
++			sdmac->desc = NULL;
++			spin_unlock_irqrestore(&sdmac->vc.lock, flags);
++			return 0;
++		}
++
+ 		vchan_terminate_vdesc(&sdmac->desc->vd);
+ 		/*
+ 		 * move out current descriptor into terminated list so that
+@@ -1298,10 +1337,28 @@
+ static void sdma_channel_synchronize(struct dma_chan *chan)
+ {
+ 	struct sdma_channel *sdmac = to_sdma_chan(chan);
++	ktime_t stopped;
++	unsigned long flags;
+ 
+ 	vchan_synchronize(&sdmac->vc);
+-
+ 	flush_work(&sdmac->terminate_worker);
++	if (!sdmac->cache_ssi)
++		return;
++
++	spin_lock_irqsave(&sdmac->vc.lock, flags);
++	stopped = sdmac->ring_stopped;
++	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
++	if (!stopped)
++		return;
++
++	/* A detached descriptor can still be referenced by a cyclic IRQ. */
++	sdma_wait_ssi_stop(stopped);
++	synchronize_irq(sdmac->sdma->irq);
++
++	spin_lock_irqsave(&sdmac->vc.lock, flags);
++	if (sdmac->ring_stopped == stopped)
++		sdmac->ring_stopped = 0;
++	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+ }
+ 
+ static void sdma_set_watermarklevel_for_p2p(struct sdma_channel *sdmac)
+@@ -1560,6 +1617,9 @@
+ 	}
+ 
+ 	sdmac->peripheral_type = data->peripheral_type;
++	sdmac->cache_ssi = ssi_ring_cache &&
++			   data->peripheral_type == IMX_DMATYPE_SSI_SP &&
++			   of_machine_is_compatible("pioneer,toraiz-sp16");
+ 	sdmac->event_id0 = data->dma_request;
+ 	sdmac->event_id1 = data->dma_request2;
+ 
+@@ -1592,6 +1652,18 @@
+ 
+ 	sdma_channel_synchronize(chan);
+ 
++	/* Exclusive channel release. Free the last ring before clocks go off. */
++	if (sdmac->ssi_ring) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&sdmac->vc.lock, flags);
++		list_add_tail(&sdmac->ssi_ring->vd.node, &sdmac->terminated);
++		sdmac->ssi_ring = NULL;
++		spin_unlock_irqrestore(&sdmac->vc.lock, flags);
++		queue_work(system_unbound_wq, &sdmac->terminate_worker);
++		flush_work(&sdmac->terminate_worker);
++	}
++
+ 	sdma_event_disable(sdmac, sdmac->event_id0);
+ 	if (sdmac->event_id1)
+ 		sdma_event_disable(sdmac, sdmac->event_id1);
+@@ -1605,8 +1677,35 @@
+ 	clk_disable(sdma->clk_ahb);
+ }
+ 
++static struct sdma_desc *sdma_take_ring(struct sdma_channel *sdmac)
++{
++	struct sdma_buffer_descriptor *bd;
++	struct sdma_desc *desc = NULL;
++	unsigned long flags;
++	dma_addr_t phys;
++
++	spin_lock_irqsave(&sdmac->vc.lock, flags);
++	if (!sdmac->ring_stopped) {
++		desc = sdmac->ssi_ring;
++		sdmac->ssi_ring = NULL;
++	}
++	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
++	if (!desc)
++		return NULL;
++
++	/* Preserve only the allocation. Rebuild cookies, callbacks and BDs. */
++	bd = desc->bd;
++	phys = desc->bd_phys;
++	memset(bd, 0, desc->num_bd * sizeof(*bd));
++	memset(desc, 0, sizeof(*desc));
++	desc->bd = bd;
++	desc->bd_phys = phys;
++	return desc;
++}
++
+ static struct sdma_desc *sdma_transfer_init(struct sdma_channel *sdmac,
+-				enum dma_transfer_direction direction, u32 bds)
++				enum dma_transfer_direction direction, u32 bds,
++				bool cyclic)
+ {
+ 	struct sdma_desc *desc;
+ 
+@@ -1615,7 +1714,11 @@
+ 		goto err_out;
+ 	}
+ 
+-	desc = kzalloc((sizeof(*desc)), GFP_NOWAIT);
++	desc = NULL;
++	if (cyclic && bds == 2 && sdmac->cache_ssi)
++		desc = sdma_take_ring(sdmac);
++	if (!desc)
++		desc = kzalloc(sizeof(*desc), GFP_NOWAIT);
+ 	if (!desc)
+ 		goto err_out;
+ 
+@@ -1630,7 +1733,7 @@
+ 	desc->sdmac = sdmac;
+ 	desc->num_bd = bds;
+ 
+-	if (bds && sdma_alloc_bd(desc))
++	if (bds && !desc->bd && sdma_alloc_bd(desc))
+ 		goto err_desc_out;
+ 
+ 	/* No slave_config called in MEMCPY case, so do here */
+@@ -1669,7 +1772,7 @@
+ 		&dma_src, &dma_dst, len, channel);
+ 
+ 	desc = sdma_transfer_init(sdmac, DMA_MEM_TO_MEM,
+-					len / SDMA_BD_MAX_CNT + 1);
++					len / SDMA_BD_MAX_CNT + 1, false);
+ 	if (!desc)
+ 		return NULL;
+ 
+@@ -1722,5 +1825,5 @@
+ 
+-	desc = sdma_transfer_init(sdmac, direction, sg_len);
++	desc = sdma_transfer_init(sdmac, direction, sg_len, false);
+ 	if (!desc)
+ 		goto err_out;
+ 
+@@ -1819,5 +1922,5 @@
+ 
+-	desc = sdma_transfer_init(sdmac, direction, num_periods);
++	desc = sdma_transfer_init(sdmac, direction, num_periods, true);
+ 	if (!desc)
+ 		goto err_out;
+ 
