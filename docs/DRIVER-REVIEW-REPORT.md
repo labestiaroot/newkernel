@@ -12,6 +12,8 @@ clean_room_policy: "INV-FW-03"
 
 # Driver Review Report (`review/driver-stability`)
 
+**19 December 2026 follow-up** — [Restart results, linked map, proposal dependencies and remaining gates](AUDIO-RESTART-REVIEW.md) cover the new draft stack on `dbe71075`. The findings below describe the earlier review.
+
 > **Scope:** every driver surface in [`kernel/dts/imx6q-toraiz-sp16.dts`](../kernel/dts/imx6q-toraiz-sp16.dts),
 > [`kernel/configs/sp16.config`](../kernel/configs/sp16.config), the patch queue, and the runtime C —
 > verified for maximum stability and performance, then stored here per the review
