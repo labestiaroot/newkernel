@@ -6,6 +6,7 @@ release readiness without external Python dependencies or sibling repo assumptio
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1416,3 +1417,286 @@ exec sh path_gates.sh
         self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
         self.assertEqual(calls, [], "workflow_dispatch must not call gh")
         self.assertIn("Reason:", summary)
+
+    # --- CI Phase 1: weekly hardening schedule, tests-job dedup, ci-gate ---
+
+    CI_GATE_JOBS: tuple[str, ...] = (
+        "lint",
+        "cleanroom",
+        "tests",
+        "sanitizers",
+        "stock-kbuild",
+        "loader",
+        "kernel-6-12",
+        "qemu-smoke",
+        "artifact-verify",
+    )
+
+    # Positional args are the 9 job results in CI_GATE_JOBS order. The driver
+    # maps them onto the RES_* env vars the shipped ci-gate job declares, then
+    # executes the extracted run script verbatim under bash.
+    CI_GATE_DRIVER_SH = '''#!/bin/sh
+set -eu
+SANDBOX="$1"
+RES_LINT="$2"
+RES_CLEANROOM="$3"
+RES_TESTS="$4"
+RES_SANITIZERS="$5"
+RES_STOCK_KBUILD="$6"
+RES_LOADER="$7"
+RES_KERNEL_6_12="$8"
+RES_QEMU_SMOKE="$9"
+RES_ARTIFACT_VERIFY="${10}"
+cd "$SANDBOX"
+GITHUB_STEP_SUMMARY="$SANDBOX/github_step_summary"
+export RES_LINT RES_CLEANROOM RES_TESTS RES_SANITIZERS RES_STOCK_KBUILD
+export RES_LOADER RES_KERNEL_6_12 RES_QEMU_SMOKE RES_ARTIFACT_VERIFY
+export GITHUB_STEP_SUMMARY
+exec bash ci_gate.sh
+'''
+
+    def test_nightly_hardening_schedule_is_weekly_and_keeps_workflow_dispatch(self) -> None:
+        nightly_path = WORKFLOWS_DIR / "nightly-hardening.yml"
+        self.assertTrue(nightly_path.is_file(), f"Missing {nightly_path}")
+        doc = _load_workflow(nightly_path)
+        self.assertIsInstance(doc, dict)
+        triggers = _triggers(doc)
+        self.assertIsInstance(triggers, dict)
+        self.assertIn(
+            "workflow_dispatch",
+            triggers,
+            "nightly-hardening.yml must keep manual workflow_dispatch",
+        )
+        schedule = triggers.get("schedule")
+        self.assertIsInstance(schedule, list, "nightly-hardening schedule must be a list")
+        self.assertEqual(len(schedule), 1, f"nightly-hardening must have exactly one cron entry: {schedule}")
+        entry = schedule[0]
+        self.assertIsInstance(entry, dict, f"nightly-hardening schedule entry must be a map: {entry!r}")
+        self.assertEqual(
+            entry.get("cron"),
+            "0 5 * * 0",
+            "nightly-hardening cron must be weekly (Sunday 05:00), not daily",
+        )
+
+    def test_tests_job_skipped_only_when_both_heavy_outputs_true(self) -> None:
+        doc = _load_workflow(self.WORKFLOW)
+        jobs = doc.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+        tests_job = jobs.get("tests")
+        self.assertIsInstance(tests_job, dict, "ci.yml must define a tests job")
+
+        raw_condition = tests_job.get("if")
+        self.assertIsInstance(raw_condition, str, "tests job must declare an if: dedup condition")
+        condition = " ".join(str(raw_condition).split())
+        self.assertEqual(
+            condition,
+            "needs.lint.outputs.run_stock_and_loader != 'true' || "
+            "needs.lint.outputs.run_kernel_6_12 != 'true'",
+            "tests job must run unless both heavy outputs are 'true'",
+        )
+
+        # Semantic truth table: evaluate the shipped condition for all four
+        # output combinations. The job is skipped (condition false) ONLY when
+        # run_stock_and_loader and run_kernel_6_12 are both 'true'.
+        evaluable = (
+            condition.replace(
+                "needs.lint.outputs.run_stock_and_loader", "STOCK"
+            )
+            .replace("needs.lint.outputs.run_kernel_6_12", "KERNEL")
+            .replace("&&", " and ")
+            .replace("||", " or ")
+        )
+        expected_runs = {
+            (True, True): False,
+            (True, False): True,
+            (False, True): True,
+            (False, False): True,
+        }
+        for (stock, kernel), should_run in expected_runs.items():
+            with self.subTest(run_stock_and_loader=stock, run_kernel_6_12=kernel):
+                result = eval(
+                    evaluable,
+                    {"__builtins__": {}},
+                    {
+                        "STOCK": "true" if stock else "false",
+                        "KERNEL": "true" if kernel else "false",
+                    },
+                )
+                self.assertIs(
+                    bool(result),
+                    should_run,
+                    f"tests if: {should_run=} for stock={stock} kernel={kernel}",
+                )
+
+    def _ci_gate_job(self) -> dict:
+        doc = _load_workflow(self.WORKFLOW)
+        self.assertIsInstance(doc, dict)
+        jobs = doc.get("jobs", {})
+        self.assertIsInstance(jobs, dict)
+        for job_name in self.CI_GATE_JOBS:
+            self.assertIn(job_name, jobs, f"ci.yml missing upstream job {job_name}")
+        gate = jobs.get("ci-gate")
+        self.assertIsInstance(gate, dict, "ci.yml must define a ci-gate job")
+        return gate
+
+    def _ci_gate_run_block(self) -> str:
+        gate = self._ci_gate_job()
+        steps = gate.get("steps", [])
+        self.assertIsInstance(steps, list)
+        run_blocks = [
+            step["run"]
+            for step in steps
+            if isinstance(step, dict) and isinstance(step.get("run"), str) and step["run"].strip()
+        ]
+        self.assertTrue(run_blocks, "ci-gate job must contain a run step")
+        return run_blocks[0]
+
+    def test_ci_gate_contract_always_needs_all_upstream_and_no_run_interpolation(self) -> None:
+        gate = self._ci_gate_job()
+
+        condition = " ".join(str(gate.get("if", "")).split())
+        self.assertEqual(condition, "always()", "ci-gate must run with if: always()")
+
+        needs = gate.get("needs")
+        needs_list = needs if isinstance(needs, list) else ([needs] if needs is not None else [])
+        needs_list = [str(item) for item in needs_list]
+        self.assertEqual(len(needs_list), len(self.CI_GATE_JOBS), f"ci-gate needs must have no duplicates: {needs_list}")
+        self.assertEqual(
+            set(needs_list),
+            set(self.CI_GATE_JOBS),
+            f"ci-gate needs must cover all 9 upstream jobs: {needs_list}",
+        )
+
+        # Synthetic RES_* names used by the executable test must match the
+        # shipped env mapping job-for-job, otherwise the sandbox run would
+        # exercise variables the real job never sets.
+        env = gate.get("env", {}) or {}
+        self.assertIsInstance(env, dict)
+        expected_env = {
+            "RES_LINT": "lint",
+            "RES_CLEANROOM": "cleanroom",
+            "RES_TESTS": "tests",
+            "RES_SANITIZERS": "sanitizers",
+            "RES_STOCK_KBUILD": "stock-kbuild",
+            "RES_LOADER": "loader",
+            "RES_KERNEL_6_12": "kernel-6-12",
+            "RES_QEMU_SMOKE": "qemu-smoke",
+            "RES_ARTIFACT_VERIFY": "artifact-verify",
+        }
+        for var, job_name in expected_env.items():
+            with self.subTest(env_var=var, job=job_name):
+                self.assertEqual(env.get(var), "${{ needs.%s.result }}" % job_name)
+
+        run_block = self._ci_gate_run_block()
+        self.assertNotIn(
+            "${{",
+            run_block,
+            "ci-gate run: must never interpolate GitHub expressions (CWE-78)",
+        )
+        self.assertNotIn("}}", run_block)
+
+    @staticmethod
+    def _sandbox_snapshot(sandbox: Path) -> dict[str, str]:
+        snapshot: dict[str, str] = {}
+        for path in sorted(sandbox.rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(sandbox).as_posix()
+                snapshot[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return snapshot
+
+    def _run_ci_gate(self, results: dict[str, str]) -> tuple[int, str, str]:
+        """Execute the shipped ci-gate run script under bash in a sandbox.
+
+        Returns (exit_code, combined output, step summary). Asserts sandbox
+        immutability apart from the intended GITHUB_STEP_SUMMARY append:
+        no other file may appear, disappear, or change, and no .tmp residue.
+        """
+        if not _POSIX.available:
+            self.skipTest("POSIX shell (or WSL on Windows) is required to execute the ci-gate logic")
+        self.assertEqual(set(results), set(self.CI_GATE_JOBS))
+
+        run_block = self._ci_gate_run_block()
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_ci_gate_"))
+        try:
+            (sandbox / "ci_gate.sh").write_text(run_block + "\n", encoding="utf-8", newline="\n")
+            (sandbox / "driver.sh").write_text(self.CI_GATE_DRIVER_SH, encoding="utf-8", newline="\n")
+            (sandbox / "github_step_summary").write_text("", encoding="utf-8", newline="\n")
+            before = self._sandbox_snapshot(sandbox)
+
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(sandbox / "driver.sh"),
+                    _POSIX.to_posix(sandbox),
+                    *[results[job] for job in self.CI_GATE_JOBS],
+                ]
+            )
+
+            after = self._sandbox_snapshot(sandbox)
+            self.assertEqual(set(after), set(before), "ci-gate sandbox file listing must not change")
+            self.assertFalse(
+                [name for name in after if name.endswith(".tmp")],
+                f"ci-gate must leave no .tmp residue: {sorted(after)}",
+            )
+            for rel, digest in before.items():
+                if rel == "github_step_summary":
+                    continue
+                self.assertEqual(after[rel], digest, f"ci-gate must not mutate sandbox file {rel}")
+
+            summary_file = sandbox / "github_step_summary"
+            summary = summary_file.read_text(encoding="utf-8") if summary_file.is_file() else ""
+            return proc.returncode, proc.stdout + proc.stderr, summary
+        finally:
+            _remove_tree(sandbox)
+
+    def test_ci_gate_run_script_decision_matrix(self) -> None:
+        # (a) Docs-only: tests succeeded, every heavy job skipped -> pass.
+        docs_only = {
+            "lint": "success",
+            "cleanroom": "success",
+            "tests": "success",
+            "sanitizers": "skipped",
+            "stock-kbuild": "skipped",
+            "loader": "skipped",
+            "kernel-6-12": "skipped",
+            "qemu-smoke": "skipped",
+            "artifact-verify": "skipped",
+        }
+        # (b) Full build: duplicate tests job skipped, artifact-verify
+        # succeeded (it re-runs the whole suite over staged artifacts).
+        full_build = {
+            "lint": "success",
+            "cleanroom": "success",
+            "tests": "skipped",
+            "sanitizers": "success",
+            "stock-kbuild": "success",
+            "loader": "success",
+            "kernel-6-12": "success",
+            "qemu-smoke": "success",
+            "artifact-verify": "success",
+        }
+        # (c) Any upstream failure fails the gate even when both the tests
+        # job and artifact-verify succeeded.
+        kernel_failure = dict(full_build, tests="success", **{"kernel-6-12": "failure"})
+        # (d) Neither tests nor artifact-verify succeeding fails the gate:
+        # nothing proved the suite passed.
+        neither_succeeded = dict(full_build, **{"artifact-verify": "skipped"})
+
+        cases = (
+            ("docs_only_tests_success_heavy_skipped", docs_only, 0),
+            ("full_build_tests_skipped_artifact_success", full_build, 0),
+            ("kernel_failure_fails_gate", kernel_failure, 1),
+            ("neither_tests_nor_artifact_success", neither_succeeded, 1),
+        )
+        for name, results, expected_rc in cases:
+            with self.subTest(case=name, results=results):
+                returncode, output, summary = self._run_ci_gate(results)
+                self.assertIsInstance(returncode, int)
+                self.assertEqual(
+                    returncode,
+                    expected_rc,
+                    msg=f"ci-gate case {name}: output={output!r} summary={summary!r}",
+                )
+                self.assertIn("### CI Gate", summary)
+                for job_name in self.CI_GATE_JOBS:
+                    self.assertIn(f"| {job_name} | {results[job_name]} |", summary)
