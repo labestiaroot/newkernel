@@ -50,10 +50,13 @@ class TestTimerWindow(unittest.TestCase):
         self.assertCountEqual(fields[2:], [["cpu", str(n), *map(str, counts)] for n, counts in rows.items()])
         return text
 
-    def window(self, before: str, after: str, rc: int) -> None:
+    def window(self, before: str, after: str, rc: int) -> str:
         (self.root / "before").write_bytes(before.encode())
         (self.root / "after").write_bytes(after.encode())
-        self.invoke(self.compare, rc)
+        report = self.invoke(self.compare, rc)
+        if rc == 2:
+            self.assertEqual(report, "", "Incomplete windows must not report partial results")
+        return report
 
     def test_retries_and_existing_peak_are_not_new_hangs(self) -> None:
         for cpus in ((0,), (0, 3), (0, 1, 2, 3)):
@@ -61,16 +64,56 @@ class TestTimerWindow(unittest.TestCase):
                 start = {n: (500 + n, 3, 1, 85000 + n) for n in cpus}
                 end = {n: (700 + n, 6, 1, 85000 + n) for n in reversed(cpus)}
                 before = self.capture("10.25", start)
-                self.window(before, self.capture("15.75", end), 0)
+                report = self.window(before, self.capture("15.75", end), 0)
+                self.assertEqual(report.splitlines()[-1], "New hrtimer hangs 0")
+                self.assertNotIn("(new peak)", report)
+                self.assertNotIn("(unchanged peak)", report)
                 # A shorter hang increments nr_hangs without moving the all-time peak.
                 n = cpus[-1]
                 end[n] = (700 + n, 6, 2, 85000 + n)
-                self.window(before, self.capture("15.75", end), 1)
+                report = self.window(before, self.capture("15.75", end), 1)
+                self.assertEqual(report.count("(unchanged peak)"), 1)
+                self.assertEqual(report.splitlines()[-1], "New hrtimer hangs 1")
 
     def test_first_hang_sets_a_peak(self) -> None:
         before = self.capture("99.50", {0: (5, 0, 0, 0)})
         after = self.capture("100.25", {0: (75, 3, 1, 43000)})
-        self.window(before, after, 1)
+        report = self.window(before, after, 1)
+        self.assertIn("43000 ns (new peak)", report)
+
+    def test_per_cpu_peaks_and_inclusive_retry_limits(self) -> None:
+        before = self.capture("10.25", {n: (100, 10, 1, 60000) for n in range(4)})
+        after = self.capture("15.75", {
+            3: (105, 16, 3, 60000),  # Two hangs, minimum retries.
+            2: (104, 20, 3, 75000),  # Two hangs, maximum retries.
+            1: (104, 18, 1, 60000),  # Maximum retries without hanging.
+            0: (101, 13, 2, 61000),  # Every event hung.
+        })
+        report = self.window(before, after, 1)
+        self.assertEqual([" ".join(line.split()) for line in report.splitlines()], [
+            "Window 5.50 s",
+            "CPU 0 events +1 retries +3 hangs +1 boot peak 61000 ns (new peak)",
+            "CPU 1 events +4 retries +8 hangs +0 boot peak 60000 ns",
+            "CPU 2 events +4 retries +10 hangs +2 boot peak 75000 ns (new peak)",
+            "CPU 3 events +5 retries +6 hangs +2 boot peak 60000 ns (unchanged peak)",
+            "New hrtimer hangs 5",
+        ])
+
+    def test_inconsistent_last_cpu_discards_a_valid_first_hang(self) -> None:
+        before = self.capture("10.25", {0: (100, 10, 1, 60000), 3: (500, 90, 5, 80000)})
+        # Absolute counts remain plausible. Only the window deltas are inconsistent.
+        for case, events, retries, hangs in (
+            ("fewer than three retries per hang", 4, 5, 2),
+            ("more than two retries per event plus hangs", 4, 10, 1),
+            ("more hangs than events", 1, 6, 2),
+            ("retry without an event", 0, 1, 0),
+        ):
+            with self.subTest(case=case):
+                after = self.capture("15.75", {
+                    0: (101, 13, 2, 61000),
+                    3: (500 + events, 90 + retries, 5 + hangs, 80000),
+                })
+                self.window(before, after, 2)
 
     def test_collector_rejects_partial_or_duplicate_cpu_fields(self) -> None:
         self.capture("10.25", {0: (5, 0, 0, 0), 2: (90, 3, 1, 63000)})
