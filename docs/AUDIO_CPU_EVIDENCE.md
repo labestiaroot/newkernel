@@ -327,7 +327,7 @@ Differences under about 25 µs between single boots are not established.
 
 ### 6.1 Test project
 
-"Jammin With Jeff" is a user project on the unit's eMMC (`/mnt/emmc/PIONEER DJ SAMPLER/Projects/Jammin With Jeff.prj`). It is not published: it holds third-party sample-pack names. Its structure:
+"Test Project A" is a user project on the unit's eMMC (`/mnt/emmc/PIONEER DJ SAMPLER/Projects/Test Project A.prj`). It is not published: it holds third-party sample-pack names. Its structure:
 
 | Item | Value |
 | :--- | :--- |
@@ -392,7 +392,7 @@ Expect about 25 µs of boot-to-boot spread on stock. Compare arms over at least 
 
 ## 8. Final state 2026-12-18
 
-Everything below was measured on the same SP-16, with the same project ("Jammin With Jeff"), playing by itself (`SP16_AUTOPLAY`), 3 audio cores unless a row says 1. Numbers are the profiler's raw `aprof PLAYING` totals in µs of audio-thread CPU per 64-frame block (section 3.3), full 10 s windows only. The raw files are in [`docs/evidence/audio-cpu-2026-12-18/final/`](./evidence/audio-cpu-2026-12-18/README.md).
+Everything below was measured on the same SP-16, with the same project ("Test Project A"), playing by itself (`SP16_AUTOPLAY`), 3 audio cores unless a row says 1. Numbers are the profiler's raw `aprof PLAYING` totals in µs of audio-thread CPU per 64-frame block (section 3.3), full 10 s windows only. The raw files are in [`docs/evidence/audio-cpu-2026-12-18/final/`](./evidence/audio-cpu-2026-12-18/README.md).
 
 ### 8.1 Audio thread per block, playing
 

@@ -1,6 +1,6 @@
 # Raw files for `docs/AUDIO_CPU_EVIDENCE.md`
 
-All captures are from one SP-16 on 2026-12-18. The project was "Jammin With Jeff". The report is [`../../AUDIO_CPU_EVIDENCE.md`](../../AUDIO_CPU_EVIDENCE.md).
+All captures are from one SP-16 on 2026-12-18. The project was "Test Project A". The report is [`../../AUDIO_CPU_EVIDENCE.md`](../../AUDIO_CPU_EVIDENCE.md).
 
 Each file is the verbatim output of the command that captured it. The few exceptions are listed per file. Nothing in this folder is a Pioneer binary or Pioneer source.
 

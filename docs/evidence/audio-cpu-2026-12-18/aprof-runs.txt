@@ -22,8 +22,8 @@
 [sp16-mod] app: aprof PLAYING blocks 6898, cpu us per block: loopread 22.7 prep 58.4 seq 25.1 mix 417.8 post 9.0 rtail 36.4 aux 16.8 outs 2.8 conv 10.5 mainwrite 28.4 book 10.1 phones 21.8 loopwrite 19.1 peaks 5.9 | total 684.8 (47.2 % of a 1451 us period; 14 marks of 1.074 us inside)
 [sp16-mod] app: audio: period 64 x 2, playing blocks 7590: render > 50 % 678, > 100 % 0, > 200 % 0, worst 1284 us; faults in slow blocks 0, NaN/Inf flushed 0, xrun reports dropped 0, faults all playing blocks 0; multicore 3 cores, 110 of 7590 blocks handed out; audio-thread track work avg 358 max 640 us per block; per handed-out block: helper 1 busy avg 5 max 117 us, helper 2 busy avg 143 max 372 us, pieces 110, wake avg 25 max 49 us, steals 0, late waits 0, helper faults 0; blocks overflowed 110 of 7590, tracks of
 [sp16-mod] app: aprof PLAYING blocks 6899, cpu us per block: loopread 22.8 prep 58.8 seq 25.3 mix 418.5 post 9.0 rtail 36.5 aux 16.8 outs 2.8 conv 10.6 mainwrite 28.6 book 10.2 phones 21.8 loopwrite 19.1 peaks 5.9 | total 686.7 (47.3 % of a 1451 us period; 14 marks of 1.074 us inside)
-[sp16-mod] app: project Jammin With Jeff.prj: bpm 123.0, 9 sample tracks, pattern length 64, 16 scenes, 9 samples decoded, missing samples 0
-[sp16-mod] app: project Jammin With Jeff.prj: bpm 123.0, 9 sample tracks, pattern length 64, 16 scenes, 9 samples decoded, missing samples 0
+[sp16-mod] app: project Test Project A.prj: bpm 123.0, 9 sample tracks, pattern length 64, 16 scenes, 9 samples decoded, missing samples 0
+[sp16-mod] app: project Test Project A.prj: bpm 123.0, 9 sample tracks, pattern length 64, 16 scenes, 9 samples decoded, missing samples 0
 
 ### R2 6.12 zImage-gpu9 | aprof build #1 6.12 hf (md5 adb3f561) | 3 cores, GPU (Mesa etnaviv, packaged) | self-play SP16_AUTOPLAY=40; tail = per-thread cpu/rtprio/policy table and /proc/interrupts  [2026-12-18T18:46:33.176Z]
 [sp16-mod] app: aprof: PLAY in 40 s

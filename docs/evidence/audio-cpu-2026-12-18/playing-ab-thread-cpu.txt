@@ -1,4 +1,4 @@
-# Real-app playing / idle A/B, 2026-12-18 (UTC = start of the capture command). "Jammin With Jeff", 3 audio cores, GPU drawing AUTO.
+# Real-app playing / idle A/B, 2026-12-18 (UTC = start of the capture command). "Test Project A", 3 audio cores, GPU drawing AUTO.
 # Verbatim command output; only IPv4 addresses would be removed (none present). Headers (### An) added by hand.
 # Thread % = (delta utime + delta stime) in clock ticks (CLK_TCK 100) / 20 s, i.e. percent of one core.
 
