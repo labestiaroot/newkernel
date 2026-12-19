@@ -398,6 +398,11 @@
 	/delete-property/ interrupt-parent;
 };
 
+/* DDR automatic power saving off, as stock leaves it (kernel/patches/0017) */
+&mmdc0 {
+	pioneer,mmdc-no-power-saving;
+};
+
 &gpu_3d {
 	/delete-property/ power-domains;
 	status = "disabled";
