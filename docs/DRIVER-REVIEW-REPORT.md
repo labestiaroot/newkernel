@@ -389,7 +389,7 @@ PR #24 review caught three regressions in the shell script (`udhcpc.script` neve
 WDOG hook timeout instead of the proven 25–39 s 1 s WDOG expiry sequence). Round 13 restores
 `initramfs/init` and `initramfs/build-initramfs.sh` to `origin/main` (dropping `udhcpc.script`) so
 Tristantinus can contribute his hardware-proven init separately, while retaining `setsid()` in
-[`sp16_wdt_keeper.c`](../initramfs/wdt_keeper/sp16_wdt_keeper.c).
+`sp16_wdt_keeper.c` (#26 later replaced that keeper with [`sp16-wdog.c`](../initramfs/sp16_wdog/sp16-wdog.c), which also calls `setsid()` after its fork).
 
 ### F38 (CRITICAL — STAGE 5A ETNAVIV GPU / `pd_pu` ROOT CAUSE PROVEN)
 First-hand audit of Linux `v6.12.120` `drivers/regulator/anatop-regulator.c:266-287` and
