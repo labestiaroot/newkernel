@@ -506,9 +506,11 @@ class TestWave5DtbPeripheralsWhenPresent(unittest.TestCase):
             uart2_block = extract_dts_block(dts, "serial@21e8000 {")
             self.assertIn('status = "okay";', uart2_block)
 
-            dsf_block = extract_dts_block(dts, "dsf-thru-hog {")
+            # PR #30: set to 0 at probe, then released (patch 0016)
+            dsf_block = extract_dts_block(dts, "dsf-thru-init {")
             self.assertIn("output-low;", dsf_block)
             self.assertNotIn("output-high;", dsf_block)
+            self.assertIn("pioneer,release-after-init;", dsf_block)
 
             self.assertEqual(
                 hashlib.sha256(dtb_path.read_bytes()).hexdigest(),
