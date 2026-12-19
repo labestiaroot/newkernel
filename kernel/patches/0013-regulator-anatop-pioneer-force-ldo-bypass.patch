@@ -1,0 +1,41 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH] regulator: anatop: add pioneer,force-ldo-bypass
+
+The SP-16 runs the i.MX6Q core LDOs in bypass: PFUZE100 SW1AB/SW1C feed
+VDDARM/VDDSOC/VDDPU at a fixed 1.25 V and the vendor 3.0.101 kernel
+powers VDDPU by writing FET full on (0x1f) into REG_CORE[13:9]
+(mx6_anatop_regulator.c pu_enable(): PU target = SOC target).
+
+Mainline infers bypass only from the register at probe. After a kexec
+from the stock kernel with the GPU idle, galcore has power-gated the PU
+LDO (0x00), so vddpu probes with bypass = false and every enable writes
+selector 22: the LDO regulating 1.25 V from a 1.25 V input, a state the
+vendor kernel never uses on this board.
+
+With the new opt-in property the LDO is always treated as bypassed, so
+enable writes 0x1f and disable writes 0x00, the same two values stock
+writes. Without the property nothing changes.
+
+---
+--- a/drivers/regulator/anatop-regulator.c
++++ b/drivers/regulator/anatop-regulator.c
+@@ -282,6 +282,19 @@
+ 		if (!sreg->sel && !strcmp(rdesc->name, "vddpcie"))
+ 			sreg->sel = 0x10;
+ 
++		/*
++		 * pioneer,force-ldo-bypass: the board feeds this LDO from a
++		 * fixed PMIC rail already at the target voltage (LDO bypass),
++		 * as the vendor 3.0.101 kernel of the TORAIZ SP-16 does. The
++		 * bypass state is otherwise only inferred from the register at
++		 * probe, so an LDO the previous kernel left power-gated (0x00)
++		 * would be enabled into regulation with no dropout headroom.
++		 * Force bypass so enable always writes FET full on (0x1f),
++		 * exactly what the vendor kernel's pu_enable() writes.
++		 */
++		if (of_property_read_bool(np, "pioneer,force-ldo-bypass"))
++			sreg->bypass = true;
++
+ 		if (!sreg->bypass && !sreg->sel) {
+ 			dev_err(&pdev->dev, "Failed to read a valid default voltage selector.\n");
+ 			return -EINVAL;

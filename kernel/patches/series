@@ -12,5 +12,8 @@
 0010-serial-imx-low-latency-rx-trigger.patch
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
+0013-regulator-anatop-pioneer-force-ldo-bypass.patch
+0014-pmdomain-imx-gpc-pioneer-always-on.patch
 0015-spi-spidev-allow-cs-word.patch
 0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch
+0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch
