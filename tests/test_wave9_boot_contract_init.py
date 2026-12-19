@@ -1,12 +1,22 @@
-"""Wave 9 boot-contract QA for initramfs init, stage3_init, and sp16_wdt_keeper.
+"""Wave 9 boot-contract QA for the 6.12 app start (initramfs/init ->
+initramfs/sp16-app-init.sh + sp16-bootlib.sh), stage3_init and the sp16-wdog
+WDOG1 keeper.
 
-Executable runtime tests only: compiles C sources and runs the real init shell
-script under temp sandbox roots with mock commands. No static source-string tests.
+Executable runtime tests only: compiles the C sources and runs the real init
+scripts in SP16_SANDBOX_MODE=1 under temporary roots (fake /proc, a fake FAT
+volume, shims for the framebuffer tool, splash, ip, dropbear, the cache flush
+and the restart command). Every run is bounded by a timeout and killed as a
+process group, so a regression that loops cannot hang the suite.
+
+PR #26 replaced #21's app path (sp16_wdt_keeper, SP16_APP_STATUS markers,
+run_from/devaccess.conf) with the hardware-proven start; these tests follow
+the new contract: SP16_K612_* markers, bootmenu.next, k612.boots, sp16_dev=.
+The non-sandbox path is never run on the host: as PID 1 it waits for the
+watchdog reset forever by design, and it calls the system's mount/reboot.
 """
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import os
 import signal
 import subprocess
@@ -19,9 +29,12 @@ from typing import Iterator
 REPO_ROOT = Path(__file__).resolve().parent.parent
 INITRAMFS_DIR = REPO_ROOT / "initramfs"
 INIT_SCRIPT = INITRAMFS_DIR / "init"
+APP_INIT = INITRAMFS_DIR / "sp16-app-init.sh"
+SELFTEST = INITRAMFS_DIR / "selftest-init612.sh"
 STAGE3_SRC = INITRAMFS_DIR / "stage3_init.c"
 FB_POSTCODE_SRC = INITRAMFS_DIR / "fb_postcode" / "fb_postcode.c"
-WDT_SRC = INITRAMFS_DIR / "wdt_keeper" / "sp16_wdt_keeper.c"
+WDOG_SRC = INITRAMFS_DIR / "sp16_wdog" / "sp16-wdog.c"
+RUN_TIMEOUT_S = 120
 
 
 @contextlib.contextmanager
@@ -129,162 +142,30 @@ def _combined(proc: subprocess.CompletedProcess[str]) -> str:
     return (proc.stdout or "") + (proc.stderr or "")
 
 
-# ---------------------------------------------------------------------------
-# WDT keeper
-# ---------------------------------------------------------------------------
 
 
-class TestWave9WdtKeeper(unittest.TestCase):
-    def _compile(self, sandbox: Path) -> Path:
-        bin_path = sandbox / "sp16_wdt_keeper"
-        comp = POSIX.run(
-            [
-                "gcc",
-                "-std=c99",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                POSIX.to_posix(WDT_SRC),
-                "-o",
-                POSIX.to_posix(bin_path),
-            ],
-            cwd=REPO_ROOT,
-        )
-        self.assertEqual(comp.returncode, 0, msg=_combined(comp))
-        self.assertTrue(bin_path.is_file())
-        return bin_path
+def run_bounded(argv: list[str], env: dict[str, str], timeout: int = RUN_TIMEOUT_S,
+                cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """Run in a new session; on timeout kill the whole process group and fail."""
+    proc = subprocess.Popen(
+        _wsl_prefix() + argv,
+        cwd=str(cwd or REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
+        raise AssertionError(f"{argv[-1]} did not finish in {timeout} s\n{out}{err}")
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
-    def test_wdt_keeper_compiles(self) -> None:
-        with robust_tempdir() as sandbox:
-            self._compile(sandbox)
-
-    def test_wdt_keeper_oneshot_writes_one(self) -> None:
-        with robust_tempdir() as sandbox:
-            bin_path = self._compile(sandbox)
-            dev_file = sandbox / "wdt.dev"
-            dev_file.write_text("", encoding="utf-8", newline="\n")
-            proc = POSIX.run(
-                [
-                    POSIX.to_posix(bin_path),
-                    "--dev",
-                    POSIX.to_posix(dev_file),
-                    "--oneshot-test",
-                ],
-                cwd=sandbox,
-            )
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertEqual(dev_file.read_text(encoding="utf-8"), "1")
-
-    def test_wdt_keeper_daemon_signal_exit_foreground(self) -> None:
-        with robust_tempdir() as sandbox:
-            bin_path = self._compile(sandbox)
-            dev_file = sandbox / "wdt.dev"
-            dev_file.write_text("", encoding="utf-8", newline="\n")
-            pidfile = sandbox / "wdt.pid"
-            cmd = _wsl_prefix() + [
-                POSIX.to_posix(bin_path),
-                "--dev",
-                POSIX.to_posix(dev_file),
-                "--interval",
-                "1",
-                "--pidfile",
-                POSIX.to_posix(pidfile),
-                "--foreground",
-            ]
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            # let it feed at least once
-            time.sleep(0.3)
-            self.assertIsNone(proc.poll())
-            # wait for pidfile to be populated
-            for _ in range(50):
-                if pidfile.is_file() and pidfile.read_text(encoding="utf-8").strip():
-                    break
-                time.sleep(0.1)
-            self.assertTrue(pidfile.is_file() and pidfile.read_text(encoding="utf-8").strip())
-            pid = int(pidfile.read_text(encoding="utf-8").strip())
-            if POSIX.use_wsl:
-                subprocess.run(
-                    [POSIX.wsl_exe, "--exec", "kill", "-TERM", str(pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False,
-                )
-            else:
-                os.kill(pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-                self.fail("wdt keeper did not exit on SIGTERM")
-            self.assertEqual(proc.returncode, 0)
-            self.assertFalse(pidfile.exists())
-            self.assertEqual(dev_file.read_text(encoding="utf-8"), "1")
-
-    def test_wdt_keeper_daemon_fork_signal_exit(self) -> None:
-        with robust_tempdir() as sandbox:
-            bin_path = self._compile(sandbox)
-            dev_file = sandbox / "wdt.dev"
-            dev_file.write_text("", encoding="utf-8", newline="\n")
-            pidfile = sandbox / "wdt.pid"
-            if POSIX.use_wsl:
-                wrap_cmd = (
-                    f"{POSIX.to_posix(bin_path)} --dev {POSIX.to_posix(dev_file)} "
-                    f"--interval 1 --pidfile {POSIX.to_posix(pidfile)}; sleep 5"
-                )
-                cmd = [POSIX.wsl_exe, "--exec", "bash", "-c", wrap_cmd]
-            else:
-                cmd = [
-                    POSIX.to_posix(bin_path),
-                    "--dev",
-                    POSIX.to_posix(dev_file),
-                    "--interval",
-                    "1",
-                    "--pidfile",
-                    POSIX.to_posix(pidfile),
-                ]
-            parent = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            # parent process returns 0 quickly; give it time
-            time.sleep(0.5)
-            # wait for pidfile to be populated
-            for _ in range(50):
-                if pidfile.is_file() and pidfile.read_text(encoding="utf-8").strip():
-                    break
-                time.sleep(0.1)
-            self.assertTrue(
-                pidfile.is_file() and pidfile.read_text(encoding="utf-8").strip(),
-                "pidfile not created by daemon",
-            )
-            pid = int(pidfile.read_text(encoding="utf-8").strip())
-            # signal
-            if POSIX.use_wsl:
-                subprocess.run(
-                    [POSIX.wsl_exe, "--exec", "kill", "-TERM", str(pid)],
-                    check=False,
-                )
-            else:
-                os.kill(pid, signal.SIGTERM)
-            # wait for cleanup
-            for _ in range(50):
-                if not pidfile.exists():
-                    break
-                time.sleep(0.1)
-            self.assertFalse(pidfile.exists(), "pidfile not removed after SIGTERM")
-            self.assertEqual(dev_file.read_text(encoding="utf-8"), "1")
-            try:
-                parent.terminate()
-                parent.wait(timeout=5)
-            except Exception:
-                parent.kill()
-                parent.wait(timeout=5)
 
 # ---------------------------------------------------------------------------
 # stage3_init
@@ -377,784 +258,301 @@ class TestWave9Stage3Init(unittest.TestCase):
             self.assertIn("SP16_CMDLINE_MISS", proc2.stdout)
 
 
+
 # ---------------------------------------------------------------------------
-# init sandbox helpers
+# sp16-wdog (the single WDOG1 keeper of the 6.12 app start)
 # ---------------------------------------------------------------------------
+
+
+@unittest.skipIf(POSIX.use_wsl, "signals to a WSL process are not portable")
+class TestWave9Wdog(unittest.TestCase):
+    def _compile(self, sandbox: Path) -> Path:
+        bin_path = sandbox / "sp16-wdog"
+        comp = POSIX.run(
+            ["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-O2",
+             POSIX.to_posix(WDOG_SRC), "-o", POSIX.to_posix(bin_path)],
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(comp.returncode, 0, msg=_combined(comp))
+        return bin_path
+
+    def test_wdog_feeds_ignores_term_and_answers_restart(self) -> None:
+        with robust_tempdir() as sb:
+            wdog = self._compile(sb)
+            dev, pidf, ack, log = sb / "wd", sb / "wd.pid", sb / "wd.ack", sb / "wd.out"
+            dev.write_bytes(b"")
+            with open(log, "w", encoding="utf-8") as out:
+                proc = subprocess.Popen(
+                    [str(wdog), "--dev", str(dev), "--interval", "1", "--pidfile", str(pidf),
+                     "--ackfile", str(ack), "--foreground"],
+                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            try:
+                for _ in range(50):
+                    if pidf.is_file() and pidf.read_text(encoding="utf-8").strip():
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(pidf.read_text(encoding="utf-8").strip(), str(proc.pid))
+                time.sleep(2)
+                # PID 1 sends SIGTERM to everything at a restart: the keeper must survive it
+                proc.send_signal(signal.SIGTERM)
+                time.sleep(1)
+                self.assertIsNone(proc.poll(), "keeper died on SIGTERM")
+                fed = dev.read_bytes()
+                self.assertGreaterEqual(len(fed), 2, "keeper did not feed")
+                self.assertNotIn(b"V", fed, "magic close written: the watchdog would stop")
+                # SIGUSR1 = restart: 1 s time-out, then no more feeding
+                proc.send_signal(signal.SIGUSR1)
+                time.sleep(1.5)
+                self.assertIn("SP16_WDOG_RESTART", log.read_text(encoding="utf-8"))
+                self.assertRegex(ack.read_text(encoding="utf-8"), r"^(timeout|error) [0-9]+")
+                size = dev.stat().st_size
+                time.sleep(2.2)
+                self.assertEqual(dev.stat().st_size, size, "still feeding after the restart request")
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+
+    def test_wdog_flush(self) -> None:
+        with robust_tempdir() as sb:
+            wdog = self._compile(sb)
+            target = sb / "flushme"
+            target.write_bytes(b"x")
+            ok = POSIX.run([POSIX.to_posix(wdog), "--flush", POSIX.to_posix(target)])
+            self.assertEqual(ok.returncode, 0, msg=_combined(ok))
+            missing = POSIX.run([POSIX.to_posix(wdog), "--flush", POSIX.to_posix(sb / "nothere")])
+            self.assertEqual(missing.returncode, 1, msg=_combined(missing))
+
+
+# ---------------------------------------------------------------------------
+# the app start (initramfs/init with sp16_app= -> sp16-app-init.sh), sandbox
+# ---------------------------------------------------------------------------
+
+BASE_CMDLINE = (
+    "console=ttymxc0,115200 panic=10 sp16_app=demo sp16_source=emmc "
+    "sp16_folder=sp16boot sp16_contract=0.2"
+)
 
 
 class Wave9AppSandboxMixin:
-    def _create_app_sandbox(
-        self,
-        root: Path,
-        *,
-        mounts_text: str,
-        cmdline_text: str,
-        with_keys: bool = True,
-        sandbox_mode: str = "1",
-        udhcpc_fail: bool = False,
-    ) -> dict:
-        bin_dir = root / "bin"
-        proc_dir = root / "proc"
-        sys_dir = root / "sys"
-        run_dir = root / "run"
-        mnt_emmc = root / "mnt" / "emmc"
-        mnt_usb = root / "mnt" / "usb"
-        fb_dev = root / "fb0"
-        keys_file = root / "authorized_keys"
-
-        for d in (bin_dir, proc_dir, sys_dir, run_dir, mnt_emmc, mnt_usb):
+    def make_case(self, root: Path, cmdline: str = BASE_CMDLINE, ini: str | None = None,
+                  exe: str | None = None, exe_name: str = "app") -> dict[str, Path]:
+        proc_dir, run_dir, vol, bin_dir = root / "proc", root / "run", root / "vol", root / "bin"
+        session = vol / "sp16boot"
+        app_dir = session / "apps" / "demo"
+        for d in (proc_dir, root / "sys", run_dir, app_dir, bin_dir):
             d.mkdir(parents=True, exist_ok=True)
-        fb_dev.write_bytes(b"\x00" * 16)
-        (proc_dir / "mounts").write_text(mounts_text, encoding="utf-8", newline="\n")
-        (proc_dir / "cmdline").write_text(cmdline_text, encoding="utf-8", newline="\n")
-
-        if with_keys:
-            keys_file.write_text(
-                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnlySandbox test@example.invalid\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-
-        ip_log = root / "ip.log"
-        db_log = root / "dropbear.log"
-        fb_log = root / "fb.log"
-        mount_log = root / "mount.log"
-        udhcpc_log = root / "udhcpc.log"
-        telnetd_log = root / "telnetd.log"
-        httpd_log = root / "httpd.log"
-        reboot_log = root / "reboot.log"
-        sync_log = root / "sync.log"
-        for f in (
-            ip_log,
-            db_log,
-            fb_log,
-            mount_log,
-            udhcpc_log,
-            telnetd_log,
-            httpd_log,
-            reboot_log,
-            sync_log,
-        ):
-            f.write_text("", encoding="utf-8", newline="\n")
-
-        # shims
-        ip_shim = bin_dir / "ip"
-        _write_shim(ip_shim, '#!/bin/sh\necho "$*" >> "$MOCK_IP_LOG"\nexit 0\n')
-
-        db_shim = bin_dir / "dropbear"
-        _write_shim(db_shim, '#!/bin/sh\necho "$*" >> "$MOCK_DB_LOG"\nexit 0\n')
-
-        fb_shim = bin_dir / "sp16-fb-postcode"
-        _write_shim(fb_shim, '#!/bin/sh\necho "$*" >> "$MOCK_FB_LOG"\nexit 0\n')
-
-        mount_shim = bin_dir / "mount"
-        _write_shim(mount_shim, '#!/bin/sh\necho "$*" >> "$MOCK_MOUNT_LOG"\nexit 0\n')
-
-        umount_shim = bin_dir / "umount"
-        _write_shim(umount_shim, '#!/bin/sh\necho "$*" >> "$MOCK_UMOUNT_LOG"\nexit 0\n')
-
-        udhcpc_shim = bin_dir / "udhcpc"
-        _write_shim(
-            udhcpc_shim,
-            '#!/bin/sh\necho "$*" >> "$MOCK_UDHCPC_LOG"\n'
-            'if [ "${MOCK_UDHCPC_FAIL:-0}" = "1" ]; then exit 1; fi\nexit 0\n',
+        (proc_dir / "cmdline").write_text(cmdline + "\n", encoding="utf-8")
+        (proc_dir / "mounts").write_text(
+            "rootfs / rootfs rw 0 0\n/dev/mmcblk0p1 /mnt/emmc vfat ro 0 0\n", encoding="utf-8"
         )
-
-        telnetd_shim = bin_dir / "telnetd"
-        _write_shim(telnetd_shim, '#!/bin/sh\necho "$*" >> "$MOCK_TELNETD_LOG"\nexit 0\n')
-
-        httpd_shim = bin_dir / "httpd"
-        _write_shim(httpd_shim, '#!/bin/sh\necho "$*" >> "$MOCK_HTTPD_LOG"\nexit 0\n')
-
-        reboot_shim = bin_dir / "reboot"
-        _write_shim(reboot_shim, '#!/bin/sh\necho "$*" >> "$MOCK_REBOOT_LOG"\nexit 0\n')
-
-        sync_shim = bin_dir / "sync"
-        _write_shim(sync_shim, '#!/bin/sh\necho "sync" >> "$MOCK_SYNC_LOG"\nexit 0\n')
-
-        sb = {
-            "root": root,
-            "bin_dir": bin_dir,
-            "proc": proc_dir,
-            "sys": sys_dir,
-            "run": run_dir,
-            "mnt_emmc": mnt_emmc,
-            "mnt_usb": mnt_usb,
-            "fb_dev": fb_dev,
-            "keys": keys_file,
-            "with_keys": with_keys,
-            "ip_log": ip_log,
-            "db_log": db_log,
-            "fb_log": fb_log,
-            "mount_log": mount_log,
-            "udhcpc_log": udhcpc_log,
-            "telnetd_log": telnetd_log,
-            "httpd_log": httpd_log,
-            "reboot_log": reboot_log,
-            "sync_log": sync_log,
-            "umount_log": root / "umount.log",
-            "sandbox_mode": sandbox_mode,
-            "udhcpc_fail": udhcpc_fail,
-        }
-        # umount log file
-        (root / "umount.log").write_text("", encoding="utf-8", newline="\n")
-        sb["umount_log"] = root / "umount.log"
-        return sb
-
-    def _populate_app(
-        self,
-        sb: dict,
-        *,
-        stick_path: Path,
-        app_id: str = "demo",
-        app_ini=None,
-        exe_name: str = "app.sh",
-        exe_content=None,
-        devaccess_files: dict | None = None,
-        folder: str = "",
-    ) -> Path:
-        if not folder:
-            folder = f"apps/{app_id}"
-        app_dir = stick_path / folder
-        app_dir.mkdir(parents=True, exist_ok=True)
-        if app_ini is not None:
-            p = app_dir / "app.ini"
-            if isinstance(app_ini, (bytes, bytearray)):
-                p.write_bytes(app_ini)
-            else:
-                p.write_text(app_ini, encoding="utf-8", newline="\n")
-        if exe_content is not None:
+        (proc_dir / "uptime").write_text("5.00 1.00\n", encoding="utf-8")
+        (proc_dir / "loadavg").write_text("", encoding="utf-8")
+        (root / "fb0").write_bytes(b"")
+        calls = root / "calls.log"
+        calls.write_text("", encoding="utf-8")
+        _write_shim(bin_dir / "shim", f'#!/bin/sh\necho "$*" >> "{calls}"\nexit 0\n')
+        _write_shim(bin_dir / "reboot", f'#!/bin/sh\necho "reboot $*" >> "{calls}"\nexit 0\n')
+        _write_shim(bin_dir / "fsync", f'#!/bin/sh\necho "fsync $*" >> "{calls}"\nexit 0\n')
+        if ini is not None:
+            (app_dir / "app.ini").write_text(ini, encoding="utf-8", newline="")
+        if exe is not None:
             p = app_dir / exe_name
-            if isinstance(exe_content, (bytes, bytearray)):
-                p.write_bytes(exe_content)
-            else:
-                p.write_text(exe_content, encoding="utf-8", newline="\n")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(exe, encoding="utf-8", newline="\n")
             os.chmod(p, 0o755)
-        if devaccess_files:
-            for rel, content in devaccess_files.items():
-                p = app_dir / rel if not Path(rel).is_absolute() else Path(rel)
-                # allow stick-relative by prefix "stick:"? keep simple: relative to app_dir
-                p.parent.mkdir(parents=True, exist_ok=True)
-                if isinstance(content, (bytes, bytearray)):
-                    p.write_bytes(content)
-                else:
-                    p.write_text(content, encoding="utf-8", newline="\n")
-        (stick_path / "session").mkdir(parents=True, exist_ok=True)
-        return app_dir
+        return {"root": root, "proc": proc_dir, "run": run_dir, "vol": vol, "session": session,
+                "app_dir": app_dir, "bin": bin_dir, "calls": calls}
 
-    def _run_init(self, sb: dict, sandbox_mode: str | None = None) -> subprocess.CompletedProcess[str]:
-        if sandbox_mode is None:
-            sandbox_mode = sb["sandbox_mode"]
-        bin_dir = sb["bin_dir"]
-        root = sb["root"]
-        env_vars = {
-            "PATH": POSIX.to_posix(bin_dir) + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "SP16_SANDBOX_MODE": sandbox_mode,
-            "SP16_PROC_ROOT": POSIX.to_posix(sb["proc"]),
-            "SP16_SYS_ROOT": POSIX.to_posix(sb["sys"]),
-            "SP16_FB_DEV": POSIX.to_posix(sb["fb_dev"]),
-            "SP16_FB_TOOL": POSIX.to_posix(bin_dir / "sp16-fb-postcode"),
-            "SP16_IP_CMD": POSIX.to_posix(bin_dir / "ip"),
-            "SP16_DROPBEAR_BIN": POSIX.to_posix(bin_dir / "dropbear"),
-            "SP16_DROPBEAR_KEYS": POSIX.to_posix(sb["keys"]) if sb["with_keys"] else "/nonexistent/authorized_keys",
-            "SP16_UDHCPC_CMD": POSIX.to_posix(bin_dir / "udhcpc"),
-            "SP16_TELNETD_CMD": POSIX.to_posix(bin_dir / "telnetd"),
-            "SP16_HTTPD_CMD": POSIX.to_posix(bin_dir / "httpd"),
-            "SP16_MOUNT_CMD": POSIX.to_posix(bin_dir / "mount"),
-            "SP16_UMOUNT_CMD": POSIX.to_posix(bin_dir / "umount"),
-            "SP16_REBOOT_CMD": POSIX.to_posix(bin_dir / "reboot"),
-            "SP16_RUN_DIR": POSIX.to_posix(sb["run"]),
-            "SP16_MNT_EMMC": POSIX.to_posix(sb["mnt_emmc"]),
-            "SP16_MNT_USB": POSIX.to_posix(sb["mnt_usb"]),
-            "SP16_EMMC_DEV": "/dev/mmcblk0p1",
-            "SP16_USB_DEV": "/dev/sda1",
-            "SP16_WDT_KEEPER": "/nonexistent/sp16-wdt-keeper",
-            "SP16_WDT_DEV": "/nonexistent/watchdog",
-            "MOCK_IP_LOG": POSIX.to_posix(sb["ip_log"]),
-            "MOCK_DB_LOG": POSIX.to_posix(sb["db_log"]),
-            "MOCK_FB_LOG": POSIX.to_posix(sb["fb_log"]),
-            "MOCK_MOUNT_LOG": POSIX.to_posix(sb["mount_log"]),
-            "MOCK_UMOUNT_LOG": POSIX.to_posix(sb["umount_log"]),
-            "MOCK_UDHCPC_LOG": POSIX.to_posix(sb["udhcpc_log"]),
-            "MOCK_TELNETD_LOG": POSIX.to_posix(sb["telnetd_log"]),
-            "MOCK_HTTPD_LOG": POSIX.to_posix(sb["httpd_log"]),
-            "MOCK_REBOOT_LOG": POSIX.to_posix(sb["reboot_log"]),
-            "MOCK_SYNC_LOG": POSIX.to_posix(sb["sync_log"]),
-            "MOCK_UDHCPC_FAIL": "1" if sb["udhcpc_fail"] else "0",
+    def run_init(self, c: dict[str, Path], **extra: str) -> subprocess.CompletedProcess[str]:
+        b = c["bin"]
+        env = {
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "SP16_SANDBOX_MODE": "1",
+            "SP16_PROC_ROOT": POSIX.to_posix(c["proc"]),
+            "SP16_SYS_ROOT": POSIX.to_posix(c["root"] / "sys"),
+            "SP16_RUN_DIR": POSIX.to_posix(c["run"]),
+            "SP16_MNT": POSIX.to_posix(c["vol"]),
+            "SP16_FB_DEV": POSIX.to_posix(c["root"] / "fb0"),
+            "SP16_FB_TOOL": POSIX.to_posix(b / "shim"),
+            "SP16_SPLASH_TOOL": POSIX.to_posix(b / "shim"),
+            "SP16_IP_CMD": POSIX.to_posix(b / "shim"),
+            "SP16_DROPBEAR_BIN": POSIX.to_posix(b / "shim"),
+            "SP16_APP_GOOD_SEC": "1",
+            "SP16_REBOOT_CMD": POSIX.to_posix(b / "reboot") + " -f",
+            "SP16_FSYNC_CMD": POSIX.to_posix(b / "fsync"),
         }
-        return POSIX.run(["sh", POSIX.to_posix(INIT_SCRIPT)], env_vars=env_vars, cwd=REPO_ROOT)
+        env.update(extra)
+        # through /init: the plain bring-up must hand sp16_app= starts over
+        return run_bounded(["sh", POSIX.to_posix(INIT_SCRIPT)], env)
+
+    @staticmethod
+    def calls(c: dict[str, Path]) -> list[str]:
+        return c["calls"].read_text(encoding="utf-8").splitlines()
+
+    @staticmethod
+    def next_of(c: dict[str, Path]) -> str:
+        p = c["session"] / "bootmenu.next"
+        return p.read_text(encoding="utf-8").strip() if p.is_file() else ""
 
 
-# ---------------------------------------------------------------------------
-# App id validation
-# ---------------------------------------------------------------------------
-
-
-RO_MOUNTS = "tmpfs /run tmpfs rw 0 0\n"
-
-
-class TestWave9AppIdValidation(Wave9AppSandboxMixin, unittest.TestCase):
-    DEFAULT_EXE = "#!/bin/sh\necho \"APP_STARTED:$0\"\nexit 0\n"
-
-    def test_valid_app_id_passes(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("SP16_APP_STATUS: starting demo", proc.stdout)
-            self.assertNotIn("SP16_APP_ERR", _combined(proc))
-
-    def test_invalid_app_ids_rejected(self) -> None:
-        cases = ["..", "a/b", "A" * 33, "bad.id"]
-        for bad in cases:
-            with self.subTest(app_id=bad), robust_tempdir() as sandbox:
-                sb = self._create_app_sandbox(
-                    sandbox,
-                    mounts_text=RO_MOUNTS,
-                    cmdline_text=f"console=ttymxc0,115200 sp16_app={bad} sp16_source=usb\n",
-                )
-                proc = self._run_init(sb)
-                self.assertNotEqual(proc.returncode, 0, msg=_combined(proc))
-                self.assertIn("SP16_APP_ERR", _combined(proc))
-
-
-# ---------------------------------------------------------------------------
-# Source mounting & folder traversal
-# ---------------------------------------------------------------------------
-
-
-class TestWave9SourceAndFolder(Wave9AppSandboxMixin, unittest.TestCase):
-    DEFAULT_EXE = "#!/bin/sh\necho \"APP_STARTED:$0\"\nexit 0\n"
-
-    def test_source_emmc_mounts(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=emmc\n",
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_emmc"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            mount_lines = sb["mount_log"].read_text(encoding="utf-8").splitlines()
-            self.assertTrue(
-                any("/dev/mmcblk0p1" in ln and POSIX.to_posix(sb["mnt_emmc"]) in ln for ln in mount_lines),
-                msg=str(mount_lines),
-            )
-            self.assertTrue(any("-t vfat" in ln for ln in mount_lines))
-
-    def test_source_usb_default_mounts(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo\n",
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            mount_lines = sb["mount_log"].read_text(encoding="utf-8").splitlines()
-            self.assertTrue(
-                any("/dev/sda1" in ln and POSIX.to_posix(sb["mnt_usb"]) in ln for ln in mount_lines),
-                msg=str(mount_lines),
-            )
-
-    def test_sp16_folder_traversal_rejected(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb sp16_folder=../evil\n",
-            )
-            proc = self._run_init(sb)
-            self.assertNotEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("SP16_APP_ERR", _combined(proc))
-
-
-# ---------------------------------------------------------------------------
-# app.ini parsing
-# ---------------------------------------------------------------------------
-
-
-class TestWave9AppIni(Wave9AppSandboxMixin, unittest.TestCase):
-    def test_bom_utf8(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = b"\xef\xbb\xbfexe=app.sh\n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content="#!/bin/sh\necho APP_OK\nexit 0\n",
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("SP16_APP_STATUS: starting demo", proc.stdout)
-
-    def test_crlf(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = b"exe=app.sh\r\nargs=--foo\r\n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content="#!/bin/sh\necho \"ARGS=$*\"\nexit 0\n",
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("ARGS=--foo", proc.stdout)
-
-    def test_spaces_around_equals(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = "  exe   =   app.sh  \n  args =  hello world  \n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content="#!/bin/sh\necho \"ARGS=$*\"\nexit 0\n",
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("ARGS=hello world", proc.stdout)
-
-    def test_value_too_long_rejected(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            long_val = "a" * 256
-            ini = f"exe={long_val}\n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content="#!/bin/sh\nexit 0\n",
-            )
-            proc = self._run_init(sb)
-            self.assertNotEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("value too long", _combined(proc))
-
-    def test_exe_traversal_rejected(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            for ini in ("exe=../evil.sh\n", "exe=/bin/sh\n"):
-                # recreate
-                stick = sb["mnt_usb"]
-                app_dir = stick / "apps" / "demo"
-                app_dir.mkdir(parents=True, exist_ok=True)
-                (app_dir / "app.ini").write_text(ini, encoding="utf-8", newline="\n")
-                proc = self._run_init(sb)
-                self.assertNotEqual(proc.returncode, 0, msg=_combined(proc))
-                self.assertIn("SP16_APP_ERR", _combined(proc))
-
-    def test_data_none_vs_default(self) -> None:
-        # none
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = "exe=app.sh\ndata=none\n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content="#!/bin/sh\necho \"DATA=${SP16_APP_DATA:-}\"\nexit 0\n",
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("DATA=", proc.stdout)
-            # default data dir should not be created for none
-            self.assertFalse((sb["mnt_usb"] / "data" / "demo").exists())
-        # default
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = "exe=app.sh\n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content="#!/bin/sh\necho \"DATA=${SP16_APP_DATA:-}\"\nexit 0\n",
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertTrue((sb["mnt_usb"] / "data" / "demo").is_dir())
-            self.assertIn(POSIX.to_posix(sb["mnt_usb"] / "data" / "demo"), proc.stdout)
-
-    def test_run_from_ram_vs_stick(self) -> None:
-        exe = "#!/bin/sh\necho \"EXE_PATH=$0\"\nexit 0\n"
-        # ram
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = "exe=app.sh\nrun_from=ram\n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content=exe,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn(POSIX.to_posix(sb["run"]), proc.stdout)
-            self.assertTrue((sb["run"] / "sp16-app" / "demo" / "app.sh").is_file())
-        # stick
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = "exe=app.sh\nrun_from=stick\n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content=exe,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn(POSIX.to_posix(sb["mnt_usb"]), proc.stdout)
-
-    def test_repeatable_env_with_stick_and_app_dir(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = "exe=app.sh\nenv=FOO=$STICK/foo\nenv=BAR=$APP_DIR/bar\n"
-            exe = "#!/bin/sh\necho \"FOO=$FOO\"\necho \"BAR=$BAR\"\nexit 0\n"
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content=exe,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            stick_posix = POSIX.to_posix(sb["mnt_usb"])
-            appdir_posix = stick_posix + "/apps/demo"
-            self.assertIn(f"FOO={stick_posix}/foo", proc.stdout)
-            self.assertIn(f"BAR={appdir_posix}/bar", proc.stdout)
-
-    def test_conf_and_prefix_exported(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            ini = "exe=app.sh\nconf=myconf\nprefix=myprefix\n"
+class TestWave9AppStart(Wave9AppSandboxMixin, unittest.TestCase):
+    def test_happy_path_env_args_boots_reset_next_and_restart(self) -> None:
+        with robust_tempdir() as root:
+            run_dir = root / "run"
             exe = (
                 "#!/bin/sh\n"
-                "echo \"CONF=${SP16_APP_CONF:-}\"\n"
-                "echo \"PREFIX=${SP16_APP_PREFIX:-}\"\n"
-                "exit 0\n"
+                '{ echo "args=$*"; echo "pwd=$(pwd)"; '
+                "env | grep -E '^(BOOTMENU_|HOME=|GREETING=)' | sort; } > \"$BOOTMENU_STICK/env.out\"\n"
+                "sleep 2\n"
+                f'echo other_app > "{POSIX.to_posix(run_dir)}/sp16-next"\n'
+                "exit 3\n"
             )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini=ini,
-                exe_content=exe,
+            c = self.make_case(
+                root,
+                ini="﻿name = Demo\r\nexe=bin/run.sh\r\nkernel=6.12\r\nargs=one two\r\n"
+                    "env=GREETING=hi ${STICK}\r\nenv=bad-name=x\r\n",
+                exe=exe,
+                exe_name="bin/run.sh",
             )
-            proc = self._run_init(sb)
+            s = c["session"]
+            (s / "k612.boots").write_text("2\n", encoding="utf-8")
+            proc = self.run_init(c)
             self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("CONF=myconf", proc.stdout)
-            self.assertIn("PREFIX=myprefix", proc.stdout)
+            env_out = (s / "env.out").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(env_out[0], "args=one two")
+            self.assertEqual(env_out[1], f"pwd={POSIX.to_posix(c['app_dir'])}")
+            self.assertIn(f"BOOTMENU_STICK={POSIX.to_posix(s)}", env_out)
+            self.assertIn("BOOTMENU_APP_ID=demo", env_out)
+            self.assertIn("BOOTMENU_KERNEL=6.12", env_out)
+            self.assertIn(f"GREETING=hi {POSIX.to_posix(s)}", env_out)
+            self.assertIn(f"HOME={POSIX.to_posix(s)}/data/demo", env_out)
+            self.assertNotIn("bad-name", "".join(env_out))
+            self.assertEqual((s / "k612.boots").read_text(encoding="utf-8").strip(), "0")
+            self.assertEqual(self.next_of(c), "other_app")
+            out = _combined(proc)
+            for marker in ("SP16_K612_INIT", "SP16_ZERO_FLASH_OK", "SP16_K612_APPINI", "SP16_K612_APP_START",
+                           "SP16_K612_BOOTS_RESET", "SP16_K612_APP_EXIT", "SP16_K612_NEXT",
+                           "SP16_K612_RESTART", "SP16_K612_SYSRQ_B", "SP16_K612_REBOOT_F"):
+                self.assertIn(marker, out)
+            # restart: cache flush of the volume, then the reboot command (-f) last
+            seq = [ln for ln in self.calls(c) if ln.startswith(("fsync", "reboot"))]
+            self.assertEqual(seq, [f"fsync {POSIX.to_posix(c['vol'])}", "reboot -f"])
+            self.assertEqual((c["proc"] / "sysrq-trigger").read_text(encoding="utf-8").strip(), "b")
+            self.assertEqual(list(c["vol"].rglob("*.tmp")), [])
 
-
-# ---------------------------------------------------------------------------
-# devaccess gating
-# ---------------------------------------------------------------------------
-
-
-class TestWave9DevAccess(Wave9AppSandboxMixin, unittest.TestCase):
-    DEFAULT_EXE = "#!/bin/sh\necho APP_OK\nexit 0\n"
-
-    def test_zero_listeners_by_default(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb)
+    def test_quick_crash_keeps_boots_and_returns_to_menu(self) -> None:
+        with robust_tempdir() as root:
+            c = self.make_case(root, ini="name=Demo\nexe=crash\nkernel=6.12\n",
+                               exe="#!/bin/sh\nexit 1\n", exe_name="crash")
+            (c["session"] / "k612.boots").write_text("2\n", encoding="utf-8")
+            proc = self.run_init(c)
             self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertEqual(sb["db_log"].read_text(encoding="utf-8").strip(), "")
-            self.assertEqual(sb["telnetd_log"].read_text(encoding="utf-8").strip(), "")
-            self.assertEqual(sb["httpd_log"].read_text(encoding="utf-8").strip(), "")
-            self.assertFalse((sb["run"] / "sp16-status.json").exists())
+            self.assertEqual((c["session"] / "k612.boots").read_text(encoding="utf-8").strip(), "2")
+            self.assertEqual(self.next_of(c), "menu")
+            self.assertIn("SP16_K612_APP_FAILED", _combined(proc))
+            self.assertFalse(any("-R -s" in ln for ln in self.calls(c)), "dropbear without sp16_dev")
 
-    def test_bare_devaccess_enables_ssh_http_only(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-                devaccess_files={"devaccess": ""},
-            )
-            proc = self._run_init(sb)
+    def _assert_refused(self, c: dict[str, Path], proc: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(proc.returncode, 0, msg=_combined(proc))
+        self.assertEqual(self.next_of(c), "menu", msg=_combined(proc))
+        self.assertFalse((c["session"] / "RAN").exists(), "app ran")
+        self.assertIn("reboot -f", self.calls(c))
+
+    def test_app_ini_refusals(self) -> None:
+        cases = {
+            "kernel=stock": "name=D\nexe=app\nkernel=stock\n",
+            "no kernel": "name=D\nexe=app\n",
+            "exe traversal": "name=D\nexe=../demo/app\nkernel=6.12\n",
+            "exe absolute": "name=D\nexe=/bin/sh\nkernel=6.12\n",
+            "exe missing": "name=D\nexe=nothere\nkernel=6.12\n",
+            "value too long": f"name=D\nexe=app\nkernel=6.12\ndescription={'0' * 300}\n",
+            "no name": "exe=app\nkernel=6.12\n",
+            "data traversal": "name=D\nexe=app\nkernel=6.12\ndata=../x\n",
+        }
+        for label, ini in cases.items():
+            with self.subTest(label), robust_tempdir() as root:
+                c = self.make_case(root, ini=ini, exe='#!/bin/sh\ntouch "$BOOTMENU_STICK/RAN"\n')
+                self._assert_refused(c, self.run_init(c))
+
+    def test_invalid_app_ids_refused(self) -> None:
+        for bad in ("../demo", "a/b", "Demo", "A" * 33, "bad.id"):
+            with self.subTest(bad), robust_tempdir() as root:
+                c = self.make_case(
+                    root, cmdline=BASE_CMDLINE.replace("sp16_app=demo", f"sp16_app={bad}"),
+                    ini="name=D\nexe=app\nkernel=6.12\n", exe='#!/bin/sh\ntouch "$BOOTMENU_STICK/RAN"\n',
+                )
+                self._assert_refused(c, self.run_init(c))
+
+    def test_bad_folder_or_source_writes_nothing(self) -> None:
+        for label, cmdline in (
+            ("folder traversal", BASE_CMDLINE.replace("sp16_folder=sp16boot", "sp16_folder=../etc")),
+            ("source nand", BASE_CMDLINE.replace("sp16_source=emmc", "sp16_source=nand")),
+        ):
+            with self.subTest(label), robust_tempdir() as root:
+                c = self.make_case(root, cmdline=cmdline)
+                proc = self.run_init(c)
+                self.assertEqual(proc.returncode, 0, msg=_combined(proc))
+                self.assertEqual([p for p in c["vol"].rglob("*") if p.is_file()], [])
+                self.assertIn("reboot -f", self.calls(c))
+
+    def test_zero_flash_rw_mount_refused_before_start(self) -> None:
+        with robust_tempdir() as root:
+            c = self.make_case(root, ini="name=D\nexe=app\nkernel=6.12\n",
+                               exe='#!/bin/sh\ntouch "$BOOTMENU_STICK/RAN"\n')
+            with open(c["proc"] / "mounts", "a", encoding="utf-8") as fh:
+                fh.write("/dev/mtdblock3 /x jffs2 rw 0 0\n")
+            proc = self.run_init(c)
+            self.assertIn("SP16_ZERO_FLASH_VIOLATION", _combined(proc))
+            self.assertFalse((c["session"] / "RAN").exists())
+            # refused before any mount: nothing new on the volume
+            self.assertEqual({p.name for p in c["vol"].rglob("*") if p.is_file()}, {"app.ini", "app"})
+
+    def test_test_device_services_only_with_sp16_dev(self) -> None:
+        for dev, want_ssh in (("", False), (" sp16_dev=ssh,http", True)):
+            with self.subTest(dev or "none"), robust_tempdir() as root:
+                c = self.make_case(root, cmdline=BASE_CMDLINE + dev,
+                                   ini="name=D\nexe=quit\nkernel=6.12\n", exe="#!/bin/sh\nexit 0\n",
+                                   exe_name="quit")
+                s = c["session"]
+                (s / "ssh").mkdir()
+                (s / "ssh" / "authorized_keys").write_text("ssh-ed25519 AAAATEST k\n", encoding="utf-8")
+                proc = self.run_init(c)
+                self.assertEqual(proc.returncode, 0, msg=_combined(proc))
+                ssh = any("-R -s -g -j -k" in ln for ln in self.calls(c))
+                self.assertEqual(ssh, want_ssh, msg=_combined(proc))
+                self.assertEqual((c["run"] / "www" / "cgi-bin" / "status").is_file(), want_ssh)
+                self.assertNotIn("SP16_K612_APP_FAILED", _combined(proc))
+
+    def test_restart_runs_the_reboot_command_and_returns(self) -> None:
+        """Replaces #21's non-sandbox reboot test: the restart path is driven in
+        the sandbox with SP16_REBOOT_CMD (the designed hook) and must return;
+        on the unit PID 1 instead waits for the WDOG1 reset forever."""
+        with robust_tempdir() as root:
+            c = self.make_case(root, ini="name=D\nexe=quit\nkernel=6.12\n", exe="#!/bin/sh\nexit 0\n",
+                               exe_name="quit")
+            proc = self.run_init(c, SP16_RESTART_STEP_SEC="1")
             self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertNotEqual(sb["db_log"].read_text(encoding="utf-8").strip(), "")
-            self.assertNotEqual(sb["httpd_log"].read_text(encoding="utf-8").strip(), "")
-            self.assertEqual(sb["telnetd_log"].read_text(encoding="utf-8").strip(), "")
-            # status files
-            status = (sb["run"] / "sp16-status.json").read_text(encoding="utf-8")
-            app_status = (sb["run"] / "sp16-app-status.json").read_text(encoding="utf-8")
-            self.assertIn("demo", status)
-            self.assertIn("running", status)
-            self.assertIn("demo", app_status)
-            # httpd invoked with run root
-            httpd_lines = sb["httpd_log"].read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any(POSIX.to_posix(sb["run"]) in ln for ln in httpd_lines))
-
-    def test_devaccess_conf_telnet_1_enables_telnetd(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-                devaccess_files={"devaccess.conf": "telnet=1\n"},
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertNotEqual(sb["telnetd_log"].read_text(encoding="utf-8"), "")
-
-    def test_sp16_dev_enables_telnetd(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb sp16_dev=1\n",
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertNotEqual(sb["telnetd_log"].read_text(encoding="utf-8"), "")
-            self.assertEqual(sb["db_log"].read_text(encoding="utf-8").strip(), "")
-            self.assertEqual(sb["httpd_log"].read_text(encoding="utf-8").strip(), "")
+            out = _combined(proc)
+            self.assertLess(out.index("SP16_K612_NEXT"), out.index("SP16_K612_SYSRQ_B"))
+            self.assertLess(out.index("SP16_K612_SYSRQ_B"), out.index("SP16_K612_REBOOT_F"))
+            self.assertEqual(self.calls(c)[-1], "reboot -f")
+            self.assertEqual(self.next_of(c), "menu")
 
 
-# ---------------------------------------------------------------------------
-# Networking
-# ---------------------------------------------------------------------------
+class TestWave9SelfTest(unittest.TestCase):
+    """initramfs/selftest-init612.sh: the parsers, every app-start case and the
+    C tools (sp16-splash, sp16-wdog incl. the restart order and the CPU watch)."""
 
-
-class TestWave9Networking(Wave9AppSandboxMixin, unittest.TestCase):
-    DEFAULT_EXE = "#!/bin/sh\necho APP_OK\nexit 0\n"
-
-    def test_udhcpc_success_skips_ip(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb sp16_ip=192.0.2.16/24\n",
-                udhcpc_fail=False,
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("SP16_NET_UP: eth0 192.0.2.16/24", proc.stdout)
-            udhcpc_lines = sb["udhcpc_log"].read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any("-i eth0" in ln or "-i" in ln and "eth0" in ln for ln in udhcpc_lines))
-            self.assertEqual(sb["ip_log"].read_text(encoding="utf-8").strip(), "")
-
-    def test_udhcpc_fail_fallback_sp16_ip(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb sp16_ip=192.0.2.16/24\n",
-                udhcpc_fail=True,
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            ip_lines = sb["ip_log"].read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any("addr add 192.0.2.16/24 dev eth0" in ln for ln in ip_lines))
-
-    def test_udhcpc_fail_fallback_link_local(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-                udhcpc_fail=True,
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb)
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            self.assertIn("SP16_NET_UP: eth0 169.254.16.16/16", proc.stdout)
-            ip_lines = sb["ip_log"].read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any("addr add 169.254.16.16/16 dev eth0" in ln for ln in ip_lines))
-
-
-# ---------------------------------------------------------------------------
-# k612 / cleanup / reboot
-# ---------------------------------------------------------------------------
-
-
-class TestWave9K612Cleanup(Wave9AppSandboxMixin, unittest.TestCase):
-    DEFAULT_EXE = "#!/bin/sh\necho APP_OK\nexit 0\n"
-
-    def test_k612_reset_sync_bootmenu_remount(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-                sandbox_mode="1",
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb, sandbox_mode="1")
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            k612_path = sb["mnt_usb"] / "session" / "k612.boots"
-            self.assertTrue(k612_path.is_file())
-            self.assertEqual(k612_path.read_text(encoding="utf-8").strip(), "0")
-            # sync called at least twice (before launch + after sleep)
-            sync_lines = sb["sync_log"].read_text(encoding="utf-8").splitlines()
-            self.assertGreaterEqual(len(sync_lines), 2)
-            # bootmenu.next created with menu
-            bm = sb["mnt_usb"] / "bootmenu.next"
-            self.assertTrue(bm.is_file())
-            self.assertEqual(bm.read_text(encoding="utf-8").strip(), "menu")
-            # RO remount
-            mount_lines = sb["mount_log"].read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any("remount,ro" in ln for ln in mount_lines))
-
-    def test_reboot_invocation_non_sandbox(self) -> None:
-        with robust_tempdir() as sandbox:
-            sb = self._create_app_sandbox(
-                sandbox,
-                mounts_text=RO_MOUNTS,
-                cmdline_text="console=ttymxc0,115200 sp16_app=demo sp16_source=usb\n",
-                sandbox_mode="0",
-                udhcpc_fail=False,
-            )
-            self._populate_app(
-                sb,
-                stick_path=sb["mnt_usb"],
-                app_id="demo",
-                app_ini="exe=app.sh\n",
-                exe_content=self.DEFAULT_EXE,
-            )
-            proc = self._run_init(sb, sandbox_mode="0")
-            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
-            reboot_lines = sb["reboot_log"].read_text(encoding="utf-8").splitlines()
-            self.assertTrue(any("-f" in ln for ln in reboot_lines), msg=str(reboot_lines))
+    @unittest.skipIf(POSIX.use_wsl or os.name == "nt", "POSIX host only")
+    def test_selftest_init612_passes(self) -> None:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CC": "gcc"}
+        with robust_tempdir() as tmp:
+            env["TMPDIR"] = str(tmp)
+            proc = run_bounded(["sh", str(SELFTEST)], env, timeout=600)
+        self.assertEqual(proc.returncode, 0, msg=_combined(proc))
+        self.assertRegex(proc.stdout, r"selftest-init612: [1-9][0-9]* passed, 0 failed")
 
 
 if __name__ == "__main__":

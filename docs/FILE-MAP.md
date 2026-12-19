@@ -53,6 +53,12 @@
 | `kernel/patches/0013-regulator-anatop-pioneer-force-ldo-bypass.patch` | anatop `pioneer,force-ldo-bypass`: hold the PU LDO in bypass (FET full on) whenever enabled | `coreDirs` (Production) |
 | `kernel/patches/0014-pmdomain-imx-gpc-pioneer-always-on.patch` | gpc `pioneer,always-on`: the PU domain is powered once at probe and never gated (GENPD_FLAG_ALWAYS_ON) | `coreDirs` (Production) |
 | `kernel/patches/0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch` | gpc `pioneer,stock-gating`: wait for the PGC before cutting VDDPU, power-cycle counters in debugfs `pioneer_PU_stats`; anatop `pioneer,brownout-enable-bit`: brownout detector off at probe | `coreDirs` (Production) |
+| `kernel/patches/0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch` | mmdc: `pioneer,mmdc-no-power-saving` keeps MAPSR.PSD=1 (DDR automatic power saving off, as stock) | `coreDirs` (Production) |
+| `kernel/patches/0015-spi-spidev-allow-cs-word.patch` | spidev: let userspace set `SPI_CS_WORD` so a 128-byte panel frame is one transfer with the chip select framed per word | `coreDirs` (Production) |
+| `initramfs/sp16-app-init.sh` | 6.12 app start per boot contract 0.2 (6.4-6.6): mounts, splash, network, `sp16_dev=` services, `app.ini`, exit and restart | `coreDirs` (Production) |
+| `initramfs/sp16_wdog/sp16-wdog.c` | The single WDOG1 keeper for `sp16_app=` starts (restart by 1 s time-out, deadline, per-CPU heartbeats) | `coreDirs` (Production) |
+| `initramfs/selftest-init612.sh` | Host self-test of the app-start scripts (dash / BusyBox ash) | `coreDirs` (Production) |
+| `tools/qemu-init612.sh` | QEMU sabrelite check of the app start and restart path | `coreDirs` (Production) |
 | `kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch` | Epson S1R72V27 USB-B device controller (`CONFIG_USB_S1R72V27=y`), adopted from PR #20 with F40 hardening (bounded IRQ budget, locked err_quiet), DTS dormant until EIM HIL | `coreDirs` (Production) |
 | `initramfs/rt_audio/sp16-dsf-probe.c` | Prophet-6 `DAC7811` safe bring-up & Triple-SSI CLI (`--encode-code`, `--write-sim`, `--check-relay`, `--check-teardown`), installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` | `coreDirs` (Production) |
 | `tests/test_wave8_silicon_audio.py` | Wave 8 & Wave 7B patch/DTS forensic suite (`97/97` total tests across `tests/run-all.sh`) | `testDirs` (QA Only — SoD) |
