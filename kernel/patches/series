@@ -16,3 +16,4 @@
 0025-dma-imx-sdma-guard-cyclic-completion.patch
 0028-alsa-avoid-common-period-divisions.patch
 0040-alsa-pcm-trim-period-callback-work.patch
+0042-alsa-reuse-cyclic-pointer-geometry.patch

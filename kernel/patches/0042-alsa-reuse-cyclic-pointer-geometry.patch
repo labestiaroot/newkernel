@@ -1,0 +1,57 @@
+Subject: ALSA: dmaengine: reuse cyclic geometry for position and delay
+
+The buffer byte count and format are fixed throughout a submitted
+cyclic transfer. Compute the frame shift once at start and reuse the
+submitted byte count for residue bounds. Keep bytes_to_frames for
+packed formats and callers without a cyclic submission. Do not
+change the DMA status query, residue units or ring wrap policy.
+
+---
+diff --git a/sound/core/pcm_dmaengine.c b/sound/core/pcm_dmaengine.c
+--- a/sound/core/pcm_dmaengine.c
++++ b/sound/core/pcm_dmaengine.c
+@@ -26,6 +26,7 @@
+ 	unsigned int pos;
+ 	size_t period_bytes;
+ 	size_t buffer_bytes;
++	unsigned int frame_shift;
+ };
+ 
+ static inline struct dmaengine_pcm_runtime_data *substream_to_prtd(
+@@ -153,6 +154,7 @@
+ 	struct dma_chan *chan = prtd->dma_chan;
+ 	struct dma_async_tx_descriptor *desc;
+ 	enum dma_transfer_direction direction;
++	unsigned int frame_bits = substream->runtime->frame_bits;
+ 	unsigned long flags = DMA_CTRL_ACK;
+ 
+ 	direction = snd_pcm_substream_to_dma_direction(substream);
+@@ -164,6 +166,8 @@
+ 	prtd->pos = 0;
+ 	prtd->period_bytes = snd_pcm_lib_period_bytes(substream);
+ 	prtd->buffer_bytes = snd_pcm_lib_buffer_bytes(substream);
++	/* Zero selects bytes_to_frames(), including for one-bit frames. */
++	prtd->frame_shift = is_power_of_2(frame_bits) ? __ffs(frame_bits) : 0;
+ 	desc = dmaengine_prep_dma_cyclic(chan,
+ 		substream->runtime->dma_addr,
+ 		prtd->buffer_bytes, prtd->period_bytes, direction, flags);
+@@ -261,13 +265,15 @@
+ 
+ 	status = dmaengine_tx_status(prtd->dma_chan, prtd->cookie, &state);
+ 	if (status == DMA_IN_PROGRESS || status == DMA_PAUSED) {
+-		buf_size = snd_pcm_lib_buffer_bytes(substream);
++		unsigned int shift = prtd->frame_shift;
++
++		/* Packed formats and callers without a submission use the runtime. */
++		buf_size = likely(shift) ? prtd->buffer_bytes :
++			   snd_pcm_lib_buffer_bytes(substream);
+ 		if (state.residue > 0 && state.residue <= buf_size)
+ 			pos = buf_size - state.residue;
+ 
+-		if (is_power_of_2(runtime->frame_bits)) {
+-			unsigned int shift = __ffs(runtime->frame_bits);
+-
++		if (likely(shift)) {
+ 			runtime->delay = ((unsigned long)state.in_flight_bytes << 3) >> shift;
+ 			return ((unsigned long)pos << 3) >> shift;
+ 		}
