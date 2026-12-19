@@ -1,0 +1,101 @@
+Subject: thermal: imx: balance tempmon power references on error paths
+
+Release the sampling reference on invalid data or failed register
+reads. Never derive a temperature from an unsuccessful read. Reject
+invalid trip requests before runtime resume.
+
+A failed resume-and-get already dropped its own reference. Remove the
+registered zone on that path and balance the probe and mode references
+separately if requesting the alarm IRQ fails. Leave calibration,
+polling, trip values and the normal alarm sequence unchanged.
+
+---
+diff --git a/drivers/thermal/imx_thermal.c b/drivers/thermal/imx_thermal.c
+--- a/drivers/thermal/imx_thermal.c
++++ b/drivers/thermal/imx_thermal.c
+@@ -264,10 +264,14 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	regmap_read(map, soc_data->temp_data, &val);
+-
+-	if ((val & soc_data->temp_valid_mask) == 0)
+-		return -EAGAIN;
++	ret = regmap_read(map, soc_data->temp_data, &val);
++	if (ret)
++		goto out;
++
++	if (!(val & soc_data->temp_valid_mask)) {
++		ret = -EAGAIN;
++		goto out;
++	}
+ 
+ 	n_meas = (val & soc_data->temp_value_mask)
+ 		>> soc_data->temp_value_shift;
+@@ -302,9 +306,10 @@
+ 		enable_irq(data->irq);
+ 	}
+ 
++out:
+ 	pm_runtime_put(data->dev);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int imx_change_mode(struct thermal_zone_device *tz,
+@@ -337,13 +342,13 @@
+ 	struct imx_thermal_data *data = thermal_zone_device_priv(tz);
+ 	int ret;
+ 
+-	ret = pm_runtime_resume_and_get(data->dev);
+-	if (ret < 0)
+-		return ret;
+-
+ 	/* do not allow passive to be set higher than critical */
+ 	if (temp < 0 || temp > trips[IMX_TRIP_CRITICAL].temperature)
+ 		return -EINVAL;
++
++	ret = pm_runtime_resume_and_get(data->dev);
++	if (ret < 0)
++		return ret;
+ 
+ 	imx_set_alarm_temp(data, temp);
+ 	trips[IMX_TRIP_PASSIVE].temperature = temp;
+@@ -722,29 +727,31 @@
+ 
+ 	ret = pm_runtime_resume_and_get(data->dev);
+ 	if (ret < 0)
+-		goto disable_runtime_pm;
++		goto thermal_zone_unregister;
+ 
+ 	data->irq_enabled = true;
+ 	ret = thermal_zone_device_enable(data->tz);
+ 	if (ret)
+-		goto thermal_zone_unregister;
++		goto put_runtime_pm;
+ 
+ 	ret = devm_request_threaded_irq(dev, data->irq,
+ 			imx_thermal_alarm_irq, imx_thermal_alarm_irq_thread,
+ 			0, "imx_thermal", data);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to request alarm irq: %d\n", ret);
+-		goto thermal_zone_unregister;
++		/* The enabled zone holds a second reference via imx_change_mode(). */
++		pm_runtime_put_noidle(data->dev);
++		goto put_runtime_pm;
+ 	}
+ 
+ 	pm_runtime_put(data->dev);
+ 
+ 	return 0;
+ 
++put_runtime_pm:
++	pm_runtime_put_noidle(data->dev);
+ thermal_zone_unregister:
+ 	thermal_zone_device_unregister(data->tz);
+-disable_runtime_pm:
+-	pm_runtime_put_noidle(data->dev);
+ 	pm_runtime_disable(data->dev);
+ clk_disable:
+ 	clk_disable_unprepare(data->thermal_clk);
