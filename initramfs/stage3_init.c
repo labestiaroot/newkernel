@@ -193,6 +193,71 @@ int sp16_cmdline_has_flag(const char *cmdline, const char *flag)
 	return 0;
 }
 
+/* 1 when a command-line word starts with prefix (for example "sp16_app="). */
+int sp16_cmdline_has_prefix(const char *cmdline, const char *prefix)
+{
+	size_t plen;
+	const char *p;
+
+	if (cmdline == NULL || prefix == NULL || prefix[0] == '\0') {
+		return 0;
+	}
+	plen = strlen(prefix);
+	p = cmdline;
+	while (*p != '\0') {
+		const char *tok_end;
+
+		while (*p != '\0' && is_space_char(*p)) {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		tok_end = p;
+		while (*tok_end != '\0' && !is_space_char(*tok_end)) {
+			tok_end++;
+		}
+		if ((size_t)(tok_end - p) >= plen && strncmp(p, prefix, plen) == 0) {
+			return 1;
+		}
+		p = tok_end;
+	}
+	return 0;
+}
+
+/*
+ * Boot contract 0.2 (6.4 step 1): when the menu started an app (sp16_app=),
+ * kexec_ram armed WDOG1 for 60 s; take it over before anything else by
+ * starting the keeper (it holds /dev/watchdog and feeds it). Without
+ * sp16_app= (hand launches, QEMU smoke) nothing opens /dev/watchdog and the
+ * kernel keeps feeding it (CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED).
+ */
+static void start_watchdog_keeper(void)
+{
+	pid_t pid;
+
+	if (access("/bin/sp16-wdog", X_OK) != 0) {
+		printf("SP16_WDOG_ERR: /bin/sp16-wdog missing\n");
+		fflush(stdout);
+		return;
+	}
+	pid = fork();
+	if (pid == 0) {
+		char *wargv[3];
+		wargv[0] = "sp16-wdog";
+		wargv[1] = "--foreground";
+		wargv[2] = NULL;
+		execv("/bin/sp16-wdog", wargv);
+		_exit(127);
+	}
+	if (pid < 0) {
+		printf("SP16_WDOG_ERR: fork: %s\n", strerror(errno));
+	} else {
+		printf("SP16_WDOG_START: pid %ld\n", (long)pid);
+	}
+	fflush(stdout);
+}
+
 static int read_text_file(const char *path, char *buf, size_t cap, size_t *out_len)
 {
 	int fd;
@@ -402,42 +467,6 @@ static int run_check_cmdline_cli(const char *path, const char *flag)
 	return 1;
 }
 
-static int cmdline_has_sp16_dev(const char *cmdline)
-{
-	const char *p;
-
-	if (cmdline == NULL) {
-		return 0;
-	}
-
-	p = cmdline;
-	while (*p != '\0') {
-		const char *tok_end;
-		size_t tok_len;
-
-		while (*p != '\0' && is_space_char(*p)) {
-			p++;
-		}
-		if (*p == '\0') {
-			break;
-		}
-		tok_end = p;
-		while (*tok_end != '\0' && !is_space_char(*tok_end)) {
-			tok_end++;
-		}
-		tok_len = (size_t)(tok_end - p);
-		if (tok_len == 8U && strncmp(p, "sp16_dev", 8U) == 0) {
-			return 1;
-		}
-		if (tok_len >= 9U && strncmp(p, "sp16_dev=", 9U) == 0) {
-			return 1;
-		}
-		p = tok_end;
-	}
-
-	return 0;
-}
-
 static int run_pid1_init(void)
 {
 	static char cpus_buf[256];
@@ -445,10 +474,22 @@ static int run_pid1_init(void)
 	static char cmdline_buf[SP16_READ_BUF_CAP];
 	struct utsname u;
 	int zero_flash_bad = 0;
-	int sp16_dev = 0;
-	int qemu_smoke = 0;
+
+	int contract_app = 0;
+	int dev_device = 0;
+	int smoke = 0;
 
 	mount_early_filesystems();
+
+	if (read_text_file("/proc/cmdline", cmdline_buf, sizeof(cmdline_buf), NULL) != 0) {
+		cmdline_buf[0] = '\0';
+	}
+	smoke = sp16_cmdline_has_flag(cmdline_buf, "sp16_qemu_smoke=1");
+	contract_app = !smoke && sp16_cmdline_has_prefix(cmdline_buf, "sp16_app=");
+	dev_device = sp16_cmdline_has_prefix(cmdline_buf, "sp16_dev=");
+	if (contract_app) {
+		start_watchdog_keeper();
+	}
 
 	printf("SP16_STAGE3_INIT_START\n");
 	fflush(stdout);
@@ -486,20 +527,12 @@ static int run_pid1_init(void)
 	printf("SP16_ZERO_FLASH_OK\n");
 	fflush(stdout);
 
-	if (read_text_file("/proc/cmdline", cmdline_buf, sizeof(cmdline_buf), NULL) == 0) {
-		if (sp16_cmdline_has_flag(cmdline_buf, "sp16_qemu_smoke=1") != 0) {
-			qemu_smoke = 1;
-		}
-		if (cmdline_has_sp16_dev(cmdline_buf) != 0) {
-			sp16_dev = 1;
-		}
-	}
-
-	if (sp16_dev != 0 || qemu_smoke != 0) {
+	/* contract 0.2 (2.1): an app start shows the app's splash, bands only on test devices */
+	if (!contract_app || dev_device) {
 		paint_band4_if_available();
 	}
 
-	if (qemu_smoke != 0) {
+	if (smoke != 0) {
 		struct timespec ts;
 
 		printf("SP16_STAGE3_INIT_READY\n");
@@ -518,22 +551,6 @@ static int run_pid1_init(void)
 		}
 	}
 
-	if (zero_flash_bad == 0) {
-		struct stat wdt_st;
-
-		if (access("/sbin/sp16-wdt-keeper", X_OK) == 0 &&
-		    stat("/dev/watchdog", &wdt_st) == 0 &&
-		    S_ISCHR(wdt_st.st_mode)) {
-			pid_t wdt_pid = fork();
-
-			if (wdt_pid == 0) {
-				(void)execl("/sbin/sp16-wdt-keeper",
-					    "sp16-wdt-keeper", (char *)NULL);
-				_exit(127);
-			}
-		}
-	}
-
 	if (zero_flash_bad == 0 &&
 	    access("/bin/sh", X_OK) == 0 &&
 	    access("/etc/sp16-init.sh", X_OK) == 0) {
@@ -546,6 +563,19 @@ static int run_pid1_init(void)
 
 	fprintf(stderr, "stage3_init: /bin/sh or /etc/sp16-init.sh unavailable\n");
 	paint_band_if_available(SP16_FB_BAND_ERR);
+	if (contract_app) {
+		/* An app start cannot go on without a shell (an image built without
+		 * BusyBox). Parking here would leave the keeper feeding the watchdog
+		 * for ever: restart back to stock instead (the menu counts the
+		 * failed starts in k612.boots). */
+		struct timespec ts = { 3, 0 };
+
+		printf("SP16_K612_ERR: no shell for the app start, restarting\n");
+		fflush(stdout);
+		(void)nanosleep(&ts, NULL);
+		sync();
+		(void)reboot(LINUX_REBOOT_CMD_RESTART);
+	}
 	printf("SP16_STAGE3_INIT_READY\n");
 	fflush(stdout);
 
