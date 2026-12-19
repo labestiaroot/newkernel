@@ -1,0 +1,43 @@
+Subject: dmaengine: imx-sdma: honor SP-16 housekeeping CPUs on teardown
+
+Per-CPU work follows the thread that stops the stream. On the SP-16
+use the unbound system queue, whose allowed mask honors nohz_full.
+Retain one stable queue for each work item and the existing flush.
+Other machines retain the per-CPU queue used by schedule_work().
+
+---
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -543,6 +543,7 @@
+ 	bool				clk_ratio;
+ 	bool                            fw_loaded;
+ 	struct gen_pool			*iram_pool;
++	struct workqueue_struct		*terminate_wq;
+ };
+ 
+ static int sdma_config_write(struct dma_chan *chan,
+@@ -1217,7 +1218,7 @@
+ 		 */
+ 		vchan_get_all_descriptors(&sdmac->vc, &sdmac->terminated);
+ 		sdmac->desc = NULL;
+-		schedule_work(&sdmac->terminate_worker);
++		queue_work(sdmac->sdma->terminate_wq, &sdmac->terminate_worker);
+ 	}
+ 
+ 	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+@@ -2258,6 +2259,15 @@
+ 	sdma->dev = &pdev->dev;
+ 	sdma->drvdata = of_device_get_match_data(sdma->dev);
+ 
++	/*
++	 * The SP-16 reserves a CPU for DSP with nohz_full. Use the
++	 * housekeeping pool even when that CPU stops a stream. Keep one
++	 * queue per controller so a requeued worker cannot run in parallel
++	 * with its previous invocation.
++	 */
++	sdma->terminate_wq = of_machine_is_compatible("pioneer,toraiz-sp16") ?
++		system_unbound_wq : system_percpu_wq;
++
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
