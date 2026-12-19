@@ -14,7 +14,9 @@ it over set and nothing in mainline touches it.
 gpc: pioneer,stock-gating on a pgc domain node
  - waits for the PGC to clear the power-down request (isolation, then the
    switch) before the supply is cut, as stock does (mainline only waits
-   ISO + ISO2SW cycles);
+   ISO + ISO2SW cycles). If setup or confirmation fails, return
+   the error without dropping the supply or reporting a power-off.
+   The check applies even if the statistics allocation fails;
  - counts power-ups/downs and times them in debugfs pioneer_<name>_stats
    (the wake latency the GPU pays after an idle power-down).
 
@@ -79,33 +81,48 @@ Without the properties nothing changes.
  struct imx_pm_domain {
  	struct generic_pm_domain base;
  	struct regmap *regmap;
-@@ -49,6 +61,7 @@
+@@ -49,6 +61,8 @@
  	unsigned int reg_offs;
  	signed char cntr_pdn_bit;
  	unsigned int ipg_rate_mhz;
++	bool stock_gating;
 +	struct imx_pm_domain_stats *stats;
  };
  
  static inline struct imx_pm_domain *
-@@ -60,8 +73,9 @@
+@@ -60,34 +74,73 @@
  static int imx6_pm_domain_power_off(struct generic_pm_domain *genpd)
  {
  	struct imx_pm_domain *pd = to_imx_pm_domain(genpd);
-+	u64 t0 = ktime_get_ns();
- 	int iso, iso2sw;
+-	int iso, iso2sw;
 -	u32 val;
-+	u32 val, req;
++	u64 t0 = ktime_get_ns();
++	int iso, iso2sw, ret;
++	u32 val = 0, req;
  
  	/* Read ISO and ISO2SW power down delays */
- 	regmap_read(pd->regmap, pd->reg_offs + GPC_PGC_PDNSCR_OFFS, &val);
-@@ -73,21 +87,47 @@
- 			   0x1, 0x1);
+-	regmap_read(pd->regmap, pd->reg_offs + GPC_PGC_PDNSCR_OFFS, &val);
++	ret = regmap_read(pd->regmap, pd->reg_offs + GPC_PGC_PDNSCR_OFFS, &val);
++	if (ret && pd->stock_gating)
++		return ret;
+ 	iso = val & 0x3f;
+ 	iso2sw = (val >> 8) & 0x3f;
+ 
+ 	/* Gate off domain when powered down */
+-	regmap_update_bits(pd->regmap, pd->reg_offs + GPC_PGC_CTRL_OFFS,
+-			   0x1, 0x1);
++	ret = regmap_update_bits(pd->regmap, pd->reg_offs + GPC_PGC_CTRL_OFFS,
++				 0x1, 0x1);
++	if (ret && pd->stock_gating)
++		return ret;
  
  	/* Request GPC to power down domain */
 -	val = BIT(pd->cntr_pdn_bit);
 -	regmap_update_bits(pd->regmap, GPC_CNTR, val, val);
 +	req = BIT(pd->cntr_pdn_bit);
-+	regmap_update_bits(pd->regmap, GPC_CNTR, req, req);
++	ret = regmap_update_bits(pd->regmap, GPC_CNTR, req, req);
++	if (ret && pd->stock_gating)
++		return ret;
  
  	/* Wait ISO + ISO2SW IPG clock cycles */
  	udelay(DIV_ROUND_UP(iso + iso2sw, pd->ipg_rate_mhz));
@@ -116,11 +133,17 @@ Without the properties nothing changes.
 +	 * (isolation, then the switch) and cleared the request bit. GPC_CNTR
 +	 * is in the always-on domain.
 +	 */
-+	if (pd->stats &&
-+	    regmap_read_poll_timeout_atomic(pd->regmap, GPC_CNTR, val,
-+					    !(val & req), 1, 1000)) {
-+		pd->stats->pdn_timeouts++;
-+		pr_err("%s: powerdown request timed out\n", genpd->name);
++	if (pd->stock_gating) {
++		ret = regmap_read_poll_timeout_atomic(pd->regmap, GPC_CNTR, val,
++						      !(val & req), 1, 1000);
++		if (ret) {
++			/* No confirmed isolation. Keep the supply reference. */
++			if (pd->stats && ret == -ETIMEDOUT)
++				pd->stats->pdn_timeouts++;
++			pr_err_ratelimited("%s: powerdown unconfirmed: %d\n",
++					   genpd->name, ret);
++			return ret;
++		}
 +	}
 +
  	if (pd->supply)
@@ -148,7 +171,7 @@ Without the properties nothing changes.
  	int i, ret;
  	u32 val, req;
  
-@@ -125,9 +165,45 @@
+@@ -125,9 +178,45 @@
  	for (i = 0; i < pd->num_clks; i++)
  		clk_disable_unprepare(pd->clk[i]);
  
@@ -194,7 +217,7 @@ Without the properties nothing changes.
  static int imx_pgc_get_clocks(struct device *dev, struct imx_pm_domain *domain)
  {
  	int i, ret;
-@@ -188,6 +264,23 @@
+@@ -188,6 +277,25 @@
  		ret = imx_pgc_parse_dt(dev, domain);
  		if (ret)
  			return ret;
@@ -206,6 +229,8 @@ Without the properties nothing changes.
 +	 * the PGC to finish a power-down before the supply is cut.
 +	 */
 +	if (dev->of_node && of_property_read_bool(dev->of_node, "pioneer,stock-gating")) {
++		/* Check isolation even when statistics are unavailable. */
++		domain->stock_gating = true;
 +		domain->stats = devm_kzalloc(dev, sizeof(*domain->stats), GFP_KERNEL);
 +		if (domain->stats) {
 +			char name[40];

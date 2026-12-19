@@ -122,7 +122,9 @@ PATCH_STAMP="$KSRC_DIR/.sp16-patches.ok"
 # forward/reverse dry run below.
 PATCHES_HASH=$(
   cd "$SCRIPT_DIR/patches"
-  { cat series
+  # Invalidate trees extracted with historical mtimes once.
+  { printf 'fresh-mtime-v1\n'
+    cat series
     grep -v -e '^#' -e '^[[:space:]]*$' series | awk '{print $1}' | while IFS= read -r p; do
       if [ -f "$p" ]; then cat "$p"; fi
     done
@@ -135,7 +137,9 @@ fi
 
 if [ ! -f "$EXTRACT_STAMP" ]; then
   mkdir -p "$KSRC_BASE"
-  tar -xJf "$TARBALL" -C "$KSRC_BASE"
+  # A removed patch restores archive contents. Give them fresh mtimes
+  # so Kbuild cannot retain newer objects compiled from the old patch.
+  tar -mxJf "$TARBALL" -C "$KSRC_BASE"
   : > "$EXTRACT_STAMP"
 fi
 

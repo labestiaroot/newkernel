@@ -98,6 +98,15 @@ fi
 # network, app.ini, the app, restart); without sp16_app= this script carries
 # on as the plain bring-up below.
 EARLY_CMDLINE=$(cat "$PROC_ROOT/cmdline" 2>/dev/null || true)
+# stage3_init has checked the mounts. Route once for either boot path.
+case " $EARLY_CMDLINE " in
+    *" sp16_audio_irqs=1 "*)
+        if [ "$SANDBOX_MODE" = 0 ] && [ "$PROC_ROOT" = /proc ]; then
+            /bin/sp16-audio-irqs --apply || echo 'SP16_AUDIO_IRQ_WARN: check affinity' >&2
+        fi
+        ;;
+esac
+
 case " $EARLY_CMDLINE " in
     *" sp16_qemu_smoke=1 "*)
         ;;

@@ -1,0 +1,105 @@
+#!/bin/sh
+# SP-16 only. Inspect by default. Run once before starting audio.
+set -uf
+proc=/proc
+apply=0
+root_set=0
+usage() {
+    echo "usage: sp16-audio-irqs [--apply] [--proc-root DIR]" >&2
+    exit 2
+}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --apply) [ "$apply" = 0 ] || usage; apply=1 ;;
+        --proc-root)
+            [ "$root_set" = 0 ] && [ "$#" -ge 2 ] || usage
+            case "$2" in /*) proc=$2 ;; *) usage ;; esac
+            root_set=1
+            shift ;;
+        *) usage ;;
+    esac
+    shift
+done
+
+# Validate the entire plan before touching any line. IRQ numbers vary by boot.
+# Reject shared actions, including a second registration under another IRQ.
+plan=$(PROC_DIR="$proc" awk '
+    function mask(path,   val,more,n,i,last,b,part,lo,hi) {
+        if ((getline val < path) != 1 || (getline more < path) != 0) exit 1
+        close(path)
+        if (val !~ /^[0-3](-[0-3])?(,[0-3](-[0-3])?)*$/) exit 1
+        n = split(val,part,",")
+        last = -1
+        for (i=1; i<=n; i++) {
+            lo = split(part[i],b,"-")
+            hi = b[lo]+0
+            if (b[1]+0 <= last || (lo == 2 && hi <= b[1]+0)) exit 1
+            last = hi
+        }
+        return val
+    }
+    BEGIN {
+        want["20ec000.dma-controller"]=1
+        want["2028000.ssi"]=1
+        want["202c000.ssi"]=1
+        want["2030000.ssi"]=1
+    }
+    $1 ~ /^[0-9]+:$/ {
+        id=substr($1,1,length($1)-1)
+        if (++ids[id] != 1) exit 1
+        for (i=2; i<=NF; i++) {
+            n=split($i,actions,",")
+            for (j=1; j<=n; j++) {
+                name=actions[j]
+                if (!(name in want)) continue
+                if ($0 ~ /,/ || name != $NF || seen[name]++ || id !~ /^[1-9][0-9]*$/) exit 1
+                dir=ENVIRON["PROC_DIR"] "/irq/" id "/"
+                request=mask(dir "smp_affinity_list")
+                actual=mask(dir "effective_affinity_list")
+                if (apply && request !~ /(^|,)(0-[1-3]|1(-[23])?)(,|$)/) exit 1
+                print id, name, request, actual
+                count++
+            }
+        }
+    }
+    END { if (count != 4) exit 1 }
+' apply="$apply" "$proc/interrupts") || {
+    echo 'Cannot verify four dedicated audio IRQs and their CPU lists' >&2
+    exit 1
+}
+
+undo=''
+rollback() {
+    trap '' HUP INT TERM
+    set -- $undo
+    while [ "$#" -gt 0 ]; do
+        dest="$proc/irq/$1/smp_affinity_list"
+        if ! printf '%s\n' "$2" > "$dest" || [ "$(cat "$dest")" != "$2" ]; then
+            echo "Failed to restore IRQ $1 to $2" >&2
+        fi
+        shift 2
+    done
+}
+trap rollback EXIT
+trap 'exit 1' HUP INT TERM
+set -- $plan
+while [ "$#" -gt 0 ]; do
+    dir="$proc/irq/$1"
+    if [ "$apply" = 1 ]; then
+        dest="$dir/smp_affinity_list"
+        [ "$(cat "$dest")" = "$3" ] || exit 1
+        if [ "$3" != 1 ]; then
+            undo="$1 $3 $undo"
+            printf '1\n' > "$dest" || exit 1
+        fi
+        if [ "$(cat "$dest")" != 1 ] || [ "$(cat "$dir/effective_affinity_list")" != 1 ]; then
+            echo "IRQ $1 did not move to CPU 1, restoring requests" >&2
+            exit 1
+        fi
+        echo "IRQ $1 $2 requested=1 effective=1"
+    else
+        echo "IRQ $1 $2 requested=$3 effective=$4"
+    fi
+    shift 4
+done
+trap - EXIT HUP INT TERM

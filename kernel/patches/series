@@ -1,19 +1,42 @@
 # Quilt patch series for Pioneer DJ TORAIZ SP-16 Mainline Linux 6.12.120 LTS
 # Stage 3+ board/postcode patches are appended here in apply order.
 0001-asoc-ak4458-add-ak4452-compatible.patch
+0034-arm-smp-hint-while-waiting-for-stoppers.patch
 0002-watchdog-imx2-wdt-ping-when-running.patch
+0035-arm-smp-hint-after-stop-ipi.patch
 0003-asoc-ak4458-sp16-stock-codec-setup.patch
 0004-asoc-fsl-ssi-fixed-baudclk.patch
+0043-dma-imx-sdma-serialize-channel-routing.patch
 0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
+0030-dma-imx-sdma-check-active-cookie-first.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
+0032-asoc-fsl-ssi-guard-duplex-prefill.patch
 0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
+0036-dma-imx-sdma-use-housekeeping-workers-on-sp16.patch
 0009-asoc-fsl-ssi-clean-kexec-state.patch
+0020-spi-imx-respect-pio-only-dt.patch
 0010-serial-imx-low-latency-rx-trigger.patch
+0039-thermal-imx-balance-tempmon-runtime-pm.patch
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
+0022-asoc-imx-sp16-enforce-wire-geometry.patch
+0023-arm-init-static-keys-before-early-irq-options.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
 0013-regulator-anatop-pioneer-force-ldo-bypass.patch
 0014-pmdomain-imx-gpc-pioneer-always-on.patch
 0015-spi-spidev-allow-cs-word.patch
 0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch
 0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch
+0021-dma-imx-sdma-count-cyclic-faults.patch
+0026-alsa-pcm-report-stream-progress.patch
+0027-asoc-fsl-ssi-read-fifo-faults.patch
+0025-dma-imx-sdma-guard-cyclic-completion.patch
+0029-dma-imx-sdma-check-startup-errors.patch
+0028-alsa-avoid-common-period-divisions.patch
+0037-dma-imx-sdma-reuse-synchronized-ssi-rings.patch
+0041-dma-imx-sdma-allow-local-ssi-drain-timer.patch
+
+0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
+# ALSA cyclic callbacks and pointer reporting
+0040-alsa-pcm-trim-period-callback-work.patch
+0042-alsa-reuse-cyclic-pointer-geometry.patch
