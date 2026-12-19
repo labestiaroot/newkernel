@@ -8,3 +8,4 @@
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
 0013-regulator-anatop-pioneer-force-ldo-bypass.patch
 0014-pmdomain-imx-gpc-pioneer-always-on.patch
+0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch
