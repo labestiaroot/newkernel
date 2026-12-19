@@ -47,6 +47,8 @@
 | `kernel/patches/0003-asoc-ak4458-sp16-stock-codec-setup.patch` | `pioneer,stock-codec-setup` for AK4458/AK4452 (SYNCE=0, DACs always powered, no soft-mute ramp, 16-ch TDM256 DAI, AK4452 24-bit I2S DIF + DAC1-only controls, Digital Filter Setting starts at Short delay Sharp) | `coreDirs` (Production) |
 | `kernel/patches/0004-asoc-fsl-ssi-fixed-baudclk.patch` | `pioneer,fixed-baudclk` for `fsl_ssi`: divide the 45.1584 MHz SSI clock with PM only, never re-rate it (stock SSI1 PM=1, SSI2 PM=7) | `coreDirs` (Production) |
 | `kernel/patches/0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch` | `imx-sp16` machine driver (`CONFIG_SND_SOC_IMX_SP16`): cards `ak4458audio` and `ak4452audio`, SSI3 as clock consumer of SSI2 | `coreDirs` (Production) |
+| `kernel/patches/0013-regulator-anatop-pioneer-force-ldo-bypass.patch` | anatop `pioneer,force-ldo-bypass`: hold the PU LDO in bypass (FET full on) whenever enabled | `coreDirs` (Production) |
+| `kernel/patches/0014-pmdomain-imx-gpc-pioneer-always-on.patch` | gpc `pioneer,always-on`: the PU domain is powered once at probe and never gated (GENPD_FLAG_ALWAYS_ON) | `coreDirs` (Production) |
 | `initramfs/rt_audio/sp16-dsf-probe.c` | Prophet-6 `DAC7811` safe bring-up & Triple-SSI CLI (`--encode-code`, `--write-sim`, `--check-relay`, `--check-teardown`), installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` | `coreDirs` (Production) |
 | `tests/test_wave8_silicon_audio.py` | Wave 8 & Wave 7B patch/DTS forensic suite (`97/97` total tests across `tests/run-all.sh`) | `testDirs` (QA Only — SoD) |
 | `knowledge-vault/01-playbooks/pb-imx6q-mainline-kexec-zero-uart.md` | Wave 7B Zero-UART silicon handoff & `0x18000000` Virtual-UART debugging playbook | Institutional Memory |
