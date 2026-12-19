@@ -15,3 +15,5 @@
 0021-dma-imx-sdma-count-cyclic-faults.patch
 0025-dma-imx-sdma-guard-cyclic-completion.patch
 0028-alsa-avoid-common-period-divisions.patch
+0026-alsa-pcm-report-stream-progress.patch
+0027-asoc-fsl-ssi-read-fifo-faults.patch
