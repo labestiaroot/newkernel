@@ -65,18 +65,15 @@ cleanup() {
 trap cleanup EXIT
 trap 'if [ -s "$LOG_FILE" ]; then cat "$LOG_FILE" >&2; fi; exit 1' INT TERM
 
+# The ARM decompressor can prefer an appended DTB over QEMU's patched tree.
+# Always inspect the image, including when the caller supplies --dtb.
 QEMU_KERNEL="$IMAGE"
-QEMU_DTB=""
-
-if [ -n "$DTB_PATH" ]; then
-    QEMU_KERNEL="$IMAGE"
-    QEMU_DTB="$DTB_PATH"
-else
-    if ! command -v python3 >/dev/null 2>&1; then
-        echo "qemu-smoke: python3 is required to inspect zImage header when --dtb is not provided" >&2
-        exit 1
-    fi
-    SPLIT_RESULT=$(python3 - "$IMAGE" "$TMP_DIR" <<'PY'
+QEMU_DTB="$DTB_PATH"
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "qemu-smoke: python3 is required to inspect the zImage header" >&2
+    exit 1
+fi
+SPLIT_RESULT=$(python3 - "$IMAGE" "$TMP_DIR" <<'PY'
 import struct, sys
 
 image_path = sys.argv[1]
@@ -101,7 +98,7 @@ if zsize < 64 or zsize >= len(data):
     print("needs-dtb")
     sys.exit(0)
 
-if len(data) > zsize:
+if len(data) - zsize >= 8:
     fdt_magic, fdt_totalsize = struct.unpack_from(">II", data, zsize)
     if fdt_magic == 0xD00DFEED and fdt_totalsize == len(data) - zsize:
         with open(tmp_dir + "/zImage", "wb") as f:
@@ -113,29 +110,27 @@ if len(data) > zsize:
 
 print("needs-dtb")
 PY
-    ) || {
-        echo "qemu-smoke: failed to inspect kernel image header" >&2
-        exit 1
-    }
-    case "$SPLIT_RESULT" in
-        split)
-            QEMU_KERNEL="$TMP_DIR/zImage"
-            QEMU_DTB="$TMP_DIR/sp16.dtb"
-            ;;
-        passthrough)
-            QEMU_KERNEL="$IMAGE"
-            QEMU_DTB=""
-            ;;
-        needs-dtb)
+) || {
+    echo "qemu-smoke: failed to inspect kernel image header" >&2
+    exit 1
+}
+case "$SPLIT_RESULT" in
+    split)
+        QEMU_KERNEL="$TMP_DIR/zImage"
+        QEMU_DTB="${DTB_PATH:-$TMP_DIR/sp16.dtb}"
+        ;;
+    passthrough) ;;
+    needs-dtb)
+        if [ -z "$QEMU_DTB" ]; then
             echo "qemu-smoke: image is a raw zImage without appended DTB; --dtb is required when CONFIG_ARM_ATAG_DTB_COMPAT is disabled" >&2
             exit 1
-            ;;
-        *)
-            echo "qemu-smoke: unexpected image probe result: $SPLIT_RESULT" >&2
-            exit 1
-            ;;
-    esac
-fi
+        fi
+        ;;
+    *)
+        echo "qemu-smoke: unexpected image probe result: $SPLIT_RESULT" >&2
+        exit 1
+        ;;
+esac
 
 # QEMU replaces /chosen/bootargs. Exercise early forced IRQ setup on every
 # smoke boot without importing the board's isolation or affinity policy.

@@ -593,6 +593,15 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
                     [
                         "#!/bin/sh",
                         'printf "%s\\n" "$@" > "$MOCK_QEMU_ARGS"',
+                        'if [ -n "$MOCK_EXPECT_KERNEL" ]; then',
+                        '  while [ "$#" -gt 1 ]; do',
+                        '    case "$1" in',
+                        '      -kernel) cmp "$2" "$MOCK_EXPECT_KERNEL" || exit 2 ;;',
+                        '      -dtb) cmp "$2" "$MOCK_EXPECT_DTB" || exit 2 ;;',
+                        '    esac',
+                        '    shift',
+                        '  done',
+                        'fi',
                         'printf "%s\\n" "$MOCK_QEMU_CONSOLE"',
                         'if [ -n "$MOCK_QEMU_RC" ]; then exit "$MOCK_QEMU_RC"; fi',
                         'printf "%s\\n" \\',
@@ -671,21 +680,40 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
         with self._mock_qemu() as (image, args_log, env):
             kernel = bytearray(64)
             struct.pack_into("<III", kernel, 0x24, 0x016F2818, 0, len(kernel))
-            dtb = image.with_suffix(".dtb")
-            dtb.write_bytes(struct.pack(">II", 0xD00DFEED, 8))
+            embedded = struct.pack(">II", 0xD00DFEED, 8)
+            dtb = image.with_name("explicit tree.dtb")
+            dtb.write_bytes(struct.pack(">II", 0xD00DFEED, 12) + b"TEST")
+            expected_kernel = image.with_name("expected-kernel")
+            expected_dtb = image.with_name("expected-dtb")
+            env.update(MOCK_EXPECT_KERNEL=POSIX.to_posix(expected_kernel), MOCK_EXPECT_DTB=POSIX.to_posix(expected_dtb))
             command = ["sh", POSIX.to_posix(QEMU_SMOKE_SCRIPT), "--image", POSIX.to_posix(image)]
-            for explicit in (False, True):
-                with self.subTest(explicit=explicit):
-                    image.write_bytes(kernel if explicit else kernel + dtb.read_bytes())
+            for kind, explicit in (("appended", False), ("appended", True), ("raw", True), ("other", True)):
+                with self.subTest(kind=kind, explicit=explicit):
+                    payload = b"PASSTHROUGH" if kind == "other" else kernel
+                    image.write_bytes(payload + embedded if kind == "appended" else payload)
+                    expected_kernel.write_bytes(payload)
+                    expected_dtb.write_bytes(dtb.read_bytes() if explicit else embedded)
                     extra = ["--dtb", POSIX.to_posix(dtb)] if explicit else []
+                    before = snapshot_tree(image.parent)
                     proc = POSIX.run(command + extra, env_vars=env, cwd=image.parent)
                     self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                    after = snapshot_tree(image.parent)
+                    after[args_log.name] = before[args_log.name]  # Only the mock's argv log may change.
+                    self.assertEqual(after, before)
                     args = args_log.read_text(encoding="utf-8").splitlines()
-                    self.assertIn("-dtb", args)
+                    self.assertEqual(args.count("-kernel"), 1)
+                    self.assertEqual(args.count("-dtb"), 1)
                     boot = args[args.index("-append") + 1].split()
                     self.assertEqual(boot.count("threadirqs"), 1)
                     self.assertIn("sp16_qemu_smoke=1", boot)
                     self.assertIn("earlycon", boot)
+
+            image.write_bytes(kernel)
+            before = snapshot_tree(image.parent), set(image.parent.rglob("*"))
+            fail = POSIX.run(command, env_vars=env, cwd=image.parent)
+            self.assertEqual((snapshot_tree(image.parent), set(image.parent.rglob("*"))), before)
+            self.assertEqual(fail.returncode, 1)
+            self.assertIn("--dtb is required", fail.stderr)
 
     def test_qemu_smoke_retains_early_forced_irq_warning_and_timeout_console(self) -> None:
         with self._mock_qemu() as (image, _, env):
