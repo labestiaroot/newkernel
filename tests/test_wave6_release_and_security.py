@@ -665,7 +665,7 @@ exec "$PYTHON" decision.py
         self.assertIsInstance(job, dict)
         self.assertEqual(
             job.get("permissions"),
-            {"contents": "write", "pull-requests": "write", "checks": "read"},
+            {"actions": "write", "contents": "write", "pull-requests": "write", "checks": "read"},
         )
         # Top-level permissions must stay empty (least privilege).
         self.assertEqual(doc.get("permissions"), {})
