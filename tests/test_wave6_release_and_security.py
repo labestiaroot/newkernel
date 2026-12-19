@@ -800,5 +800,228 @@ exec "$PYTHON" decision.py
                 self.assertIn("refusing to merge", (proc.stdout + proc.stderr).lower())
 
 
+def _remove_tree(path: Path) -> None:
+    """Remove a sandbox tree, retrying while Windows holds transient locks."""
+    for attempt in range(10):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if attempt == 9:
+                shutil.rmtree(path, ignore_errors=True)
+                return
+            time.sleep(0.05)
+
+
+class TestWave6CiPathFiltering(unittest.TestCase):
+    """Executable QA for ci.yml path gates: interpolation guard, job wiring, live decisions.
+
+    The real ``path-gates`` inline script is extracted from the workflow and run
+    in a temp sandbox with a fake ``gh`` shim, so the assertions exercise the
+    shipped logic instead of matching source strings.
+    """
+
+    WORKFLOW = WORKFLOWS_DIR / "ci.yml"
+
+    FAKE_GH_SHIM = '''#!/bin/sh
+if [ -n "${FAKE_GH_LOG:-}" ]; then
+    printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
+fi
+if [ "${FAKE_GH_FAIL:-0}" = "1" ]; then
+    echo "gh: simulated API failure" >&2
+    exit 1
+fi
+cat "$FAKE_GH_FIXTURE"
+'''
+
+    # Puts the temp shim first on PATH, proves it wins over any real gh, then
+    # executes the path-gates script taken verbatim from the workflow.
+    DRIVER_SH = '''#!/bin/sh
+set -eu
+SANDBOX="$1"
+EVENT_NAME_ARG="$2"
+REPO_ARG="$3"
+PR_NUMBER_ARG="$4"
+GH_FAIL_ARG="$5"
+cd "$SANDBOX"
+chmod +x bin/gh
+PATH="$SANDBOX/bin:$PATH"
+export PATH
+EVENT_NAME="$EVENT_NAME_ARG"
+GH_TOKEN="fake-token"
+REPO="$REPO_ARG"
+PR_NUMBER="$PR_NUMBER_ARG"
+GITHUB_OUTPUT="$SANDBOX/github_output"
+GITHUB_STEP_SUMMARY="$SANDBOX/github_step_summary"
+FAKE_GH_FIXTURE="$SANDBOX/gh_fixture.json"
+FAKE_GH_LOG="$SANDBOX/gh_calls.log"
+FAKE_GH_FAIL="$GH_FAIL_ARG"
+export EVENT_NAME GH_TOKEN REPO PR_NUMBER GITHUB_OUTPUT GITHUB_STEP_SUMMARY
+export FAKE_GH_FIXTURE FAKE_GH_LOG FAKE_GH_FAIL
+: > "$GITHUB_OUTPUT"
+: > "$GITHUB_STEP_SUMMARY"
+resolved=$(command -v gh)
+if [ "$resolved" != "$SANDBOX/bin/gh" ]; then
+    echo "fake gh is not first on PATH: $resolved" >&2
+    exit 99
+fi
+exec sh path_gates.sh
+'''
+
+    def _path_gates_step(self) -> dict:
+        self.assertTrue(self.WORKFLOW.is_file(), f"Missing {self.WORKFLOW}")
+        doc = _load_workflow(self.WORKFLOW)
+        self.assertIsInstance(doc, dict)
+        steps = doc.get("jobs", {}).get("lint", {}).get("steps", [])
+        self.assertIsInstance(steps, list)
+        for step in steps:
+            if isinstance(step, dict) and step.get("id") == "path-gates":
+                return step
+        self.fail("ci.yml lint job must define an id: path-gates step")
+
+    def _path_gates_run_block(self) -> str:
+        run_block = self._path_gates_step().get("run")
+        self.assertIsInstance(run_block, str)
+        self.assertIn("python3 - <<'PY'", run_block)
+        return run_block
+
+    def _run_path_gates(
+        self, *, event: str, pages: list[list[str]], gh_fail: bool = False
+    ) -> tuple[dict[str, str], str, list[str]]:
+        if not _POSIX.available:
+            self.skipTest("POSIX shell (or WSL on Windows) is required to execute the path-gates logic")
+        run_block = self._path_gates_run_block()
+        sandbox = Path(tempfile.mkdtemp(prefix="sp16_path_gates_"))
+        try:
+            bin_dir = sandbox / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            (bin_dir / "gh").write_text(self.FAKE_GH_SHIM, encoding="utf-8", newline="\n")
+            fixture = [[{"filename": name} for name in page] for page in pages]
+            (sandbox / "gh_fixture.json").write_text(json.dumps(fixture), encoding="utf-8", newline="\n")
+            (sandbox / "path_gates.sh").write_text(run_block + "\n", encoding="utf-8", newline="\n")
+            driver = sandbox / "driver.sh"
+            driver.write_text(self.DRIVER_SH, encoding="utf-8", newline="\n")
+
+            proc = _POSIX.run(
+                [
+                    "sh",
+                    _POSIX.to_posix(driver),
+                    _POSIX.to_posix(sandbox),
+                    event,
+                    "octo/demo",
+                    "42",
+                    "1" if gh_fail else "0",
+                ]
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+            out_file = sandbox / "github_output"
+            out_lines = [
+                line for line in out_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            ] if out_file.is_file() else []
+            self.assertEqual(len(out_lines), 3, f"expected exactly 3 GITHUB_OUTPUT lines: {out_lines}")
+            outputs: dict[str, str] = {}
+            for line in out_lines:
+                key, _sep, value = line.partition("=")
+                outputs[key] = value
+
+            summary_file = sandbox / "github_step_summary"
+            summary = summary_file.read_text(encoding="utf-8") if summary_file.is_file() else ""
+
+            log_file = sandbox / "gh_calls.log"
+            calls = [
+                line for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()
+            ] if log_file.is_file() else []
+            return outputs, summary, calls
+        finally:
+            _remove_tree(sandbox)
+
+    def _assert_outputs(
+        self, outputs: dict[str, str], *, stock: bool, kernel: bool, sanitizers: bool
+    ) -> None:
+        self.assertEqual(
+            outputs,
+            {
+                "run_stock_and_loader": "true" if stock else "false",
+                "run_kernel_6_12": "true" if kernel else "false",
+                "run_sanitizers": "true" if sanitizers else "false",
+            },
+        )
+
+    def test_path_gates_script_has_zero_expression_interpolation(self) -> None:
+        run_block = self._path_gates_run_block()
+        self.assertNotIn("${{", run_block, "path-gates run: must never interpolate GitHub expressions (CWE-78)")
+        self.assertNotIn("}}", run_block)
+
+    def test_heavy_jobs_gate_on_path_filter_outputs(self) -> None:
+        doc = _load_workflow(self.WORKFLOW)
+        jobs = doc.get("jobs", {})
+        self.assertIn(
+            "needs.lint.outputs.run_sanitizers == 'true'",
+            str(jobs["sanitizers"].get("if", "")),
+            "sanitizers must gate on run_sanitizers",
+        )
+        self.assertIn(
+            "needs.lint.outputs.run_stock_and_loader == 'true'",
+            str(jobs["stock-kbuild"].get("if", "")),
+            "stock-kbuild must gate on run_stock_and_loader",
+        )
+        self.assertIn(
+            "needs.lint.outputs.run_kernel_6_12 == 'true'",
+            str(jobs["kernel-6-12"].get("if", "")),
+            "kernel-6-12 must gate on run_kernel_6_12",
+        )
+
+    def test_kernel_job_enables_ccache_compression(self) -> None:
+        doc = _load_workflow(self.WORKFLOW)
+        env = doc.get("jobs", {}).get("kernel-6-12", {}).get("env", {})
+        self.assertEqual(str(env.get("CCACHE_COMPRESS")), "1")
+        self.assertEqual(str(env.get("CCACHE_COMPRESSLEVEL")), "6")
+
+    def test_docs_only_pr_disables_all_heavy_jobs(self) -> None:
+        outputs, summary, calls = self._run_path_gates(
+            event="pull_request", pages=[["README.md", "docs/ROADMAP.md"]]
+        )
+        self._assert_outputs(outputs, stock=False, kernel=False, sanitizers=False)
+        self.assertEqual(calls, ["api --paginate --slurp repos/octo/demo/pulls/42/files"])
+        self.assertIn("### CI path gates", summary)
+        self.assertIn("run_stock_and_loader: **false**", summary)
+        self.assertIn("run_kernel_6_12: **false**", summary)
+        self.assertIn("run_sanitizers: **false**", summary)
+
+    def test_kernel_only_pr_runs_kernel_job_only(self) -> None:
+        outputs, summary, _calls = self._run_path_gates(
+            event="pull_request", pages=[["kernel/dts/imx6q-toraiz-sp16.dts"]]
+        )
+        self._assert_outputs(outputs, stock=False, kernel=True, sanitizers=False)
+        self.assertIn("run_kernel_6_12: **true**", summary)
+
+    def test_loader_c_pr_runs_stock_and_sanitizers_only(self) -> None:
+        outputs, summary, _calls = self._run_path_gates(
+            event="pull_request", pages=[["loader/kexec_ram.c"]]
+        )
+        self._assert_outputs(outputs, stock=True, kernel=False, sanitizers=True)
+        self.assertIn("run_stock_and_loader: **true**", summary)
+        self.assertIn("run_sanitizers: **true**", summary)
+
+    def test_non_pr_event_and_gh_api_failure_fail_safe(self) -> None:
+        for event in ("push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                outputs, summary, calls = self._run_path_gates(
+                    event=event, pages=[["README.md"]]
+                )
+                self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
+                self.assertEqual(calls, [], "non-PR events must not call gh")
+                self.assertIn("Reason:", summary)
+
+        with self.subTest(event="pull_request", gh="failure"):
+            outputs, summary, calls = self._run_path_gates(
+                event="pull_request", pages=[["README.md"]], gh_fail=True
+            )
+            self._assert_outputs(outputs, stock=True, kernel=True, sanitizers=True)
+            self.assertEqual(len(calls), 1, f"expected one gh api call: {calls}")
+            self.assertIn("gh api error", summary)
+
+
 if __name__ == "__main__":
     unittest.main()
