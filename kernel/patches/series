@@ -41,6 +41,7 @@
 # ALSA cyclic callbacks and pointer reporting
 0040-alsa-pcm-trim-period-callback-work.patch
 0067-dma-imx-sdma-retain-four-period-ssi-rings.patch
+0084-dma-imx-sdma-reserve-ssi-rings-during-configuration.patch
 0072-alsa-pcm-split-software-timestamp-at-seconds.patch
 0042-alsa-reuse-cyclic-pointer-geometry.patch
 0050-usb-gadget-u_audio-larger-pcm-buffer.patch
