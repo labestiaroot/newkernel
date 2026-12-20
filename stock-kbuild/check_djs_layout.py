@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import re
+import struct
+import subprocess
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -13,6 +15,7 @@ from extract_symvers import stock_abi
 
 LOADER = Path(__file__).resolve().parents[1] / "loader"
 PAGE = 4096
+RAM_BYTES = 1 << 30
 # LOADER-ABI-CONTRACT section 3 ends staging at the trampoline boundary.
 STAGING_BYTES = 64 * 1024 * 1024
 
@@ -47,7 +50,7 @@ def section(lines, name):
     return result
 
 
-def read_map(path: Path) -> list[Region]:
+def read_report(path: Path) -> list[str]:
     lines = path.read_text(encoding="utf-8").strip().splitlines()
     if not lines or lines[0] != "DJS-1000 stock Linux under bootmenu, Pioneer app stopped":
         raise ValueError("expected a DJS-1000 bootmenu report")
@@ -57,6 +60,10 @@ def read_map(path: Path) -> list[Region]:
     if release != stock_abi("djs1000").release:
         raise ValueError("unsupported DJS stock release")
 
+    return lines
+
+
+def read_map(lines: list[str]) -> list[Region]:
     fb = one([line for line in lines if line.startswith("fb0 ")], "fb0 record")
     match = re.fullmatch(r"fb0 smem_start=(0x[\da-fA-F]+) smem_len=(\d+) line_length=(\d+)", fb)
     if not match:
@@ -84,7 +91,7 @@ def check_map(regions, ram_start, output, copy):
     ram = sorted((r for r in regions if r.name == "System RAM"), key=lambda r: r.start)
     gpu = named("galcore managed memory")
     if (len(ram) != 2 or ram[0].start != ram_start or ram[0].end != gpu.start or gpu.end != ram[1].start
-            or ram[1].end - ram[0].start != 1 << 30):
+            or ram[1].end - ram[0].start != RAM_BYTES):
         raise ValueError("unexpected DJS RAM or GPU map")
     live = [named("Kernel text"), named("Kernel data"), named("fb0")]
     for item in live + [output, copy]:
@@ -107,6 +114,62 @@ def aligned(size):
     return (size + PAGE - 1) // PAGE * PAGE
 
 
+class Dimensions(NamedTuple):
+    image: int
+    dtb: int
+    kernel: int
+
+
+def build_dimensions(directory, ram_start, limit):
+    boot = directory / "arch/arm/boot"
+    zimage = boot / "zImage"
+    dtb = boot / "dts/nxp/imx/imx6q-djs1000.dtb"
+    with zimage.open("rb") as stream:
+        header = stream.read(48)
+    if len(header) != 48:
+        raise ValueError("truncated zImage")
+    magic, start, end = struct.unpack_from("<III", header, 36)
+    if magic != limit("ZIMAGE_MAGIC") or end - start != zimage.stat().st_size:
+        raise ValueError("expected a standalone ARM zImage")
+
+    with dtb.open("rb") as stream:
+        prefix = stream.read(8)
+    if prefix != struct.pack(">II", limit("FDT_MAGIC"), dtb.stat().st_size):
+        raise ValueError("invalid DTB header")
+
+    def prop(node, name, kind="s"):
+        result = subprocess.run(["fdtget", "-t", kind, str(dtb.resolve()), node, name],
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise ValueError(f"cannot read DTB property {node} {name}")
+        return result.stdout.strip()
+
+    if prop("/", "compatible").split() != ["pioneer,djs1000", "fsl,imx6q"]:
+        raise ValueError("expected a DJS device tree")
+    memory = f"/memory@{ram_start:x}"
+    if (prop(memory, "device_type") != "memory"
+            or prop(memory, "reg", "x").split() != [f"{ram_start:x}", f"{RAM_BYTES:x}"]):
+        raise ValueError("unexpected DJS memory declaration")
+    emmc = prop("/aliases", "mmc0")
+    if not emmc.startswith("/") or not emmc.endswith("/mmc@2198000") or prop(emmc, "status") != "disabled":
+        raise ValueError("expected disabled DJS eMMC")
+
+    soc = "/" + emmc.split("/")[1]
+    if prop(soc + "/nand-controller@112000", "status") != "disabled":
+        raise ValueError("expected disabled DJS NAND")
+
+    symbols = (directory / "System.map").read_text(encoding="utf-8")
+
+    def address(name):
+        matches = re.findall(rf"^([\da-fA-F]{{8}})\s+\S\s+{name}$", symbols, re.M)
+        return int(one(matches, name), 16)
+
+    footprint = address("_end") - address("_text")
+    if not 0 < (boot / "Image").stat().st_size <= footprint:
+        raise ValueError("Image size disagrees with the linked kernel span")
+    return Dimensions(end - start, dtb.stat().st_size, footprint)
+
+
 def layout(args):
     # Resolve the loader's literal limits from this checkout. Fail on format changes.
     header = (LOADER / "kexec_validate.h").read_text(encoding="utf-8")
@@ -118,34 +181,43 @@ def layout(args):
 
     default = r"^static unsigned long load_addr = (0x[\da-fA-F]+)UL;"
     base = int(one(re.findall(default, source, re.M), "default load address"), 0)
-    if not limit("ZIMAGE_MIN_SIZE") <= args.image_bytes <= limit("ZIMAGE_MAX_SIZE"):
+    ram_start = limit("STOCK_PHYS_OFFSET", source)
+    sizes = Dimensions(args.image_bytes, args.dtb_bytes, args.kernel_bytes)
+    if args.build_dir is not None:
+        if any(value is not None for value in sizes):
+            raise ValueError("choose either --build-dir or manual dimensions")
+        sizes = build_dimensions(args.build_dir, ram_start, limit)
+    elif None in sizes:
+        raise ValueError("supply --build-dir or image, DTB and kernel byte counts")
+    if not limit("ZIMAGE_MIN_SIZE") <= sizes.image <= limit("ZIMAGE_MAX_SIZE"):
         raise ValueError("zImage size outside loader limits")
     dtb_max = limit("DTB_MAX_SIZE")
-    if not limit("DTB_MIN_SIZE") <= args.dtb_bytes <= dtb_max:
+    if not limit("DTB_MIN_SIZE") <= sizes.dtb <= dtb_max:
         raise ValueError("DTB size outside loader limits")
     if not 0 <= args.initrd_bytes <= limit("INITRD_MAX_SIZE"):
         raise ValueError("initrd size outside loader limits")
     start = limit("DDR3_MIN_LOAD_ADDR")
-    if not 0 < args.kernel_bytes <= base - start:
+    if not 0 < sizes.kernel <= base - start:
         raise ValueError("kernel footprint outside decompression window")
-    dtb = min(dtb_max, aligned(args.dtb_bytes + PAGE))
-    size = (aligned(args.image_bytes) + limit("ZIMAGE_BSS_PAD_BYTES", source)
+    dtb = min(dtb_max, aligned(sizes.dtb + PAGE))
+    size = (aligned(sizes.image) + limit("ZIMAGE_BSS_PAD_BYTES", source)
             + dtb + aligned(args.initrd_bytes))
     if size > STAGING_BYTES or base + size - 1 > limit("DDR3_MAX_LOAD_ADDR"):
         raise ValueError("copy exceeds staging window")
-    output = Region("decompression", start, start + args.kernel_bytes)
+    output = Region("decompression", start, start + sizes.kernel)
     copy = Region("copy", base, base + size)
-    check_map(read_map(args.report), limit("STOCK_PHYS_OFFSET", source), output, copy)
+    check_map(read_map(read_report(args.report)), ram_start, output, copy)
     return output, copy
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
-    parser.add_argument("--image-bytes", type=int, required=True, help="compressed zImage without DTB")
-    parser.add_argument("--dtb-bytes", type=int, required=True)
+    parser.add_argument("--build-dir", type=Path, help="ARM kernel output directory")
+    parser.add_argument("--image-bytes", type=int, help="compressed zImage without DTB")
+    parser.add_argument("--dtb-bytes", type=int)
     parser.add_argument("--initrd-bytes", type=int, default=0, help="separate initrd only")
-    parser.add_argument("--kernel-bytes", type=int, required=True, help="uncompressed footprint including BSS")
+    parser.add_argument("--kernel-bytes", type=int, help="uncompressed footprint including BSS")
     args = parser.parse_args()
     try:
         output, copy = layout(args)

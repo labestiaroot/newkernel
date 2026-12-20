@@ -64,6 +64,36 @@ The check models separate loader inputs at the default address. It does not
 inspect binaries, verify decompressor scratch space, track live DMA or authorize
 a boot. Keep reports and build artifacts outside the repository.
 
+### Inspect a build and a stock shutdown snapshot
+
+After a full kernel build, use the ARM output directory with `fdtget` on PATH.
+Keep all inputs from one build. The DJS tree stays in the build directory.
+
+~~~sh
+python3 stock-kbuild/check_djs_layout.py "$REPORT" --build-dir "$WORK_DIR/build-kernel-6.12"
+python3 stock-kbuild/check_djs_shutdown.py "$REPORT"
+~~~
+
+Build mode uses System.map to measure the span from _text to _end, including
+BSS. It checks the raw Image length, standalone zImage header, DJS identity,
+RAM declaration and disabled eMMC and NAND nodes. It cannot establish that
+the files belong to one build or that the initramfs is suitable for the DJS.
+Use either build mode or manual dimensions. Neither command creates a package.
+
+For the second command include three more sections before the end marker.
+Use `==== /sys/devices/system/cpu/online` with the online CPU list,
+`==== loaded module names` with the first field of each /proc/modules row,
+and `==== driver bindings` with one `/sys/.../driver -> target` line per
+binding. Include the USB device and interface driver links. Keep all three
+sections from the same capture.
+
+A bootmenu capture normally shows secondary CPUs, the USB MIDI gadget and
+the storage device holding the report. The shutdown check reports these as
+blockers and returns 1. Missing sections also fail. Exit zero means only that
+these blockers were absent from the supplied snapshot. A host controller
+halt cannot establish that device-mode USB endpoints have drained. The
+check leaves the hardware untouched and never unloads modules.
+
 ## SP-16 responsibilities
 - **`uImage` Unpacking & `__kcrctab` Extraction:** Unpacks a user-supplied BYO-UPD `uImage` (`4,732,596 B`, `0x27051956` header, `PAGE_OFFSET=0x80000000`), locates `__ksymtab`, `__ksymtab_gpl`, `__ksymtab_strings`, `__kcrctab`, and `__kcrctab_gpl`, and generates a clean Kbuild `Module.symvers` plus `symvers-manifest.json`.
 - **15-Module Stock `.ko` Cross-Verification:** Validates extracted CRCs and `vermagic` (`3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7`) against all `15` stock `.ko` files (`5` Pioneer custom + `10` upstream) and fails hard on any mismatch or missing symbol.
