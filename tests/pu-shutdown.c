@@ -13,7 +13,7 @@ typedef uint32_t u32;
 #define pr_err(...) ((void)0)
 #define pr_err_ratelimited(...) ((void)0)
 enum { GPC_CNTR, BASE, GPC_PGC_PDNSCR_OFFS, GPC_PGC_CTRL_OFFS, REQUEST_BIT };
-enum fault { OK, DELAY_READ, SET_GATE, REQUEST, POLL_READ, TIMEOUT };
+enum fault { OK, DELAY_READ, SET_GATE, REQUEST, POLL_READ, TIMEOUT, DISABLE, NO_VOTE };
 
 struct generic_pm_domain { const char *name; };
 struct regmap {
@@ -27,7 +27,7 @@ struct imx_pm_domain {
 	struct regmap *regmap;
 	struct regulator *supply;
 	unsigned int reg_offs, cntr_pdn_bit, ipg_rate_mhz;
-	bool stock_gating;
+	bool stock_gating, supply_held;
 	struct imx_pm_domain_stats *stats;
 };
 #define to_imx_pm_domain(domain) ((struct imx_pm_domain *)(domain))
@@ -60,7 +60,8 @@ static int regmap_read(struct regmap *map, u32 reg, u32 *value)
 		return -ENXIO;
 	else
 		/* A clear bit without a valid setup and request is not confirmation. */
-		map->confirmed = map->fault == OK && map->requests == 1;
+		map->confirmed = (map->fault == OK || map->fault == DISABLE ||
+				  map->fault == NO_VOTE) && map->requests == 1;
 	return 0;
 }
 
@@ -93,7 +94,7 @@ static int regulator_disable(struct regulator *supply)
 {
 	supply->calls++;
 	supply->early |= !supply->map->confirmed;
-	return 0;
+	return supply->map->fault == DISABLE ? -EBUSY : 0;
 }
 
 #include <power-off.h>
@@ -102,8 +103,9 @@ static int cases, failures, premature, false_off;
 
 static void exercise(enum fault fault, bool stock, bool collect)
 {
-	static const char *names[] = { "none", "delay-read", "setup", "request", "poll-read", "timeout" };
-	static const int errors[] = { 0, -EIO, -EPERM, -EBUSY, -ENXIO, -ETIMEDOUT };
+	static const char *names[] = { "none", "delay-read", "setup", "request", "poll-read",
+				       "timeout", "disable", "no-vote" };
+	static const int errors[] = { 0, -EIO, -EPERM, -EBUSY, -ENXIO, -ETIMEDOUT, 0, 0 };
 	struct regmap map = { .fault = fault };
 	struct regulator supply = { .map = &map };
 	struct imx_pm_domain_stats stats = {
@@ -112,25 +114,28 @@ static void exercise(enum fault fault, bool stock, bool collect)
 	struct imx_pm_domain pd = {
 		.base.name = "PU", .regmap = &map, .supply = &supply, .reg_offs = BASE,
 		.cntr_pdn_bit = REQUEST_BIT, .ipg_rate_mhz = 10, .stock_gating = stock,
+		.supply_held = stock && fault != NO_VOTE,
 		.stats = collect ? &stats : NULL,
 	};
 	int rc = imx6_pm_domain_power_off(&pd.base);
-	bool success = fault == OK;
+	bool success = !errors[fault]; /* An isolated PU is off even if the vote stays held. */
 	bool polled = stock && (success || fault == POLL_READ || fault == TIMEOUT);
 	bool counted = success && collect;
 
 	cases++;
 	premature += stock && supply.early;
 	false_off += !success && stats.off_count != 7;
-	if (rc != errors[fault] || supply.calls != success || (stock && supply.early) ||
+	if (rc != errors[fault] || supply.calls != (success && fault != NO_VOTE) ||
+	    (stock && supply.early) ||
+	    (CHECK_LATE && pd.supply_held != (stock && (!success || fault == DISABLE))) ||
 	    map.reads != 1 || map.setup != (fault != DELAY_READ) ||
 	    map.requests != (fault != DELAY_READ && fault != SET_GATE) ||
 	    map.polls != (polled ? (fault == TIMEOUT ? 3 : 2) : 0) ||
 	    stats.off_count != 7u + counted || stats.on == counted ||
 	    (stats.off_since_ns != 4) != counted ||
 	    stats.pdn_timeouts != 2u + (collect && fault == TIMEOUT)) {
-		fprintf(stderr, "fault=%s tagged=%d stats=%d rc=%d poll=%d disable=%d off=%llu\n",
-			names[fault], stock, collect, rc, map.polls, supply.calls,
+		fprintf(stderr, "fault=%s tagged=%d stats=%d rc=%d poll=%d disable=%d held=%d off=%llu\n",
+			names[fault], stock, collect, rc, map.polls, supply.calls, pd.supply_held,
 			(unsigned long long)stats.off_count);
 		failures++;
 	}
@@ -138,7 +143,7 @@ static void exercise(enum fault fault, bool stock, bool collect)
 
 int main(void)
 {
-	for (int fault = OK; fault <= TIMEOUT; fault++) {
+	for (int fault = OK; fault <= (CHECK_LATE ? NO_VOTE : TIMEOUT); fault++) {
 		exercise(fault, true, true);
 		exercise(fault, true, false);
 	}

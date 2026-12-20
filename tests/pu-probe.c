@@ -12,6 +12,7 @@ typedef uint64_t u64;
 typedef uint32_t u32;
 #define EPROBE_DEFER 517
 #define BIT(n) (1u << (n))
+#define GENPD_FLAG_ALWAYS_ON BIT(0)
 #define PTR_ERR(p) ((intptr_t)(p))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
 #define ERR_PTR(err) ((void *)(intptr_t)(err))
@@ -25,6 +26,8 @@ typedef uint32_t u32;
 struct generic_pm_domain {
 	const char *name;
 	int (*power_on)(struct generic_pm_domain *);
+	int (*power_off)(struct generic_pm_domain *);
+	unsigned int flags;
 };
 struct device_node {
 	bool stock, no_stats;
@@ -41,6 +44,7 @@ static struct clk clocks[8]; /* Include one beyond the driver limit. */
 static struct {
 	int lookups, enables, init, registrations, providers, files, links;
 	int injected, unpaired, bad_remove, regulator_refs, poll;
+	int gets, puts, sibling, writes, polls, init_calls, off_calls;
 	u32 request;
 	bool early_file;
 } seen;
@@ -63,6 +67,7 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 {
 	(void)map;
 	assert(mask == value);
+	seen.writes++;
 	if (reg == GPC_PGC_CTRL_OFFS)
 		return fault == GATE ? inject(-EIO) : 0;
 	assert(reg == GPC_CNTR);
@@ -75,13 +80,16 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 /* Observe the actual request predicate over busy and cleared samples. */
 #define regmap_read_poll_timeout(map, reg, val, cond, delay, timeout) ({ \
 	assert((reg) == GPC_CNTR); \
-	(val) = seen.request; \
+	seen.polls++; \
+	(val) = seen.request | BIT(9); \
 	if (fault == READ_ERROR) \
 		seen.poll = inject(-EIO); \
 	else { \
 		if (!(cond) && fault != TIMEOUT) \
-			(val) = 0; \
+			(val) = BIT(9); \
 		seen.poll = (cond) ? 0 : inject(-ETIMEDOUT); \
+		if (!seen.poll) \
+			seen.request = 0; \
 	} \
 	seen.poll; \
 })
@@ -92,14 +100,28 @@ static bool of_property_read_bool(struct device_node *node, const char *key)
 	return node->stock;
 }
 
-static struct regulator *devm_regulator_get_optional(struct device *dev, const char *name)
+static struct regulator *get_supply(struct device *dev, const char *name, bool managed)
 {
 	struct device_node *node = dev->of_node;
 
 	assert(!strcmp(name, "power"));
+	if (CHECK_LATE)
+		assert(managed != node->stock);
+	if (!managed && !node->supply_error) {
+		assert(seen.gets == seen.puts);
+		seen.gets++;
+	}
 	supply.error = node->enable_error;
 	return node->supply_error ? ERR_PTR(node->supply_error) : &supply;
 }
+
+#define devm_regulator_get_optional(dev, name) get_supply(dev, name, true)
+#define regulator_get_optional(dev, name) get_supply(dev, name, false)
+#define regulator_put(reg) do { \
+	assert((reg) == &supply && seen.gets == seen.puts + 1); \
+	assert(seen.regulator_refs == seen.sibling); \
+	seen.puts++; \
+} while (0)
 
 static int regulator_enable(struct regulator *reg)
 {
@@ -110,7 +132,10 @@ static int regulator_enable(struct regulator *reg)
 	return reg->error;
 }
 
-#define regulator_disable(reg) ({ assert((reg) == &supply); seen.regulator_refs--; 0; })
+#define regulator_disable(reg) ({ \
+	assert((reg) == &supply && seen.regulator_refs > seen.sibling); \
+	seen.regulator_refs--; 0; \
+})
 
 #define of_count_phandle_with_args(node, list, cells) \
 	(assert(!strcmp(list, "clocks") && !strcmp(cells, "#clock-cells")), (node)->count)
@@ -165,6 +190,7 @@ static void clk_disable_unprepare(struct clk *clk)
 static int pm_genpd_init(struct generic_pm_domain *pd, void *gov, bool off)
 {
 	assert(pd && !gov && !off && !seen.init);
+	seen.init_calls++;
 	/* Synthetic API failure. PU already provides its own default state. */
 	if (fault == GENPD)
 		return inject(-ENOMEM);
@@ -243,6 +269,8 @@ static void attempt(struct platform_device *pdev, int expected, int active_clock
 		imx_pgc_power_domain_remove(pdev);
 	}
 	assert(!seen.init && !seen.providers && !seen.bad_remove);
+	if (CHECK_LATE && dt->stock)
+		assert(seen.gets - seen.puts == seen.regulator_refs);
 	for (int i = 0; i < 8; i++) {
 		assert(!clocks[i].enabled);
 		assert(clocks[i].pulses == (powered && i < active_clocks));
@@ -255,7 +283,7 @@ static void attempt(struct platform_device *pdev, int expected, int active_clock
 
 static void exercise(struct device_node dt, int error, int active_clocks)
 {
-	struct imx_pm_domain pd = { .base = { "PU", imx6_pm_domain_power_on } };
+	struct imx_pm_domain pd = { .base = { .name = "PU", .power_on = imx6_pm_domain_power_on } };
 	struct platform_device pdev = { .dev = { &dt, &pd } };
 
 	attempt(&pdev, error, active_clocks);
@@ -272,7 +300,7 @@ static void diagnose(enum fault site, int index)
 	static const char *names[] = { "control", "reset-clk", "gate", "request",
 				       "timeout", "poll-read", "genpd-init", "provider" };
 	struct device_node dt = { .stock = true, .count = 6 };
-	struct imx_pm_domain pd = { .base = { "PU", imx6_pm_domain_power_on } };
+	struct imx_pm_domain pd = { .base = { .name = "PU", .power_on = imx6_pm_domain_power_on } };
 	struct platform_device pdev = { .dev = { &dt, &pd } };
 
 	memset(&seen, 0, sizeof(seen));
@@ -288,6 +316,135 @@ static void diagnose(enum fault site, int index)
 	       names[site], index, seen.injected, rc, seen.poll, seen.registrations, seen.providers,
 	       stats.on, seen.files, seen.unpaired, seen.bad_remove, seen.regulator_refs);
 }
+
+#if CHECK_LATE
+enum cleanup { ISOLATE, OFF_TIMEOUT, ALWAYS_ON, NO_OFF };
+static bool off_timeout;
+
+/* The shutdown harness exercises real isolation and disable failures. */
+static int power_off(struct generic_pm_domain *base)
+{
+	struct imx_pm_domain *pd = to_imx_pm_domain(base);
+
+	assert(pd->supply_held);
+	if (fault != NONE)
+		assert(!seen.providers && !seen.init);
+	seen.off_calls++;
+	if (off_timeout)
+		return -ETIMEDOUT;
+	regulator_disable(pd->supply);
+	pd->supply_held = false;
+	return 0;
+}
+
+static void check_released(int prefix)
+{
+	assert(!seen.unpaired && !seen.bad_remove && !seen.init && !seen.providers);
+	for (int i = 0; i < 8; i++) {
+		assert(!clocks[i].refs && !clocks[i].enabled);
+		assert(clocks[i].pulses == (i < prefix));
+	}
+}
+
+static void check_retry(enum fault site, int index, enum cleanup cleanup, bool no_stats)
+{
+	struct device_node dt = { .stock = true, .count = 6, .no_stats = no_stats };
+	struct imx_pm_domain pd = { .base = {
+		.name = "PU", .power_on = imx6_pm_domain_power_on,
+		.power_off = cleanup == NO_OFF ? NULL : power_off,
+		.flags = cleanup == ALWAYS_ON ? GENPD_FLAG_ALWAYS_ON : 0,
+	} };
+	struct platform_device pdev = { .dev = { &dt, &pd } };
+	bool powered = site == GENPD || site == PROVIDER;
+	bool held = !powered || cleanup != ISOLATE;
+	int prefix = site == RESET_CLK ? index : 6;
+	int rc, polls;
+
+	memset(&seen, 0, sizeof(seen));
+	memset(&stats, 0, sizeof(stats));
+	memset(clocks, 0, sizeof(clocks));
+	seen.regulator_refs = seen.sibling = 1; /* Another consumer keeps its own vote. */
+	fault = site;
+	bad_clock = index;
+	off_timeout = cleanup == OFF_TIMEOUT;
+	rc = imx_pgc_power_domain_probe(&pdev);
+	assert(seen.injected && rc == seen.injected);
+	assert(seen.init_calls == powered && seen.registrations == (site == PROVIDER));
+	assert(!seen.files && !seen.links && !pd.stats);
+	assert(stats.on_count == (powered && !no_stats));
+	assert(seen.writes == (site == RESET_CLK ? 0 : site == GATE ? 1 : 2));
+	assert(seen.polls == (site >= TIMEOUT));
+	assert(seen.off_calls == (powered && (cleanup == ISOLATE || cleanup == OFF_TIMEOUT)));
+	assert(seen.gets == 1 && seen.puts == !held && seen.enables == 1);
+	assert(pd.supply_held == held && pd.supply == (held ? &supply : NULL));
+	assert(seen.regulator_refs == seen.sibling + held);
+	check_released(prefix);
+
+	if (held) {
+		int writes = seen.writes;
+
+		/* Neither a deferred lookup nor a failed recheck may drop a live vote. */
+		fault = NONE;
+		dt.lookup_error = -EPROBE_DEFER;
+		dt.bad_index = 3;
+		assert(imx_pgc_power_domain_probe(&pdev) == -EPROBE_DEFER);
+		dt.lookup_error = 0;
+		seen.injected = 0;
+		fault = seen.request ? TIMEOUT : READ_ERROR;
+		rc = imx_pgc_power_domain_probe(&pdev);
+		assert(seen.injected && rc == seen.injected && seen.writes == writes);
+		assert(pd.supply_held && pd.supply == &supply && !pd.stats);
+		assert(seen.gets == 1 && !seen.puts && seen.enables == 1);
+		assert(seen.regulator_refs == seen.sibling + 1 && !seen.files && !seen.links);
+		check_released(prefix);
+	}
+
+	/* Recover on the very same platform data. Only an isolated PU needs a new vote. */
+	polls = seen.polls;
+	fault = NONE;
+	memset(&stats, 0, sizeof(stats));
+	assert(!imx_pgc_power_domain_probe(&pdev));
+	assert(seen.polls == polls + held + 1 && seen.providers == 1 && seen.init == 1);
+	assert(seen.files == !no_stats && seen.links == 1 && stats.on_count == !no_stats);
+	assert(pd.supply_held && pd.supply == &supply && seen.regulator_refs == seen.sibling + 1);
+	assert(seen.enables == 1 + !held && seen.gets == seen.enables);
+	for (int i = 0; i < 6; i++) {
+		assert(clocks[i].refs == 1 && !clocks[i].enabled);
+		assert(clocks[i].pulses == 1 + (i < prefix));
+	}
+	/* Removal can put an isolated supply, but must preserve an active one. */
+	if (cleanup == ISOLATE)
+		assert(!pd.base.power_off(&pd.base));
+	imx_pgc_power_domain_remove(&pdev);
+	assert(pd.supply_held == (cleanup != ISOLATE));
+	assert(seen.gets == seen.puts + pd.supply_held);
+	assert(seen.regulator_refs == seen.sibling + pd.supply_held);
+	assert(!seen.init && !seen.providers && !seen.bad_remove);
+	for (int i = 0; i < 6; i++)
+		assert(!clocks[i].refs);
+}
+
+static void check_late(void)
+{
+	int count = 0;
+
+	for (int no_stats = 0; no_stats <= 1; no_stats++) {
+		for (int i = 0; i < 6; i++) {
+			check_retry(RESET_CLK, i, ISOLATE, no_stats);
+			count++;
+		}
+		for (enum fault site = GATE; site <= PROVIDER; site++) {
+			enum cleanup last = site >= GENPD ? NO_OFF : ISOLATE;
+
+			for (enum cleanup mode = ISOLATE; mode <= last; mode++) {
+				check_retry(site, -1, mode, no_stats);
+				count++;
+			}
+		}
+	}
+	printf("PU late probe: %d failure and recovery cases passed\n", count);
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -330,5 +487,8 @@ int main(int argc, char **argv)
 		for (enum fault site = GATE; site <= PROVIDER; site++)
 			diagnose(site, -1);
 	}
+#if CHECK_LATE
+	check_late();
+#endif
 	return 0;
 }
