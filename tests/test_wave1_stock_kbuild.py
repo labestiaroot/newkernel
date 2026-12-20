@@ -77,6 +77,7 @@ def build_synthetic_uimage_and_kallsyms(
     *,
     uimage_magic: int = UIMAGE_MAGIC,
     stext: int = 0x80008000,
+    release: str | None = None,
 ) -> tuple[bytes, str]:
     """Build a minimal valid mkimage uImage + gzip vmlinux Image and kallsyms map.
 
@@ -114,6 +115,9 @@ def build_synthetic_uimage_and_kallsyms(
     for _name, crc, _val_va in gpl_entries:
         image_buf.extend(struct.pack("<I", crc))
     kcrctab_gpl_stop = stext + len(image_buf)
+
+    if release is not None:
+        image_buf.extend(f"Linux version {release} (builder) #1 SMP PREEMPT\n\x00".encode("ascii"))
 
     # Prepend a synthetic ARM piggy stub before gzip stream
     piggy_prefix = b"\x00\x00\xa0\xe1" * 16
@@ -672,6 +676,79 @@ class TestWave1ExtractorAndAbiFuzzing(unittest.TestCase):
                 hashlib.sha256(symvers_path.read_bytes()).hexdigest(),
                 before_symvers_sha,
             )
+
+    def test_djs_board_requires_matching_image_and_distinct_stock_modules(self) -> None:
+        sp_release, flags = EXPECTED_VERMAGIC_EXACT.split(" ", 1)
+        release = sp_release + "-svn3142"
+        vermagic = f"{release} {flags}"
+        exports = [
+            ("module_layout", 0x39B98A92, "EXPORT_SYMBOL", 0x80090000),
+            ("printk", 0x27E1A049, "EXPORT_SYMBOL", 0x80350000),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            image = root / "uImage"
+            symbols = root / "kallsyms"
+            modules = root / "modules"
+            modules.mkdir()
+            symvers = root / "Module.symvers"
+            manifest = root / "manifest.json"
+            board = ("--board", "djs1000")
+            extract = (
+                "--uimage", str(image), "--kallsyms", str(symbols),
+                "--out-symvers", str(symvers), "--out-manifest", str(manifest),
+            )
+            verify = ("--verify-stock-ko-dir", str(modules))
+
+            def rejected(*args: str) -> None:
+                before = snapshot_tree(root)
+                proc = run_extractor(*args, cwd=root)
+                self.assertNotEqual(proc.returncode, 0, msg=str(args))
+                self.assertEqual(snapshot_tree(root), before)
+
+            def write_image(version: str | None) -> None:
+                payload, mapping = build_synthetic_uimage_and_kallsyms(exports, release=version)
+                image.write_bytes(payload)
+                symbols.write_text(mapping, encoding="utf-8")
+
+            write_image(release)
+            ko = build_synthetic_ko(vermagic=vermagic)
+            for i in range(13):
+                (modules / f"mod_{i}.ko").write_bytes(ko)
+            rejected(*board, *extract, *verify)
+            duplicate = modules / "nested" / "mod_0.ko"
+            duplicate.parent.mkdir()
+            duplicate.write_bytes(ko)
+            rejected(*board, *extract, *verify)
+            duplicate.unlink()
+
+            last = modules / "mod_13.ko"
+            for wrong in (EXPECTED_VERMAGIC_EXACT, vermagic.rstrip()):
+                last.write_bytes(build_synthetic_ko(vermagic=wrong))
+                rejected(*board, *extract, *verify)
+            last.write_bytes(ko)
+            rejected(*board, *extract)
+            rejected(*extract)  # The default SP-16 profile must reject a DJS banner.
+            for wrong_release in (None, sp_release, release + "0"):
+                with self.subTest(release=wrong_release):
+                    write_image(wrong_release)
+                    rejected(*board, *extract, *verify)
+
+            write_image(release)
+            rejected("--board", "unknown", *extract, *verify)
+            proc = run_extractor(*board, *extract, *verify, cwd=root)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            result = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(result["board"], "djs1000")
+            self.assertEqual(result["vermagic"], vermagic.rstrip())
+            self.assertEqual(len(result["verifiedStockModules"]), 14)
+
+            check = ("--symvers", str(symvers), "--check-abi", str(last))
+            proc = run_extractor(*board, *check, cwd=root)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            rejected(*check)
+            last.write_bytes(build_synthetic_ko())
+            rejected(*board, *check)
 
     def test_verify_stock_ko_dir_15_pass_14_fail_and_15_crc_flip_fail(self) -> None:
         exports = [
