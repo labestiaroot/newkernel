@@ -47,3 +47,4 @@
 0053-usb-gadget-u_audio-compare-scaled-residue.patch
 0054-alsa-pcm-prepare-transfer-divisor.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
+0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
