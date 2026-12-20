@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Exercise cyclic IRQ service in a trusted Linux 6.12.120 imx-sdma.c.
 
-Usage: python3 tests/sdma-peer.py [--arm] [--baseline] PATH/TO/imx-sdma.c
+Usage: python3 tests/sdma-peer.py [--arm] [--baseline | --prefer-late] PATH/TO/imx-sdma.c
 The host injects completions and pending bits, not real DMA or IRQ timing.
 """
 import argparse
@@ -30,7 +30,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
     parser.add_argument("--arm", action="store_true", help="use arm-linux-gnueabihf-gcc and qemu-arm")
-    parser.add_argument("--baseline", action="store_true", help="expect late peers to wait for the backlog")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--baseline", action="store_true", help="expect late peers to wait for the backlog")
+    mode.add_argument("--prefer-late", action="store_true", help="expect late peers first on the next IRQ")
     args = parser.parse_args()
     compiler = ["arm-linux-gnueabihf-gcc", "-static"] if args.arm else ["cc"]
     runner = ["qemu-arm"] if args.arm else []
@@ -43,7 +45,8 @@ def main():
             "static int is_sdma_channel_enabled(", "static void sdma_enable_channel(",
             "static void sdma_update_channel_loop(", "static irqreturn_t sdma_int_handler("))))
         subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-unused-parameter", f"-DBASELINE={int(args.baseline)}", "-I", root,
+                        "-Wno-unused-parameter", f"-DBASELINE={int(args.baseline)}",
+                        f"-DPREFER_LATE={int(args.prefer_late)}", "-I", root,
                         Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
         before = snapshot(root)
         result = subprocess.run([*runner, "./check"], cwd=root, timeout=5)
