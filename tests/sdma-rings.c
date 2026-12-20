@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Host-only virt-dma boundary. Inject early wakeups and probe reuse at IRQ synchronization. */
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -27,12 +28,19 @@ enum dma_slave_buswidth { WIDTH };
 enum sdma_peripheral_type { IMX_DMATYPE_MEMORY, IMX_DMATYPE_SSI_SP };
 enum dma_status { DMA_IN_PROGRESS };
 enum { IMX_DMA_SG_LOOP = 1, DMA_PRIO_LOW, DMA_PRIO_MEDIUM, DMA_PRIO_HIGH };
-struct dma_slave_config { int unused; };
+struct sdma_peripheral_config {
+	unsigned int n_fifos_src, n_fifos_dst, stride_fifos_src, stride_fifos_dst, words_per_fifo;
+	bool sw_done;
+};
+struct dma_slave_config { void *peripheral_config; size_t peripheral_size; };
+struct sdma_driver_data { unsigned int num_events; };
 struct imx_dma_data { int priority, peripheral_type, dma_request, dma_request2; };
 struct dma_chan { struct imx_dma_data *private; };
 struct work_struct { bool pending; };
 struct workqueue_struct { int unused; };
 struct sdma_engine {
+	void *dev;
+	struct sdma_driver_data *drvdata;
 	int clk_ipg, clk_ahb, irq;
 	bool fw_loaded;
 	struct workqueue_struct *terminate_wq, *ssi_terminate_wq;
@@ -53,8 +61,10 @@ struct virt_dma_chan {
 #include <ring-types.h>
 
 static struct workqueue_struct normal, ssi_queue;
+static struct sdma_driver_data driver_data = { .num_events = 2 };
 static unsigned char regs[SDMA_CHNPRI_0 + 2 * sizeof(u32)];
 static struct sdma_engine engine = {
+	.drvdata = &driver_data,
 	.clk_ipg = 1, .clk_ahb = 2, .irq = 3, .regs = regs,
 	.terminate_wq = &normal, .ssi_terminate_wq = &ssi_queue,
 };
@@ -63,6 +73,10 @@ static struct dma_chan *chan = &ch.vc.chan;
 static bool board = true, enabled, draining;
 static bool posted;
 static unsigned int allocated, freed, irqs, clocks;
+static unsigned int attempts, live, events;
+enum fault { NORMAL, FAIL_DESC, FAIL_BD, RACE_SLOT, RACE_ACTIVE, RACE_DRAIN };
+static enum fault injection;
+static struct sdma_desc peer;
 static ktime_t now = 1;
 
 #define container_of(p, type, field) ((type *)((char *)(p) - offsetof(type, field)))
@@ -83,10 +97,12 @@ static ktime_t now = 1;
 	(w)->pending = true; \
 } while (0)
 #define dev_dbg(...)
+#define dev_err(dev, ...) ((void)(dev))
 #define dev_warn_once(...)
 #define sdma_get_pc(s, p) 0
 #define of_machine_is_compatible(id) (board && !strcmp(id, "pioneer,toraiz-sp16"))
 #define sdma_event_disable(c, id) ((void)(id))
+#define sdma_event_enable(c, id) do { CHECK((c) == &ch && (id) < engine.drvdata->num_events); events++; } while (0)
 #define clk_enable(clk) (clocks++, 0)
 #define clk_disable(clk) do { (void)(clk); CHECK(freed == allocated && clocks && !posted); clocks--; } while (0)
 /* The balanced release path flushes a priority clear while both clocks run. */
@@ -99,9 +115,9 @@ static ktime_t now = 1;
 	CHECK(posted && clocks == 2 && (reg) == regs + SDMA_CHNPRI_0 + sizeof(u32)); \
 	posted = false; \
 } while (0)
-#define kzalloc(size, flags) calloc(1, size)
-#define kfree(p) free(p)
-#define sdma_free_bd(d) free((d)->bd)
+#define kzalloc(size, flags) alloc_desc(size)
+#define kfree(p) do { CHECK(!ch.vc.lock && live); live--; free(p); } while (0)
+#define sdma_free_bd(d) do { CHECK(!ch.vc.lock && (d)->bd); free((d)->bd); freed++; } while (0)
 #define sdma_config_ownership(...) ((void)0)
 #define sdma_load_context(s) 0
 #define NSEC_PER_USEC 1000
@@ -117,12 +133,32 @@ static int sdma_set_channel_priority(struct sdma_channel *c, int priority)
 	return 0;
 }
 
+static void *alloc_desc(size_t size)
+{
+	CHECK(!ch.vc.lock && clocks == 2 && size == sizeof(struct sdma_desc));
+	attempts++;
+	if (injection == FAIL_DESC)
+		return NULL;
+	live++;
+	return calloc(1, size);
+}
+
 static int sdma_alloc_bd(struct sdma_desc *d)
 {
+	CHECK(!ch.vc.lock && d->sdmac == &ch);
+	if (injection == FAIL_BD)
+		return -ENOMEM;
 	d->bd = calloc(d->num_bd, sizeof(*d->bd));
 	CHECK(d->bd);
 	/* Include the allocation length so a wrong-sized take fails before access. */
 	d->bd_phys = (++allocated << 8) | d->num_bd;
+	/* Change ownership between the two critical sections of reservation. */
+	if (injection == RACE_SLOT)
+		ch.ssi_ring = &peer;
+	if (injection == RACE_ACTIVE)
+		ch.desc = &peer;
+	if (injection == RACE_DRAIN)
+		ch.ring_stopped = now;
 	return 0;
 }
 
@@ -146,9 +182,8 @@ static void vchan_dma_desc_free_list(struct virt_dma_chan *vc, struct list_head 
 		struct sdma_desc *d = list->item[i];
 
 		CHECK(d->sdmac == &ch && d->bd && d->bd_phys);
-		free(d->bd);
-		free(d);
-		freed++;
+		sdma_free_bd(d);
+		kfree(d);
 	}
 }
 
@@ -207,7 +242,7 @@ static void release(void)
 	sdma_free_chan_resources(chan);
 	CHECK(!ch.desc && !ch.ssi_ring && !ch.ssi_ring_four && !ch.ring_stopped);
 	CHECK(!ch.terminate_worker.pending && list_empty(&ch.terminated));
-	CHECK(!clocks && allocated == freed);
+	CHECK(!clocks && !live && allocated == freed);
 }
 
 static struct sdma_desc *start(u32 bds, bool cyclic)
@@ -301,9 +336,8 @@ static void check_clear(u32 bds)
 	for (size_t i = 0; i < bds * sizeof(*bd); i++)
 		CHECK(!((unsigned char *)bd)[i]);
 	no_take();
-	free(d->bd);
-	free(d);
-	freed++;
+	sdma_free_bd(d);
+	kfree(d);
 }
 
 static void alternate(void)
@@ -334,6 +368,110 @@ static void alternate(void)
 	CHECK(ch.ssi_ring == two && ch.ssi_ring_four == four);
 	release();
 }
+
+static void configuration(void)
+{
+	struct dma_slave_config config = { 0 };
+
+#if !BASELINE
+	CHECK(!ssi_ring_prealloc);
+#endif
+	for (unsigned int mask = 0; mask < (BASELINE ? 16u : 32u); mask++) {
+		unsigned int before = attempts;
+		bool on_board = mask & 1, ssi = mask & 2, cache = mask & 4;
+		bool four = mask & 8, prealloc = mask & 16;
+		bool reserve = on_board && ssi && cache && prealloc;
+		unsigned int count = reserve ? 1 + four : 0;
+
+		ssi_ring_cache = cache;
+		ssi_four_period_cache = four;
+#if !BASELINE
+		ssi_ring_prealloc = prealloc;
+#endif
+		open_channel(on_board, ssi);
+		events = 0;
+		ch.event_id0 = driver_data.num_events;
+		CHECK(sdma_config(chan, &config) == -EINVAL && !events && attempts == before);
+		ch.event_id0 = 0;
+		ch.event_id1 = driver_data.num_events;
+		CHECK(sdma_config(chan, &config) == -EINVAL && attempts == before);
+		events = 0;
+		ch.event_id1 = 1;
+		CHECK(!sdma_config(chan, &config) && events == 2);
+		CHECK(!!ch.ssi_ring == reserve && !!ch.ssi_ring_four == (reserve && four));
+		CHECK(!sdma_config(chan, &config) && events == 4);
+		CHECK(attempts == before + count && !ch.desc && !ch.ring_stopped);
+		release(); /* No START. Both unused allocations must be released. */
+	}
+}
+
+#if !BASELINE
+static void reserve_checks(void)
+{
+	struct dma_slave_config config = { 0 };
+	unsigned int before;
+
+	ssi_ring_cache = ssi_ring_prealloc = true;
+	ssi_four_period_cache = false;
+	for (enum fault failure = FAIL_DESC; failure <= FAIL_BD; failure++) {
+		open_channel(true, true);
+		before = attempts;
+		injection = failure;
+		CHECK(!sdma_config(chan, &config) && attempts == before + 1);
+		CHECK(!ch.ssi_ring && !ch.ssi_ring_four && !live);
+		/* The ordinary START allocation must still recover. */
+		injection = NORMAL;
+		struct sdma_desc *d = start(2, true);
+		stop(true);
+		CHECK(start(2, true) == d && attempts == before + 2);
+		stop(true);
+		release();
+	}
+
+	open_channel(true, true);
+	for (enum fault race = RACE_SLOT; race <= RACE_DRAIN; race++) {
+		injection = race;
+		before = attempts;
+		sdma_reserve_ssi_ring(&ch, 2);
+		CHECK(!ch.vc.lock && !live && allocated == freed && attempts == before + 1);
+		CHECK(ch.ssi_ring == (injection == RACE_SLOT ? &peer : NULL));
+		CHECK(ch.desc == (injection == RACE_ACTIVE ? &peer : NULL));
+		CHECK(ch.ring_stopped == (injection == RACE_DRAIN ? now : 0));
+		/* The same state observed before allocation should skip the request. */
+		sdma_reserve_ssi_ring(&ch, 2);
+		CHECK(attempts == before + 1);
+		ch.desc = ch.ssi_ring = NULL;
+		ch.ring_stopped = 0;
+	}
+	injection = NORMAL;
+	before = attempts;
+	sdma_reserve_ssi_ring(&ch, 3);
+	CHECK(attempts == before);
+	CHECK(!sdma_config(chan, &config) && ch.ssi_ring && !ch.ssi_ring_four);
+	struct sdma_desc *two = ch.ssi_ring;
+	start(3, true);
+	stop(false);
+	CHECK(ch.ssi_ring == two && attempts == before + 2);
+	CHECK(start(2, true) == two && attempts == before + 2);
+	stop(true);
+	release();
+
+	ssi_four_period_cache = true;
+	open_channel(true, true);
+	before = attempts;
+	CHECK(!sdma_config(chan, &config));
+	two = ch.ssi_ring;
+	struct sdma_desc *four = ch.ssi_ring_four;
+	CHECK(two && four && two != four);
+	CHECK(start(4, true) == four);
+	stop(true);
+	CHECK(start(2, true) == two);
+	stop(true);
+	CHECK(start(4, true) == four && attempts == before + 2);
+	stop(true);
+	release();
+}
+#endif
 
 int main(void)
 {
@@ -376,6 +514,11 @@ int main(void)
 		open_channel(true, true);
 		alternate();
 	}
+	ssi_local_timer = false;
+	configuration();
+#if !BASELINE
+	reserve_checks();
+#endif
 	printf("SDMA ring checks passed, %u allocations, %u releases, %u IRQ barriers\n",
 	       allocated, freed, irqs);
 	return 0;
