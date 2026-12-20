@@ -1,0 +1,296 @@
+From: sp16 <sp16@localhost>
+Subject: gpu: ipu-v3: optionally keep a running boot display until user space releases it
+
+A kernel started by kexec from the stock SP-16 kernel finds IPU1 still scanning out the picture the stock side left
+(the boot menu's splash). ipu_probe() resets the IPU (device_reset + IPU_MEM_RST) at about 0.15 s, so the panel goes
+black and stays black until the first modeset, which without fbcon is the first program that draws (~1.8 s on the
+unit): the user sees splash, black, splash again.
+
+With imx_ipu_v3.boot_display_hold_ms=N (0 = off, the default: nothing changes) and a display that runs when the IPU
+is probed (IPU clock on, IPU_CONF DC_EN and DI0_EN or DI1_EN set), the first probe holds every clock that runs now
+of the IPU and of the encoders on its ports (and their parent nodes: the LDB), so "clk: Disabling unused clocks"
+leaves the display path on, and returns -EPROBE_DEFER. Nothing is written to the IPU. The hold ends when user space
+writes 0 to /sys/module/imx_ipu_v3/parameters/boot_display_hold_ms (the init does that right before it draws), or
+N ms after it started; then the normal probe runs (reset included), the DRM device and fb0 appear, and the held
+clocks are given back at the end of the probe.
+
+Not handled: the memory of the old picture is not reserved, so the kernel may reuse it while it is shown; keep N
+short.
+
+--- a/drivers/gpu/ipu-v3/ipu-common.c	2026-12-20 09:52:02
++++ b/drivers/gpu/ipu-v3/ipu-common.c	2026-12-20 09:52:02
+@@ -14,12 +14,16 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/of_clk.h>
+ #include <linux/list.h>
+ #include <linux/irq.h>
+ #include <linux/irqchip/chained_irq.h>
+ #include <linux/irqdomain.h>
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
+ 
+ #include <drm/drm_fourcc.h>
+ 
+@@ -1302,7 +1306,217 @@
+ 			ipu_cm_read(ipu, IPU_INT_CTRL(i)));
+ }
+ EXPORT_SYMBOL_GPL(ipu_dump);
++
++/*
++ * Keep the boot display.
++ *
++ * A kernel started by kexec (or by a boot loader that shows a picture) finds
++ * the IPU already scanning out. The probe below resets the IPU, so that
++ * picture is gone at once and the panel stays black until the first modeset,
++ * which without fbcon is the first program that draws.
++ *
++ * With imx_ipu_v3.boot_display_hold_ms=N (off by default) and a display that
++ * is running at probe time, the first probe holds the running clocks of the IPU
++ * and of the devices on its ports (so "clk: Disabling unused clocks" leaves
++ * them on) and defers. The IPU keeps showing what it showed. The hold ends when
++ * user space writes 0 to /sys/module/imx_ipu_v3/parameters/boot_display_hold_ms
++ * (best right before it draws), or after N ms at the latest; then the normal
++ * probe runs (reset included) and the clocks are given back.
++ *
++ * The memory the old picture lives in is not reserved here: it should be kept
++ * short.
++ */
++static unsigned int boot_display_hold_ms;
++
++static struct {
++	struct mutex lock;
++	struct delayed_work work;
++	struct device *dev;		/* the IPU being held, with a reference */
++	struct clk *clks[16];
++	unsigned int nclks;
++	unsigned long since;		/* jiffies */
++	bool decided;			/* the first probe looked at the display */
++	bool released;
++	bool by_user;
++} boot_hold;
++
++static void ipu_boot_hold_clocks_of(struct device_node *np)
++{
++	int i, j, n = of_clk_get_parent_count(np);
++
++	for (i = 0; i < n && boot_hold.nclks < ARRAY_SIZE(boot_hold.clks); i++) {
++		struct clk *clk = of_clk_get(np, i);
++		bool dup = false;
++
++		if (IS_ERR(clk))
++			continue;
++		for (j = 0; j < boot_hold.nclks; j++)
++			dup |= clk_is_match(clk, boot_hold.clks[j]);
++		/* only clocks that run now: nothing is switched on */
++		if (dup || !__clk_is_enabled(clk) || clk_prepare_enable(clk)) {
++			clk_put(clk);
++			continue;
++		}
++		boot_hold.clks[boot_hold.nclks++] = clk;
++	}
++}
++
++/* the IPU's clocks, and those of the encoders on its ports and their parents */
++static void ipu_boot_hold_clocks(struct device_node *np)
++{
++	struct device_node *ep;
++
++	ipu_boot_hold_clocks_of(np);
++	for_each_endpoint_of_node(np, ep) {
++		struct device_node *remote = of_graph_get_remote_port_parent(ep);
++		struct device_node *parent;
++
++		if (!remote)
++			continue;
++		if (of_device_is_available(remote)) {
++			ipu_boot_hold_clocks_of(remote);
++			parent = of_get_parent(remote);
++			if (parent) {
++				if (of_device_is_available(parent))
++					ipu_boot_hold_clocks_of(parent);
++				of_node_put(parent);
++			}
++		}
++		of_node_put(remote);
++	}
++}
++
++static void ipu_boot_hold_drop(struct device *dev)
++{
++	struct clk *clks[ARRAY_SIZE(boot_hold.clks)];
++	unsigned int i, n = 0;
++	bool held = false;
++
++	mutex_lock(&boot_hold.lock);
++	if (boot_hold.dev && boot_hold.dev == dev) {
++		held = true;
++		n = boot_hold.nclks;
++		memcpy(clks, boot_hold.clks, sizeof(clks[0]) * n);
++		boot_hold.nclks = 0;
++		boot_hold.dev = NULL;
++		boot_hold.released = true;
++	}
++	mutex_unlock(&boot_hold.lock);
++	if (!held)
++		return;
++	cancel_delayed_work(&boot_hold.work);
++	for (i = 0; i < n; i++) {
++		clk_disable_unprepare(clks[i]);
++		clk_put(clks[i]);
++	}
++	put_device(dev);
++}
++
++static void ipu_boot_hold_release(struct work_struct *work)
++{
++	struct device *dev;
++	bool by_user;
+ 
++	mutex_lock(&boot_hold.lock);
++	dev = boot_hold.released ? NULL : boot_hold.dev;
++	if (dev)
++		get_device(dev);
++	boot_hold.released = true;
++	by_user = boot_hold.by_user;
++	mutex_unlock(&boot_hold.lock);
++	if (!dev)
++		return;
++
++	dev_info(dev, "boot display released after %u ms (%s)\n",
++		 jiffies_to_msecs(jiffies - boot_hold.since),
++		 by_user ? "user space" : "time-out");
++	if (device_attach(dev) < 0)
++		dev_err(dev, "probe after the boot display hold failed\n");
++	/* a no-op when the probe has already given the clocks back */
++	ipu_boot_hold_drop(dev);
++	put_device(dev);
++}
++
++static int ipu_boot_hold_ms_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_uint(val, kp);
++
++	if (ret)
++		return ret;
++	/* boot_hold.dev is only set once a probe held the display (never while
++	 * the command line is parsed), so the work is set up by then */
++	if (!READ_ONCE(boot_display_hold_ms) && READ_ONCE(boot_hold.dev)) {
++		WRITE_ONCE(boot_hold.by_user, true);
++		mod_delayed_work(system_wq, &boot_hold.work, 0);
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops ipu_boot_hold_ms_ops = {
++	.set = ipu_boot_hold_ms_set,
++	.get = param_get_uint,
++};
++module_param_cb(boot_display_hold_ms, &ipu_boot_hold_ms_ops,
++		&boot_display_hold_ms, 0644);
++MODULE_PARM_DESC(boot_display_hold_ms,
++		 "Keep a running boot display until 0 is written here, at most this many ms (0 = off)");
++
++/* true while this IPU's probe has to wait for the release */
++static bool ipu_boot_hold_pending(struct device *dev)
++{
++	bool pending;
++
++	mutex_lock(&boot_hold.lock);
++	pending = boot_hold.dev == dev && !boot_hold.released;
++	mutex_unlock(&boot_hold.lock);
++	return pending;
++}
++
++/* -EPROBE_DEFER: the display runs and is held now */
++static int ipu_boot_hold_start(struct platform_device *pdev,
++			       struct ipu_soc *ipu)
++{
++	unsigned int ms = READ_ONCE(boot_display_hold_ms);
++	int ret = 0;
++	u32 conf;
++
++	if (!ms)
++		return 0;
++	mutex_lock(&boot_hold.lock);
++	if (boot_hold.decided)
++		goto out;
++	boot_hold.decided = true;
++	/* a gated IPU clock: nothing runs, and its registers must not be read */
++	if (!__clk_is_enabled(ipu->clk)) {
++		dev_info(&pdev->dev, "boot display not running: not held\n");
++		goto out;
++	}
++	ipu_boot_hold_clocks(pdev->dev.of_node);
++	conf = readl(ipu->cm_reg + IPU_CONF);
++	if (!(conf & IPU_CONF_DC_EN) ||
++	    !(conf & (IPU_CONF_DI0_EN | IPU_CONF_DI1_EN))) {
++		unsigned int i;
++
++		for (i = 0; i < boot_hold.nclks; i++) {
++			clk_disable_unprepare(boot_hold.clks[i]);
++			clk_put(boot_hold.clks[i]);
++		}
++		boot_hold.nclks = 0;
++		dev_info(&pdev->dev, "boot display not running (IPU_CONF 0x%08x): not held\n",
++			 conf);
++		goto out;
++	}
++	boot_hold.dev = get_device(&pdev->dev);
++	boot_hold.since = jiffies;
++	schedule_delayed_work(&boot_hold.work, msecs_to_jiffies(ms));
++	dev_info(&pdev->dev, "keeping the boot display (IPU_CONF 0x%08x, %u clocks) until released, at most %u ms\n",
++		 conf, boot_hold.nclks, ms);
++	ret = -EPROBE_DEFER;
++out:
++	mutex_unlock(&boot_hold.lock);
++	return ret;
++}
++
+ static int ipu_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *np = pdev->dev.of_node;
+@@ -1326,6 +1540,9 @@
+ 	if (!res || irq_sync < 0 || irq_err < 0)
+ 		return -ENODEV;
+ 
++	if (ipu_boot_hold_pending(&pdev->dev))
++		return -EPROBE_DEFER;
++
+ 	ipu_base = res->start;
+ 
+ 	ipu = devm_kzalloc(&pdev->dev, sizeof(*ipu), GFP_KERNEL);
+@@ -1396,6 +1613,10 @@
+ 		return ret;
+ 	}
+ 
++	ret = ipu_boot_hold_start(pdev, ipu);
++	if (ret)
++		return ret;
++
+ 	platform_set_drvdata(pdev, ipu);
+ 
+ 	ret = clk_prepare_enable(ipu->clk);
+@@ -1438,6 +1659,9 @@
+ 
+ 	dev_info(&pdev->dev, "%s probed\n", devtype->name);
+ 
++	/* the IPU runs its own clocks now */
++	ipu_boot_hold_drop(&pdev->dev);
++
+ 	return 0;
+ 
+ failed_add_clients:
+@@ -1480,6 +1704,8 @@
+ 
+ static int __init imx_ipu_init(void)
+ {
++	mutex_init(&boot_hold.lock);
++	INIT_DELAYED_WORK(&boot_hold.work, ipu_boot_hold_release);
+ 	return platform_register_drivers(drivers, ARRAY_SIZE(drivers));
+ }
+ module_init(imx_ipu_init);
