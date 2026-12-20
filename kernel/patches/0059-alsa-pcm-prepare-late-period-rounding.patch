@@ -1,0 +1,65 @@
+Subject: ALSA: pcm: prepare exact rounding for late period interrupts
+
+When a period notification is late or the position is partial, the
+ARM code takes a variable-time division while holding the PCM lock.
+Keep the single-period shortcut and prepare the exact period divisor
+with the buffer divisor at hardware setup. Use it only for matching
+32-bit stream geometry, retaining the original calculation otherwise.
+
+Round only the interrupt accounting cursor. Do not change the reported
+position, boundary handling, timestamp or XRUN detection.
+
+---
+--- a/include/sound/pcm.h
++++ b/include/sound/pcm.h
+@@ -457,6 +457,8 @@
+ 	/* Exact application offset for the configured ring length. */
+ 	snd_pcm_uframes_t xfer_buffer_size;
+ 	struct reciprocal_value xfer_recip;
++	snd_pcm_uframes_t irq_period_size;
++	struct reciprocal_value irq_period_recip;
+ #endif
+ };
+ 
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -835,6 +835,9 @@
+ 	runtime->periods = params_periods(params);
+ 	runtime->buffer_size = params_buffer_size(params);
+ #if BITS_PER_LONG == 32
++	runtime->irq_period_size = runtime->period_size;
++	if (runtime->period_size)
++		runtime->irq_period_recip = reciprocal_value(runtime->period_size);
+ 	runtime->xfer_buffer_size = runtime->buffer_size;
+ 	if (runtime->buffer_size)
+ 		runtime->xfer_recip = reciprocal_value(runtime->buffer_size);
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -287,6 +287,18 @@
+ 	runtime->driver_tstamp = driver_tstamp;
+ }
+ 
++/* Round advances to whole periods after partial or delayed interrupts. */
++static inline snd_pcm_uframes_t pcm_whole_periods(struct snd_pcm_runtime *runtime,
++						  snd_pcm_uframes_t delta)
++{
++#if BITS_PER_LONG == 32
++	if (likely(runtime->irq_period_size == runtime->period_size))
++		return reciprocal_divide(delta, runtime->irq_period_recip) *
++			runtime->period_size;
++#endif
++	return delta - delta % runtime->period_size;
++}
++
+ static int snd_pcm_update_hw_ptr0(struct snd_pcm_substream *substream,
+ 				  unsigned int in_interrupt)
+ {
+@@ -481,7 +493,7 @@
+ 		if (delta < 0)
+ 			delta += runtime->boundary;
+ 		if (delta != runtime->period_size)
+-			delta -= (snd_pcm_uframes_t)delta % runtime->period_size;
++			delta = pcm_whole_periods(runtime, delta);
+ 		runtime->hw_ptr_interrupt += delta;
+ 		if (runtime->hw_ptr_interrupt >= runtime->boundary)
+ 			runtime->hw_ptr_interrupt -= runtime->boundary;
