@@ -18,6 +18,7 @@
 0020-spi-imx-respect-pio-only-dt.patch
 0010-serial-imx-low-latency-rx-trigger.patch
 0039-thermal-imx-balance-tempmon-runtime-pm.patch
+0065-pm-sp16-optional-unbound-workers.patch
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0022-asoc-imx-sp16-enforce-wire-geometry.patch
 0023-arm-init-static-keys-before-early-irq-options.patch
