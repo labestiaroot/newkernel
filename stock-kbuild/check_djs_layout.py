@@ -160,6 +160,18 @@ def build_dimensions(directory, ram_start, limit):
     if (prop(memory, "device_type") != "memory"
             or prop(memory, "reg", "x").split() != [f"{ram_start:x}", f"{RAM_BYTES:x}"]):
         raise ValueError("unexpected DJS memory declaration")
+    # ARM fdt_check_mem_start can override the PC-derived base on these trees.
+    def entries(node, flag):
+        result = subprocess.run(["fdtget", flag, str(dtb.resolve()), node],
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise ValueError(f"cannot list DTB entries at {node}")
+        return result.stdout.splitlines()
+
+    if ("linux,usable-memory" in entries(memory, "-p")
+            or ("chosen" in entries("/", "-l")
+                and "linux,usable-memory-range" in entries("/chosen", "-p"))):
+        raise ValueError("unexpected usable memory override")
     emmc = prop("/aliases", "mmc0")
     if not emmc.startswith("/") or not emmc.endswith("/mmc@2198000") or prop(emmc, "status") != "disabled":
         raise ValueError("expected disabled DJS eMMC")
@@ -193,12 +205,23 @@ def zimage_kernel_bytes(data, limit):
     endian, ext, table = struct.unpack_from("<III", data, limit("ZIMAGE_ENDIAN_OFF"))
     if endian != limit("ZIMAGE_ENDIAN_LE") or ext != limit("ZIMAGE_EXT_MAGIC"):
         raise ValueError("zImage has no size table")
-    if table % 4 or table + limit("ZIMAGE_TABLE_BYTES") > len(data):
+    table_end = table + limit("ZIMAGE_TABLE_BYTES")
+    if table % 4 or table < limit("ZIMAGE_TABLE_OFF") + 4 or table_end > len(data):
         raise ValueError("zImage size table out of range")
-    count, tag, piggy, bss = struct.unpack_from("<IIII", data, table)
-    if count < 6 or tag != limit("ZIMAGE_KRNL_SIZE") or piggy + 4 > len(data):
+    count, tag, piggy, bss, text, heap = struct.unpack_from("<6I", data, table)
+    if (count * 4 != limit("ZIMAGE_TABLE_BYTES") or tag != limit("ZIMAGE_KRNL_SIZE")
+            or piggy < table_end or piggy + 4 > len(data)):
         raise ValueError("unexpected zImage size table")
-    return struct.unpack_from("<I", data, piggy)[0] + bss
+    # The stock map check uses this exact output address.
+    if text != limit("DDR3_MIN_LOAD_ADDR") - limit("STOCK_PHYS_OFFSET"):
+        raise ValueError("unexpected kernel text offset")
+    # ARM 6.12 reserves MALLOC_SIZE above its stack. Keep the rest of the pad free.
+    if heap != 64 * 1024 or heap >= limit("ZIMAGE_BSS_PAD_BYTES"):
+        raise ValueError("invalid decompressor heap")
+    image = struct.unpack_from("<I", data, piggy)[0]
+    if not image or image + bss > 0xffffffff:
+        raise ValueError("invalid kernel span")
+    return image + bss
 
 
 def loader_limits():
