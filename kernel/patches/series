@@ -46,6 +46,7 @@
 0052-usb-gadget-s1r72v27-iso-in-rearm-stats.patch
 0053-usb-gadget-u_audio-compare-scaled-residue.patch
 0054-alsa-pcm-prepare-transfer-divisor.patch
+0071-alsa-pcm-propagate-drain-start-failures.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
 0057-usb-gadget-u_audio-factor-iso-interval.patch
