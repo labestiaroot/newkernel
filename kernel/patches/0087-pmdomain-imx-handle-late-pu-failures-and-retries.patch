@@ -13,15 +13,17 @@ devres handle with an outstanding enable loses this ownership.
 ---
 --- a/drivers/pmdomain/imx/gpc.c
 +++ b/drivers/pmdomain/imx/gpc.c
-@@ -62,6 +62,7 @@
+@@ -62,7 +62,9 @@
  	signed char cntr_pdn_bit;
  	unsigned int ipg_rate_mhz;
  	bool stock_gating;
 +	bool supply_held;
  	struct imx_pm_domain_stats *stats;
++	struct dentry *stats_file;
  };
  
-@@ -119,8 +120,17 @@
+ static inline struct imx_pm_domain *
+@@ -119,8 +121,17 @@
  		}
  	}
  
@@ -41,19 +43,22 @@ devres handle with an outstanding enable loses this ownership.
  
  	if (pd->stats) {
  		struct imx_pm_domain_stats *st = pd->stats;
-@@ -143,40 +153,56 @@
+@@ -141,42 +152,59 @@
+ {
+ 	struct imx_pm_domain *pd = to_imx_pm_domain(genpd);
  	u64 t0 = ktime_get_ns();
- 	int i, ret;
+-	int i, ret;
++	int enabled, i, ret;
  	u32 val, req;
--
+ 
 -	if (pd->supply) {
-+	int enabled;
-+
 +	req = BIT(pd->cntr_pdn_bit + 1);
 +	if (pd->stock_gating && pd->supply_held) {
-+		/* A previous request may still be in flight. */
++		/* A previous power-up or rollback may still be in flight. */
++		u32 busy = req | BIT(pd->cntr_pdn_bit);
++
 +		ret = regmap_read_poll_timeout(pd->regmap, GPC_CNTR, val,
-+					       !(val & req), 1, 50);
++					       !(val & busy), 1, 50);
 +		if (ret)
 +			return ret;
 +	} else if (pd->supply) {
@@ -120,7 +125,7 @@ devres handle with an outstanding enable loses this ownership.
  
  	if (pd->stats) {
  		struct imx_pm_domain_stats *st = pd->stats;
-@@ -267,19 +293,40 @@
+@@ -267,19 +295,40 @@
  		clk_put(domain->clk[i]);
  }
  
@@ -171,7 +176,7 @@ devres handle with an outstanding enable loses this ownership.
  }
  
  static int imx_pgc_power_domain_probe(struct platform_device *pdev)
-@@ -313,7 +360,9 @@
+@@ -313,7 +362,9 @@
  	}
  
  	if (IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
@@ -182,7 +187,17 @@ devres handle with an outstanding enable loses this ownership.
  		ret = of_genpd_add_provider_simple(dev->of_node, &domain->base);
  		if (ret)
  			goto genpd_err;
-@@ -332,8 +381,15 @@
+@@ -323,7 +374,8 @@
+ 		char name[40];
+ 
+ 		snprintf(name, sizeof(name), "pioneer_%s_stats", domain->base.name);
+-		debugfs_create_file(name, 0444, NULL, domain, &imx_pgc_stats_fops);
++		domain->stats_file = debugfs_create_file(name, 0444, NULL, domain,
++							&imx_pgc_stats_fops);
+ 	}
+ 
+ 	device_link_add(dev, dev->parent, DL_FLAG_AUTOREMOVE_CONSUMER);
+@@ -332,8 +384,15 @@
  
  genpd_err:
  	pm_genpd_remove(&domain->base);
@@ -198,7 +213,14 @@ devres handle with an outstanding enable loses this ownership.
  
  	return ret;
  }
-@@ -347,6 +403,7 @@
+@@ -342,11 +401,14 @@
+ {
+ 	struct imx_pm_domain *domain = pdev->dev.platform_data;
+ 
++	debugfs_remove(domain->stats_file);
++	domain->stats_file = NULL;
+ 	if (IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
+ 		of_genpd_del_provider(pdev->dev.of_node);
  		pm_genpd_remove(&domain->base);
  		imx_pgc_put_clocks(domain);
  	}
