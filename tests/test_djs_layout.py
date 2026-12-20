@@ -43,12 +43,14 @@ def snapshot(root: Path) -> dict[str, str]:
     }
 
 
-def run_check(tool: Path, root: Path, report: str, *args: str) -> subprocess.CompletedProcess[str]:
-    capture = root / "memory.txt"
-    capture.write_bytes(report.encode("ascii"))
+def run_check(tool: Path, root: Path, report: str | None, *args: str) -> subprocess.CompletedProcess[str]:
+    if report is not None:
+        capture = root / "memory.txt"
+        capture.write_bytes(report.encode("ascii"))
+        args = (str(capture), *args)
     before = snapshot(root)
     proc = subprocess.run(
-        [sys.executable, "-B", str(tool), str(capture), *args],
+        [sys.executable, "-B", str(tool), *args],
         cwd=root, text=True, capture_output=True, check=False,
     )
     if snapshot(root) != before:
@@ -56,6 +58,22 @@ def run_check(tool: Path, root: Path, report: str, *args: str) -> subprocess.Com
     if "Traceback" in proc.stderr:
         raise AssertionError(proc.stderr)
     return proc
+
+
+def make_build(root: Path) -> Path:
+    boot = root / "arch/arm/boot"
+    dtb = boot / "dts/nxp/imx/imx6q-djs1000.dtb"
+    dtb.parent.mkdir(parents=True)
+    compile_dtb(DTS_PATH.with_name(dtb.with_suffix(".dts").name), dtb)
+    system_map = root / "System.map"
+    system_map.write_bytes(b"c0008000 T _text\nc1408000 B _end\n")
+    image = boot / "Image"
+    image.write_bytes(bytes(PAGE))
+    payload = bytearray(PAGE)
+    struct.pack_into("<III", payload, 36, 0x016F2818, 0, len(payload))
+    compressed = boot / "zImage"
+    compressed.write_bytes(payload)
+    return dtb
 
 
 class TestDjsShutdown(unittest.TestCase):
@@ -147,18 +165,10 @@ class TestDjsLayout(unittest.TestCase):
     def test_build_artifacts_and_kernel_footprint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            boot = root / "arch/arm/boot"
-            dtb = boot / "dts/nxp/imx/imx6q-djs1000.dtb"
-            dtb.parent.mkdir(parents=True)
-            compile_dtb(DTS_PATH.with_name(dtb.with_suffix(".dts").name), dtb)
+            make_build(root)
             system_map = root / "System.map"
-            system_map.write_bytes(b"c0008000 T _text\nc1408000 B _end\n")
-            image = boot / "Image"
-            image.write_bytes(bytes(PAGE))
-            payload = bytearray(PAGE)
-            struct.pack_into("<III", payload, 36, 0x016F2818, 0, len(payload))
-            compressed = boot / "zImage"
-            compressed.write_bytes(payload)
+            compressed = root / "arch/arm/boot/zImage"
+            payload = bytearray(compressed.read_bytes())
 
             def check(fits: bool, *extra: str) -> None:
                 proc = run_check(CHECK, root, REPORT, "--build-dir", str(root), *extra)
@@ -179,3 +189,40 @@ class TestDjsLayout(unittest.TestCase):
                 with self.subTest(end=end):
                     system_map.write_bytes(b"c0008000 T _text\n" + end + b" B _end\n")
                     check(False)
+
+    @unittest.skipUnless(shutil.which("fdtget"), "fdtget not available")
+    def test_measurements_are_report_free_and_replayable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dtb = make_build(root)
+            args = ("--measure-build", str(root))
+            proc = run_check(CHECK, root, None, *args)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(
+                proc.stdout,
+                f"--image-bytes {PAGE} --dtb-bytes {dtb.stat().st_size} --kernel-bytes {20 * MIB}\n",
+            )
+            replay = run_check(CHECK, root, REPORT, *proc.stdout.split())
+            self.assertEqual(replay.returncode, 0, msg=replay.stderr)
+            self.assertNotEqual(run_check(CHECK, root, REPORT, *args).returncode, 0)
+            for option in ("--image-bytes", "--dtb-bytes", "--kernel-bytes", "--initrd-bytes", "--build-dir"):
+                with self.subTest(option=option):
+                    value = str(root) if option == "--build-dir" else str(PAGE)
+                    mixed = run_check(CHECK, root, None, *args, option, value)
+                    self.assertNotEqual(mixed.returncode, 0)
+
+    @unittest.skipUnless(shutil.which("fdtget") and shutil.which("fdtput"), "FDT tools not available")
+    def test_both_build_modes_reject_enabled_or_reversed_usb_ports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dtb = make_build(root)
+            original = dtb.read_bytes()
+            for address, wrong_role in (("2184000", "host"), ("2184200", "peripheral")):
+                node = f"/soc/bus@2100000/usb@{address}"
+                for prop, value in (("status", "okay"), ("dr_mode", wrong_role)):
+                    dtb.write_bytes(original)
+                    subprocess.run(["fdtput", "-t", "s", str(dtb), node, prop, value], check=True)
+                    for mode, report in (("--measure-build", None), ("--build-dir", REPORT)):
+                        with self.subTest(node=node, prop=prop, mode=mode):
+                            proc = run_check(CHECK, root, report, mode, str(root))
+                            self.assertNotEqual(proc.returncode, 0)
