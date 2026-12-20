@@ -55,7 +55,7 @@ cat > "$T/s/sp16boot/apps/demo/run.sh" <<'EOF'
 #!/bin/sh
 echo "QEMU_DEMO_APP_RUNNING args=$*" > /dev/console
 { echo "args=$*"; env | grep -E '^(BOOTMENU_|HOME=|DEMO_WHERE=)' | sort; } > "$HOME/env.txt"
-sleep 20   # the network and the test-device services start in the background
+sleep 12
 if grep -q 'sp16_dev=[a-z,]*http' /proc/cmdline; then
     { echo "QEMU_DEMO_HTTP_BEGIN"; wget -q -O - http://127.0.0.1:8080/cgi-bin/status; echo; echo "QEMU_DEMO_HTTP_END"; } > /dev/console 2>&1
     ps > /dev/console 2>&1

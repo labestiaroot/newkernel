@@ -423,5 +423,22 @@ else
     echo "note: no C compiler ($CC): sp16-splash / sp16-wdog checks skipped"
 fi
 
+# the udhcpc event script: its first deconfig keeps the init's early address
+# (sp16_ip= on eth0 before the app), flushes anything else; bound replaces it
+U=$(mktemp -d)
+printf '#!/bin/sh\necho "ip $*" >> "$U_LOG"\n[ "$1 $2 $3" = "-4 addr show" ] && cat "$U_SHOW" 2>/dev/null\nexit 0\n' > "$U/ip"
+chmod 755 "$U/ip"
+udh() { env U_LOG="$U/log" U_SHOW="$U/show" SP16_IP_CMD="$U/ip" interface=eth0 "$@" sh "$HERE/sp16-udhcpc.sh" deconfig > /dev/null 2>&1; }
+echo "    inet 192.0.2.7/24 brd 192.0.2.255 scope global eth0" > "$U/show"
+: > "$U/log"; udh SP16_EARLY_CIDR=192.0.2.7/24
+check "udhcpc deconfig: the early address is kept (no flush)" no "$(grep -q 'addr flush' "$U/log" && echo yes || echo no)"
+: > "$U/log"; udh SP16_EARLY_CIDR=198.51.100.9/24
+check "udhcpc deconfig: another address is flushed" yes "$(grep -q 'addr flush dev eth0' "$U/log" && echo yes || echo no)"
+: > "$U/log"; udh SP16_EARLY_CIDR=
+check "udhcpc deconfig: no early address: flushed as before" yes "$(grep -q 'addr flush dev eth0' "$U/log" && echo yes || echo no)"
+: > "$U/log"; env U_LOG="$U/log" SP16_IP_CMD="$U/ip" interface=eth0 ip=192.0.2.8 mask=24 SP16_EARLY_CIDR=192.0.2.7/24 sh "$HERE/sp16-udhcpc.sh" bound > /dev/null 2>&1
+check "udhcpc bound: the lease replaces the early address" "ip addr flush dev eth0|ip addr add 192.0.2.8/24 dev eth0" "$(head -n 2 "$U/log" | tr '\n' '|' | sed 's/|$//')"
+rm -r "$U"
+
 echo "selftest-init612: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

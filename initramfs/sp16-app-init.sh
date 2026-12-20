@@ -92,6 +92,7 @@ APP_PID=""
 NET_DONE=0
 NET_BG=0           # 1: net_up runs as a background job (no fb0 band from it)
 NET_PID=""         # that job
+EARLY_CIDR=""      # sp16_ip= put on eth0 before the app (net_early)
 FINISHING=0
 DEADLINE_ARMED=0
 APP_STUCK=0
@@ -508,8 +509,10 @@ net_early() {
     "$IP_CMD" link set lo up 2>/dev/null
     "$IP_CMD" link set eth0 up 2>/dev/null
     "$IP_CMD" addr flush dev eth0 2>/dev/null
-    "$IP_CMD" addr add "$ne_cidr" dev eth0 2>/dev/null &&
+    if "$IP_CMD" addr add "$ne_cidr" dev eth0 2>/dev/null; then
+        EARLY_CIDR=$ne_cidr     # sp16-udhcpc.sh keeps it on its first deconfig
         log "SP16_K612_NET_EARLY: eth0 by sp16_ip until DHCP answers"
+    fi
 }
 net_up() {
     NET_DONE=1
@@ -532,7 +535,7 @@ net_up() {
     nu_how=""
     if [ "$nu_c" = 1 ] && command -v udhcpc >/dev/null 2>&1 && [ -x "$UDHCPC_SCRIPT" ]; then
         # -n: give up after 3 tries; with a lease it goes to the background and renews
-        if udhcpc -i eth0 -n -t 3 -T 2 -p "$RUN/udhcpc.pid" -s "$UDHCPC_SCRIPT" >> "$INIT_LOG" 2>&1; then
+        if SP16_EARLY_CIDR=$EARLY_CIDR udhcpc -i eth0 -n -t 3 -T 2 -p "$RUN/udhcpc.pid" -s "$UDHCPC_SCRIPT" >> "$INIT_LOG" 2>&1; then
             nu_how=dhcp
         fi
     fi
