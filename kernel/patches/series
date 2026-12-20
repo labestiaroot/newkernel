@@ -51,3 +51,4 @@
 0057-usb-gadget-u_audio-factor-iso-interval.patch
 0058-alsa-pcm-hoist-plane-stride-out-of-copy.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
+0060-alsa-pcm-inline-transfer-iterator-setup.patch
