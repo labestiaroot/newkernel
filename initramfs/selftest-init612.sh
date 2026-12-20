@@ -164,6 +164,10 @@ check "happy: http cgi staged" yes "$([ -x "$C/run/www/cgi-bin/status" ] && echo
 check "happy: no tmp files left" "" "$(find "$C/vol" -name '*.tmp')"
 check "happy: sysrq b written (fake /proc)" b "$(cat "$C/proc/sysrq-trigger" 2>/dev/null)"
 check "happy: cache flush before the restart" "fsync $C/vol|reboot" "$(grep -E '^(fsync|reboot)' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
+check "happy: the app start does not wait for the network (background job logged before APP_START)" yes \
+    "$(awk '/SP16_K612_NET_BG/ { b = NR } /SP16_K612_APP_START/ { a = NR } END { print (b && a && b < a) ? "yes" : "no" }' "$C/out.log")"
+check "happy: session ssh keys added after dropbear (same background job)" yes \
+    "$(awk '/SP16_K612_SSH:/ { d = NR } /session ssh keys added|the session.s ssh keys|no ssh\/authorized_keys/ { k = NR } END { print (d && k && d < k) ? "yes" : "no" }' "$C/out.log")"
 for m in SP16_K612_INIT SP16_K612_APPINI SP16_K612_APP_START SP16_K612_BOOTS_RESET SP16_K612_APP_EXIT SP16_K612_NEXT SP16_K612_RESTART SP16_K612_SYSRQ_B SP16_K612_REBOOT_F; do
     grep -q "$m" "$C/out.log" && ok || bad "happy: marker $m missing"
 done
@@ -201,7 +205,9 @@ printf 'name=Demo\nexe=quit\nkernel=6.12\n' > "$S/apps/demo/app.ini"
 printf '#!/bin/sh\nexit 0\n' > "$S/apps/demo/quit"; chmod 755 "$S/apps/demo/quit"
 rc=$(run_case)
 check "devquiet: exit" 0 "$rc"
-check "devquiet: progress bands 4 and 5 while starting" "4|5" "$(sed -n 's/^--band \([0-9a-z]*\) .*/\1/p' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
+# band 5 (ssh up) is not painted: the network runs in the background and the
+# app may already own the screen (a band on fb0 comes back when a KMS app exits)
+check "devquiet: progress band 4 only while starting (no band from the background network)" "4" "$(sed -n 's/^--band \([0-9a-z]*\) .*/\1/p' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
 check "devquiet: no red band after a normal quit" no "$(grep -q -- '--band err' "$C/calls.log" && echo yes || echo no)"
 check "devquiet: fb0 black" yes "$(fb_black "$C/fb0" && echo yes)"
 check "devquiet: not a failure" no "$(grep -q SP16_K612_APP_FAILED "$C/out.log" && echo yes || echo no)"
