@@ -16,10 +16,11 @@ typedef uint32_t u32;
 struct regmap {
 	u32 reg[REG_SSI_SACCDIS + 1];
 	unsigned int updates, empty, reads, ready, fail_update, fail_read;
-	bool persistent;
+	bool persistent, expect_fast;
 };
 struct fsl_ssi {
 	struct regmap *regs;
+	unsigned char *prefill_base;
 	struct fsl_ssi_regvals regvals[2];
 	struct soc_data { bool offline_config; } *soc;
 	u32 streams, stop_retries, stop_errors;
@@ -35,6 +36,7 @@ enum {
 	SNDRV_PCM_TRIGGER_STOP, SNDRV_PCM_TRIGGER_SUSPEND, SNDRV_PCM_TRIGGER_PAUSE_PUSH
 };
 static struct regmap map;
+static unsigned char mmio[REG_SSI_SACCDIS + 1];
 static struct soc_data soc;
 static struct fsl_ssi ssi = { .regs = &map, .soc = &soc, .use_dma = true };
 static struct snd_soc_pcm_runtime pcm = { &ssi };
@@ -82,16 +84,26 @@ static int regmap_write_bits(struct regmap *m, unsigned int reg, u32 bits, u32 v
 	return m->persistent ? -EIO : regmap_update_bits(m, reg, bits, val);
 }
 
-static int regmap_read(struct regmap *m, unsigned int reg, u32 *value)
+static u32 sample_fifo(struct regmap *m, const void *address)
 {
-	CHECK(ssi.trigger_lock && reg == REG_SSI_SFCSR);
+	CHECK(ssi.trigger_lock && m == &map);
 	CHECK(m->reg[REG_SSI_SIER] & SSI_SIER_TDMAE);
 	CHECK(m->reg[REG_SSI_SCR] & SSI_SCR_SSIEN);
 	CHECK(!(m->reg[REG_SSI_SCR] & SSI_SCR_TE));
-	if (++m->reads == m->fail_read)
-		return -EIO;
-	*value = m->reads >= m->ready ? BIT(SSI_SFCSR_TFCNT0_SHIFT) : 0;
-	return 0;
+	m->reads++;
+	/* Assert the route of every sample, including first and final reads. */
+	bool direct = m->expect_fast && m->reads > 1 && m->reads < 100;
+	CHECK(address == (direct ? mmio + REG_SSI_SFCSR : NULL));
+	return m->reads >= m->ready ? BIT(SSI_SFCSR_TFCNT0_SHIFT) : 0;
+}
+
+#define readl(addr) sample_fifo(&map, (addr))
+
+static int regmap_read(struct regmap *m, unsigned int reg, u32 *value)
+{
+	CHECK(reg == REG_SSI_SFCSR);
+	*value = sample_fifo(m, NULL);
+	return m->reads == m->fail_read ? -EIO : 0;
 }
 
 #include <ssi-trigger.h>
@@ -144,8 +156,9 @@ static void check_start(int dir, bool peer)
 	}
 }
 
-static void check_prefill(bool peer, bool strict, unsigned int ready, bool read_error)
+static void check_prefill(bool peer, int cmd, bool require, unsigned int ready, bool read_error)
 {
+	bool strict = require && cmd == SNDRV_PCM_TRIGGER_START;
 	bool timeout = ready > 100 && !read_error;
 	int expected = read_error ? -EIO : (strict && timeout ? -EPIPE : 0);
 	u32 active = peer ? BIT(RX) : 0;
@@ -154,9 +167,10 @@ static void check_prefill(bool peer, bool strict, unsigned int ready, bool read_
 	map = (struct regmap){ .ready = ready, .fail_read = read_error ? ready : 0 };
 	if (peer)
 		CHECK(!start(RX));
-	require_tx_prefill = strict;
+	require_tx_prefill = require;
+	map.expect_fast = strict && ssi.prefill_base;
 	ssi.prefill_attempts = ssi.prefill_max_reads = ssi.prefill_errors = ssi.prefill_timeouts = 0;
-	CHECK(start(TX) == expected);
+	CHECK(fsl_ssi_trigger(&streams[TX], cmd, NULL) == expected);
 	CHECK(map.reads == (timeout ? 100 : ready));
 	CHECK(ssi.prefill_attempts == 1 && ssi.prefill_max_reads == map.reads);
 	CHECK(ssi.prefill_errors == read_error && ssi.prefill_timeouts == timeout);
@@ -166,6 +180,19 @@ static void check_prefill(bool peer, bool strict, unsigned int ready, bool read_
 	if (peer)
 		CHECK(!stop(RX));
 	check_streams(0);
+}
+
+static void prefill_matrix(bool peer, int cmd, bool require)
+{
+	bool direct = ssi.prefill_base && require && cmd == SNDRV_PCM_TRIGGER_START;
+
+	for (unsigned int at = 1; at <= 100; at++) {
+		check_prefill(peer, cmd, require, at, false);
+		/* Only regmap accesses can return a read error. */
+		if (!direct || at == 1 || at == 100)
+			check_prefill(peer, cmd, require, at, true);
+	}
+	check_prefill(peer, cmd, require, 101, false);
 }
 
 static void check_stop(int dir, bool persistent)
@@ -204,12 +231,15 @@ int main(void)
 		for (int peer = 0; peer <= 1; peer++) {
 			check_start(RX, peer);
 			check_start(TX, peer);
-			for (int strict = 0; strict <= 1; strict++) {
-				for (unsigned int at = 1; at <= 100; at++) {
-					check_prefill(peer, strict, at, false);
-					check_prefill(peer, strict, at, true);
+			for (int require = 0; require <= 1; require++) {
+				prefill_matrix(peer, SNDRV_PCM_TRIGGER_START, require);
+				if (FAST_PREFILL) {
+					ssi.prefill_base = mmio;
+					prefill_matrix(peer, SNDRV_PCM_TRIGGER_START, require);
+					prefill_matrix(peer, SNDRV_PCM_TRIGGER_RESUME, require);
+					prefill_matrix(peer, SNDRV_PCM_TRIGGER_PAUSE_RELEASE, require);
+					ssi.prefill_base = NULL;
 				}
-				check_prefill(peer, strict, 101, false);
 			}
 		}
 	}

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run the DMA triggers from a trusted, patched Linux 6.12.120 fsl_ssi.c.
 
-Usage: python3 tests/ssi-trigger.py [--arm] [--baseline] PATH/TO/fsl_ssi.c
+Usage: python3 tests/ssi-trigger.py [--arm] [--baseline] [--fast-prefill] PATH/TO/fsl_ssi.c
+Add --fast-prefill to exercise the mapped FIFO status path as well as regmap.
 Simulated register accesses test sequencing and rollback, not hardware timing.
 """
 import argparse
@@ -31,6 +32,7 @@ def main():
     parser.add_argument("--header", type=Path, help="override the adjacent fsl_ssi.h")
     parser.add_argument("--arm", action="store_true", help="use arm-linux-gnueabihf-gcc and qemu-arm")
     parser.add_argument("--baseline", action="store_true", help="expect one empty online update before 0066")
+    parser.add_argument("--fast-prefill", action="store_true", help="also test a mapped prefill base")
     args = parser.parse_args()
     compiler = ["arm-linux-gnueabihf-gcc", "-static"] if args.arm else ["cc"]
     runner = ["qemu-arm"] if args.arm else []
@@ -46,7 +48,8 @@ def main():
             section(source, "static void fsl_ssi_setup_regvals(") +
             section(source, "static int fsl_ssi_trigger("))
         subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-unused-parameter", f"-DBASELINE={int(args.baseline)}", "-I", root,
+                        "-Wno-unused-parameter", f"-DBASELINE={int(args.baseline)}",
+                        f"-DFAST_PREFILL={int(args.fast_prefill)}", "-I", root,
                         Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
         before = snapshot(root)
         result = subprocess.run([*runner, "./check"], cwd=root, timeout=5)
