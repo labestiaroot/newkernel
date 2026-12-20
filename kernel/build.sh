@@ -52,9 +52,42 @@ case "$SP16_KCONFIG" in
     ;;
 esac
 DTS_FILE="$SCRIPT_DIR/dts/imx6q-toraiz-sp16.dts"
+DTB_NAME="imx6q-toraiz-sp16"
+OUT_IMAGE_NAME="zImage-sp16-dtb"
+BOARD_FRAGMENT=""
+# SP16_BOARD=djs1000-experimental: an EXPERIMENTAL, NOT BOOTABLE Pioneer
+# DJS-1000 skeleton (docs/DJS-1000.md). Opt-in on three counts: the board
+# name, SP16_KCONFIG=min, and SP16_DJS_EXPERIMENTAL set to the exact phrase
+# below. It builds without the SP-16 initramfs, into its own build directory
+# and its own file names. The default (sp16) build is unchanged, and the
+# launcher keeps refusing BOOTMENU_UNIT=djs1000 (INV-NK-05 / CTRL-HW-08).
+SP16_BOARD=${SP16_BOARD:-sp16}
+case "$SP16_BOARD" in
+  sp16) ;;
+  djs1000-experimental)
+    if [ "$SP16_KCONFIG" != "min" ]; then
+      echo "error: SP16_BOARD=djs1000-experimental needs SP16_KCONFIG=min" >&2
+      exit 1
+    fi
+    if [ "${SP16_DJS_EXPERIMENTAL:-}" != "I_UNDERSTAND_THIS_IS_UNTESTED" ]; then
+      echo "error: SP16_BOARD=djs1000-experimental is an untested, not bootable skeleton." >&2
+      echo "       Read docs/DJS-1000.md, then set SP16_DJS_EXPERIMENTAL=I_UNDERSTAND_THIS_IS_UNTESTED" >&2
+      exit 1
+    fi
+    DTS_FILE="$SCRIPT_DIR/dts/imx6q-pioneer-djs1000-experimental.dts"
+    DTB_NAME="imx6q-pioneer-djs1000-experimental"
+    OUT_IMAGE_NAME="zImage-djs1000-EXPERIMENTAL-dtb"
+    BOARD_FRAGMENT="$SCRIPT_DIR/configs/djs1000-min-experimental.config"
+    SKIP_INITRAMFS=1   # the SP-16 initramfs runs SP-16 panel and storage steps
+    ;;
+  *)
+    echo "error: SP16_BOARD must be sp16 or djs1000-experimental, not: $SP16_BOARD" >&2
+    exit 1
+    ;;
+esac
 PATCH_SERIES="$SCRIPT_DIR/patches/series"
 
-for req in "$LOCK_FILE" "$CONFIG_FRAGMENT" "$DTS_FILE" "$PATCH_SERIES"; do
+for req in "$LOCK_FILE" "$CONFIG_FRAGMENT" "$DTS_FILE" "$PATCH_SERIES" ${BOARD_FRAGMENT:+"$BOARD_FRAGMENT"}; do
   if [ ! -f "$req" ]; then
     echo "error: required kernel artifact missing: $req" >&2
     exit 1
@@ -190,7 +223,7 @@ if [ ! -d "$DTS_TARGET_DIR" ]; then
   echo "error: expected i.MX DTS directory missing: $DTS_TARGET_DIR" >&2
   exit 1
 fi
-cp "$DTS_FILE" "$DTS_TARGET_DIR/imx6q-toraiz-sp16.dts"
+cp "$DTS_FILE" "$DTS_TARGET_DIR/$DTB_NAME.dts"
 
 INITRAMFS_CPIO=""
 if [ "$DTB_ONLY" = "0" ] && [ "$SKIP_INITRAMFS" != "1" ]; then
@@ -221,6 +254,9 @@ if [ "$DTB_ONLY" = "0" ] && [ "$SKIP_INITRAMFS" != "1" ]; then
 fi
 
 BUILD_DIR="$WORK_DIR/build-kernel-6.12"
+if [ "$SP16_BOARD" != "sp16" ]; then
+  BUILD_DIR="$WORK_DIR/build-kernel-6.12-$SP16_BOARD"
+fi
 mkdir -p "$BUILD_DIR"
 
 KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-builder}
@@ -306,7 +342,7 @@ if [ "$SP16_KCONFIG" = "min" ]; then
   # choices win over the platform list.
   MIN_ALLCONFIG="$BUILD_DIR/.sp16-min.allconfig"
   # one line per symbol, the last file wins (no kconfig override warnings)
-  python3 "$REPO_ROOT/tools/sp16-min-kconfig.py" merge "$MIN_ALLCONFIG" "$MIN_FRAGMENT" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
+  python3 "$REPO_ROOT/tools/sp16-min-kconfig.py" merge "$MIN_ALLCONFIG" "$MIN_FRAGMENT" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG" ${BOARD_FRAGMENT:+"$BOARD_FRAGMENT"}
   rm -f "$BUILD_DIR/.config"
   make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" KCONFIG_ALLCONFIG="$MIN_ALLCONFIG" allnoconfig
   # allnoconfig drops a symbol whose dependencies are not met without a word:
@@ -318,7 +354,7 @@ else
   make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" olddefconfig
 fi
 
-DTB_REL="nxp/imx/imx6q-toraiz-sp16.dtb"
+DTB_REL="nxp/imx/$DTB_NAME.dtb"
 make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL"
 
 BUILT_DTB="$BUILD_DIR/arch/arm/boot/dts/$DTB_REL"
@@ -326,9 +362,9 @@ if [ ! -f "$BUILT_DTB" ]; then
   echo "error: DTB was not produced: $BUILT_DTB" >&2
   exit 1
 fi
-cp "$BUILT_DTB" "$OUT_DIR/imx6q-toraiz-sp16.dtb"
+cp "$BUILT_DTB" "$OUT_DIR/$DTB_NAME.dtb"
 
-python3 - "$OUT_DIR/imx6q-toraiz-sp16.dtb" <<'PY'
+python3 - "$OUT_DIR/$DTB_NAME.dtb" <<'PY'
 import struct
 import sys
 
@@ -356,10 +392,10 @@ if [ ! -f "$BUILT_ZIMAGE" ]; then
   exit 1
 fi
 
-OUT_ZIMAGE_DTB="$OUT_DIR/zImage-sp16-dtb"
-cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" > "$OUT_ZIMAGE_DTB"
+OUT_ZIMAGE_DTB="$OUT_DIR/$OUT_IMAGE_NAME"
+cat "$BUILT_ZIMAGE" "$OUT_DIR/$DTB_NAME.dtb" > "$OUT_ZIMAGE_DTB"
 
-python3 - "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" "$OUT_ZIMAGE_DTB" <<'PY'
+python3 - "$BUILT_ZIMAGE" "$OUT_DIR/$DTB_NAME.dtb" "$OUT_ZIMAGE_DTB" <<'PY'
 import struct
 import sys
 
@@ -371,7 +407,7 @@ with open(sys.argv[3], "rb") as f:
     comb = f.read()
 
 if len(comb) > 16777216:
-    sys.stderr.write(f"error: zImage-sp16-dtb exceeds 16 MiB ({len(comb)} bytes)\n")
+    sys.stderr.write(f"error: {sys.argv[3]} exceeds 16 MiB ({len(comb)} bytes)\n")
     sys.exit(1)
 if len(zimg) < 64:
     sys.stderr.write("error: zImage too small\n")
@@ -384,5 +420,5 @@ if zmagic != 0x016F2818:
 if fdt_magic != 0xD00DFEED:
     sys.stderr.write(f"error: invalid appended FDT magic 0x{fdt_magic:08x}\n")
     sys.exit(1)
-print(f"zImage-sp16-dtb OK: {sys.argv[3]} ({len(comb)} bytes = zImage {len(zimg)} + dtb {len(dtb)})")
+print(f"zImage+dtb OK: {sys.argv[3]} ({len(comb)} bytes = zImage {len(zimg)} + dtb {len(dtb)})")
 PY
