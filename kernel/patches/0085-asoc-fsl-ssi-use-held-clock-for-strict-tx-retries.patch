@@ -41,26 +41,54 @@ rates and the first audible samples have been measured.
  	int irq;
  	struct snd_soc_dai_driver cpu_dai_drv;
  
-@@ -419,7 +425,17 @@
+@@ -418,19 +424,40 @@
+ 	int ret;
  
  	ssi->prefill_attempts++;
- 	for (reads = 1; reads <= 100; reads++) {
--		ret = regmap_read(ssi->regs, REG_SSI_SFCSR, &sfcsr);
+-	for (reads = 1; reads <= 100; reads++) {
++	reads = 1;
++	if (strict && ssi->prefill_base) {
 +		/*
 +		 * Startup holds IPG through shutdown. SFCSR is volatile
 +		 * and reading its count does not pop the FIFO. Keep the
 +		 * first and final checks on the normal regmap path.
 +		 */
-+		if (strict && ssi->prefill_base && reads > 1 && reads < 100) {
+ 		ret = regmap_read(ssi->regs, REG_SSI_SFCSR, &sfcsr);
+-		if (ret || SSI_SFCSR_TFCNT0(sfcsr)) {
+-			ssi->prefill_max_reads = max(ssi->prefill_max_reads, reads);
+-			if (ret)
+-				ssi->prefill_errors++;
+-			return ret;
++		if (ret || SSI_SFCSR_TFCNT0(sfcsr))
++			goto done;
++
++		for (reads = 2; reads < 100; reads++) {
 +			sfcsr = readl(ssi->prefill_base + REG_SSI_SFCSR);
-+			ret = 0;
-+		} else {
-+			ret = regmap_read(ssi->regs, REG_SSI_SFCSR, &sfcsr);
-+		}
- 		if (ret || SSI_SFCSR_TFCNT0(sfcsr)) {
- 			ssi->prefill_max_reads = max(ssi->prefill_max_reads, reads);
- 			if (ret)
-@@ -1700,6 +1716,12 @@
++			if (SSI_SFCSR_TFCNT0(sfcsr))
++				goto done;
+ 		}
++	}
++
++	/* No per-read feature check on the default path. */
++	for (; reads <= 100; reads++) {
++		ret = regmap_read(ssi->regs, REG_SSI_SFCSR, &sfcsr);
++		if (ret || SSI_SFCSR_TFCNT0(sfcsr))
++			goto done;
+ 	}
+ 
+ 	ssi->prefill_max_reads = 100;
+ 	ssi->prefill_timeouts++;
+ 	return strict ? -EPIPE : 0;
++
++done:
++	ssi->prefill_max_reads = max(ssi->prefill_max_reads, reads);
++	if (ret)
++		ssi->prefill_errors++;
++	return ret;
+ }
+ 
+ /**
+@@ -1700,6 +1727,12 @@
  	if (IS_ERR(iomem))
  		return PTR_ERR(iomem);
  	ssi->ssi_phys = res->start;
