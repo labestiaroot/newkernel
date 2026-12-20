@@ -105,6 +105,24 @@ def find_linux_src() -> Path | None:
     return next((p for p in candidates if p.is_dir()), None)
 
 
+def compile_dtb(source: Path, dtb: Path) -> None:
+    linux = find_linux_src()
+    if linux is None or shutil.which("dtc") is None or shutil.which("cpp") is None:
+        raise unittest.SkipTest("kernel headers (SP16_WORK_DIR) or dtc not available")
+    imx_dts = linux / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx"
+    with robust_tempdir() as sandbox:
+        pre = sandbox / "board.pre.dts"
+        cpp = run(
+            ["cpp", "-nostdinc", f"-I{linux / 'include'}", f"-I{imx_dts}", f"-I{source.parent}",
+             "-undef", "-x", "assembler-with-cpp", str(source), "-o", str(pre)]
+        )
+        if cpp.returncode:
+            raise AssertionError(cpp.stderr)
+        comp = run(["dtc", "-I", "dts", "-O", "dtb", "-q", "-o", str(dtb), str(pre)])
+        if comp.returncode:
+            raise AssertionError(comp.stderr)
+
+
 class PatchSandboxMixin:
     """Apply a series patch in a sandbox and hand back the patched files."""
 
@@ -248,20 +266,9 @@ class TestSwitchableLinesDts(unittest.TestCase):
             self.assertRegex(dts, re.escape(pad) + r"\s+0x130b0")
 
     def _compile_tree(self, source: Path) -> str:
-        linux = find_linux_src()
-        if linux is None or shutil.which("dtc") is None or shutil.which("cpp") is None:
-            self.skipTest("kernel headers (SP16_WORK_DIR) or dtc not available")
-        imx_dts = linux / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx"
         with robust_tempdir() as sandbox:
-            pre = sandbox / "board.pre.dts"
             dtb = sandbox / "board.dtb"
-            cpp = run(
-                ["cpp", "-nostdinc", f"-I{linux / 'include'}", f"-I{imx_dts}", f"-I{source.parent}",
-                 "-undef", "-x", "assembler-with-cpp", str(source), "-o", str(pre)]
-            )
-            self.assertEqual(cpp.returncode, 0, msg=cpp.stderr)
-            comp = run(["dtc", "-I", "dts", "-O", "dtb", "-q", "-o", str(dtb), str(pre)])
-            self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+            compile_dtb(source, dtb)
             dec = run(["dtc", "-I", "dtb", "-O", "dts", "-q", str(dtb)])
             self.assertEqual(dec.returncode, 0, msg=dec.stderr)
             return dec.stdout
@@ -278,6 +285,12 @@ class TestSwitchableLinesDts(unittest.TestCase):
             expected = "okay" if enabled else "disabled"
             self.assertIn(f'status = "{expected}";', block.split("{", 2)[1], node)
             return block
+
+        memory = extract_block(tree, "memory@10000000 {")
+        self.assertIn('device_type = "memory";', memory)
+        self.assertEqual(cells(memory, "reg"), [0x10000000, 1024 ** 3])
+        if not enabled:
+            self.assertNotIn('compatible = "ramoops";', tree)
 
         for node, group in (("serial@21e8000", "uart2grp"), ("pwm@2084000", "pwm2grp")):
             pins = extract_block(tree, group + " {")
