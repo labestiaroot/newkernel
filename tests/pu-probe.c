@@ -46,14 +46,15 @@ static struct {
 	int lookups, enables, init, registrations, providers, files, links;
 	int injected, unpaired, bad_remove, regulator_refs, poll;
 	int gets, puts, sibling, writes, polls, init_calls, off_calls;
+	int disables, disable_error;
 	struct dentry entry;
 	u32 request;
-	bool early_file;
+	bool early_file, shutting_down, off_timeout;
 } seen;
 
 /* Synthetic register identifiers. No hardware access or elapsed-time model. */
 struct regmap;
-enum { GPC_CNTR, GPC_PGC_CTRL_OFFS };
+enum { GPC_CNTR, GPC_PGC_CTRL_OFFS, GPC_PGC_PDNSCR_OFFS };
 enum { OTHER_REQUESTS = BIT(2) | BIT(9) };
 enum fault { NONE, RESET_CLK, GATE, REQUEST, TIMEOUT, READ_ERROR, GENPD, PROVIDER };
 static enum fault fault;
@@ -73,7 +74,7 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 	seen.writes++;
 	if (reg == GPC_PGC_CTRL_OFFS)
 		return fault == GATE ? inject(-EIO) : 0;
-	assert(reg == GPC_CNTR && mask == BIT(1));
+	assert(reg == GPC_CNTR && mask == (seen.shutting_down ? BIT(0) : BIT(1)));
 	if (fault == REQUEST)
 		return inject(-EIO);
 	seen.request = value;
@@ -135,10 +136,45 @@ static int regulator_enable(struct regulator *reg)
 	return reg->error;
 }
 
-#define regulator_disable(reg) ({ \
-	assert((reg) == &supply && seen.regulator_refs > seen.sibling); \
-	seen.regulator_refs--; 0; \
+#if CHECK_LATE
+#define pr_err_ratelimited(...) ((void)0)
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define udelay(delay) assert((delay) == 1)
+
+static int regmap_read(struct regmap *map, u32 reg, u32 *value)
+{
+	(void)map;
+	assert(reg == GPC_PGC_PDNSCR_OFFS && !seen.request && !seen.shutting_down);
+	if (fault != NONE)
+		assert(!seen.providers && !seen.init);
+	seen.shutting_down = true;
+	seen.off_calls++;
+	*value = 4;
+	return 0;
+}
+
+/* Leave just PDN stuck on timeout. PUP already cleared before rollback. */
+#define regmap_read_poll_timeout_atomic(map, reg, val, cond, delay, timeout) ({ \
+	assert((reg) == GPC_CNTR && seen.request == BIT(0)); \
+	(val) = seen.request | OTHER_REQUESTS; \
+	assert(!(cond)); \
+	if (!seen.off_timeout) \
+		seen.request = 0; \
+	(val) = seen.request | OTHER_REQUESTS; \
+	seen.shutting_down = false; \
+	(cond) ? 0 : -ETIMEDOUT; \
 })
+
+static int regulator_disable(struct regulator *reg)
+{
+	assert(reg == &supply && seen.regulator_refs > seen.sibling);
+	assert(!seen.request && !seen.shutting_down);
+	seen.disables++;
+	if (seen.disable_error != -EBUSY)
+		seen.regulator_refs--;
+	return seen.disable_error;
+}
+#endif
 
 #define of_count_phandle_with_args(node, list, cells) \
 	(assert(!strcmp(list, "clocks") && !strcmp(cells, "#clock-cells")), (node)->count)
@@ -336,28 +372,7 @@ static void diagnose(enum fault site, int index)
 }
 
 #if CHECK_LATE
-enum cleanup { ISOLATE, OFF_TIMEOUT, ALWAYS_ON, NO_OFF };
-static bool off_timeout;
-
-/* The shutdown harness exercises real isolation and disable failures. */
-static int power_off(struct generic_pm_domain *base)
-{
-	struct imx_pm_domain *pd = to_imx_pm_domain(base);
-
-	assert(pd->supply_held);
-	if (fault != NONE)
-		assert(!seen.providers && !seen.init);
-	seen.off_calls++;
-	if (off_timeout) {
-		/* PUP has already cleared. Only the failed shutdown's PDN is stuck. */
-		assert(!seen.request);
-		seen.request = BIT(pd->cntr_pdn_bit);
-		return -ETIMEDOUT;
-	}
-	regulator_disable(pd->supply);
-	pd->supply_held = false;
-	return 0;
-}
+enum cleanup { ISOLATE, OFF_TIMEOUT, ALWAYS_ON, NO_OFF, DISABLE_BEFORE, DISABLE_AFTER };
 
 static void check_released(int prefix)
 {
@@ -368,14 +383,38 @@ static void check_released(int prefix)
 	}
 }
 
+static void check_blocked(struct platform_device *pdev)
+{
+	struct imx_pm_domain *pd = pdev->dev.platform_data;
+	struct device_node *dt = pdev->dev.of_node;
+	int error = seen.disable_error;
+	int refs = seen.regulator_refs;
+
+	/* The regulator might have dropped our vote before reporting the error. */
+	assert(seen.disables == 1 && pd->supply_error == error);
+	assert(refs == seen.sibling + (error == -EBUSY));
+	fault = NONE;
+	seen.disable_error = 0;
+	assert(pd->base.power_on(&pd->base) == error);
+	dt->lookup_error = -EPROBE_DEFER;
+	assert(imx_pgc_power_domain_probe(pdev) == error);
+	dt->lookup_error = 0;
+	assert(imx_pgc_power_domain_probe(pdev) == error);
+	assert(pd->supply_held && pd->supply_error == error && pd->supply == &supply);
+	assert(seen.gets == 1 && !seen.puts && seen.enables == 1 && seen.disables == 1);
+	assert(seen.regulator_refs == refs && seen.lookups == 6 && seen.off_calls == 1);
+	assert(seen.polls == 1 && seen.writes == 4 && !seen.files && !seen.links);
+	check_released(6);
+}
+
 static void check_retry(enum fault site, int index, enum cleanup cleanup, bool no_stats)
 {
 	struct device_node dt = { .stock = true, .count = 6, .no_stats = no_stats };
 	struct imx_pm_domain pd = { .base = {
 		.name = "PU", .power_on = imx6_pm_domain_power_on,
-		.power_off = cleanup == NO_OFF ? NULL : power_off,
+		.power_off = cleanup == NO_OFF ? NULL : imx6_pm_domain_power_off,
 		.flags = cleanup == ALWAYS_ON ? GENPD_FLAG_ALWAYS_ON : 0,
-	} };
+	}, .ipg_rate_mhz = 4 };
 	struct platform_device pdev = { .dev = { &dt, &pd } };
 	bool powered = site == GENPD || site == PROVIDER;
 	bool held = !powered || cleanup != ISOLATE;
@@ -388,19 +427,26 @@ static void check_retry(enum fault site, int index, enum cleanup cleanup, bool n
 	seen.regulator_refs = seen.sibling = 1; /* Another consumer keeps its own vote. */
 	fault = site;
 	bad_clock = index;
-	off_timeout = cleanup == OFF_TIMEOUT;
+	seen.off_timeout = cleanup == OFF_TIMEOUT;
+	if (cleanup == DISABLE_BEFORE || cleanup == DISABLE_AFTER)
+		seen.disable_error = cleanup == DISABLE_BEFORE ? -EBUSY : -EIO;
 	rc = imx_pgc_power_domain_probe(&pdev);
 	assert(seen.injected && rc == seen.injected);
 	assert(seen.init_calls == powered && seen.registrations == (site == PROVIDER));
 	assert(!seen.files && !seen.links && !pd.stats);
 	assert(stats.on_count == (powered && !no_stats));
-	assert(seen.writes == (site == RESET_CLK ? 0 : site == GATE ? 1 : 2));
+	assert(seen.off_calls == (powered && cleanup != ALWAYS_ON && cleanup != NO_OFF));
+	assert(seen.writes == (site == RESET_CLK ? 0 : site == GATE ? 1 : 2) + 2 * seen.off_calls);
 	assert(seen.polls == (site >= TIMEOUT));
-	assert(seen.off_calls == (powered && (cleanup == ISOLATE || cleanup == OFF_TIMEOUT)));
 	assert(seen.gets == 1 && seen.puts == !held && seen.enables == 1);
 	assert(pd.supply_held == held && pd.supply == (held ? &supply : NULL));
-	assert(seen.regulator_refs == seen.sibling + held);
 	check_released(prefix);
+	if (seen.disable_error) {
+		assert(!stats.on && stats.off_count == !no_stats);
+		check_blocked(&pdev);
+		return;
+	}
+	assert(!pd.supply_error && seen.regulator_refs == seen.sibling + held);
 
 	if (held) {
 		int writes = seen.writes;
@@ -470,7 +516,7 @@ static void check_late(void)
 			count++;
 		}
 		for (enum fault site = GATE; site <= PROVIDER; site++) {
-			enum cleanup last = site >= GENPD ? NO_OFF : ISOLATE;
+			enum cleanup last = site >= GENPD ? DISABLE_AFTER : ISOLATE;
 
 			for (enum cleanup mode = ISOLATE; mode <= last; mode++) {
 				check_retry(site, -1, mode, no_stats);
@@ -478,7 +524,7 @@ static void check_late(void)
 			}
 		}
 	}
-	printf("PU late probe: %d failure and recovery cases passed\n", count);
+	printf("PU late probe: %d failure, recovery and blocked retry cases passed\n", count);
 }
 #endif
 
