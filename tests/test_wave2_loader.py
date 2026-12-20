@@ -881,7 +881,16 @@ LAYOUT_HARNESS_C = textwrap.dedent(
         make_table(t, 0U, SP16_ZIMAGE_KRNL_SIZE, 0x200U, 0U, 0U);
         EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
         make_table(t, 0xFFFFFFFFU, SP16_ZIMAGE_KRNL_SIZE, 0x200U, 0U, 0U);
-        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), 0);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        make_table(t, 7U, SP16_ZIMAGE_KRNL_SIZE, 0x200U, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE, 0x10U, 0U, 0x8000U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE, 0x200U, 0U, 0x8000U);
+        put_le32(t + 20, 0xFFFFU);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        put_le32(t + 20, 0x10001U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
         make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE ^ 1U, 0x200U, 0U, 0U);
         EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
 
@@ -933,7 +942,7 @@ LAYOUT_HARNESS_C = textwrap.dedent(
         l.next_dst = 0U;
         EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
 
-        /* No DTB or initrd: no next_dst and no pad needed */
+        /* No following payload. The caller reserves the decompressor scratch area. */
         l = base_layout();
         l.next_dst = 0U;
         l.copy_bytes = l.image_bytes;
@@ -2685,7 +2694,8 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     "struct fb_fix_screeninfo { unsigned long smem_start; u32 smem_len; u32 line_length; };\n"
                     "struct fb_info { struct fb_var_screeninfo var; struct fb_fix_screeninfo fix; void *screen_base; };\n"
                     "extern int num_registered_fb;\nextern struct fb_info *registered_fb[1];\n"
-                    "static inline int lock_fb_info(struct fb_info *i) { (void)i; return 1; }\n"
+                    "static int fb_lock_ok = 1;\n"
+                    "static inline int lock_fb_info(struct fb_info *i) { (void)i; return fb_lock_ok; }\n"
                     "static inline void unlock_fb_info(struct fb_info *i) { (void)i; }\n"
                     "static inline int fb_pan_display(struct fb_info *i, struct fb_var_screeninfo *v) { (void)i; (void)v; return 0; }\n"
                     "#endif\n"
@@ -3261,11 +3271,13 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         sp16_kexec_ram_exit();
                         free_all_mock_allocs();
 
-                        /* 6. The 4 MiB pad is what pushes the DTB case past the window */
+                        /* 6. The decompressor needs 4 MiB even with no DTB. */
                         {
                             uint8_t zimg_pad[4096 + 76];
 
-                            if (check_case("no-DTB at 0x4BB00000", zimg_only, sizeof(zimg_only), 0x4BB00000UL, HANDOFF_REACHED_ISB, 0) ||
+                            if (check_case("no-DTB last fit", zimg_only, sizeof(zimg_only), 0x4BAFF000UL, HANDOFF_REACHED_ISB, 0) ||
+                                check_case("no-DTB four bytes past", zimg_only, sizeof(zimg_only), 0x4BAFF004UL, -EINVAL, 1) ||
+                                check_case("no-DTB one page past", zimg_only, sizeof(zimg_only), 0x4BB00000UL, -EINVAL, 1) ||
                                 check_case("DTB last fitting load", zimg_with_dtb, 4096U + dtb_len, 0x4BAFD000UL, HANDOFF_REACHED_ISB, 0) ||
                                 check_case("DTB one page too high", zimg_with_dtb, 4096U + dtb_len, 0x4BAFE000UL, -EINVAL, 1)) {
                                 return 1;
@@ -3292,6 +3304,10 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                             }
                             make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x08000000U);
                             if (check_case("text_offset past the block", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x9000U);
+                            if (check_case("wrong board text offset", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
                                 return 1;
                             }
                             make_zimage_header(zimg_pad, 0U, 0x00100000U, 0x8000U);
@@ -3321,6 +3337,17 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                                 return 1;
                             }
 
+                            make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x8000U);
+                            put_le32(zimg_pad + ZH_TABLE_OFF + 8U, ZH_TABLE_OFF + 12U);
+                            if (check_case("piggy inside table", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            put_le32(zimg_pad + ZH_TABLE_OFF + 8U, ZH_PIGGY_OFF + 3U);
+                            put_le32(zimg_pad + ZH_PIGGY_OFF + 3U, 0x00800000U);
+                            if (check_case("unaligned piggy", zimg_pad, sizeof(zimg_pad), 0x12000000UL, HANDOFF_REACHED_ISB, 0)) {
+                                return 1;
+                            }
+
                             /* 9. The live framebuffer is protected, whatever its geometry */
                             {
                                 static struct fb_info fbi;
@@ -3328,12 +3355,26 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
 
                                 memset(&fbi, 0, sizeof(fbi));
                                 fbi.screen_base = fb_mem;
-                                fbi.fix.smem_len = 0x100000U;
-                                num_registered_fb = 1;
-                                registered_fb[0] = &fbi;
-
                                 make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x8000U);
+                                num_registered_fb = 1;
+                                if (check_case("missing registered fb0", zimg_only, sizeof(zimg_only), 0x12000000UL, -EBUSY, 1)) {
+                                    return 1;
+                                }
+                                registered_fb[0] = &fbi;
+                                fbi.fix.smem_start = 0x18000000UL;
+                                if (check_case("unknown fb extent", zimg_only, sizeof(zimg_only), 0x12000000UL, -EBUSY, 1)) {
+                                    return 1;
+                                }
+                                fbi.fix.smem_len = 0x100000U;
+                                fb_lock_ok = 0;
+                                if (check_case("fb lock failed", zimg_only, sizeof(zimg_only), 0x12000000UL, -EBUSY, 1)) {
+                                    return 1;
+                                }
+                                fb_lock_ok = 1;
                                 fbi.fix.smem_start = 0x12100000UL;
+                                if (check_case("fb inside no-DTB scratch", zimg_only, sizeof(zimg_only), 0x12000000UL, -EINVAL, 1)) {
+                                    return 1;
+                                }
                                 if (check_case("fb inside copy", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
                                     return 1;
                                 }
