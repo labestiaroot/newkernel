@@ -282,6 +282,8 @@ class TestDjsLayout(unittest.TestCase):
                 "count": lambda p: struct.pack_into("<I", p, 0x100, 5),
                 "oversized count": lambda p: struct.pack_into("<I", p, 0x100, 7),
                 "wrong text offset": lambda p: struct.pack_into("<I", p, 0x110, 0x9000),
+                "heap above 64 KiB": lambda p: struct.pack_into("<I", p, 0x114, 0x10001),
+                "heap consumes nearly all padding": lambda p: struct.pack_into("<I", p, 0x114, 4 * MIB - 1),
                 "excessive heap": lambda p: struct.pack_into("<I", p, 0x114, 4 * MIB + 1),
                 "size word past end": lambda p: struct.pack_into("<I", p, 0x108, PAGE - 3),
             }.items():
@@ -327,3 +329,26 @@ class TestDjsLayout(unittest.TestCase):
                         with self.subTest(node=node, prop=prop, mode=mode):
                             proc = run_check(CHECK, root, report, mode, str(root))
                             self.assertNotEqual(proc.returncode, 0)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("dtc", "fdtget", "fdtput")),
+                         "FDT tools not available")
+    def test_dtb_cannot_restrict_usable_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dtb = make_build(root, minimal_dtb=True)
+            original = dtb.read_bytes()
+            args = ("--build-dir", str(root))
+            baseline = run_check(CHECK, root, REPORT, *args)
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            for node, prop in (
+                ("/memory@10000000", "linux,usable-memory"),
+                ("/chosen", "linux,usable-memory-range"),
+            ):
+                with self.subTest(node=node, prop=prop):
+                    dtb.write_bytes(original)
+                    subprocess.run(
+                        ["fdtput", "-p", "-t", "x", str(dtb), node, prop, "10000000", "01000000"],
+                        check=True,
+                    )
+                    proc = run_check(CHECK, root, REPORT, *args)
+                    self.assertNotEqual(proc.returncode, 0)
