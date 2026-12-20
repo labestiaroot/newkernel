@@ -29,6 +29,41 @@ A pass covers the module ABI only. The stock build and boot scripts still target
 the SP-16. Memory reservations, hardware shutdown and the DJS loader handoff
 require separate verification.
 
+### Check a proposed DJS memory layout
+
+Run the host check with byte counts from the same build. Use the compressed
+zImage size before appending a DTB. For the uncompressed kernel include BSS
+and alignment gaps from the linked image. Count an embedded initramfs only
+as part of that image. Pass an external initrd separately with `--initrd-bytes`.
+
+~~~sh
+python3 stock-kbuild/check_djs_layout.py "$REPORT" \
+  --image-bytes "$ZIMAGE_BYTES" --dtb-bytes "$DTB_BYTES" \
+  --kernel-bytes "$KERNEL_FOOTPRINT"
+~~~
+
+Use a plain text capture from one stock DJS session with the Pioneer app stopped.
+The first two lines below identify the session and give the fixed framebuffer
+fields from FBIOGET_FSCREENINFO. Replace the angle brackets with observed values.
+Keep the full iomem listing, including nested reservations. Other sections may
+start with `==== ` followed by a name.
+
+~~~text
+DJS-1000 stock Linux under bootmenu, Pioneer app stopped
+fb0 smem_start=0x<hex> smem_len=<bytes> line_length=<bytes>
+==== /proc/sys/kernel/osrelease
+<kernel release>
+==== /proc/iomem
+<complete iomem listing>
+==== end
+~~~
+
+Exit zero means the proposed ranges fit the captured map and the 64 MiB staging
+window in the [loader contract](../docs/00-inception/LOADER-ABI-CONTRACT.md).
+The check models separate loader inputs at the default address. It does not
+inspect binaries, verify decompressor scratch space, track live DMA or authorize
+a boot. Keep reports and build artifacts outside the repository.
+
 ## SP-16 responsibilities
 - **`uImage` Unpacking & `__kcrctab` Extraction:** Unpacks a user-supplied BYO-UPD `uImage` (`4,732,596 B`, `0x27051956` header, `PAGE_OFFSET=0x80000000`), locates `__ksymtab`, `__ksymtab_gpl`, `__ksymtab_strings`, `__kcrctab`, and `__kcrctab_gpl`, and generates a clean Kbuild `Module.symvers` plus `symvers-manifest.json`.
 - **15-Module Stock `.ko` Cross-Verification:** Validates extracted CRCs and `vermagic` (`3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7`) against all `15` stock `.ko` files (`5` Pioneer custom + `10` upstream) and fails hard on any mismatch or missing symbol.
