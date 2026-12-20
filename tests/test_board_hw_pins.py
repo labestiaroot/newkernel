@@ -283,6 +283,26 @@ class TestSwitchableLinesDts(unittest.TestCase):
             pins = extract_block(tree, group + " {")
             self.assertEqual(cells(controller(node), "pinctrl-0"), cells(pins, "phandle"))
 
+        i2c1 = controller("i2c@21a0000")
+        self.assertEqual(cells(i2c1, "clock-frequency"), [300_000])
+        self.assertEqual(cells(controller("i2c@21a4000"), "clock-frequency"), [100_000])
+        if not enabled:
+            self.assertNotIn("dac@10 {", i2c1)
+            self.assertNotIn("sound-ak4458 {", tree)
+            self.assertNotIn("codec-ak5386-dsf {", tree)
+            self.assertNotIn("dsf-thru-init {", extract_block(tree, "gpio@20ac000 {"))
+            self.assertNotIn("audio-clk-gate-hog {", extract_block(tree, "gpio@20b4000 {"))
+            self.assertNotIn("pwm-backlight {", tree)
+            self.assertNotIn("panel-cwx4352 {", tree)
+
+        otg = controller("usb@2184000")
+        host = controller("usb@2184200")
+        mode = "host" if enabled else "peripheral"
+        self.assertIn(f'dr_mode = "{mode}";', otg)
+        self.assertIn('dr_mode = "host";', host)
+        for port in (otg, host):
+            self.assertEqual("vbus-supply =" in port, enabled)
+
         fec = controller("ethernet@2188000")
         self.assertIn('phy-mode = "rmii";', fec)
         enet = extract_block(tree, "enetgrp {")
@@ -310,10 +330,7 @@ class TestSwitchableLinesDts(unittest.TestCase):
         tree = self._compile_tree(DTS_PATH.with_name("imx6q-djs1000.dts"))
         self._assert_shared_controls(tree, enabled=False)
         self.assertIn('model = "Pioneer DJ DJS-1000";', tree)
-        for node in (
-            "nand-controller@112000", "mmc@2198000",
-            "i2c@21a0000", "i2c@21a4000", "serial@2020000",
-        ):
+        for node in ("nand-controller@112000", "mmc@2198000", "serial@2020000"):
             with self.subTest(node=node):
                 block = extract_block(tree, node + " {")
                 self.assertIn('status = "disabled";', block.split("{", 2)[1])
