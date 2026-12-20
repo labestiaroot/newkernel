@@ -3,7 +3,8 @@
 """Exercise PU probe in a trusted Linux 6.12.120 drivers/pmdomain/imx/gpc.c.
 
 Usage: python3 tests/pu-probe.py [--baseline | --check-late] [--arm] [--diagnose-late] PATH/TO/gpc.c
-Use --diagnose-late for observations and --check-late to require safe retries.
+Use --diagnose-late for observations. --check-late verifies both power request
+bits are clear before retry and checks debugfs ownership through removal and rebind.
 Only host-side models of the DT, clocks, regulator and PM core are used.
 """
 import argparse
@@ -39,7 +40,8 @@ def main():
     parser.add_argument("driver", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--baseline", action="store_true", help="expect the original probe failures")
-    mode.add_argument("--check-late", action="store_true", help="verify failure cleanup and retry ownership")
+    mode.add_argument("--check-late", action="store_true",
+                      help="check retries, pending requests and debugfs release")
     parser.add_argument("--diagnose-late", action="store_true", help="report failures after resource lookup")
     parser.add_argument("--arm", action="store_true", help="use arm-linux-gnueabihf-gcc and qemu-arm")
     args = parser.parse_args()

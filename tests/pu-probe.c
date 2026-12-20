@@ -37,6 +37,7 @@ struct device { struct device_node *of_node; void *platform_data; };
 struct platform_device { struct device dev; };
 struct regulator { int error; };
 struct clk { int refs, enabled, pulses; };
+struct dentry { const void *owner; };
 
 static u64 now;
 static struct regulator supply;
@@ -45,6 +46,7 @@ static struct {
 	int lookups, enables, init, registrations, providers, files, links;
 	int injected, unpaired, bad_remove, regulator_refs, poll;
 	int gets, puts, sibling, writes, polls, init_calls, off_calls;
+	struct dentry entry;
 	u32 request;
 	bool early_file;
 } seen;
@@ -52,6 +54,7 @@ static struct {
 /* Synthetic register identifiers. No hardware access or elapsed-time model. */
 struct regmap;
 enum { GPC_CNTR, GPC_PGC_CTRL_OFFS };
+enum { OTHER_REQUESTS = BIT(2) | BIT(9) };
 enum fault { NONE, RESET_CLK, GATE, REQUEST, TIMEOUT, READ_ERROR, GENPD, PROVIDER };
 static enum fault fault;
 static int bad_clock;
@@ -70,7 +73,7 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 	seen.writes++;
 	if (reg == GPC_PGC_CTRL_OFFS)
 		return fault == GATE ? inject(-EIO) : 0;
-	assert(reg == GPC_CNTR);
+	assert(reg == GPC_CNTR && mask == BIT(1));
 	if (fault == REQUEST)
 		return inject(-EIO);
 	seen.request = value;
@@ -81,12 +84,12 @@ static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
 #define regmap_read_poll_timeout(map, reg, val, cond, delay, timeout) ({ \
 	assert((reg) == GPC_CNTR); \
 	seen.polls++; \
-	(val) = seen.request | BIT(9); \
+	(val) = seen.request | OTHER_REQUESTS; \
 	if (fault == READ_ERROR) \
 		seen.poll = inject(-EIO); \
 	else { \
 		if (!(cond) && fault != TIMEOUT) \
-			(val) = BIT(9); \
+			(val) = OTHER_REQUESTS; \
 		seen.poll = (cond) ? 0 : inject(-ETIMEDOUT); \
 		if (!seen.poll) \
 			seen.request = 0; \
@@ -181,10 +184,24 @@ static void clk_disable_unprepare(struct clk *clk)
 #define devm_kzalloc(dev, size, flags) ((dev)->of_node->no_stats ? NULL : &stats)
 #define of_genpd_del_provider(...) (--seen.providers)
 #define device_link_add(...) (++seen.links)
-#define debugfs_create_file(name, mode, parent, domain, ops) do { \
-	assert(!strcmp(name, "pioneer_PU_stats") && (domain)->stats); \
-	seen.files++; \
-	seen.early_file = !seen.providers; \
+
+static struct dentry *create_stats(const char *name, const void *owner, const void *stats)
+{
+	assert(!strcmp(name, "pioneer_PU_stats") && stats && !seen.files);
+	seen.files++;
+	seen.entry.owner = owner;
+	seen.early_file = !seen.providers;
+	return &seen.entry;
+}
+
+#define debugfs_create_file(name, mode, parent, domain, ops) \
+	create_stats(name, domain, (domain)->stats)
+#define debugfs_remove(file) do { \
+	struct dentry *removed = (file); \
+	if (removed && !IS_ERR(removed)) { \
+		assert(removed == &seen.entry && seen.files == 1); \
+		seen.files--; \
+	} \
 } while (0)
 
 static int pm_genpd_init(struct generic_pm_domain *pd, void *gov, bool off)
@@ -267,6 +284,7 @@ static void attempt(struct platform_device *pdev, int expected, int active_clock
 				  dt->supply_error || dt->enable_error))
 			published_faults++;
 		imx_pgc_power_domain_remove(pdev);
+		assert(!CHECK_LATE || !seen.files);
 	}
 	assert(!seen.init && !seen.providers && !seen.bad_remove);
 	if (CHECK_LATE && dt->stock)
@@ -330,8 +348,12 @@ static int power_off(struct generic_pm_domain *base)
 	if (fault != NONE)
 		assert(!seen.providers && !seen.init);
 	seen.off_calls++;
-	if (off_timeout)
+	if (off_timeout) {
+		/* PUP has already cleared. Only the failed shutdown's PDN is stuck. */
+		assert(!seen.request);
+		seen.request = BIT(pd->cntr_pdn_bit);
 		return -ETIMEDOUT;
+	}
 	regulator_disable(pd->supply);
 	pd->supply_held = false;
 	return 0;
@@ -393,6 +415,8 @@ static void check_retry(enum fault site, int index, enum cleanup cleanup, bool n
 		fault = seen.request ? TIMEOUT : READ_ERROR;
 		rc = imx_pgc_power_domain_probe(&pdev);
 		assert(seen.injected && rc == seen.injected && seen.writes == writes);
+		if (cleanup == OFF_TIMEOUT)
+			assert(rc == -ETIMEDOUT && seen.request == BIT(pd.cntr_pdn_bit));
 		assert(pd.supply_held && pd.supply == &supply && !pd.stats);
 		assert(seen.gets == 1 && !seen.puts && seen.enables == 1);
 		assert(seen.regulator_refs == seen.sibling + 1 && !seen.files && !seen.links);
@@ -401,11 +425,13 @@ static void check_retry(enum fault site, int index, enum cleanup cleanup, bool n
 
 	/* Recover on the very same platform data. Only an isolated PU needs a new vote. */
 	polls = seen.polls;
+	seen.injected = 0;
 	fault = NONE;
 	memset(&stats, 0, sizeof(stats));
 	assert(!imx_pgc_power_domain_probe(&pdev));
 	assert(seen.polls == polls + held + 1 && seen.providers == 1 && seen.init == 1);
 	assert(seen.files == !no_stats && seen.links == 1 && stats.on_count == !no_stats);
+	assert(!seen.early_file && (no_stats || seen.entry.owner == &pd));
 	assert(pd.supply_held && pd.supply == &supply && seen.regulator_refs == seen.sibling + 1);
 	assert(seen.enables == 1 + !held && seen.gets == seen.enables);
 	for (int i = 0; i < 6; i++) {
@@ -416,12 +442,22 @@ static void check_retry(enum fault site, int index, enum cleanup cleanup, bool n
 	if (cleanup == ISOLATE)
 		assert(!pd.base.power_off(&pd.base));
 	imx_pgc_power_domain_remove(&pdev);
+	assert(!seen.files);
 	assert(pd.supply_held == (cleanup != ISOLATE));
 	assert(seen.gets == seen.puts + pd.supply_held);
 	assert(seen.regulator_refs == seen.sibling + pd.supply_held);
 	assert(!seen.init && !seen.providers && !seen.bad_remove);
 	for (int i = 0; i < 6; i++)
 		assert(!clocks[i].refs);
+	if (cleanup == ISOLATE && !no_stats) {
+		/* A rebind without stats must not remove the previous file twice. */
+		dt.no_stats = true;
+		assert(!imx_pgc_power_domain_probe(&pdev) && !seen.files);
+		assert(!pd.base.power_off(&pd.base));
+		imx_pgc_power_domain_remove(&pdev);
+		assert(!seen.files && !seen.providers && !seen.init);
+		assert(seen.gets == seen.puts && seen.regulator_refs == seen.sibling);
+	}
 }
 
 static void check_late(void)
