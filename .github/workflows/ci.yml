@@ -207,7 +207,7 @@ jobs:
                       return
 
               stock_re = re.compile(r"^(stock-kbuild/|loader/|stub/|bootmenu-app/|\.github/workflows/ci\.yml|VERSION)")
-              kernel_re = re.compile(r"^(kernel/|initramfs/|bootmenu-app/|tests/qemu-smoke\.sh|\.github/workflows/ci\.yml|VERSION)")
+              kernel_re = re.compile(r"^(kernel/|stock-kbuild/check_djs_layout\.py$|initramfs/|bootmenu-app/|tests/qemu-smoke\.sh|\.github/workflows/ci\.yml|VERSION)")
               san_re = re.compile(r"^(loader/|stub/|initramfs/|\.github/workflows/ci\.yml)")
               san_suffixes = (".c", ".h", "Makefile")
 
@@ -539,6 +539,8 @@ jobs:
             ccache -s
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure DJS kernel footprint
+        run: python3 stock-kbuild/check_djs_layout.py --measure-build "$CCACHE_BASEDIR/build-kernel-6.12"
       - name: Upload Stage 3 Mainline 6.12 LTS kernel and DTB artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

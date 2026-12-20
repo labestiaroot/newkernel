@@ -158,6 +158,12 @@ def build_dimensions(directory, ram_start, limit):
     if prop(soc + "/nand-controller@112000", "status") != "disabled":
         raise ValueError("expected disabled DJS NAND")
 
+    bus = emmc.rsplit("/", 1)[0]
+    for controller, mode in (("usb@2184000", "peripheral"), ("usb@2184200", "host")):
+        node = f"{bus}/{controller}"
+        if prop(node, "status") != "disabled" or prop(node, "dr_mode") != mode:
+            raise ValueError(f"expected disabled USB {mode} at {node}")
+
     symbols = (directory / "System.map").read_text(encoding="utf-8")
 
     def address(name):
@@ -170,19 +176,22 @@ def build_dimensions(directory, ram_start, limit):
     return Dimensions(end - start, dtb.stat().st_size, footprint)
 
 
-def layout(args):
+def loader_limits():
     # Resolve the loader's literal limits from this checkout. Fail on format changes.
     header = (LOADER / "kexec_validate.h").read_text(encoding="utf-8")
     source = (LOADER / "kexec_ram.c").read_text(encoding="utf-8")
 
-    def limit(name, text=header):
+    def limit(name):
         pattern = rf"^#define SP16_{name}\s+(0x[\da-fA-F]+|\d+)UL?\b"
-        return int(one(re.findall(pattern, text, re.M), name), 0)
+        return int(one(re.findall(pattern, header + "\n" + source, re.M), name), 0)
 
     default = r"^static unsigned long load_addr = (0x[\da-fA-F]+)UL;"
     base = int(one(re.findall(default, source, re.M), "default load address"), 0)
-    ram_start = limit("STOCK_PHYS_OFFSET", source)
-    sizes = Dimensions(args.image_bytes, args.dtb_bytes, args.kernel_bytes)
+    ram_start = limit("STOCK_PHYS_OFFSET")
+    return limit, base, ram_start
+
+
+def layout(args, sizes, limit, base, ram_start):
     if args.build_dir is not None:
         if any(value is not None for value in sizes):
             raise ValueError("choose either --build-dir or manual dimensions")
@@ -200,7 +209,7 @@ def layout(args):
     if not 0 < sizes.kernel <= base - start:
         raise ValueError("kernel footprint outside decompression window")
     dtb = min(dtb_max, aligned(sizes.dtb + PAGE))
-    size = (aligned(sizes.image) + limit("ZIMAGE_BSS_PAD_BYTES", source)
+    size = (aligned(sizes.image) + limit("ZIMAGE_BSS_PAD_BYTES")
             + dtb + aligned(args.initrd_bytes))
     if size > STAGING_BYTES or base + size - 1 > limit("DDR3_MAX_LOAD_ADDR"):
         raise ValueError("copy exceeds staging window")
@@ -212,15 +221,28 @@ def layout(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("report", type=Path)
+    parser.add_argument("report", type=Path, nargs="?")
+    parser.add_argument("--measure-build", type=Path, help="print dimensions without a stock report")
     parser.add_argument("--build-dir", type=Path, help="ARM kernel output directory")
     parser.add_argument("--image-bytes", type=int, help="compressed zImage without DTB")
     parser.add_argument("--dtb-bytes", type=int)
-    parser.add_argument("--initrd-bytes", type=int, default=0, help="separate initrd only")
+    parser.add_argument("--initrd-bytes", type=int, help="separate initrd only")
     parser.add_argument("--kernel-bytes", type=int, help="uncompressed footprint including BSS")
     args = parser.parse_args()
     try:
-        output, copy = layout(args)
+        limit, base, ram_start = loader_limits()
+        sizes = Dimensions(args.image_bytes, args.dtb_bytes, args.kernel_bytes)
+        if args.measure_build is not None:
+            if any(value is not None for value in (args.report, args.build_dir, args.initrd_bytes, *sizes)):
+                parser.error("--measure-build takes only the build directory")
+            measured = build_dimensions(args.measure_build, ram_start, limit)
+            print(f"--image-bytes {measured.image} --dtb-bytes {measured.dtb} --kernel-bytes {measured.kernel}")
+            return 0
+        if args.report is None:
+            parser.error("supply a stock report or use --measure-build")
+        if args.initrd_bytes is None:
+            args.initrd_bytes = 0
+        output, copy = layout(args, sizes, limit, base, ram_start)
     except (OSError, ValueError) as exc:
         print(f"Rejected layout: {exc}", file=sys.stderr)
         return 1

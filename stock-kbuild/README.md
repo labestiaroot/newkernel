@@ -80,7 +80,22 @@ RAM declaration and disabled eMMC and NAND nodes. It cannot establish that
 the files belong to one build or that the initramfs is suitable for the DJS.
 Use either build mode or manual dimensions. Neither command creates a package.
 
-For the second command include three more sections before the end marker.
+The kernel CI job prints the three byte counts in the **Measure DJS kernel
+footprint** step. Copy the line beginning with `--image-bytes` after the
+report argument in the manual command above. To produce that line locally
+from the same build directory, run the following command.
+
+~~~sh
+python3 stock-kbuild/check_djs_layout.py --measure-build "$WORK_DIR/build-kernel-6.12"
+~~~
+
+Measurement runs without a stock report and leaves the capture on your
+machine. It checks the build inputs, including the disabled USB host and
+peripheral nodes. It makes no claim about available memory on a device.
+The kernel includes the current SP-16 initramfs. Measure again after any
+change to the kernel, initramfs or DJS tree.
+
+For the shutdown command include three more sections before the end marker.
 Use `==== /sys/devices/system/cpu/online` with the online CPU list,
 `==== loaded module names` with the first field of each /proc/modules row,
 and `==== driver bindings` with one `/sys/.../driver -> target` line per
@@ -93,6 +108,29 @@ blockers and returns 1. Missing sections also fail. Exit zero means only that
 these blockers were absent from the supplied snapshot. A host controller
 halt cannot establish that device-mode USB endpoints have drained. The
 check leaves the hardware untouched and never unloads modules.
+
+### DJS handoff requirements
+
+Keep the DJS launcher guard in place. Treat the following checks as ordered
+requirements for a future diagnostic. The offline commands above cannot
+complete them.
+
+1. Keep the stock drivers in control while checking the board, kernel, payload
+   and recovery path. Stage all inputs in RAM. Finish storage access before
+   releasing the USB stick. Confirm internal storage has no pending requests.
+2. Stop new MIDI submissions and close ALSA clients. Keep the USB MIDI module
+   loaded. Prevent reconnection, drain deferred work, then verify that both
+   device endpoints have stopped and their queues have emptied. Treat a flush
+   timeout or unknown endpoint state as a failure. A disconnect alone leaves
+   the controller able to accept a new configuration.
+3. Check the USB host separately after storage release. Confirm the host
+   schedules have stopped. Verify Ethernet, SDMA, SPI and card controller
+   completion through their owners. Account for active display scanout in
+   the memory map. A driver binding or interrupt count cannot show DMA idle.
+4. Verify CPU 0 is the only online CPU. Recheck the live allocations and all
+   idle conditions before transferring control. Stop before the irreversible
+   part of handoff if any check is unavailable. Do not use a hardware reset
+   as evidence of successful shutdown.
 
 ## SP-16 responsibilities
 - **`uImage` Unpacking & `__kcrctab` Extraction:** Unpacks a user-supplied BYO-UPD `uImage` (`4,732,596 B`, `0x27051956` header, `PAGE_OFFSET=0x80000000`), locates `__ksymtab`, `__ksymtab_gpl`, `__ksymtab_strings`, `__kcrctab`, and `__kcrctab_gpl`, and generates a clean Kbuild `Module.symvers` plus `symvers-manifest.json`.
