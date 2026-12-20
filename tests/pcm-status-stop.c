@@ -29,7 +29,7 @@ struct timespec64 { int64_t tv_sec, tv_nsec; };
 struct pcm_status { u32 hw_ptr; struct timespec64 tstamp, audio_tstamp; };
 struct control { u32 appl_ptr; };
 struct snd_pcm_runtime {
-	u32 state, suspended_state, tstamp_mode, avail_max, overrange;
+	u32 state, suspended_state, tstamp_mode, buffer_size, avail_max, overrange;
 	int32_t delay;
 	struct { u32 info; } hw;
 	struct { u32 type_requested; } audio_tstamp_config;
@@ -105,11 +105,11 @@ static int snd_pcm_update_hw_ptr(struct snd_pcm_substream *s)
 static u32 available(struct snd_pcm_runtime *r, bool playback)
 {
 	CHECK(locked);
-	return (r->status->hw_ptr + (playback ? 128 : 0) + 1024 - r->control->appl_ptr) % 1024;
+	return (r->status->hw_ptr + (playback ? r->buffer_size : 0) + 1024 - r->control->appl_ptr) % 1024;
 }
 
 #define snd_pcm_avail(s) available((s)->runtime, (s)->stream == SNDRV_PCM_STREAM_PLAYBACK)
-#define snd_pcm_playback_hw_avail(r) (128 - available(r, true))
+#define snd_pcm_playback_hw_avail(r) ((r)->buffer_size - available(r, true))
 #define snd_pcm_capture_avail(r) available(r, false)
 #include <status-under-test.h>
 
@@ -125,6 +125,7 @@ static void check_status(int stream, u32 initial, u32 final, u32 frames,
 	struct pcm_status status = { .tstamp = { 7, 11 } };
 	struct snd_pcm_runtime rt = {
 		.status = &status, .control = &ctl, .state = initial, .suspended_state = PREPARED,
+		.buffer_size = 128,
 		.delay = frames & 1 ? -9 : 7, .avail_max = 91, .overrange = 2,
 		.trigger_tstamp = { 17, 19 }, .tstamp_mode = stamps, .hw.info = wall,
 	};
