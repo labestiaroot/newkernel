@@ -1,0 +1,56 @@
+From: sp16 <sp16@localhost>
+Subject: drm/imx: ldb: do not switch the LVDS channels off at probe while a boot display is kept
+
+imx_ldb_probe() writes IOMUXC_GPR2 = 0 ("disable LDB ... POR default"), which turns off the LVDS output of a picture
+the previous kernel left on the panel. The LDB is probed on its own (its graph cycle with the IPU is relaxed), so
+this happens while patch 0080 still holds the IPU.
+
+With imx_ipu_v3.boot_display_hold_ms=N (N > 0, read as an early parameter) the write is skipped; the encoder's
+mode_set/enable write GPR2 as before. Without the word nothing changes.
+
+--- a/drivers/gpu/drm/imx/ipuv3/imx-ldb.c	2026-12-20 10:06:28
++++ b/drivers/gpu/drm/imx/ipuv3/imx-ldb.c	2026-12-20 10:06:42
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/kstrtox.h>
+ #include <linux/component.h>
+ #include <linux/i2c.h>
+ #include <linux/media-bus-format.h>
+@@ -614,7 +615,25 @@
+ static const struct component_ops imx_ldb_ops = {
+ 	.bind	= imx_ldb_bind,
+ };
++
++/*
++ * imx_ipu_v3.boot_display_hold_ms=N (N > 0): a display left running by the
++ * previous kernel is kept until the IPU driver lets go of it, so the probe
++ * does not switch the LVDS channels off; the first modeset writes GPR2 anyway.
++ */
++static bool imx_ldb_keep_boot_display;
++
++#ifndef MODULE
++static int __init imx_ldb_keep_boot_display_setup(char *s)
++{
++	unsigned int ms;
+ 
++	imx_ldb_keep_boot_display = s && !kstrtouint(s, 0, &ms) && ms;
++	return 0;
++}
++early_param("imx_ipu_v3.boot_display_hold_ms", imx_ldb_keep_boot_display_setup);
++#endif
++
+ static int imx_ldb_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -636,7 +655,8 @@
+ 	}
+ 
+ 	/* disable LDB by resetting the control register to POR default */
+-	regmap_write(imx_ldb->regmap, IOMUXC_GPR2, 0);
++	if (!imx_ldb_keep_boot_display)
++		regmap_write(imx_ldb->regmap, IOMUXC_GPR2, 0);
+ 
+ 	imx_ldb->dev = dev;
+ 	imx_ldb->lvds_mux = device_get_match_data(dev);

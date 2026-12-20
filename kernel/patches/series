@@ -50,6 +50,8 @@
 0071-alsa-pcm-propagate-drain-start-failures.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
 0080-gpu-ipu-v3-keep-boot-display-until-released.patch
+0081-clk-imx6q-keep-boot-display-clocks.patch
+0082-drm-imx-ldb-keep-boot-display.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
 0057-usb-gadget-u_audio-factor-iso-interval.patch

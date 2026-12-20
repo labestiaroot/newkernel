@@ -1,0 +1,85 @@
+From: sp16 <sp16@localhost>
+Subject: clk: imx6q: leave a running boot display's clocks alone when it is kept
+
+imx6q_clocks_init() switches PLL5 (video) off (disable_anatop_clocks(), together with gating the PLL2/PLL3 PFDs) and
+re-parents the IPU DI clock muxes to ipu*_di*_pre. On a kernel started by kexec, PLL5 still drives the LDB/LVDS pixel
+clock of the picture on the panel, so the screen goes dark right at clock init, before any display driver runs.
+
+With imx_ipu_v3.boot_display_hold_ms=N (N > 0; the parameter of kernel/patches/0080, read here as an early
+parameter) both steps are skipped. Nothing is switched on: clocks nobody claims are still turned off by
+clk_disable_unused(), and the first modeset sets the DI parents and rates as usual (imx-ldb sets di*_sel to its
+ldb_di clock). Without the word nothing changes.
+
+--- a/drivers/clk/imx/clk-imx6q.c	2026-12-20 10:06:28
++++ b/drivers/clk/imx/clk-imx6q.c	2026-12-20 10:06:42
+@@ -8,6 +8,7 @@
+ #include <linux/types.h>
+ #include <linux/bits.h>
+ #include <linux/clk.h>
++#include <linux/kstrtox.h>
+ #include <linux/clkdev.h>
+ #include <linux/clk-provider.h>
+ #include <linux/err.h>
+@@ -402,7 +403,25 @@
+ #define PFD1_CLKGATE		BIT(15)
+ #define PFD2_CLKGATE		BIT(23)
+ #define PFD3_CLKGATE		BIT(31)
++
++/*
++ * imx_ipu_v3.boot_display_hold_ms=N (N > 0, the IPU driver's own parameter,
++ * read here too): a display that the previous kernel left running is kept.
++ * The clock set-up then leaves the PLL5 / PFD gates and the IPU DI clock muxes
++ * as they are; "clk: Disabling unused clocks" still turns off what nobody
++ * claimed, and the first modeset sets the DI clocks as usual.
++ */
++static bool imx6q_keep_boot_display;
+ 
++static int __init imx6q_keep_boot_display_setup(char *s)
++{
++	unsigned int ms;
++
++	imx6q_keep_boot_display = s && !kstrtouint(s, 0, &ms) && ms;
++	return 0;
++}
++early_param("imx_ipu_v3.boot_display_hold_ms", imx6q_keep_boot_display_setup);
++
+ static void disable_anatop_clocks(void __iomem *anatop_base)
+ {
+ 	unsigned int reg;
+@@ -651,7 +670,10 @@
+ 	hws[IMX6QDL_CLK_IPU1_SEL]         = imx_clk_hw_mux("ipu1_sel",         base + 0x3c, 9,  2, ipu_sels,          ARRAY_SIZE(ipu_sels));
+ 	hws[IMX6QDL_CLK_IPU2_SEL]         = imx_clk_hw_mux("ipu2_sel",         base + 0x3c, 14, 2, ipu_sels,          ARRAY_SIZE(ipu_sels));
+ 
+-	disable_anatop_clocks(anatop_base);
++	if (imx6q_keep_boot_display)
++		pr_info("ccm: keeping the boot display: PLL5 and the PFDs left as they are\n");
++	else
++		disable_anatop_clocks(anatop_base);
+ 
+ 	imx_mmdc_mask_handshake(base, 1);
+ 
+@@ -939,14 +961,16 @@
+ 	if (clk_on_imx6dl())
+ 		clk_set_parent(hws[IMX6QDL_CLK_IPU1_SEL]->clk, hws[IMX6QDL_CLK_PLL3_PFD1_540M]->clk);
+ 
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI0_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI1_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI0_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI1_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI0_SEL]->clk, hws[IMX6QDL_CLK_IPU1_DI0_PRE]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI1_SEL]->clk, hws[IMX6QDL_CLK_IPU1_DI1_PRE]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI0_SEL]->clk, hws[IMX6QDL_CLK_IPU2_DI0_PRE]->clk);
+-	clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI1_SEL]->clk, hws[IMX6QDL_CLK_IPU2_DI1_PRE]->clk);
++	if (!imx6q_keep_boot_display) {
++		clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI0_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
++		clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI1_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
++		clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI0_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
++		clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI1_PRE_SEL]->clk, hws[IMX6QDL_CLK_PLL5_VIDEO_DIV]->clk);
++		clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI0_SEL]->clk, hws[IMX6QDL_CLK_IPU1_DI0_PRE]->clk);
++		clk_set_parent(hws[IMX6QDL_CLK_IPU1_DI1_SEL]->clk, hws[IMX6QDL_CLK_IPU1_DI1_PRE]->clk);
++		clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI0_SEL]->clk, hws[IMX6QDL_CLK_IPU2_DI0_PRE]->clk);
++		clk_set_parent(hws[IMX6QDL_CLK_IPU2_DI1_SEL]->clk, hws[IMX6QDL_CLK_IPU2_DI1_PRE]->clk);
++	}
+ 
+ 	/*
+ 	 * The gpmi needs 100MHz frequency in the EDO/Sync mode,

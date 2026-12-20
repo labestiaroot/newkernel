@@ -14,6 +14,9 @@ writes 0 to /sys/module/imx_ipu_v3/parameters/boot_display_hold_ms (the init doe
 N ms after it started; then the normal probe runs (reset included), the DRM device and fb0 appear, and the held
 clocks are given back at the end of the probe.
 
+Needs 0081 (clock init leaves PLL5 and the DI muxes alone) and 0082 (the LDB probe leaves GPR2 alone), which act on
+the same word; without them the picture is already gone before this probe runs.
+
 Not handled: the memory of the old picture is not reserved, so the kernel may reuse it while it is shown; keep N
 short.
 
