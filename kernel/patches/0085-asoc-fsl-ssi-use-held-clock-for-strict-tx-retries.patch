@@ -1,0 +1,75 @@
+Subject: ASoC: fsl_ssi: opt in to using the held SP-16 clock on strict retries
+
+The stream owns an IPG enable throughout trigger. Re-entering the
+clock framework up to 100 times with interrupts masked is expensive
+when DMA is late. On this little-endian board the status register is
+native MMIO, volatile and safe to sample without a read-modify-write.
+
+With fast_tx_prefill and require_tx_prefill, use ordered MMIO on
+intermediate retries only. Keep the checked first and final reads,
+counters and strict empty-FIFO rollback. The same read count can
+expire sooner. Keep the option off until real DMA readiness, error
+rates and the first audible samples have been measured.
+
+---
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -59,6 +59,10 @@
+ static bool require_tx_prefill;
+ module_param(require_tx_prefill, bool, 0444);
+ MODULE_PARM_DESC(require_tx_prefill, "Reject DMA playback starts with an empty TX FIFO");
++
++static bool fast_tx_prefill;
++module_param(fast_tx_prefill, bool, 0444);
++MODULE_PARM_DESC(fast_tx_prefill, "Use the held SP-16 IPG clock for strict TX retries");
+ 
+ /**
+  * FSLSSI_I2S_FORMATS: audio formats supported by the SSI
+@@ -210,6 +214,7 @@
+ /**
+  * struct fsl_ssi - per-SSI private data
+  * @regs: Pointer to the regmap registers
++ * @prefill_base: Optional SP-16 MMIO base for strict TX retries
+  * @irq: IRQ of this SSI
+  * @cpu_dai_drv: CPU DAI driver for this device
+  * @dai_fmt: DAI configuration this device is currently used with
+@@ -261,6 +266,7 @@
+  */
+ struct fsl_ssi {
+ 	struct regmap *regs;
++	void __iomem *prefill_base;
+ 	int irq;
+ 	struct snd_soc_dai_driver cpu_dai_drv;
+ 
+@@ -419,7 +425,17 @@
+ 
+ 	ssi->prefill_attempts++;
+ 	for (reads = 1; reads <= 100; reads++) {
+-		ret = regmap_read(ssi->regs, REG_SSI_SFCSR, &sfcsr);
++		/*
++		 * Startup holds IPG through shutdown. SFCSR is volatile
++		 * and reading its count does not pop the FIFO. Keep the
++		 * first and final checks on the normal regmap path.
++		 */
++		if (strict && ssi->prefill_base && reads > 1 && reads < 100) {
++			sfcsr = readl(ssi->prefill_base + REG_SSI_SFCSR);
++			ret = 0;
++		} else {
++			ret = regmap_read(ssi->regs, REG_SSI_SFCSR, &sfcsr);
++		}
+ 		if (ret || SSI_SFCSR_TFCNT0(sfcsr)) {
+ 			ssi->prefill_max_reads = max(ssi->prefill_max_reads, reads);
+ 			if (ret)
+@@ -1700,6 +1716,12 @@
+ 	if (IS_ERR(iomem))
+ 		return PTR_ERR(iomem);
+ 	ssi->ssi_phys = res->start;
++
++	/* readl matches the native-endian regmap only on little-endian ARM. */
++	if (fast_tx_prefill && require_tx_prefill && ssi->use_dma &&
++	    ssi->has_ipg_clk_name && !IS_ENABLED(CONFIG_CPU_BIG_ENDIAN) &&
++	    of_machine_is_compatible("pioneer,toraiz-sp16"))
++		ssi->prefill_base = iomem;
+ 
+ 	if (ssi->soc->imx21regs) {
+ 		/* No SACC{ST,EN,DIS} regs in imx21-class SSI */
