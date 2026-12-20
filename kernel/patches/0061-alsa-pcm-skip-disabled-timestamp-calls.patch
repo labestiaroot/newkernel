@@ -1,0 +1,51 @@
+Subject: ALSA: pcm: avoid calls when stream timestamps are disabled
+
+The timestamp helper saves registers and allocates stack on each
+hardware pointer query even when timestamps are off. Test the mode
+under the same stream lock before calling it on advancing and
+stationary positions. Reuse the runtime already held by the helper
+for the final driver clock read. Keep the clock source, fallback
+and sample collection order unchanged.
+
+---
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -244,9 +244,6 @@
+ 	u64 audio_frames, audio_nsecs;
+ 	struct timespec64 driver_tstamp;
+ 
+-	if (runtime->tstamp_mode != SNDRV_PCM_TSTAMP_ENABLE)
+-		return;
+-
+ 	if (!(substream->ops->get_time_info) ||
+ 		(runtime->audio_tstamp_report.actual_type ==
+ 			SNDRV_PCM_AUDIO_TSTAMP_TYPE_DEFAULT)) {
+@@ -282,7 +279,7 @@
+ 	 * re-take a driver timestamp to let apps detect if the reference tstamp
+ 	 * read by low-level hardware was provided with a delay
+ 	 */
+-	snd_pcm_gettime(substream->runtime, &driver_tstamp);
++	snd_pcm_gettime(runtime, &driver_tstamp);
+ 	runtime->driver_tstamp = driver_tstamp;
+ }
+ 
+@@ -479,7 +476,8 @@
+  no_delta_check:
+ 	if (runtime->status->hw_ptr == new_hw_ptr) {
+ 		runtime->hw_ptr_jiffies = curr_jiffies;
+-		update_audio_tstamp(substream, &curr_tstamp, &audio_tstamp);
++		if (runtime->tstamp_mode == SNDRV_PCM_TSTAMP_ENABLE)
++			update_audio_tstamp(substream, &curr_tstamp, &audio_tstamp);
+ 		return 0;
+ 	}
+ 
+@@ -505,7 +503,8 @@
+ 		runtime->hw_ptr_wrap += runtime->boundary;
+ 	}
+ 
+-	update_audio_tstamp(substream, &curr_tstamp, &audio_tstamp);
++	if (runtime->tstamp_mode == SNDRV_PCM_TSTAMP_ENABLE)
++		update_audio_tstamp(substream, &curr_tstamp, &audio_tstamp);
+ 
+ 	return snd_pcm_update_state(substream, runtime);
+ }

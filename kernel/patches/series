@@ -52,3 +52,4 @@
 0058-alsa-pcm-hoist-plane-stride-out-of-copy.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
+0061-alsa-pcm-skip-disabled-timestamp-calls.patch
