@@ -4,6 +4,7 @@
 
 Run python3 tests/pcm-status.py PATH/TO/pcm_native.c on either revision.
 Add --single-sample for the patch that reuses the reported availability.
+Add --post-refresh when status reports stops detected by the pointer update.
 The caller boundary is simulated. This does not measure device latency.
 """
 import argparse
@@ -37,6 +38,7 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("--arm", action="store_true", help="use arm-linux-gnueabihf-gcc and qemu-arm")
     parser.add_argument("--single-sample", action="store_true", help="advance appl_ptr after the first sample")
+    parser.add_argument("--post-refresh", action="store_true", help="expect the new state and trigger on XRUN")
     args = parser.parse_args()
     compiler = ["arm-linux-gnueabihf-gcc", "-static"] if args.arm else ["cc"]
     runner = ["qemu-arm"] if args.arm else []
@@ -46,7 +48,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pcm-status-") as scratch:
         root = Path(scratch)
         (root / "status-under-test.h").write_text("".join(definitions(args.source.read_text())))
-        subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", root,
+        subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        f"-DPOST_REFRESH={int(args.post_refresh)}", "-I", root,
                         Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
         for case in cases:
             before = snapshot(root)

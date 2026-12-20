@@ -82,8 +82,10 @@ static int snd_pcm_update_hw_ptr(struct snd_pcm_substream *s)
 {
 	updates++;
 	s->runtime->status->hw_ptr = next_hw;
-	if (xrun)
+	if (xrun) {
 		s->runtime->state = XRUN;
+		s->runtime->trigger_tstamp = (struct timespec64) { 71, 73 };
+	}
 	return xrun ? -EPIPE : 0;
 }
 
@@ -136,6 +138,14 @@ static void check_status(int stream, u32 state, u32 frames, int extra, bool stam
 	if (!open) {
 		want.trigger_tstamp_sec = 17;
 		want.trigger_tstamp_nsec = 19;
+#if POST_REFRESH
+		/* A stop detected during the refresh changes the trigger epoch. */
+		if (xrun) {
+			want.state = XRUN;
+			want.trigger_tstamp_sec = 71;
+			want.trigger_tstamp_nsec = 73;
+		}
+#endif
 		want.appl_ptr = control.appl_ptr;
 		want.hw_ptr = next_hw;
 		want.avail = playback ? 128 - frames : frames;
