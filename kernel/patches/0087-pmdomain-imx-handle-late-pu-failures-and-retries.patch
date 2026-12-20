@@ -7,43 +7,53 @@ power-down unless the domain is always on.
 
 The built-in board's platform data persists across failed probes.
 Keep the regulator handle there if isolation remains unconfirmed
-or a disable fails. Reuse that one enable on retry. Releasing a
-devres handle with an outstanding enable loses this ownership.
+and reuse the existing enable on retry. A disable error can arise
+before or after the regulator core drops the local vote. Latch
+that error and block subsequent activation rather than guessing
+whether the consumer still owns a vote.
 
 ---
 --- a/drivers/pmdomain/imx/gpc.c
 +++ b/drivers/pmdomain/imx/gpc.c
-@@ -62,7 +62,9 @@
+@@ -62,7 +62,10 @@
  	signed char cntr_pdn_bit;
  	unsigned int ipg_rate_mhz;
  	bool stock_gating;
 +	bool supply_held;
++	int supply_error;
  	struct imx_pm_domain_stats *stats;
 +	struct dentry *stats_file;
  };
  
  static inline struct imx_pm_domain *
-@@ -119,8 +121,17 @@
+@@ -119,8 +122,24 @@
  		}
  	}
  
 -	if (pd->supply)
 -		regulator_disable(pd->supply);
-+	if (pd->supply && (!pd->stock_gating || pd->supply_held)) {
++	if (pd->supply && !pd->supply_error &&
++	    (!pd->stock_gating || pd->supply_held)) {
 +		ret = regulator_disable(pd->supply);
 +		if (pd->stock_gating) {
-+			/* The PGC is off even if we still own the vote. */
-+			if (!ret)
-+				pd->supply_held = false;
-+			else
-+				pr_err_ratelimited("%s: supply still held: %d\n",
++			/*
++			 * The PGC is isolated. An upstream disable can fail
++			 * after our vote was dropped. Retain the handle but
++			 * never assume that a failed disable kept the vote.
++			 */
++			if (ret) {
++				pd->supply_error = ret;
++				pr_err_ratelimited("%s: supply state unknown: %d\n",
 +						   genpd->name, ret);
++			} else {
++				pd->supply_held = false;
++			}
 +		}
 +	}
  
  	if (pd->stats) {
  		struct imx_pm_domain_stats *st = pd->stats;
-@@ -141,42 +152,59 @@
+@@ -141,42 +160,62 @@
  {
  	struct imx_pm_domain *pd = to_imx_pm_domain(genpd);
  	u64 t0 = ktime_get_ns();
@@ -52,6 +62,9 @@ devres handle with an outstanding enable loses this ownership.
  	u32 val, req;
  
 -	if (pd->supply) {
++	if (pd->supply_error)
++		return pd->supply_error;
++
 +	req = BIT(pd->cntr_pdn_bit + 1);
 +	if (pd->stock_gating && pd->supply_held) {
 +		/* A previous power-up or rollback may still be in flight. */
@@ -125,7 +138,7 @@ devres handle with an outstanding enable loses this ownership.
  
  	if (pd->stats) {
  		struct imx_pm_domain_stats *st = pd->stats;
-@@ -267,19 +295,40 @@
+@@ -267,19 +306,40 @@
  		clk_put(domain->clk[i]);
  }
  
@@ -176,7 +189,17 @@ devres handle with an outstanding enable loses this ownership.
  }
  
  static int imx_pgc_power_domain_probe(struct platform_device *pdev)
-@@ -313,7 +362,9 @@
+@@ -287,6 +347,9 @@
+ 	struct imx_pm_domain *domain = pdev->dev.platform_data;
+ 	struct device *dev = &pdev->dev;
+ 	int ret;
++
++	if (domain->supply_error)
++		return domain->supply_error;
+ 
+ 	/* if this PD is associated with a DT node try to parse it */
+ 	if (dev->of_node) {
+@@ -313,7 +376,9 @@
  	}
  
  	if (IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
@@ -187,7 +210,7 @@ devres handle with an outstanding enable loses this ownership.
  		ret = of_genpd_add_provider_simple(dev->of_node, &domain->base);
  		if (ret)
  			goto genpd_err;
-@@ -323,7 +374,8 @@
+@@ -323,7 +388,8 @@
  		char name[40];
  
  		snprintf(name, sizeof(name), "pioneer_%s_stats", domain->base.name);
@@ -197,7 +220,7 @@ devres handle with an outstanding enable loses this ownership.
  	}
  
  	device_link_add(dev, dev->parent, DL_FLAG_AUTOREMOVE_CONSUMER);
-@@ -332,8 +384,15 @@
+@@ -332,8 +398,15 @@
  
  genpd_err:
  	pm_genpd_remove(&domain->base);
@@ -213,7 +236,7 @@ devres handle with an outstanding enable loses this ownership.
  
  	return ret;
  }
-@@ -342,11 +401,14 @@
+@@ -342,11 +415,14 @@
  {
  	struct imx_pm_domain *domain = pdev->dev.platform_data;
  
