@@ -120,10 +120,22 @@ class Dimensions(NamedTuple):
     kernel: int
 
 
+class BuildPaths(NamedTuple):
+    zimage: Path
+    image: Path
+    dtb: Path
+    system_map: Path
+
+
+def build_paths(directory):
+    boot = Path(directory) / "arch/arm/boot"
+    return BuildPaths(boot / "zImage", boot / "Image", boot / "dts/nxp/imx/imx6q-djs1000.dtb",
+                      Path(directory) / "System.map")
+
+
 def build_dimensions(directory, ram_start, limit):
-    boot = directory / "arch/arm/boot"
-    zimage = boot / "zImage"
-    dtb = boot / "dts/nxp/imx/imx6q-djs1000.dtb"
+    paths = build_paths(directory)
+    zimage, dtb = paths.zimage, paths.dtb
     with zimage.open("rb") as stream:
         header = stream.read(48)
     if len(header) != 48:
@@ -164,14 +176,14 @@ def build_dimensions(directory, ram_start, limit):
         if prop(node, "status") != "disabled" or prop(node, "dr_mode") != mode:
             raise ValueError(f"expected disabled USB {mode} at {node}")
 
-    symbols = (directory / "System.map").read_text(encoding="utf-8")
+    symbols = paths.system_map.read_text(encoding="utf-8")
 
     def address(name):
         matches = re.findall(rf"^([\da-fA-F]{{8}})\s+\S\s+{name}$", symbols, re.M)
         return int(one(matches, name), 16)
 
     footprint = address("_end") - address("_text")
-    if not 0 < (boot / "Image").stat().st_size <= footprint:
+    if not 0 < paths.image.stat().st_size <= footprint:
         raise ValueError("Image size disagrees with the linked kernel span")
     return Dimensions(end - start, dtb.stat().st_size, footprint)
 

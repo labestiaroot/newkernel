@@ -109,6 +109,28 @@ these blockers were absent from the supplied snapshot. A host controller
 halt cannot establish that device-mode USB endpoints have drained. The
 check leaves the hardware untouched and never unloads modules.
 
+### Boot the DJS tree in QEMU
+
+The kernel CI job boots each build with the DJS tree in QEMU. To repeat it
+locally, put `qemu-system-arm`, `fdtget` and `fdtput` on PATH and use the
+same build directory.
+
+~~~sh
+python3 stock-kbuild/qemu_djs.py --build-dir "$WORK_DIR/build-kernel-6.12"
+~~~
+
+The runner first applies the build checks above. It then copies the DJS tree
+to a temporary directory and, in the copy only, enables the `serial0` UART
+without DMA and points `/chosen` at it. QEMU's SabreLite machine boots the
+zImage with that copy on four cores and 1 GiB, with no network and no
+storage. The Stage 3 init must print its milestones in order: the 6.12
+kernel, the DJS model, the CPU list, the zero-flash check and the smoke pass.
+A panic, an RCU stall, a timeout or a nonzero QEMU exit fails the run.
+
+A pass shows only that the kernel, the DJS tree and the initramfs start on
+the same SoC. SabreLite has none of the DJS board parts, so the run tests no
+pins, audio, USB, display, power or stock handoff. It never touches a unit.
+
 ### DJS handoff requirements
 
 Keep the DJS launcher guard in place. Treat the following checks as ordered
