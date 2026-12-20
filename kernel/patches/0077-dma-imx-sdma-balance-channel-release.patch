@@ -1,0 +1,99 @@
+Subject: dmaengine: imx-sdma: retire allocated channels before clock teardown
+
+The active priority helper accepts 1 through 7. Passing 0 at release
+therefore leaves the old priority programmed. Write the same disabled
+value used at initialization and flush it before disabling the clocks.
+
+Pair resource release with successful channel allocation. The remove
+loop otherwise touches unowned channels, drops unmatched clock enables
+and kills a tasklet never initialized on internal channel zero. Stop
+new OF requests before unregistering and keep the clocks prepared until
+all allocated channels have completed their existing drain and sync.
+
+Leave active priorities, IRQ handling and cyclic timing unchanged.
+
+---
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -444,6 +444,7 @@
+  * @status:		status of dma channel
+  * @data:		specific sdma interface structure
+  * @ssi_stopped:	Time of last confirmed cyclic SSI stop, or zero
++ * @resources_allocated: channel owns both clock enables and its priority
+  * @cache_ssi:		allow a single cached two-period ring on this channel
+  * @ssi_ring:		detached cyclic descriptor owned by this channel
+  * @ring_stopped:	stop timestamp until drained, zero when ready for reuse
+@@ -481,6 +482,7 @@
+ 	ktime_t				ssi_stopped;
+ 	struct sdma_desc		*ssi_ring;
+ 	ktime_t				ring_stopped;
++	bool				resources_allocated;
+ 	bool				cache_ssi;
+ 	struct work_struct		terminate_worker;
+ 	struct list_head                terminated;
+@@ -1647,6 +1649,7 @@
+ 	if (ret)
+ 		goto disable_clk_ahb;
+ 
++	sdmac->resources_allocated = true;
+ 	return 0;
+ 
+ disable_clk_ahb:
+@@ -1660,6 +1663,9 @@
+ {
+ 	struct sdma_channel *sdmac = to_sdma_chan(chan);
+ 	struct sdma_engine *sdma = sdmac->sdma;
++
++	if (!sdmac->resources_allocated)
++		return;
+ 
+ 	sdma_terminate_all(chan);
+ 
+@@ -1684,7 +1690,13 @@
+ 	sdmac->event_id0 = 0;
+ 	sdmac->event_id1 = 0;
+ 
+-	sdma_set_channel_priority(sdmac, 0);
++	/*
++	 * Zero disables the channel, outside the active priority range.
++	 * Flush this write before dropping the last controller clocks.
++	 */
++	writel(0, sdma->regs + SDMA_CHNPRI_0 + 4 * sdmac->channel);
++	readl(sdma->regs + SDMA_CHNPRI_0 + 4 * sdmac->channel);
++	sdmac->resources_allocated = false;
+ 
+ 	clk_disable(sdma->clk_ipg);
+ 	clk_disable(sdma->clk_ahb);
+@@ -2644,19 +2656,22 @@
+ 	struct sdma_engine *sdma = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	if (pdev->dev.of_node)
++		of_dma_controller_free(pdev->dev.of_node);
+ 	devm_free_irq(&pdev->dev, sdma->irq, sdma);
+ 	dma_async_device_unregister(&sdma->dma_device);
+-	kfree(sdma->script_addrs);
++
++	/* Channel zero is internal and has no virt-dma tasklet. */
++	for (i = 1; i < MAX_DMA_CHANNELS; i++) {
++		struct sdma_channel *sdmac = &sdma->channel[i];
++
++		tasklet_kill(&sdmac->vc.task);
++		sdma_free_chan_resources(&sdmac->vc.chan);
++	}
++
+ 	clk_unprepare(sdma->clk_ahb);
+ 	clk_unprepare(sdma->clk_ipg);
+-	/* Kill the tasklet */
+-	for (i = 0; i < MAX_DMA_CHANNELS; i++) {
+-		struct sdma_channel *sdmac = &sdma->channel[i];
+-
+-		tasklet_kill(&sdmac->vc.task);
+-		sdma_free_chan_resources(&sdmac->vc.chan);
+-	}
+-
++	kfree(sdma->script_addrs);
+ 	platform_set_drvdata(pdev, NULL);
+ }
+ 
