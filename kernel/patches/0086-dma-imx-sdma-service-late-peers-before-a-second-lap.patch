@@ -7,7 +7,7 @@ bits. Never carry a descriptor or an unacknowledged event forward.
 
 Preserve channel zero handling, single-bit service and the normal
 descending order within each group. Only the serialized IRQ handler
-accesses the hint. No extra MMIO access or interrupt acknowledgement.
+accesses the hint. No extra MMIO access or interrupt acknowledgment.
 
 ---
 --- a/drivers/dma/imx-sdma.c
