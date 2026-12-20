@@ -1,0 +1,84 @@
+Subject: ALSA: pcm: scale only the fractional second of software timestamps
+
+The software timestamp multiplies all frames since reset by a billion
+before dividing by the rate. This loses the high bits after 18446744073
+frames. A delay exceeding the elapsed frames also wraps the unsigned
+position and reports a time far in the future.
+
+Apply signed delay without going before the stream origin. Split frames
+into seconds and a remainder, then scale the remainder exactly. Use
+constant divisors and bounded fractional products at 44.1 and 48 kHz
+to keep variable 64-bit division off the common ARM interrupt path.
+Retain both clock reads and the hardware timestamp path.
+
+---
+diff --git a/sound/core/pcm_lib.c b/sound/core/pcm_lib.c
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -236,12 +236,37 @@
+ 	return 0;
+ }
+ 
++/*
++ * Scaling the entire frame count by NSEC_PER_SEC wraps after about
++ * 4.84 days at 44.1 kHz. Scale only the fractional second. For the
++ * two common rates, split the scale factor into quotient and remainder
++ * so both products fit in 32 bits, with a single final round down.
++ */
++static void pcm_frames_to_tstamp(struct timespec64 *ts, u64 frames, u32 rate)
++{
++	u32 rem;
++
++	if (rate == 44100) {
++		rem = do_div(frames, 44100);
++		ts->tv_nsec = rem * (NSEC_PER_SEC / 44100) +
++			      rem * (NSEC_PER_SEC % 44100) / 44100;
++	} else if (rate == 48000) {
++		rem = do_div(frames, 48000);
++		ts->tv_nsec = rem * (NSEC_PER_SEC / 48000) +
++			      rem * (NSEC_PER_SEC % 48000) / 48000;
++	} else {
++		rem = do_div(frames, rate);
++		ts->tv_nsec = div_u64((u64)rem * NSEC_PER_SEC, rate);
++	}
++	ts->tv_sec = frames;
++}
++
+ static void update_audio_tstamp(struct snd_pcm_substream *substream,
+ 				struct timespec64 *curr_tstamp,
+ 				struct timespec64 *audio_tstamp)
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+-	u64 audio_frames, audio_nsecs;
++	u64 audio_frames;
+ 	struct timespec64 driver_tstamp;
+ 
+ 	if (runtime->tstamp_mode != SNDRV_PCM_TSTAMP_ENABLE)
+@@ -259,14 +284,20 @@
+ 		audio_frames = runtime->hw_ptr_wrap + runtime->status->hw_ptr;
+ 
+ 		if (runtime->audio_tstamp_config.report_delay) {
+-			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+-				audio_frames -=  runtime->delay;
++			bool subtract = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
++			u64 delay = runtime->delay;
++
++			/* Take the magnitude unsigned, including the most negative delay. */
++			if ((s64)delay < 0) {
++				delay = -delay;
++				subtract = !subtract;
++			}
++			if (subtract)
++				audio_frames -= min(audio_frames, delay);
+ 			else
+-				audio_frames +=  runtime->delay;
+-		}
+-		audio_nsecs = div_u64(audio_frames * 1000000000LL,
+-				runtime->rate);
+-		*audio_tstamp = ns_to_timespec64(audio_nsecs);
++				audio_frames += delay;
++		}
++		pcm_frames_to_tstamp(audio_tstamp, audio_frames, runtime->rate);
+ 	}
+ 
+ 	if (runtime->status->audio_tstamp.tv_sec != audio_tstamp->tv_sec ||
