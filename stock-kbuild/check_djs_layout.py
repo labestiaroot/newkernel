@@ -16,8 +16,6 @@ from extract_symvers import stock_abi
 LOADER = Path(__file__).resolve().parents[1] / "loader"
 PAGE = 4096
 RAM_BYTES = 1 << 30
-# LOADER-ABI-CONTRACT section 3 ends staging at the trampoline boundary.
-STAGING_BYTES = 64 * 1024 * 1024
 
 
 class Region(NamedTuple):
@@ -136,13 +134,13 @@ def build_paths(directory):
 def build_dimensions(directory, ram_start, limit):
     paths = build_paths(directory)
     zimage, dtb = paths.zimage, paths.dtb
-    with zimage.open("rb") as stream:
-        header = stream.read(48)
-    if len(header) != 48:
+    data = zimage.read_bytes()
+    if len(data) < limit("ZIMAGE_TABLE_OFF") + 4:
         raise ValueError("truncated zImage")
-    magic, start, end = struct.unpack_from("<III", header, 36)
-    if magic != limit("ZIMAGE_MAGIC") or end - start != zimage.stat().st_size:
+    magic, start, end = struct.unpack_from("<III", data, 36)
+    if magic != limit("ZIMAGE_MAGIC") or end - start != len(data):
         raise ValueError("expected a standalone ARM zImage")
+    unpacked = zimage_kernel_bytes(data, limit)
 
     with dtb.open("rb") as stream:
         prefix = stream.read(8)
@@ -185,7 +183,22 @@ def build_dimensions(directory, ram_start, limit):
     footprint = address("_end") - address("_text")
     if not 0 < paths.image.stat().st_size <= footprint:
         raise ValueError("Image size disagrees with the linked kernel span")
+    if unpacked != footprint:
+        raise ValueError("zImage size table disagrees with the linked kernel span")
     return Dimensions(end - start, dtb.stat().st_size, footprint)
+
+
+def zimage_kernel_bytes(data, limit):
+    # The loader reads the same table before the handoff.
+    endian, ext, table = struct.unpack_from("<III", data, limit("ZIMAGE_ENDIAN_OFF"))
+    if endian != limit("ZIMAGE_ENDIAN_LE") or ext != limit("ZIMAGE_EXT_MAGIC"):
+        raise ValueError("zImage has no size table")
+    if table % 4 or table + limit("ZIMAGE_TABLE_BYTES") > len(data):
+        raise ValueError("zImage size table out of range")
+    count, tag, piggy, bss = struct.unpack_from("<IIII", data, table)
+    if count < 6 or tag != limit("ZIMAGE_KRNL_SIZE") or piggy + 4 > len(data):
+        raise ValueError("unexpected zImage size table")
+    return struct.unpack_from("<I", data, piggy)[0] + bss
 
 
 def loader_limits():
@@ -223,7 +236,7 @@ def layout(args, sizes, limit, base, ram_start):
     dtb = min(dtb_max, aligned(sizes.dtb + PAGE))
     size = (aligned(sizes.image) + limit("ZIMAGE_BSS_PAD_BYTES")
             + dtb + aligned(args.initrd_bytes))
-    if size > STAGING_BYTES or base + size - 1 > limit("DDR3_MAX_LOAD_ADDR"):
+    if size > limit("STAGING_MAX_BYTES") or base + size - 1 > limit("DDR3_MAX_LOAD_ADDR"):
         raise ValueError("copy exceeds staging window")
     output = Region("decompression", start, start + sizes.kernel)
     copy = Region("copy", base, base + size)

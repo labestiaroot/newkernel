@@ -60,9 +60,10 @@ fb0 smem_start=0x<hex> smem_len=<bytes> line_length=<bytes>
 
 Exit zero means the proposed ranges fit the captured map and the 64 MiB staging
 window in the [loader contract](../docs/00-inception/LOADER-ABI-CONTRACT.md).
-The check models separate loader inputs at the default address. It does not
-inspect binaries, verify decompressor scratch space, track live DMA or authorize
-a boot. Keep reports and build artifacts outside the repository.
+The window and pad come from the loader header, and the loader checks the same
+rules at run time. With a build directory, the zImage size table must match the
+linked kernel span. The check models separate loader inputs at the default
+address. It does not track live DMA or authorize a boot. Keep reports and build artifacts outside the repository.
 
 ### Inspect a build and a stock shutdown snapshot
 

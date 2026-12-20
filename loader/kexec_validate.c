@@ -96,6 +96,124 @@ int sp16_kexec_validate_load_addr(uint32_t load_addr, uint32_t image_size)
 	return 0;
 }
 
+/* A non-empty range [start, start + bytes) that does not wrap past 4 GiB. */
+static int sp16_range_valid(uint32_t start, uint32_t bytes)
+{
+	return bytes != 0U && (0xFFFFFFFFU - start) >= (bytes - 1U);
+}
+
+static int sp16_ranges_overlap(uint32_t a, uint32_t a_bytes,
+			       uint32_t b, uint32_t b_bytes)
+{
+	return a <= b + (b_bytes - 1U) && b <= a + (a_bytes - 1U);
+}
+
+int sp16_kexec_zimage_table_offset(const uint8_t *hdr, size_t hdr_len,
+				   uint32_t image_len, uint32_t *table_off)
+{
+	uint32_t off;
+
+	if (hdr == NULL || table_off == NULL ||
+	    hdr_len < SP16_ZIMAGE_TABLE_OFF + 4U) {
+		return -EINVAL;
+	}
+	if (sp16_read_le32(hdr + SP16_ZIMAGE_ENDIAN_OFF) != SP16_ZIMAGE_ENDIAN_LE ||
+	    sp16_read_le32(hdr + SP16_ZIMAGE_EXT_OFF) != SP16_ZIMAGE_EXT_MAGIC) {
+		return -EINVAL;
+	}
+	off = sp16_read_le32(hdr + SP16_ZIMAGE_TABLE_OFF);
+	if ((off & 0x3U) != 0U || off < SP16_ZIMAGE_TABLE_OFF + 4U ||
+	    off > image_len || image_len - off < SP16_ZIMAGE_TABLE_BYTES) {
+		return -EINVAL;
+	}
+	*table_off = off;
+	return 0;
+}
+
+int sp16_kexec_parse_zimage_table(const uint8_t *table, size_t table_len,
+				  uint32_t image_len,
+				  struct sp16_zimage_sizes *out)
+{
+	uint32_t piggy_off;
+
+	if (table == NULL || out == NULL ||
+	    table_len < SP16_ZIMAGE_TABLE_BYTES) {
+		return -EINVAL;
+	}
+	/* Word count including itself, then the tag and its values. */
+	if (sp16_read_le32(table) < 6U ||
+	    sp16_read_le32(table + 4) != SP16_ZIMAGE_KRNL_SIZE) {
+		return -EINVAL;
+	}
+	piggy_off = sp16_read_le32(table + 8);
+	if (piggy_off > image_len || image_len - piggy_off < 4U) {
+		return -EINVAL;
+	}
+	out->piggy_size_off = piggy_off;
+	out->bss_bytes = sp16_read_le32(table + 12);
+	out->text_offset = sp16_read_le32(table + 16);
+	return 0;
+}
+
+int sp16_kexec_validate_layout(const struct sp16_kexec_layout *layout)
+{
+	uint32_t kernel_start;
+	uint32_t kernel_bytes;
+	uint32_t image_end;
+
+	if (layout == NULL || layout->image_bytes == 0U ||
+	    layout->copy_bytes < layout->image_bytes ||
+	    layout->copy_bytes > SP16_STAGING_MAX_BYTES) {
+		return -EINVAL;
+	}
+	if (sp16_kexec_validate_load_addr(layout->load_addr,
+					  layout->copy_bytes) != 0) {
+		return -EINVAL;
+	}
+
+	/* The decompressor works after the zImage, before the next payload. */
+	image_end = layout->load_addr + layout->image_bytes;
+	if (layout->next_dst != 0U &&
+	    (layout->next_dst - layout->load_addr >= layout->copy_bytes ||
+	     layout->next_dst < image_end ||
+	     layout->next_dst - image_end < SP16_ZIMAGE_BSS_PAD_BYTES)) {
+		return -EINVAL;
+	}
+
+	/*
+	 * The kernel and its BSS must end at or below the zImage, so the
+	 * decompressor never relocates itself over the DTB or initrd.
+	 */
+	if (layout->text_offset >= ~SP16_ZRELADDR_MASK + 1U ||
+	    layout->kernel_image_bytes == 0U ||
+	    (0xFFFFFFFFU - layout->kernel_image_bytes) <
+		    layout->kernel_bss_bytes) {
+		return -EINVAL;
+	}
+	kernel_start = (layout->load_addr & SP16_ZRELADDR_MASK) +
+		       layout->text_offset;
+	kernel_bytes = layout->kernel_image_bytes + layout->kernel_bss_bytes;
+	if (kernel_start < SP16_DDR3_MIN_LOAD_ADDR ||
+	    kernel_start > layout->load_addr ||
+	    layout->load_addr - kernel_start < kernel_bytes) {
+		return -EINVAL;
+	}
+
+	/* The live framebuffer is neither copied over nor decompressed over. */
+	if (layout->fb_bytes != 0U) {
+		if (!sp16_range_valid(layout->fb_start, layout->fb_bytes)) {
+			return -EINVAL;
+		}
+		if (sp16_ranges_overlap(layout->fb_start, layout->fb_bytes,
+					layout->load_addr, layout->copy_bytes) ||
+		    sp16_ranges_overlap(layout->fb_start, layout->fb_bytes,
+					kernel_start, kernel_bytes)) {
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 int sp16_kexec_validate_zimage(const uint8_t *buf, size_t len)
 {
 	uint32_t magic;

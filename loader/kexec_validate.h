@@ -36,7 +36,47 @@ extern "C" {
 #define SP16_INITRD_MAX_SIZE     33554432U
 #define SP16_CMDLINE_MAX_LEN     1023U
 
+/* The whole copy (zImage, pad, DTB, initrd) stays inside this window. */
+#define SP16_STAGING_MAX_BYTES   0x04000000U
+/* Room after the zImage for the decompressor's BSS, stack and heap. */
+#define SP16_ZIMAGE_BSS_PAD_BYTES 0x00400000U
+
+/* zImage header words and the kernel size table the decompressor links in. */
+#define SP16_ZIMAGE_ENDIAN_OFF   0x30U
+#define SP16_ZIMAGE_ENDIAN_LE    0x04030201U
+#define SP16_ZIMAGE_EXT_OFF      0x34U
+#define SP16_ZIMAGE_EXT_MAGIC    0x45454545U
+#define SP16_ZIMAGE_TABLE_OFF    0x38U
+#define SP16_ZIMAGE_TABLE_BYTES  24U
+#define SP16_ZIMAGE_KRNL_SIZE    0x5A534C4BU
+/* AUTO_ZRELADDR puts the kernel in the 128 MiB block of the zImage. */
+#define SP16_ZRELADDR_MASK       0xF8000000U
+
+struct sp16_zimage_sizes {
+	uint32_t piggy_size_off;
+	uint32_t bss_bytes;
+	uint32_t text_offset;
+};
+
+struct sp16_kexec_layout {
+	uint32_t load_addr;
+	uint32_t image_bytes;
+	uint32_t next_dst;
+	uint32_t copy_bytes;
+	uint32_t kernel_image_bytes;
+	uint32_t kernel_bss_bytes;
+	uint32_t text_offset;
+	uint32_t fb_start;
+	uint32_t fb_bytes;
+};
+
 int sp16_kexec_validate_load_addr(uint32_t load_addr, uint32_t image_size);
+int sp16_kexec_zimage_table_offset(const uint8_t *hdr, size_t hdr_len,
+				   uint32_t image_len, uint32_t *table_off);
+int sp16_kexec_parse_zimage_table(const uint8_t *table, size_t table_len,
+				  uint32_t image_len,
+				  struct sp16_zimage_sizes *out);
+int sp16_kexec_validate_layout(const struct sp16_kexec_layout *layout);
 int sp16_kexec_validate_zimage(const uint8_t *buf, size_t len);
 int sp16_kexec_validate_dtb(const uint8_t *buf, size_t len);
 int sp16_kexec_validate_initrd(size_t len);

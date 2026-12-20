@@ -761,6 +761,453 @@ class TestWave2ValidatorCompiledC(unittest.TestCase):
             self.assertEqual(before_loader, snapshot_tree(LOADER_DIR))
 
 
+LAYOUT_HARNESS_C = textwrap.dedent(
+    """\
+    #include <errno.h>
+    #include <stdint.h>
+    #include <stdio.h>
+    #include <string.h>
+
+    #include "kexec_validate.h"
+
+    static int g_failures = 0;
+
+    #define EXPECT(call, want) expect_rc((call), (want), #call, __LINE__)
+
+    static void expect_rc(int got, int want, const char *label, int line)
+    {
+        if (got != want) {
+            fprintf(stderr, "FAIL line %d (%s): got %d expected %d\\n", line, label, got, want);
+            g_failures++;
+        }
+    }
+
+    static void put_le32(uint8_t *p, uint32_t v)
+    {
+        p[0] = (uint8_t)v;
+        p[1] = (uint8_t)(v >> 8);
+        p[2] = (uint8_t)(v >> 16);
+        p[3] = (uint8_t)(v >> 24);
+    }
+
+    static void make_hdr(uint8_t *hdr, uint32_t table_off)
+    {
+        memset(hdr, 0, 64U);
+        put_le32(hdr + SP16_ZIMAGE_ENDIAN_OFF, SP16_ZIMAGE_ENDIAN_LE);
+        put_le32(hdr + SP16_ZIMAGE_EXT_OFF, SP16_ZIMAGE_EXT_MAGIC);
+        put_le32(hdr + SP16_ZIMAGE_TABLE_OFF, table_off);
+    }
+
+    static void make_table(uint8_t *t, uint32_t count, uint32_t tag, uint32_t piggy,
+                           uint32_t bss, uint32_t text)
+    {
+        put_le32(t, count);
+        put_le32(t + 4, tag);
+        put_le32(t + 8, piggy);
+        put_le32(t + 12, bss);
+        put_le32(t + 16, text);
+        put_le32(t + 20, 0x10000U);
+    }
+
+    static void test_table_offset(void)
+    {
+        uint8_t hdr[64];
+        uint32_t off = 0xAAAAAAAAU;
+
+        make_hdr(hdr, 0x100U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), 0);
+        if (off != 0x100U) {
+            fprintf(stderr, "FAIL table offset value %u\\n", off);
+            g_failures++;
+        }
+        EXPECT(sp16_kexec_zimage_table_offset(NULL, 64U, 4096U, &off), -EINVAL);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, 64U, 4096U, NULL), -EINVAL);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, 0x3CU, 4096U, &off), 0);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, 0x3BU, 4096U, &off), -EINVAL);
+
+        make_hdr(hdr, 0x100U);
+        put_le32(hdr + SP16_ZIMAGE_ENDIAN_OFF, 0U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+        put_le32(hdr + SP16_ZIMAGE_ENDIAN_OFF, 0x01020304U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+
+        make_hdr(hdr, 0x100U);
+        put_le32(hdr + SP16_ZIMAGE_EXT_OFF, 0U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+
+        make_hdr(hdr, 0x3CU);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), 0);
+        make_hdr(hdr, 0x38U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+        make_hdr(hdr, 0U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+        make_hdr(hdr, 0x101U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+        make_hdr(hdr, 0x102U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+        make_hdr(hdr, 4096U - 24U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), 0);
+        make_hdr(hdr, 4096U - 20U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+        make_hdr(hdr, 4096U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+        make_hdr(hdr, 0xFFFFFFFCU);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 4096U, &off), -EINVAL);
+        make_hdr(hdr, 0xFFFFFFFCU);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 0xFFFFFFFFU, &off), -EINVAL);
+        make_hdr(hdr, 0x100U);
+        EXPECT(sp16_kexec_zimage_table_offset(hdr, sizeof(hdr), 16U, &off), -EINVAL);
+    }
+
+    static void test_parse_table(void)
+    {
+        uint8_t t[24];
+        struct sp16_zimage_sizes z;
+
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE, 0x200U, 0x100000U, 0x8000U);
+        memset(&z, 0, sizeof(z));
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), 0);
+        if (z.piggy_size_off != 0x200U || z.bss_bytes != 0x100000U || z.text_offset != 0x8000U) {
+            fprintf(stderr, "FAIL parsed values\\n");
+            g_failures++;
+        }
+        EXPECT(sp16_kexec_parse_zimage_table(NULL, 24U, 4096U, &z), -EINVAL);
+        EXPECT(sp16_kexec_parse_zimage_table(t, 24U, 4096U, NULL), -EINVAL);
+        EXPECT(sp16_kexec_parse_zimage_table(t, 23U, 4096U, &z), -EINVAL);
+        EXPECT(sp16_kexec_parse_zimage_table(t, 0U, 4096U, &z), -EINVAL);
+
+        make_table(t, 5U, SP16_ZIMAGE_KRNL_SIZE, 0x200U, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        make_table(t, 0U, SP16_ZIMAGE_KRNL_SIZE, 0x200U, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        make_table(t, 0xFFFFFFFFU, SP16_ZIMAGE_KRNL_SIZE, 0x200U, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), 0);
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE ^ 1U, 0x200U, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+
+        /* The size word may be unaligned, but all four bytes must be inside */
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE, 4093U, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4097U, &z), 0);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE, 4092U, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), 0);
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE, 4096U, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE, 0xFFFFFFFFU, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 4096U, &z), -EINVAL);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 0xFFFFFFFFU, &z), -EINVAL);
+        make_table(t, 6U, SP16_ZIMAGE_KRNL_SIZE, 0xFFFFFFFBU, 0U, 0U);
+        EXPECT(sp16_kexec_parse_zimage_table(t, sizeof(t), 0xFFFFFFFFU, &z), 0);
+    }
+
+    #define PAD 0x00400000U
+    #define KSTART 0x10008000U
+
+    static struct sp16_kexec_layout base_layout(void)
+    {
+        struct sp16_kexec_layout l;
+
+        memset(&l, 0, sizeof(l));
+        l.load_addr = 0x12000000U;
+        l.image_bytes = 0x1000U;
+        l.next_dst = l.load_addr + 0x1000U + PAD;
+        l.copy_bytes = 0x1000U + PAD + 0x2000U;
+        l.kernel_image_bytes = 0x00800000U;
+        l.kernel_bss_bytes = 0x00100000U;
+        l.text_offset = 0x8000U;
+        return l;
+    }
+
+    static void test_layout_basic(void)
+    {
+        struct sp16_kexec_layout l = base_layout();
+
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        EXPECT(sp16_kexec_validate_layout(NULL), -EINVAL);
+
+        l = base_layout();
+        l.image_bytes = 0U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l = base_layout();
+        l.copy_bytes = l.image_bytes - 1U;
+        l.next_dst = 0U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        /* No DTB or initrd: no next_dst and no pad needed */
+        l = base_layout();
+        l.next_dst = 0U;
+        l.copy_bytes = l.image_bytes;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+
+        /* The copy limit is 64 MiB inclusive */
+        l = base_layout();
+        l.next_dst = 0U;
+        l.copy_bytes = SP16_STAGING_MAX_BYTES;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.copy_bytes = SP16_STAGING_MAX_BYTES + 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.copy_bytes = 0xFFFFFFFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+    }
+
+    static void test_layout_next_dst(void)
+    {
+        struct sp16_kexec_layout l = base_layout();
+        uint32_t image_end = l.load_addr + l.image_bytes;
+
+        l.next_dst = image_end + PAD;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.next_dst = image_end + PAD - 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.next_dst = image_end + 0x1000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.next_dst = image_end;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.next_dst = image_end - 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.next_dst = l.load_addr;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.next_dst = l.load_addr - 0x1000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        /* The next payload starts inside the copy */
+        l.next_dst = l.load_addr + l.copy_bytes - 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.next_dst = l.load_addr + l.copy_bytes;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.next_dst = 0xFFFFFFFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+    }
+
+    static void test_layout_kernel(void)
+    {
+        struct sp16_kexec_layout l = base_layout();
+        uint32_t room = l.load_addr - KSTART;
+
+        l.kernel_image_bytes = room - l.kernel_bss_bytes;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.kernel_image_bytes += 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        l = base_layout();
+        l.kernel_image_bytes = room;
+        l.kernel_bss_bytes = 0U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.kernel_bss_bytes = 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        l = base_layout();
+        l.kernel_image_bytes = 0U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        /* image plus BSS would wrap around 4 GiB */
+        l = base_layout();
+        l.kernel_image_bytes = 1U;
+        l.kernel_bss_bytes = 0xFFFFFFFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.kernel_image_bytes = 0xFFFFFFFFU;
+        l.kernel_bss_bytes = 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.kernel_image_bytes = 0xFFFFFFFFU;
+        l.kernel_bss_bytes = 0xFFFFFFFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.kernel_image_bytes = 0x80000000U;
+        l.kernel_bss_bytes = 0x80000000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        /* text_offset must stay inside the 128 MiB block */
+        l = base_layout();
+        l.text_offset = 0x08000000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.text_offset = 0xFFFFFFFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.text_offset = 0x07FFFFFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.text_offset = 0U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.text_offset = 0x7FFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.text_offset = 0x10000U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+
+        /* A zImage in a higher block unpacks in that block */
+        l = base_layout();
+        l.load_addr = 0x24000000U;
+        l.next_dst = l.load_addr + l.image_bytes + PAD;
+        l.text_offset = 0x8000U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.kernel_image_bytes = 0x03000000U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.kernel_image_bytes = 0x04000000U - 0x08000U;
+        l.kernel_bss_bytes = 0U;
+        l.load_addr = 0x20008000U;
+        l.next_dst = l.load_addr + l.image_bytes + PAD;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+    }
+
+    static void test_layout_load_addr_edges(void)
+    {
+        struct sp16_kexec_layout l = base_layout();
+
+        l.load_addr = 0x4BEFFFFCU;
+        l.image_bytes = 4U;
+        l.copy_bytes = 4U;
+        l.next_dst = 0U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.copy_bytes = 8U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        l.load_addr = 0xFFFFFFFCU;
+        l.image_bytes = 4U;
+        l.copy_bytes = 4U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.load_addr = 0xFFFFFFFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.load_addr = 0xFFFFFFF0U;
+        l.image_bytes = 0x1000U;
+        l.copy_bytes = 0x1000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        /* load_addr + image_bytes must not wrap before the pad test */
+        l = base_layout();
+        l.load_addr = 0x4BEFF000U;
+        l.image_bytes = 0xFFFFF000U;
+        l.copy_bytes = 0xFFFFF000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        l = base_layout();
+        l.load_addr = 0x10000000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.load_addr = 0x10008000U;
+        l.next_dst = l.load_addr + l.image_bytes + PAD;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+    }
+
+    static void test_layout_fb(void)
+    {
+        struct sp16_kexec_layout l = base_layout();
+        uint32_t copy_end = l.load_addr + l.copy_bytes;
+        uint32_t kernel_end = KSTART + l.kernel_image_bytes + l.kernel_bss_bytes;
+
+        /* No fb: the start is ignored */
+        l.fb_start = 0x12000000U;
+        l.fb_bytes = 0U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+
+        l.fb_start = 0x18000000U;
+        l.fb_bytes = 0xBB800U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+
+        /* Copy */
+        l.fb_bytes = 0x1000U;
+        l.fb_start = l.load_addr;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.fb_start = copy_end - 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.fb_start = copy_end;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.fb_start = l.load_addr - 0x1000U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.fb_start = l.load_addr - 0x1000U + 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.fb_start = l.load_addr - 0x100000U;
+        l.fb_bytes = 0x300000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        /* Kernel */
+        l.fb_bytes = 0x1000U;
+        l.fb_start = KSTART;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.fb_start = kernel_end - 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.fb_start = kernel_end;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.fb_start = KSTART - 0x1000U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.fb_start = KSTART - 0x1000U + 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.fb_start = KSTART - 0x100000U;
+        l.fb_bytes = 0x1000000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+
+        /* Ranges that wrap past 4 GiB are refused */
+        l.fb_start = 0xFFFFF000U;
+        l.fb_bytes = 0x2000U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.fb_start = 0xFFFFFFFFU;
+        l.fb_bytes = 2U;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+        l.fb_start = 0xFFFFFFFFU;
+        l.fb_bytes = 1U;
+        EXPECT(sp16_kexec_validate_layout(&l), 0);
+        l.fb_start = 0x2000U;
+        l.fb_bytes = 0xFFFFFFFFU;
+        EXPECT(sp16_kexec_validate_layout(&l), -EINVAL);
+    }
+
+    int main(void)
+    {
+        test_table_offset();
+        test_parse_table();
+        test_layout_basic();
+        test_layout_next_dst();
+        test_layout_kernel();
+        test_layout_load_addr_edges();
+        test_layout_fb();
+        if (g_failures != 0) {
+            fprintf(stderr, "%d failures\\n", g_failures);
+            return 1;
+        }
+        printf("LAYOUT_PASSED\\n");
+        return 0;
+    }
+    """
+)
+
+
+class TestWave2ZimageTableAndLayoutC(unittest.TestCase):
+    """Compiled C99 checks of the zImage size table parser and the copy layout rules."""
+
+    def test_zimage_table_and_layout_rules_c99(self) -> None:
+        with robust_tempdir() as tmpdir:
+            sandbox = Path(tmpdir)
+            harness_c = sandbox / "layout_harness.c"
+            harness_c.write_text(LAYOUT_HARNESS_C, encoding="utf-8", newline="\n")
+            binary_path = sandbox / "layout_harness"
+
+            before_loader = snapshot_tree(LOADER_DIR)
+            compile_proc = POSIX.run(
+                [
+                    "gcc",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{POSIX.to_posix(LOADER_DIR)}",
+                    POSIX.to_posix(LOADER_DIR / "kexec_validate.c"),
+                    POSIX.to_posix(harness_c),
+                    "-o",
+                    POSIX.to_posix(binary_path),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(
+                compile_proc.returncode,
+                0,
+                msg=f"gcc compile failed:\nSTDOUT:\n{compile_proc.stdout}\nSTDERR:\n{compile_proc.stderr}",
+            )
+            self.assertEqual(compile_proc.stderr.strip(), "", msg=compile_proc.stderr)
+
+            run_proc = POSIX.run([POSIX.to_posix(binary_path)], cwd=sandbox)
+            self.assertEqual(
+                run_proc.returncode,
+                0,
+                msg=f"C harness failed:\nSTDOUT:\n{run_proc.stdout}\nSTDERR:\n{run_proc.stderr}",
+            )
+            self.assertIn("LAYOUT_PASSED", run_proc.stdout)
+            self.assertEqual(before_loader, snapshot_tree(LOADER_DIR))
+
+
 class TestWave2LaunchKernelSandbox(unittest.TestCase):
     """Black-box POSIX sh sandbox tests for bootmenu-app/launch-kernel.sh."""
 
@@ -2238,7 +2685,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     "struct fb_fix_screeninfo { unsigned long smem_start; u32 smem_len; u32 line_length; };\n"
                     "struct fb_info { struct fb_var_screeninfo var; struct fb_fix_screeninfo fix; void *screen_base; };\n"
                     "extern int num_registered_fb;\nextern struct fb_info *registered_fb[1];\n"
-                    "static inline int lock_fb_info(struct fb_info *i) { (void)i; return 0; }\n"
+                    "static inline int lock_fb_info(struct fb_info *i) { (void)i; return 1; }\n"
                     "static inline void unlock_fb_info(struct fb_info *i) { (void)i; }\n"
                     "static inline int fb_pan_display(struct fb_info *i, struct fb_var_screeninfo *v) { (void)i; (void)v; return 0; }\n"
                     "#endif\n"
@@ -2355,6 +2802,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     static uint32_t g_mmio_src[1024];
                     static uint32_t g_mmio_ccm[1024];
                     static int g_sdma_reset_seen = 0;
+                    static unsigned int g_page_alloc_calls = 0U;
 
                     void sp16_test_record(const char *ev)
                     {
@@ -2408,8 +2856,9 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         uintptr_t addr;
 
                         (void)g;
+                        g_page_alloc_calls++;
                         sz = (size_t)PAGE_SIZE << o;
-                        raw = (uint8_t *)calloc(1U, sz + PAGE_SIZE);
+                        raw =(uint8_t *)calloc(1U, sz + PAGE_SIZE);
                         if (raw == NULL) {
                             return 0UL;
                         }
@@ -2583,6 +3032,77 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         *out_len = 76U;
                     }
 
+                    /*
+                     * A 4096 byte fake zImage header with the endian and ext words and
+                     * a size table at 0x100. The unpacked Image size lives at 0x200.
+                     */
+                    #define ZH_TABLE_OFF 0x100U
+                    #define ZH_PIGGY_OFF 0x200U
+
+                    static void make_zimage_header(uint8_t *buf, uint32_t kernel_bytes,
+                                                   uint32_t bss, uint32_t text_offset)
+                    {
+                        memset(buf, 0, 4096U);
+                        put_le32(buf + 0x24U, SP16_ZIMAGE_MAGIC);
+                        put_le32(buf + 0x28U, 0U);
+                        put_le32(buf + 0x2CU, 4096U);
+                        put_le32(buf + SP16_ZIMAGE_ENDIAN_OFF, SP16_ZIMAGE_ENDIAN_LE);
+                        put_le32(buf + SP16_ZIMAGE_EXT_OFF, SP16_ZIMAGE_EXT_MAGIC);
+                        put_le32(buf + SP16_ZIMAGE_TABLE_OFF, ZH_TABLE_OFF);
+                        put_le32(buf + ZH_TABLE_OFF + 0U, 6U);
+                        put_le32(buf + ZH_TABLE_OFF + 4U, SP16_ZIMAGE_KRNL_SIZE);
+                        put_le32(buf + ZH_TABLE_OFF + 8U, ZH_PIGGY_OFF);
+                        put_le32(buf + ZH_TABLE_OFF + 12U, bss);
+                        put_le32(buf + ZH_TABLE_OFF + 16U, text_offset);
+                        put_le32(buf + ZH_TABLE_OFF + 20U, 0x10000U);
+                        put_le32(buf + ZH_PIGGY_OFF, kernel_bytes);
+                    }
+
+                    #define HANDOFF_REACHED_ISB 0x7FFF
+
+                    /* Run the handoff on a staged image. Reports page allocations it made. */
+                    static int run_handoff(const uint8_t *img, size_t len, unsigned long la,
+                                           unsigned int *calls_out)
+                    {
+                        int rc;
+
+                        load_addr = la;
+                        atags_addr = 0UL;
+                        if (sp16_kexec_ram_init() != 0) {
+                            return -9999;
+                        }
+                        if (sp16_pack_buffer_pages(&g_state.image, img, len) != 0) {
+                            return -9998;
+                        }
+                        reset_mmio_banks();
+                        g_page_alloc_calls = 0U;
+                        g_abort_at_isb = 1;
+                        if (setjmp(g_jmp_env) == 0) {
+                            rc = sp16_kexec_execute_handoff();
+                        } else {
+                            rc = HANDOFF_REACHED_ISB;
+                        }
+                        g_abort_at_isb = 0;
+                        *calls_out = g_page_alloc_calls;
+                        sp16_kexec_ram_exit();
+                        free_all_mock_allocs();
+                        return rc;
+                    }
+
+                    static int check_case(const char *name, const uint8_t *img, size_t len,
+                                          unsigned long la, int want, int want_no_alloc)
+                    {
+                        unsigned int calls = 0U;
+                        int got = run_handoff(img, len, la, &calls);
+
+                        if (got != want || (want_no_alloc && calls != 0U)) {
+                            fprintf(stderr, "%s: rc=%d (want %d) page allocs=%u\\n",
+                                    name, got, want, calls);
+                            return 1;
+                        }
+                        return 0;
+                    }
+
                     int main(void)
                     {
                         static const char *const expected_seq[11] = {
@@ -2660,9 +3180,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
 
                         /* 3. Verify +4 MiB (0x00400000U) dtb_dst padding in sp16_kexec_execute_handoff() */
                         memset(zimg_with_dtb, 0, sizeof(zimg_with_dtb));
-                        put_le32(zimg_with_dtb + 0x24U, SP16_ZIMAGE_MAGIC);
-                        put_le32(zimg_with_dtb + 0x28U, 0U);
-                        put_le32(zimg_with_dtb + 0x2CU, 4096U);
+                        make_zimage_header(zimg_with_dtb, 0x00800000U, 0x00100000U, 0x8000U);
                         build_minimal_dtb(zimg_with_dtb + 4096U, &dtb_len);
 
                         load_addr = 0x12000000UL;
@@ -2696,10 +3214,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         free_all_mock_allocs();
 
                         /* 4. Verify r2_val == 0U when !have_dtb (even if atags_addr != 0) */
-                        memset(zimg_only, 0, sizeof(zimg_only));
-                        put_le32(zimg_only + 0x24U, SP16_ZIMAGE_MAGIC);
-                        put_le32(zimg_only + 0x28U, 0U);
-                        put_le32(zimg_only + 0x2CU, 4096U);
+                        make_zimage_header(zimg_only, 0x00800000U, 0x00100000U, 0x8000U);
 
                         load_addr = 0x12000000UL;
                         atags_addr = 0x10000100UL;
@@ -2745,6 +3260,95 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         }
                         sp16_kexec_ram_exit();
                         free_all_mock_allocs();
+
+                        /* 6. The 4 MiB pad is what pushes the DTB case past the window */
+                        {
+                            uint8_t zimg_pad[4096 + 76];
+
+                            if (check_case("no-DTB at 0x4BB00000", zimg_only, sizeof(zimg_only), 0x4BB00000UL, HANDOFF_REACHED_ISB, 0) ||
+                                check_case("DTB last fitting load", zimg_with_dtb, 4096U + dtb_len, 0x4BAFD000UL, HANDOFF_REACHED_ISB, 0) ||
+                                check_case("DTB one page too high", zimg_with_dtb, 4096U + dtb_len, 0x4BAFE000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+
+                            /* 7. Unpacked kernel plus BSS must end at or below load_addr */
+                            memcpy(zimg_pad, zimg_with_dtb, sizeof(zimg_pad));
+                            /* Window is 0x12000000 - 0x10008000 = 0x1FF8000 bytes */
+                            make_zimage_header(zimg_pad, 0x01EF8000U, 0x00100000U, 0x8000U);
+                            if (check_case("kernel exactly fits", zimg_pad, sizeof(zimg_pad), 0x12000000UL, HANDOFF_REACHED_ISB, 0)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0x01EF8001U, 0x00100000U, 0x8000U);
+                            if (check_case("kernel one byte too big", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0x01EF8000U, 0x00100001U, 0x8000U);
+                            if (check_case("bss one byte too big", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0xFFFFFFFFU, 0xFFFFFFFFU, 0x8000U);
+                            if (check_case("kernel size overflow", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x08000000U);
+                            if (check_case("text_offset past the block", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0U, 0x00100000U, 0x8000U);
+                            if (check_case("zero kernel size", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+
+                            /* 8. Missing or malformed size table is refused before any allocation */
+                            make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x8000U);
+                            put_le32(zimg_pad + SP16_ZIMAGE_ENDIAN_OFF, 0U);
+                            if (check_case("no endian word", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x8000U);
+                            put_le32(zimg_pad + SP16_ZIMAGE_EXT_OFF, 0U);
+                            if (check_case("no ext word", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x8000U);
+                            put_le32(zimg_pad + ZH_TABLE_OFF + 4U, 0x12345678U);
+                            if (check_case("wrong tag", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+                            make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x8000U);
+                            put_le32(zimg_pad + SP16_ZIMAGE_TABLE_OFF, 4094U);
+                            if (check_case("table off past image", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                return 1;
+                            }
+
+                            /* 9. The live framebuffer is protected, whatever its geometry */
+                            {
+                                static struct fb_info fbi;
+                                static char fb_mem[4];
+
+                                memset(&fbi, 0, sizeof(fbi));
+                                fbi.screen_base = fb_mem;
+                                fbi.fix.smem_len = 0x100000U;
+                                num_registered_fb = 1;
+                                registered_fb[0] = &fbi;
+
+                                make_zimage_header(zimg_pad, 0x00800000U, 0x00100000U, 0x8000U);
+                                fbi.fix.smem_start = 0x12100000UL;
+                                if (check_case("fb inside copy", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                    return 1;
+                                }
+                                fbi.fix.smem_start = 0x10100000UL;
+                                if (check_case("fb inside kernel", zimg_pad, sizeof(zimg_pad), 0x12000000UL, -EINVAL, 1)) {
+                                    return 1;
+                                }
+                                fbi.fix.smem_start = 0x18000000UL;
+                                if (check_case("fb disjoint", zimg_pad, sizeof(zimg_pad), 0x12000000UL, HANDOFF_REACHED_ISB, 0)) {
+                                    return 1;
+                                }
+                                num_registered_fb = 0;
+                                registered_fb[0] = NULL;
+                            }
+                        }
 
                         if (g_queried_proc_fin != 0) {
                             fprintf(stderr, "cpu_v7_proc_fin unexpectedly queried\\n");

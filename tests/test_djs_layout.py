@@ -60,17 +60,56 @@ def run_check(tool: Path, root: Path, report: str | None, *args: str) -> subproc
     return proc
 
 
-def make_build(root: Path) -> Path:
+def set_size_table(payload: bytearray, unpacked: int, bss: int) -> None:
+    """Give a synthetic zImage the endian and ext words and the kernel size table."""
+    table, piggy = 0x100, 0x200
+    struct.pack_into("<III", payload, 0x30, 0x04030201, 0x45454545, table)
+    struct.pack_into("<IIIIII", payload, table, 6, 0x5A534C4B, piggy, bss, 0x8000, 0x10000)
+    struct.pack_into("<I", payload, piggy, unpacked)
+
+
+MINIMAL_DTS = """/dts-v1/;
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    compatible = "pioneer,djs1000", "fsl,imx6q";
+    aliases { mmc0 = "/soc/bus@2100000/mmc@2198000"; };
+    memory@10000000 { device_type = "memory"; reg = <0x10000000 0x40000000>; };
+    soc {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        nand-controller@112000 { status = "disabled"; };
+        bus@2100000 {
+            #address-cells = <1>;
+            #size-cells = <1>;
+            mmc@2198000 { status = "disabled"; };
+            usb@2184000 { status = "disabled"; dr_mode = "peripheral"; };
+            usb@2184200 { status = "disabled"; dr_mode = "host"; };
+        };
+    };
+};
+"""
+
+
+def make_build(root: Path, minimal_dtb: bool = False) -> Path:
+    """Lay out a synthetic build. The minimal tree needs only dtc, not the kernel headers."""
     boot = root / "arch/arm/boot"
     dtb = boot / "dts/nxp/imx/imx6q-djs1000.dtb"
     dtb.parent.mkdir(parents=True)
-    compile_dtb(DTS_PATH.with_name(dtb.with_suffix(".dts").name), dtb)
+    if minimal_dtb:
+        source = root / "minimal.dts"
+        source.write_text(MINIMAL_DTS, encoding="ascii", newline="\n")
+        subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb), str(source)], check=True)
+        source.unlink()
+    else:
+        compile_dtb(DTS_PATH.with_name(dtb.with_suffix(".dts").name), dtb)
     system_map = root / "System.map"
     system_map.write_bytes(b"c0008000 T _text\nc1408000 B _end\n")
     image = boot / "Image"
     image.write_bytes(bytes(PAGE))
     payload = bytearray(PAGE)
     struct.pack_into("<III", payload, 36, 0x016F2818, 0, len(payload))
+    set_size_table(payload, 19 * MIB, MIB)
     compressed = boot / "zImage"
     compressed.write_bytes(payload)
     return dtb
@@ -185,9 +224,59 @@ class TestDjsLayout(unittest.TestCase):
                     compressed.write_bytes(corrupt)
                     check(False)
             compressed.write_bytes(payload)
+
+            compressed.write_bytes(payload)
             for end in (b"c0008fff", b"c2000001"):
                 with self.subTest(end=end):
                     system_map.write_bytes(b"c0008000 T _text\n" + end + b" B _end\n")
+                    check(False)
+
+    @unittest.skipUnless(shutil.which("fdtget") and shutil.which("dtc"), "FDT tools not available")
+    def test_zimage_size_table_must_match_the_linked_kernel_span(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_build(root, minimal_dtb=True)
+            compressed = root / "arch/arm/boot/zImage"
+            payload = bytearray(compressed.read_bytes())
+
+            def check(fits: bool) -> None:
+                proc = run_check(CHECK, root, REPORT, "--build-dir", str(root))
+                self.assertEqual(proc.returncode == 0, fits, msg=proc.stdout + proc.stderr)
+
+            check(True)
+            # The size table must agree with System.map _end - _text (20 MiB).
+            def with_table(unpacked: int, bss: int) -> None:
+                changed = payload.copy()
+                set_size_table(changed, unpacked, bss)
+                compressed.write_bytes(changed)
+
+            with_table(19 * MIB, MIB)
+            check(True)
+            for name, (unpacked, bss) in {
+                "image short": (19 * MIB - 1, MIB),
+                "image long": (19 * MIB + 1, MIB),
+                "bss short": (19 * MIB, MIB - 1),
+                "bss long": (19 * MIB, MIB + 1),
+            }.items():
+                with self.subTest(table=name):
+                    with_table(unpacked, bss)
+                    check(False)
+            with self.subTest(table="same total, other split"):
+                with_table(18 * MIB, 2 * MIB)
+                check(True)
+            for name, damage in {
+                "endian word": lambda p: struct.pack_into("<I", p, 0x30, 0),
+                "ext word": lambda p: struct.pack_into("<I", p, 0x34, 0),
+                "unaligned table": lambda p: struct.pack_into("<I", p, 0x38, 0x101),
+                "table past end": lambda p: struct.pack_into("<I", p, 0x38, PAGE - 4),
+                "tag": lambda p: struct.pack_into("<I", p, 0x104, 0),
+                "count": lambda p: struct.pack_into("<I", p, 0x100, 5),
+                "size word past end": lambda p: struct.pack_into("<I", p, 0x108, PAGE - 3),
+            }.items():
+                with self.subTest(damage=name):
+                    broken = payload.copy()
+                    damage(broken)
+                    compressed.write_bytes(broken)
                     check(False)
 
     @unittest.skipUnless(shutil.which("fdtget"), "fdtget not available")

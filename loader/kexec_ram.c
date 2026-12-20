@@ -48,7 +48,6 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 #define SP16_ATAGS_MIN_ADDR         0x10000100UL
 #define SP16_STOCK_PAGE_OFFSET      0x80000000UL
 #define SP16_STOCK_PHYS_OFFSET      0x10000000UL
-#define SP16_ZIMAGE_BSS_PAD_BYTES   0x00400000U
 
 #define SP16_FEC0_PHYS              0x02188000UL
 #define SP16_FEC_EIMR               0x008U
@@ -722,6 +721,28 @@ static int sp16_fb0_geometry_valid(const struct fb_info *info)
 	       info->fix.smem_len >= SP16_FB0_SMEM_MIN;
 }
 
+/* Any live fb0 scanout range, or zero bytes when there is none. */
+static void sp16_fb0_range(uint32_t *out_start, uint32_t *out_bytes)
+{
+	struct fb_info *info;
+
+	*out_start = 0U;
+	*out_bytes = 0U;
+	if (num_registered_fb <= 0) {
+		return;
+	}
+	info = registered_fb[0];
+	if (info == NULL) {
+		return;
+	}
+	if (!lock_fb_info(info)) {
+		return;
+	}
+	*out_start = (uint32_t)info->fix.smem_start;
+	*out_bytes = (uint32_t)info->fix.smem_len;
+	unlock_fb_info(info);
+}
+
 static void sp16_fb0_query_cmdline_paddr(char *cmdline_buf, size_t cap,
 					 uint32_t *out_fb_paddr)
 {
@@ -1265,6 +1286,11 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	struct sp16_kexec_chunk *chunks;
 	struct sp16_kexec_trampoline_args *args;
 	uint32_t fb_smem_start;
+	uint32_t table_off;
+	uint8_t size_table[SP16_ZIMAGE_TABLE_BYTES];
+	uint8_t piggy_size[4];
+	struct sp16_zimage_sizes zsizes;
+	struct sp16_kexec_layout layout;
 	int rc;
 
 	if (g_state.image.bytes < SP16_ZIMAGE_MIN_SIZE) {
@@ -1339,11 +1365,42 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		}
 	}
 
+	/* The decompressor's own size table gives the kernel it will unpack. */
+	rc = sp16_kexec_zimage_table_offset(zimage_hdr, sizeof(zimage_hdr),
+					    header_size, &table_off);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = sp16_payload_read_bytes(&g_state.image, (size_t)table_off,
+				     size_table, sizeof(size_table));
+	if (rc != 0) {
+		return rc;
+	}
+	rc = sp16_kexec_parse_zimage_table(size_table, sizeof(size_table),
+					   header_size, &zsizes);
+	if (rc != 0) {
+		return rc;
+	}
+	rc = sp16_payload_read_bytes(&g_state.image,
+				     (size_t)zsizes.piggy_size_off,
+				     piggy_size, sizeof(piggy_size));
+	if (rc != 0) {
+		return rc;
+	}
+
 	image_dst = (uint32_t)load_addr;
 	image_aligned = (uint32_t)PAGE_ALIGN(image_copy_bytes);
 	dtb_dst = 0U;
 	initrd_dst = 0U;
 	total_dst_bytes = image_aligned;
+
+	/* Leave the decompressor its room before whatever follows the zImage. */
+	if (have_dtb || g_state.initrd.bytes > 0U) {
+		if ((0xFFFFFFFFU - total_dst_bytes) < SP16_ZIMAGE_BSS_PAD_BYTES) {
+			return -EINVAL;
+		}
+		total_dst_bytes += SP16_ZIMAGE_BSS_PAD_BYTES;
+	}
 
 	if (have_dtb) {
 		if (dtb_src_len > (size_t)SP16_DTB_MAX_SIZE) {
@@ -1353,10 +1410,6 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		if (dtb_cap > (size_t)SP16_DTB_MAX_SIZE) {
 			dtb_cap = (size_t)SP16_DTB_MAX_SIZE;
 		}
-		if ((0xFFFFFFFFU - total_dst_bytes) < SP16_ZIMAGE_BSS_PAD_BYTES) {
-			return -EINVAL;
-		}
-		total_dst_bytes += SP16_ZIMAGE_BSS_PAD_BYTES;
 		if ((0xFFFFFFFFU - total_dst_bytes) < (uint32_t)dtb_cap) {
 			return -EINVAL;
 		}
@@ -1380,6 +1433,23 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	}
 	rc = sp16_validate_atags_addr(atags_addr, image_dst, total_dst_bytes);
 	if (rc != 0) {
+		return rc;
+	}
+
+	memset(&layout, 0, sizeof(layout));
+	layout.load_addr = image_dst;
+	layout.image_bytes = (uint32_t)image_copy_bytes;
+	layout.next_dst = have_dtb ? dtb_dst : initrd_dst;
+	layout.copy_bytes = total_dst_bytes;
+	layout.kernel_image_bytes = sp16_le32(piggy_size);
+	layout.kernel_bss_bytes = zsizes.bss_bytes;
+	layout.text_offset = zsizes.text_offset;
+	sp16_fb0_range(&layout.fb_start, &layout.fb_bytes);
+	rc = sp16_kexec_validate_layout(&layout);
+	if (rc != 0) {
+		printk(KERN_ERR "kexec_ram: layout rejected (copy=%u kernel=%u+%u)\n",
+		       total_dst_bytes, layout.kernel_image_bytes,
+		       layout.kernel_bss_bytes);
 		return rc;
 	}
 
