@@ -39,6 +39,7 @@
 
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
 # ALSA cyclic callbacks and pointer reporting
+0070-dma-imx-sdma-yield-to-late-ssi-peers.patch
 0040-alsa-pcm-trim-period-callback-work.patch
 0072-alsa-pcm-split-software-timestamp-at-seconds.patch
 0075-alsa-pcm-skip-stride-for-channel-zero.patch
