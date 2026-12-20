@@ -16,17 +16,13 @@ Leave active priorities, IRQ handling and cyclic timing unchanged.
 diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
 --- a/drivers/dma/imx-sdma.c
 +++ b/drivers/dma/imx-sdma.c
-@@ -444,6 +444,7 @@
-  * @status:		status of dma channel
-  * @data:		specific sdma interface structure
-  * @ssi_stopped:	Time of last confirmed cyclic SSI stop, or zero
-+ * @resources_allocated: channel owns both clock enables and its priority
-  * @cache_ssi:		allow a single cached two-period ring on this channel
-  * @ssi_ring:		detached cyclic descriptor owned by this channel
+@@ -449,4 +449,5 @@
   * @ring_stopped:	stop timestamp until drained, zero when ready for reuse
-@@ -481,6 +482,7 @@
- 	ktime_t				ssi_stopped;
- 	struct sdma_desc		*ssi_ring;
++ * @resources_allocated: channel owns both clock enables and its priority
+  * @terminate_worker:	used to call back into terminate work function
+  * @terminated:		terminated list
+  * @is_ram_script:	flag for script in ram
+@@ -483,4 +484,5 @@
  	ktime_t				ring_stopped;
 +	bool				resources_allocated;
  	bool				cache_ssi;

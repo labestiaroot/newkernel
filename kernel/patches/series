@@ -38,8 +38,6 @@
 0041-dma-imx-sdma-allow-local-ssi-drain-timer.patch
 
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
-0077-dma-imx-sdma-balance-channel-release.patch
-0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 # ALSA cyclic callbacks and pointer reporting
 0040-alsa-pcm-trim-period-callback-work.patch
 0072-alsa-pcm-split-software-timestamp-at-seconds.patch
@@ -50,6 +48,8 @@
 0053-usb-gadget-u_audio-compare-scaled-residue.patch
 0054-alsa-pcm-prepare-transfer-divisor.patch
 0071-alsa-pcm-propagate-drain-start-failures.patch
+0077-dma-imx-sdma-balance-channel-release.patch
+0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
