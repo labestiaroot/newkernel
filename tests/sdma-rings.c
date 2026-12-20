@@ -7,6 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef NO_SYNC_SLACK
+#define NO_SYNC_SLACK 0
+#endif
+
 #define CHECK(expr) do { \
 	if (!(expr)) { \
 		fprintf(stderr, "SDMA line %d: %s\n", __LINE__, #expr); \
@@ -27,7 +31,13 @@ struct dma_slave_config { int unused; };
 struct imx_dma_data { int priority, peripheral_type, dma_request, dma_request2; };
 struct dma_chan { struct imx_dma_data *private; };
 struct work_struct { bool pending; };
-struct sdma_engine { int clk_ipg, clk_ahb, irq, terminate_wq; bool fw_loaded; };
+struct workqueue_struct { int unused; };
+struct sdma_engine {
+	int clk_ipg, clk_ahb, irq;
+	bool fw_loaded;
+	struct workqueue_struct *terminate_wq, *ssi_terminate_wq;
+	unsigned char *regs;
+};
 struct list_head { struct sdma_desc *item[2]; unsigned int n; };
 struct virt_dma_desc {
 	struct list_head node;
@@ -42,10 +52,16 @@ struct virt_dma_chan {
 #define MODULE_PARM_DESC(name, desc)
 #include <ring-types.h>
 
-static struct sdma_engine engine = { .clk_ipg = 1, .clk_ahb = 2, .irq = 3, .terminate_wq = 4 };
-static struct sdma_channel ch = { .sdma = &engine };
+static struct workqueue_struct normal, ssi_queue;
+static unsigned char regs[SDMA_CHNPRI_0 + 2 * sizeof(u32)];
+static struct sdma_engine engine = {
+	.clk_ipg = 1, .clk_ahb = 2, .irq = 3, .regs = regs,
+	.terminate_wq = &normal, .ssi_terminate_wq = &ssi_queue,
+};
+static struct sdma_channel ch = { .sdma = &engine, .channel = 1 };
 static struct dma_chan *chan = &ch.vc.chan;
 static bool board = true, enabled, draining;
+static bool posted;
 static unsigned int allocated, freed, irqs, clocks;
 static ktime_t now = 1;
 
@@ -60,14 +76,29 @@ static ktime_t now = 1;
 #define LIST_HEAD(name) struct list_head name = { 0 }
 #define list_empty(h) (!(h)->n)
 #define list_splice_tail_init(src, dst) do { *(dst) = *(src); (src)->n = 0; } while (0)
-#define queue_work(q, w) ((w)->pending = true)
+#define system_unbound_wq (&normal)
+#define queue_work(q, w) do { \
+	CHECK((q) == &normal || ((q) == &ssi_queue && ch.peripheral_type == IMX_DMATYPE_SSI_SP)); \
+	CHECK((w) == &ch.terminate_worker); \
+	(w)->pending = true; \
+} while (0)
 #define dev_dbg(...)
 #define dev_warn_once(...)
 #define sdma_get_pc(s, p) 0
 #define of_machine_is_compatible(id) (board && !strcmp(id, "pioneer,toraiz-sp16"))
 #define sdma_event_disable(c, id) ((void)(id))
 #define clk_enable(clk) (clocks++, 0)
-#define clk_disable(clk) do { (void)(clk); CHECK(freed == allocated && clocks); clocks--; } while (0)
+#define clk_disable(clk) do { (void)(clk); CHECK(freed == allocated && clocks && !posted); clocks--; } while (0)
+/* The balanced release path flushes a priority clear while both clocks run. */
+#define writel(value, reg) do { \
+	CHECK(!posted && !(value) && clocks == 2 && freed == allocated); \
+	CHECK((reg) == regs + SDMA_CHNPRI_0 + sizeof(u32)); \
+	posted = true; \
+} while (0)
+#define readl(reg) do { \
+	CHECK(posted && clocks == 2 && (reg) == regs + SDMA_CHNPRI_0 + sizeof(u32)); \
+	posted = false; \
+} while (0)
 #define kzalloc(size, flags) calloc(1, size)
 #define kfree(p) free(p)
 #define sdma_free_bd(d) free((d)->bd)
@@ -142,7 +173,7 @@ static void no_take(void)
 
 static int schedule_hrtimeout_range(ktime_t *end, int slack, enum hrtimer_mode mode)
 {
-	CHECK(!ch.vc.lock && slack == 100 * NSEC_PER_USEC);
+	CHECK(!ch.vc.lock && slack == (draining && NO_SYNC_SLACK ? 0 : 100 * NSEC_PER_USEC));
 	CHECK(mode == (draining && ssi_local_timer ? HRTIMER_MODE_ABS_PINNED : HRTIMER_MODE_ABS));
 	CHECK(*end == ch.ssi_stopped + 1000 && now < *end);
 	if (draining)
@@ -336,7 +367,10 @@ int main(void)
 	stop(false);
 	enabled = false;
 	start(4, true);
+	/* Freeing an active cacheable ring also performs a synchronous drain. */
+	draining = true;
 	release();
+	draining = false;
 	for (int pinned = 0; pinned <= 1; pinned++) {
 		ssi_local_timer = pinned;
 		open_channel(true, true);
