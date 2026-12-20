@@ -8,6 +8,10 @@
 #include <string.h>
 #include <sdma-limits.h>
 
+#ifndef FOUR_PERIOD
+#define FOUR_PERIOD 0
+#endif
+
 #define CHECK(expr) do { \
 	if (!(expr)) { \
 		fprintf(stderr, "release line %d: %s\n", __LINE__, #expr); \
@@ -24,11 +28,12 @@ struct imx_dma_data { int priority, peripheral_type, dma_request, dma_request2; 
 struct clk { int refs; bool fail, prepared; };
 struct dma_chan { struct sdma_channel *owner; void *private; };
 struct ring { struct { int node; } vd; };
+struct workqueue_struct { int unused; };
 struct sdma_channel {
 	struct sdma_engine *sdma;
 	int channel, peripheral_type, event_id0, event_id1;
 	bool cache_ssi, resources_allocated;
-	struct ring *ssi_ring;
+	struct ring *ssi_ring, *ssi_ring_four;
 	int terminated, terminate_worker;
 	struct { struct dma_chan chan; bool lock, task; } vc;
 };
@@ -37,6 +42,7 @@ struct sdma_engine {
 	void *regs;
 	bool routing_lock;
 	struct clk *clk_ipg, *clk_ahb;
+	struct workqueue_struct *terminate_wq, *ssi_terminate_wq;
 	int irq, dma_device, script_addrs;
 };
 struct platform_device {
@@ -48,7 +54,9 @@ enum { PRI = SDMA_CHNPRI_0 / 4, EVENT_A = 10, EVENT_B = 24, PEER = 6 };
 static u32 bank[PRI + MAX_DMA_CHANNELS];
 static struct clk ipg, ahb;
 static struct sdma_engine engine;
-static struct ring ring;
+static struct ring ring, four;
+static struct workqueue_struct normal, ssi_queue;
+static unsigned pending;
 static bool ssi_ring_cache;
 static int releases, stale, invalid, readbacks, drains;
 static struct sdma_channel *closing;
@@ -114,19 +122,26 @@ static int sdma_terminate_all(struct dma_chan *chan)
 static void sdma_channel_synchronize(struct dma_chan *chan)
 {
 	CHECK(closing == chan->owner && phase == STOPPED);
-	phase = closing->ssi_ring ? SYNCED : DRAINED;
+	pending = (closing->ssi_ring ? 1u : 0u) | (closing->ssi_ring_four ? 2u : 0u);
+	phase = pending ? SYNCED : DRAINED;
 }
 
 static void list_add_tail(int *node, int *list)
 {
-	CHECK(phase == SYNCED && closing->vc.lock && node == &ring.vd.node);
+	unsigned slot = node == &ring.vd.node ? 1u : node == &four.vd.node ? 2u : 0u;
+
+	CHECK(phase == SYNCED && closing->vc.lock && (pending & slot));
 	CHECK(list == &closing->terminated);
-	phase = LINKED;
+	pending &= ~slot;
+	if (!pending)
+		phase = LINKED;
 }
 
+#define system_unbound_wq (&normal)
 #define queue_work(wq, work) do { \
+	CHECK((wq) == &normal || (wq) == &ssi_queue); \
 	CHECK(phase == LINKED && (work) == &closing->terminate_worker); \
-	CHECK(!closing->ssi_ring && !closing->vc.lock); \
+	CHECK(!closing->ssi_ring && !closing->ssi_ring_four && !closing->vc.lock); \
 	phase = QUEUED; \
 } while (0)
 #define flush_work(work) do { \
@@ -194,7 +209,8 @@ static void setup(void)
 {
 	memset(bank, 0, sizeof(bank));
 	ipg = ahb = (struct clk){ .prepared = true };
-	engine = (struct sdma_engine){ .regs = bank, .clk_ipg = &ipg, .clk_ahb = &ahb };
+	engine = (struct sdma_engine){ .regs = bank, .clk_ipg = &ipg, .clk_ahb = &ahb,
+		.terminate_wq = &normal, .ssi_terminate_wq = &ssi_queue };
 	for (int i = 0; i < MAX_DMA_CHANNELS; i++) {
 		struct sdma_channel *c = &engine.channel[i];
 
@@ -219,8 +235,11 @@ static void allocate(int id, int level, bool dual, bool cache)
 	c->vc.chan.private = NULL;
 	CHECK(c->cache_ssi == cache && c->event_id0 == EVENT_A && c->event_id1 == data.dma_request2);
 	CHECK(bank[PRI + id] == (u32)(level == DMA_PRIO_HIGH ? 3 : level == DMA_PRIO_MEDIUM ? 2 : 1));
-	if (cache)
+	/* Alternate four-period-only and dual-slot release in the extended model. */
+	if (cache && (!FOUR_PERIOD || dual))
 		c->ssi_ring = &ring;
+	if (cache && FOUR_PERIOD)
+		c->ssi_ring_four = &four;
 	bank[EVENT_A] |= BIT(id);
 	if (dual)
 		bank[EVENT_B] |= BIT(id);
@@ -258,7 +277,7 @@ static void lifecycle(void)
 		if (!BASELINE)
 			sdma_free_chan_resources(chan);
 		CHECK(bank[PRI + 31] == (u32)(BASELINE ? i : 0));
-		CHECK(drains == before + !!(i & 2) && !c->ssi_ring);
+		CHECK(drains == before + !!(i & 2) && !c->ssi_ring && !c->ssi_ring_four);
 		CHECK(bank[PRI + PEER] == 2 && bank[PRI] == 7);
 		CHECK(bank[EVENT_A] == BIT(PEER) && bank[EVENT_B] == BIT(PEER));
 		CHECK(ipg.refs == 1 && ahb.refs == 1);

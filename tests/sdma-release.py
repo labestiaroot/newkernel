@@ -4,6 +4,7 @@
 
 Run python3 tests/sdma-release.py [--baseline] [--arm] PATH/TO/imx-sdma.c.
 Use --baseline to reproduce stale priorities and teardown of unused channels.
+Add --four-period when the driver also retains four-period rings.
 """
 import argparse
 import hashlib
@@ -13,9 +14,13 @@ from pathlib import Path
 
 
 def definitions(source):
+    # Include the queue selector on trees with a separate SSI retirement pool.
+    selector = "static void sdma_queue_termination("
     for entry in ("static void sdma_event_disable(", "static int sdma_set_channel_priority(",
-                  "static int sdma_alloc_chan_resources(", "static void sdma_free_chan_resources(",
-                  "static void sdma_remove("):
+                  selector, "static int sdma_alloc_chan_resources(",
+                  "static void sdma_free_chan_resources(", "static void sdma_remove("):
+        if entry == selector and source.find(entry) < 0:
+            continue
         start = source.index(entry)
         end = source.index("\n}", start) + 2
         line = source.count("\n", 0, start) + 1
@@ -37,6 +42,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
     parser.add_argument("--baseline", action="store_true", help="expect the old release failures")
+    parser.add_argument("--four-period", action="store_true", help="release four-period and mixed caches")
     parser.add_argument("--arm", action="store_true", help="use arm-linux-gnueabihf-gcc and qemu-arm")
     args = parser.parse_args()
     compiler = ["arm-linux-gnueabihf-gcc", "-static"] if args.arm else ["cc"]
@@ -47,7 +53,7 @@ def main():
         (root / "sdma-limits.h").write_text("".join(limits(source)))
         (root / "release.h").write_text("".join(definitions(source)))
         subprocess.run([*compiler, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        f"-DBASELINE={int(args.baseline)}", "-I", root,
+                        f"-DBASELINE={int(args.baseline)}", f"-DFOUR_PERIOD={int(args.four_period)}", "-I", root,
                         Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
         before = snapshot(root)
         try:
