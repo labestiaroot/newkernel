@@ -53,3 +53,4 @@
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
 0061-alsa-pcm-skip-disabled-timestamp-calls.patch
+0062-alsa-pcm-shorten-timestamp-updates.patch

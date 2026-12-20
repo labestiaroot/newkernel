@@ -1,0 +1,80 @@
+Subject: ALSA: pcm: shorten timestamp updates under the stream lock
+
+The ARM software timestamp fallback divides a 64-bit value by the
+stream rate on every pointer refresh. Expose the SP-16 rate and
+48 kHz USB rate as constants so do_div() can use exact multiply
+and shift sequences. Keep the general divisor for other rates.
+Preserve the order and width of the frame and delay calculation,
+the nanosecond rounding and the hardware timestamp fallback.
+
+Reuse the status pointer across timestamp stores. The PCM status
+area remains allocated for the stream lifetime. Keep both clock
+reads and the check that skips unchanged audio timestamps.
+
+Use the runtime already held by the state update for the existing
+playback and capture availability helpers. Preserve each fresh
+pointer read, drain and XRUN threshold, wait queue and wakeup.
+
+---
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -211,7 +211,10 @@
+ {
+ 	snd_pcm_uframes_t avail;
+ 
+-	avail = snd_pcm_avail(substream);
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		avail = snd_pcm_playback_avail(runtime);
++	else
++		avail = snd_pcm_capture_avail(runtime);
+ 	if (avail > runtime->avail_max)
+ 		runtime->avail_max = avail;
+ 	if (runtime->state == SNDRV_PCM_STATE_DRAINING) {
+@@ -241,6 +244,7 @@
+ 				struct timespec64 *audio_tstamp)
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct snd_pcm_mmap_status *status = runtime->status;
+ 	u64 audio_frames, audio_nsecs;
+ 	struct timespec64 driver_tstamp;
+ 
+@@ -253,7 +257,7 @@
+ 		 * add delay only if requested
+ 		 */
+ 
+-		audio_frames = runtime->hw_ptr_wrap + runtime->status->hw_ptr;
++		audio_frames = runtime->hw_ptr_wrap + status->hw_ptr;
+ 
+ 		if (runtime->audio_tstamp_config.report_delay) {
+ 			if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+@@ -261,17 +265,22 @@
+ 			else
+ 				audio_frames +=  runtime->delay;
+ 		}
+-		audio_nsecs = div_u64(audio_frames * 1000000000LL,
+-				runtime->rate);
++		audio_nsecs = audio_frames * NSEC_PER_SEC;
++		if (likely(runtime->rate == 44100))
++			do_div(audio_nsecs, 44100);
++		else if (runtime->rate == 48000)
++			do_div(audio_nsecs, 48000);
++		else
++			do_div(audio_nsecs, runtime->rate);
+ 		*audio_tstamp = ns_to_timespec64(audio_nsecs);
+ 	}
+ 
+-	if (runtime->status->audio_tstamp.tv_sec != audio_tstamp->tv_sec ||
+-	    runtime->status->audio_tstamp.tv_nsec != audio_tstamp->tv_nsec) {
+-		runtime->status->audio_tstamp.tv_sec = audio_tstamp->tv_sec;
+-		runtime->status->audio_tstamp.tv_nsec = audio_tstamp->tv_nsec;
+-		runtime->status->tstamp.tv_sec = curr_tstamp->tv_sec;
+-		runtime->status->tstamp.tv_nsec = curr_tstamp->tv_nsec;
++	if (status->audio_tstamp.tv_sec != audio_tstamp->tv_sec ||
++	    status->audio_tstamp.tv_nsec != audio_tstamp->tv_nsec) {
++		status->audio_tstamp.tv_sec = audio_tstamp->tv_sec;
++		status->audio_tstamp.tv_nsec = audio_tstamp->tv_nsec;
++		status->tstamp.tv_sec = curr_tstamp->tv_sec;
++		status->tstamp.tv_nsec = curr_tstamp->tv_nsec;
+ 	}
+ 
+ 
