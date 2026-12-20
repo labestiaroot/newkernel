@@ -116,23 +116,33 @@ def make_build(root: Path, minimal_dtb: bool = False) -> Path:
 
 
 class TestDjsShutdown(unittest.TestCase):
-    def check_shutdown(self, report: str, expected: int) -> None:
+    CPU = "==== /sys/devices/system/cpu/online\n0"
+    HUB = "/sys/bus/usb/devices/1-0:1.0/driver -> ../../../../../bus/usb/drivers/hub"
+    DRIVERS = "==== driver bindings\n" + HUB
+    MODULES = "==== loaded module names\nsnd_din_midi"
+    CLEAN = REPORT.replace("==== end", f"{CPU}\n\n{DRIVERS}\n\n{MODULES}\n==== end")
+
+    def check_shutdown(self, report: str, expected: int, baseline: str | None = None) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            proc = run_check(CHECK.with_name("check_djs_shutdown.py"), Path(tmp), report)
+            root = Path(tmp)
+            args = []
+            if baseline is not None:
+                before = root / "before.txt"
+                before.write_bytes(baseline.encode("ascii"))
+                args.extend(["--baseline", str(before)])
+            proc = run_check(CHECK.with_name("check_djs_shutdown.py"), root, report, *args)
             output = proc.stdout + proc.stderr
             self.assertEqual(proc.returncode, expected, msg=output)
             self.assertIn("offline", output.lower())
             self.assertRegex(output.lower(), r"live|hardware")
+            if baseline is not None and expected == 0:
+                self.assertIn("unverified", output.lower())
 
     def test_shutdown_blockers_and_incomplete_evidence(self) -> None:
-        cpu = "==== /sys/devices/system/cpu/online\n0"
-        drivers = "==== driver bindings\n/sys/bus/usb/devices/1-0:1.0/driver -> ../../../../../bus/usb/drivers/hub"
-        modules = "==== loaded module names\nsnd_din_midi"
-        clean = REPORT.replace("==== end", f"{cpu}\n\n{drivers}\n\n{modules}\n==== end")
+        cpu, drivers, modules, clean = self.CPU, self.DRIVERS, self.MODULES, self.CLEAN
         self.check_shutdown(clean, 0)
         for name, report in {
-            "USB MIDI": clean.replace(modules, modules + "\ng_midi"),
-            "USB storage": clean.replace("/drivers/hub", "/drivers/usb-storage"),
+            "duplicate driver path": clean.replace(drivers, drivers + "\n" + self.HUB),
             "all CPUs": clean.replace(cpu, cpu + "-3"),
             "wrong CPU": clean.replace(cpu, cpu[:-1] + "1"),
             "bad CPU list": clean.replace(cpu, cpu + "-"),
@@ -146,6 +156,43 @@ class TestDjsShutdown(unittest.TestCase):
             for replacement in ("", heading):
                 with self.subTest(section=heading, missing=not replacement):
                     self.check_shutdown(clean.replace(section, replacement), 1)
+
+    def test_shutdown_accepts_the_usb_gadget_and_bound_usb_devices(self) -> None:
+        for module in ("g_midi", "g-midi"):
+            with self.subTest(module=module):
+                self.check_shutdown(self.CLEAN.replace(self.MODULES, f"{self.MODULES}\n{module}"), 0)
+        client = "/sys/bus/usb/devices/2-1:1.0/driver -> ../../drivers/"
+        for driver in ("usb-storage", "usb_storage", "uas", "snd-usb-audio"):
+            with self.subTest(driver=driver):
+                report = self.CLEAN.replace(self.DRIVERS, f"{self.DRIVERS}\n{client}{driver}")
+                self.check_shutdown(report, 0)
+                # A bound device does not hide the other blockers.
+                self.check_shutdown(report.replace(self.CPU, self.CPU + "-3"), 1)
+
+    def test_shutdown_requires_stable_interrupts_and_clean_baseline(self) -> None:
+        dma = " 34: 4 GIC sdma"
+        usb = " 75: 2 GIC fsl-usb2-udc, ehci_hcd:usb1"
+        interrupts = f"==== relevant interrupts\n{dma}\n{usb}"
+        clean = self.CLEAN.replace(self.MODULES, f"{interrupts}\n\n{self.MODULES}")
+        self.check_shutdown(clean, 0, baseline=clean)
+        for name, current in {
+            "count advanced": clean.replace("75: 2", "75: 3"),
+            "count decreased": clean.replace("34: 4", "34: 3"),
+            "owner changed": clean.replace("ehci_hcd:usb1", "ehci_hcd:usb2"),
+            "row missing": clean.replace(usb, ""),
+            "duplicate IRQ": clean.replace(dma, dma + "\n" + dma),
+            "malformed count": clean.replace("34: 4", "34: NaN"),
+            "missing section": self.CLEAN,
+        }.items():
+            with self.subTest(current=name):
+                self.check_shutdown(current, 1, baseline=clean)
+        for name, before in {
+            "truncated": clean.split("==== end")[0],
+            "missing interrupts": self.CLEAN,
+            "blocked": clean.replace(self.CPU, self.CPU + "-3"),
+        }.items():
+            with self.subTest(baseline=name):
+                self.check_shutdown(clean, 1, baseline=before)
 
 
 class TestDjsLayout(unittest.TestCase):
