@@ -39,6 +39,7 @@
 
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
 0077-dma-imx-sdma-balance-channel-release.patch
+0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 # ALSA cyclic callbacks and pointer reporting
 0040-alsa-pcm-trim-period-callback-work.patch
 0072-alsa-pcm-split-software-timestamp-at-seconds.patch
