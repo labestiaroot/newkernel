@@ -79,7 +79,7 @@ clocks. Leave the default, timers and buffer negotiation unchanged.
  			sdmac->ring_stopped = sdmac->ssi_stopped;
  			sdmac->desc = NULL;
  			spin_unlock_irqrestore(&sdmac->vc.lock, flags);
-@@ -1665,13 +1680,19 @@
+@@ -1665,11 +1680,17 @@
  
  	sdma_channel_synchronize(chan);
  
@@ -101,8 +101,6 @@ clocks. Leave the default, timers and buffer negotiation unchanged.
 +			sdmac->ssi_ring_four = NULL;
 +		}
  		spin_unlock_irqrestore(&sdmac->vc.lock, flags);
- 		queue_work(system_unbound_wq, &sdmac->terminate_worker);
- 		flush_work(&sdmac->terminate_worker);
 @@ -1690,17 +1711,21 @@
  	clk_disable(sdma->clk_ahb);
  }
