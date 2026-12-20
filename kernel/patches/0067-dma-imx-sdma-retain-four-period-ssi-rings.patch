@@ -1,0 +1,142 @@
+Subject: dmaengine: imx-sdma: allow reuse of four-period SP-16 SSI rings
+
+Four-period auxiliary streams always queue retirement work and wait
+for it on PREPARE even with the two-period cache enabled. Allow a
+second, exact-size slot when both options are set. Keep a single
+outstanding stop per channel. Neither slot is accessible until the
+absolute drain interval and IRQ synchronization have both finished.
+
+Retain all existing fallback checks. Rebuild the descriptor and
+its BDs on every reuse and free both allocations before disabling
+clocks. Leave the default, timers and buffer negotiation unchanged.
+
+---
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -49,6 +49,10 @@
+ static bool ssi_ring_cache;
+ module_param(ssi_ring_cache, bool, 0444);
+ MODULE_PARM_DESC(ssi_ring_cache, "Reuse drained two-period SSI rings on SP-16");
++
++static bool ssi_four_period_cache;
++module_param(ssi_four_period_cache, bool, 0444);
++MODULE_PARM_DESC(ssi_four_period_cache, "Also retain drained four-period SP-16 SSI rings");
+ 
+ static bool ssi_local_timer;
+ module_param(ssi_local_timer, bool, 0444);
+@@ -444,8 +448,9 @@
+  * @status:		status of dma channel
+  * @data:		specific sdma interface structure
+  * @ssi_stopped:	Time of last confirmed cyclic SSI stop, or zero
+- * @cache_ssi:		allow a single cached two-period ring on this channel
+- * @ssi_ring:		detached cyclic descriptor owned by this channel
++ * @cache_ssi:		enable the SP-16 SSI ring cache on this channel
++ * @ssi_ring:		detached two-period cyclic descriptor
++ * @ssi_ring_four:	optional detached four-period cyclic descriptor
+  * @ring_stopped:	stop timestamp until drained, zero when ready for reuse
+  * @terminate_worker:	used to call back into terminate work function
+  * @terminated:		terminated list
+@@ -480,6 +485,7 @@
+ 	struct imx_dma_data		data;
+ 	ktime_t				ssi_stopped;
+ 	struct sdma_desc		*ssi_ring;
++	struct sdma_desc		*ssi_ring_four;
+ 	ktime_t				ring_stopped;
+ 	bool				cache_ssi;
+ 	struct work_struct		terminate_worker;
+@@ -1278,14 +1284,23 @@
+ 	vchan_dma_desc_free_list(&sdmac->vc, &retired);
+ }
+ 
++static struct sdma_desc **sdma_ring_slot(struct sdma_channel *sdmac, u32 bds)
++{
++	if (bds == 2)
++		return &sdmac->ssi_ring;
++	if (bds == 4 && ssi_four_period_cache)
++		return &sdmac->ssi_ring_four;
++	return NULL;
++}
++
+ static bool sdma_can_cache_ring(struct sdma_channel *sdmac)
+ {
++	struct sdma_desc **slot = sdma_ring_slot(sdmac, sdmac->desc->num_bd);
+ 	struct virt_dma_chan *vc = &sdmac->vc;
+ 
+ 	lockdep_assert_held(&vc->lock);
+ 	/* Leave mixed batches and client-owned descriptors to virt-dma. */
+-	return sdmac->ssi_stopped && !sdmac->ssi_ring &&
+-	       sdmac->desc->num_bd == 2 &&
++	return sdmac->ssi_stopped && !sdmac->ring_stopped && slot && !*slot &&
+ 	       !dmaengine_desc_test_reuse(&sdmac->desc->vd.tx) &&
+ 	       !vc->cyclic && list_empty(&sdmac->terminated) &&
+ 	       list_empty(&vc->desc_allocated) && list_empty(&vc->desc_submitted) &&
+@@ -1316,7 +1331,7 @@
+ 
+ 		if (sdmac->cache_ssi && sdma_can_cache_ring(sdmac)) {
+ 			/* sdma_start_desc already unlinked the active descriptor. */
+-			sdmac->ssi_ring = sdmac->desc;
++			*sdma_ring_slot(sdmac, sdmac->desc->num_bd) = sdmac->desc;
+ 			sdmac->ring_stopped = sdmac->ssi_stopped;
+ 			sdmac->desc = NULL;
+ 			spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+@@ -1665,13 +1680,19 @@
+ 
+ 	sdma_channel_synchronize(chan);
+ 
+-	/* Exclusive channel release. Free the last ring before clocks go off. */
+-	if (sdmac->ssi_ring) {
++	/* Both slots have passed the same drain and IRQ barrier. */
++	if (sdmac->ssi_ring || sdmac->ssi_ring_four) {
+ 		unsigned long flags;
+ 
+ 		spin_lock_irqsave(&sdmac->vc.lock, flags);
+-		list_add_tail(&sdmac->ssi_ring->vd.node, &sdmac->terminated);
+-		sdmac->ssi_ring = NULL;
++		if (sdmac->ssi_ring) {
++			list_add_tail(&sdmac->ssi_ring->vd.node, &sdmac->terminated);
++			sdmac->ssi_ring = NULL;
++		}
++		if (sdmac->ssi_ring_four) {
++			list_add_tail(&sdmac->ssi_ring_four->vd.node, &sdmac->terminated);
++			sdmac->ssi_ring_four = NULL;
++		}
+ 		spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+ 		queue_work(system_unbound_wq, &sdmac->terminate_worker);
+ 		flush_work(&sdmac->terminate_worker);
+@@ -1690,17 +1711,21 @@
+ 	clk_disable(sdma->clk_ahb);
+ }
+ 
+-static struct sdma_desc *sdma_take_ring(struct sdma_channel *sdmac)
+-{
++static struct sdma_desc *sdma_take_ring(struct sdma_channel *sdmac, u32 bds)
++{
++	struct sdma_desc **slot = sdma_ring_slot(sdmac, bds);
+ 	struct sdma_buffer_descriptor *bd;
+ 	struct sdma_desc *desc = NULL;
+ 	unsigned long flags;
+ 	dma_addr_t phys;
+ 
++	if (!slot)
++		return NULL;
++
+ 	spin_lock_irqsave(&sdmac->vc.lock, flags);
+ 	if (!sdmac->ring_stopped) {
+-		desc = sdmac->ssi_ring;
+-		sdmac->ssi_ring = NULL;
++		desc = *slot;
++		*slot = NULL;
+ 	}
+ 	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+ 	if (!desc)
+@@ -1728,8 +1753,8 @@
+ 	}
+ 
+ 	desc = NULL;
+-	if (cyclic && bds == 2 && sdmac->cache_ssi)
+-		desc = sdma_take_ring(sdmac);
++	if (cyclic && sdmac->cache_ssi)
++		desc = sdma_take_ring(sdmac, bds);
+ 	if (!desc)
+ 		desc = kzalloc(sizeof(*desc), GFP_NOWAIT);
+ 	if (!desc)
