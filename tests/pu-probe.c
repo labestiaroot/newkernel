@@ -19,9 +19,6 @@ typedef uint32_t u32;
 #define dev_err(...) ((void)0)
 #define IS_ENABLED(option) 1
 #define to_imx_pm_domain(base) ((struct imx_pm_domain *)(base))
-#define regmap_update_bits(...) ((void)0)
-#define regmap_read_poll_timeout(map, reg, val, cond, delay, timeout) \
-	((val) = 0, (cond) ? 0 : -ETIMEDOUT)
 #define usleep_range(...) ((void)0)
 #define ktime_get_ns() (++now)
 
@@ -43,8 +40,51 @@ static struct regulator supply;
 static struct clk clocks[8]; /* Include one beyond the driver limit. */
 static struct {
 	int lookups, enables, init, registrations, providers, files, links;
+	int injected, unpaired, bad_remove, regulator_refs, poll;
+	u32 request;
 	bool early_file;
 } seen;
+
+/* Synthetic register identifiers. No hardware access or elapsed-time model. */
+struct regmap;
+enum { GPC_CNTR, GPC_PGC_CTRL_OFFS };
+enum fault { NONE, RESET_CLK, GATE, REQUEST, TIMEOUT, READ_ERROR, GENPD, PROVIDER };
+static enum fault fault;
+static int bad_clock;
+
+static int inject(int error)
+{
+	assert(!seen.injected);
+	seen.injected = error;
+	return error;
+}
+
+static int regmap_update_bits(struct regmap *map, u32 reg, u32 mask, u32 value)
+{
+	(void)map;
+	assert(mask == value);
+	if (reg == GPC_PGC_CTRL_OFFS)
+		return fault == GATE ? inject(-EIO) : 0;
+	assert(reg == GPC_CNTR);
+	if (fault == REQUEST)
+		return inject(-EIO);
+	seen.request = value;
+	return 0;
+}
+
+/* Observe the actual request predicate over busy and cleared samples. */
+#define regmap_read_poll_timeout(map, reg, val, cond, delay, timeout) ({ \
+	assert((reg) == GPC_CNTR); \
+	(val) = seen.request; \
+	if (fault == READ_ERROR) \
+		seen.poll = inject(-EIO); \
+	else { \
+		if (!(cond) && fault != TIMEOUT) \
+			(val) = 0; \
+		seen.poll = (cond) ? 0 : inject(-ETIMEDOUT); \
+	} \
+	seen.poll; \
+})
 
 static bool of_property_read_bool(struct device_node *node, const char *key)
 {
@@ -65,8 +105,12 @@ static int regulator_enable(struct regulator *reg)
 {
 	assert(reg == &supply);
 	seen.enables++;
+	if (!reg->error)
+		seen.regulator_refs++;
 	return reg->error;
 }
+
+#define regulator_disable(reg) ({ assert((reg) == &supply); seen.regulator_refs--; 0; })
 
 #define of_count_phandle_with_args(node, list, cells) \
 	(assert(!strcmp(list, "clocks") && !strcmp(cells, "#clock-cells")), (node)->count)
@@ -89,22 +133,27 @@ static void clk_put(struct clk *clk)
 	clk->refs--;
 }
 
-static void clk_prepare_enable(struct clk *clk)
+static int clk_prepare_enable(struct clk *clk)
 {
 	assert(clk->refs == 1 && !clk->enabled);
+	if (fault == RESET_CLK && clk == &clocks[bad_clock])
+		return inject(-EIO);
 	clk->enabled++;
 	clk->pulses++;
+	return 0;
 }
 
 static void clk_disable_unprepare(struct clk *clk)
 {
+	if (fault != NONE && !clk->enabled) {
+		seen.unpaired++;
+		return;
+	}
 	assert(clk->enabled == 1);
 	clk->enabled--;
 }
 
 #define devm_kzalloc(dev, size, flags) ((dev)->of_node->no_stats ? NULL : &stats)
-#define pm_genpd_init(...) (++seen.init)
-#define pm_genpd_remove(...) (--seen.init)
 #define of_genpd_del_provider(...) (--seen.providers)
 #define device_link_add(...) (++seen.links)
 #define debugfs_create_file(name, mode, parent, domain, ops) do { \
@@ -113,10 +162,36 @@ static void clk_disable_unprepare(struct clk *clk)
 	seen.early_file = !seen.providers; \
 } while (0)
 
+static int pm_genpd_init(struct generic_pm_domain *pd, void *gov, bool off)
+{
+	assert(pd && !gov && !off && !seen.init);
+	/* Synthetic API failure. PU already provides its own default state. */
+	if (fault == GENPD)
+		return inject(-ENOMEM);
+	seen.init++;
+	return 0;
+}
+
+static int pm_genpd_remove(struct generic_pm_domain *pd)
+{
+	assert(pd && !seen.providers);
+	if (!seen.init) {
+		seen.bad_remove++;
+		return -EINVAL;
+	}
+	seen.init--;
+	return 0;
+}
+
 static int of_genpd_add_provider_simple(struct device_node *node, struct generic_pm_domain *pd)
 {
-	assert(seen.init == 1 && !strcmp(pd->name, "PU"));
+	assert((fault != NONE || seen.init == 1) && !strcmp(pd->name, "PU"));
 	seen.registrations++;
+	/* Linux rejects a domain missing from the initialized domain list. */
+	if (!seen.init)
+		return -EINVAL;
+	if (fault == PROVIDER)
+		return inject(-EBUSY);
 	if (node->provider_error)
 		return node->provider_error;
 	seen.providers++;
@@ -167,7 +242,7 @@ static void attempt(struct platform_device *pdev, int expected, int active_clock
 			published_faults++;
 		imx_pgc_power_domain_remove(pdev);
 	}
-	assert(!seen.init && !seen.providers);
+	assert(!seen.init && !seen.providers && !seen.bad_remove);
 	for (int i = 0; i < 8; i++) {
 		assert(!clocks[i].enabled);
 		assert(clocks[i].pulses == (powered && i < active_clocks));
@@ -192,7 +267,29 @@ static void exercise(struct device_node dt, int error, int active_clocks)
 	}
 }
 
-int main(void)
+static void diagnose(enum fault site, int index)
+{
+	static const char *names[] = { "control", "reset-clk", "gate", "request",
+				       "timeout", "poll-read", "genpd-init", "provider" };
+	struct device_node dt = { .stock = true, .count = 6 };
+	struct imx_pm_domain pd = { .base = { "PU", imx6_pm_domain_power_on } };
+	struct platform_device pdev = { .dev = { &dt, &pd } };
+
+	memset(&seen, 0, sizeof(seen));
+	memset(&stats, 0, sizeof(stats));
+	memset(clocks, 0, sizeof(clocks));
+	fault = site;
+	bad_clock = index;
+	int rc = imx_pgc_power_domain_probe(&pdev);
+	assert(!!seen.injected == (site != NONE));
+	/* Snapshot at probe return. A live provider normally owns one enable. */
+	printf("late=%s clk=%d injected=%d rc=%d poll=%d provider_attempts=%d published=%d "
+	       "stats_on=%d files=%d unpaired_disable=%d bad_remove=%d regulator_refs=%d\n",
+	       names[site], index, seen.injected, rc, seen.poll, seen.registrations, seen.providers,
+	       stats.on, seen.files, seen.unpaired, seen.bad_remove, seen.regulator_refs);
+}
+
+int main(int argc, char **argv)
 {
 	const int errors[] = { -EPROBE_DEFER, -ENOENT, -EIO };
 
@@ -226,5 +323,12 @@ int main(void)
 	exercise((struct device_node){ .count = 8 }, -EINVAL, 0);
 	printf("PU probe: cases=%d retries=%d faulty_stock_providers=%d leaked_clocks=%d\n",
 	       cases, retries, published_faults, leaked_clocks);
+	if (argc == 2 && !strcmp(argv[1], "--diagnose-late")) {
+		diagnose(NONE, -1);
+		for (int i = 0; i < 6; i++)
+			diagnose(RESET_CLK, i);
+		for (enum fault site = GATE; site <= PROVIDER; site++)
+			diagnose(site, -1);
+	}
 	return 0;
 }
