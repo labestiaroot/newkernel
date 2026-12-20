@@ -60,9 +60,9 @@ def run_check(tool: Path, root: Path, report: str | None, *args: str) -> subproc
     return proc
 
 
-def set_size_table(payload: bytearray, unpacked: int, bss: int) -> None:
+def set_size_table(payload: bytearray, unpacked: int, bss: int, *, piggy: int = 0x200) -> None:
     """Give a synthetic zImage the endian and ext words and the kernel size table."""
-    table, piggy = 0x100, 0x200
+    table = 0x100
     struct.pack_into("<III", payload, 0x30, 0x04030201, 0x45454545, table)
     struct.pack_into("<IIIIII", payload, table, 6, 0x5A534C4B, piggy, bss, 0x8000, 0x10000)
     struct.pack_into("<I", payload, piggy, unpacked)
@@ -253,6 +253,7 @@ class TestDjsLayout(unittest.TestCase):
             with_table(19 * MIB, MIB)
             check(True)
             for name, (unpacked, bss) in {
+                "zero image with matching span": (0, 20 * MIB),
                 "image short": (19 * MIB - 1, MIB),
                 "image long": (19 * MIB + 1, MIB),
                 "bss short": (19 * MIB, MIB - 1),
@@ -264,6 +265,14 @@ class TestDjsLayout(unittest.TestCase):
             with self.subTest(table="same total, other split"):
                 with_table(18 * MIB, 2 * MIB)
                 check(True)
+            # Move the size word without changing the linked kernel span.
+            for name, offset, valid in (("unaligned piggy", 0x203, True), ("piggy in header", 0x10, False)):
+                with self.subTest(table=name):
+                    changed = payload.copy()
+                    set_size_table(changed, 19 * MIB, MIB, piggy=offset)
+                    compressed.write_bytes(changed)
+                    check(valid)
+
             for name, damage in {
                 "endian word": lambda p: struct.pack_into("<I", p, 0x30, 0),
                 "ext word": lambda p: struct.pack_into("<I", p, 0x34, 0),
@@ -271,6 +280,9 @@ class TestDjsLayout(unittest.TestCase):
                 "table past end": lambda p: struct.pack_into("<I", p, 0x38, PAGE - 4),
                 "tag": lambda p: struct.pack_into("<I", p, 0x104, 0),
                 "count": lambda p: struct.pack_into("<I", p, 0x100, 5),
+                "oversized count": lambda p: struct.pack_into("<I", p, 0x100, 7),
+                "wrong text offset": lambda p: struct.pack_into("<I", p, 0x110, 0x9000),
+                "excessive heap": lambda p: struct.pack_into("<I", p, 0x114, 4 * MIB + 1),
                 "size word past end": lambda p: struct.pack_into("<I", p, 0x108, PAGE - 3),
             }.items():
                 with self.subTest(damage=name):
