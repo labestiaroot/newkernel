@@ -29,6 +29,7 @@
 0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch
 0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch
 0073-pmdomain-imx-require-pu-probe-resources.patch
+0087-pmdomain-imx-handle-late-pu-failures-and-retries.patch
 0021-dma-imx-sdma-count-cyclic-faults.patch
 0026-alsa-pcm-report-stream-progress.patch
 0027-asoc-fsl-ssi-read-fifo-faults.patch
