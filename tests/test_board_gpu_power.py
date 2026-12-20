@@ -136,30 +136,33 @@ class PatchSandboxMixin:
     def apply_to_upstream_when_present(self, patch_name: str) -> dict[str, str] | None:
         """Apply to the real 6.12.120 file(s) when SP16_WORK_DIR has the source.
 
-        The build tree may already carry the series: every series patch that
-        touches the same files is first reversed (last to first) where it is
-        applied, then the series is applied forward up to ``patch_name``.
+        The build tree may already carry the series. Reverse applied patches
+        sharing files directly or transitively, then replay in series order
+        up to ``patch_name``.
         """
         linux = find_linux_src()
         if linux is None:
             return None
-        rels = list(patch_preimages((PATCHES_DIR / patch_name).read_text(encoding="utf-8")))
-        if not all((linux / rel).is_file() for rel in rels):
-            return None
         series = [ln.strip() for ln in (PATCHES_DIR / "series").read_text(encoding="utf-8").splitlines()
                   if ln.strip() and not ln.startswith("#")]
-        related = [
-            name for name in series
-            if set(patch_preimages((PATCHES_DIR / name).read_text(encoding="utf-8"))) & set(rels)
-        ]
-        touched = sorted({
-            rel for name in related
-            for rel in patch_preimages((PATCHES_DIR / name).read_text(encoding="utf-8"))
-        })
+        targets = {name: tuple(patch_preimages((PATCHES_DIR / name).read_text(encoding="utf-8")))
+                   for name in series}
+        rels = targets[patch_name]
+        touched = set(rels)
+        # 0019 joins ANATOP and GPC. A GPC-only change can block reversing
+        # 0019 for ANATOP, even when that change never touches ANATOP.
+        while True:
+            before = len(touched)
+            for paths in targets.values():
+                if not touched.isdisjoint(paths):
+                    touched.update(paths)
+            if len(touched) == before:
+                break
+        related = [name for name in series if not touched.isdisjoint(targets[name])]
         if not all((linux / rel).is_file() for rel in touched):
             return None
         with robust_tempdir() as sandbox:
-            for rel in touched:  # every file the related patches touch, so each applies whole
+            for rel in sorted(touched):  # copy each patch's full set of targets
                 (sandbox / rel).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(linux / rel, sandbox / rel)
 
