@@ -2,8 +2,8 @@
 /*
  * Pioneer DJ DJS-1000: EXPERIMENTAL SKELETON, NOT BOOTABLE, DISABLED BY DEFAULT.
  *
- * Built only with SP16_BOARD=djs1000-experimental (see kernel/README.md and
- * docs/DJS-1000.md). The 6.12 launcher still refuses BOOTMENU_UNIT=djs1000
+ * Built only with SP16_BOARD=djs1000-experimental (see docs/DJS-1000.md,
+ * "Experimental build", and docs/MIN-CONFIG.md). The 6.12 launcher still refuses BOOTMENU_UNIT=djs1000
  * (INV-NK-05 / CTRL-HW-08); this file does not change that.
  *
  * Rule for this file: only facts marked CONFIRMED in docs/DJS-1000.md, and no
@@ -17,7 +17,9 @@
  *     it applies to this tree.
  *   - NO memory node: the DJS-1000 RAM size is ASSUMED, not confirmed (the
  *     capture kit's system.txt has /proc/meminfo and /proc/iomem). Without
- *     it this kernel stops in early boot by design.
+ *     it this kernel is not expected to boot (not run anywhere, QEMU
+ *     included). A memory node alone would not make it a DJS-1000 kernel:
+ *     see docs/DJS-1000.md.
  *
  * CONFIRMED and used here: the SoC is an i.MX6 Quad (same stock imx kernel
  * build as the SP-16).

@@ -396,6 +396,7 @@ OUT_ZIMAGE_DTB="$OUT_DIR/$OUT_IMAGE_NAME"
 cat "$BUILT_ZIMAGE" "$OUT_DIR/$DTB_NAME.dtb" > "$OUT_ZIMAGE_DTB"
 
 python3 - "$BUILT_ZIMAGE" "$OUT_DIR/$DTB_NAME.dtb" "$OUT_ZIMAGE_DTB" <<'PY'
+import os
 import struct
 import sys
 
@@ -407,7 +408,7 @@ with open(sys.argv[3], "rb") as f:
     comb = f.read()
 
 if len(comb) > 16777216:
-    sys.stderr.write(f"error: {sys.argv[3]} exceeds 16 MiB ({len(comb)} bytes)\n")
+    sys.stderr.write(f"error: {os.path.basename(sys.argv[3])} exceeds 16 MiB ({len(comb)} bytes)\n")
     sys.exit(1)
 if len(zimg) < 64:
     sys.stderr.write("error: zImage too small\n")
@@ -420,5 +421,5 @@ if zmagic != 0x016F2818:
 if fdt_magic != 0xD00DFEED:
     sys.stderr.write(f"error: invalid appended FDT magic 0x{fdt_magic:08x}\n")
     sys.exit(1)
-print(f"zImage+dtb OK: {sys.argv[3]} ({len(comb)} bytes = zImage {len(zimg)} + dtb {len(dtb)})")
+print(f"{os.path.basename(sys.argv[3])} OK: {sys.argv[3]} ({len(comb)} bytes = zImage {len(zimg)} + dtb {len(dtb)})")
 PY

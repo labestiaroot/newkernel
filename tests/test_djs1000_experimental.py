@@ -5,13 +5,14 @@ change anything else:
 - kernel/build.sh refuses SP16_BOARD=djs1000-experimental unless SP16_KCONFIG=min
   and SP16_DJS_EXPERIMENTAL=I_UNDERSTAND_THIS_IS_UNTESTED are both set, and it
   refuses an unknown board, before it writes anything;
-- the skeleton DTS carries no SP-16 board facts: no "pioneer,*" property, no
-  GPIO hog, no memory node, no SP-16 compatible, no SP-16 include;
-- the fragment only names itself and switches SP-16-only drivers off;
-- the 6.12 launcher still accepts BOOTMENU_UNIT=sp16 only (INV-NK-05; the
-  behaviour is exercised in test_wave2_loader.py);
-- when SP16_WORK_DIR holds the 6.12.120 source and the ARM cross compiler is
-  installed, min + sp16 + the DJS fragment resolve with allnoconfig.
+- with the 6.12.120 source (SP16_WORK_DIR), cpp and dtc: the skeleton compiled
+  as the build compiles it has no "pioneer,*" property, GPIO hog, pin setting,
+  memory node or console, its own compatible, and the GPU/VPU/IPU nodes off;
+- with the source and the ARM cross compiler: min + sp16 + the DJS fragment
+  resolve with allnoconfig, the two SP-16-only drivers are off and the image is
+  named -djs1000-experimental.
+The launcher's refusal of BOOTMENU_UNIT=djs1000 (INV-NK-05) is executed in
+test_wave2_loader.py and is not changed here.
 """
 from __future__ import annotations
 
@@ -30,13 +31,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SH = REPO_ROOT / "kernel" / "build.sh"
 DJS_DTS = REPO_ROOT / "kernel" / "dts" / "imx6q-pioneer-djs1000-experimental.dts"
 DJS_FRAGMENT = REPO_ROOT / "kernel" / "configs" / "djs1000-min-experimental.config"
-LAUNCH = REPO_ROOT / "bootmenu-app" / "launch-kernel.sh"
 PHRASE = "I_UNDERSTAND_THIS_IS_UNTESTED"
-
-
-def strip_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    return re.sub(r"//[^\n]*", "", text)
 
 
 class TestDjsBuildOptIn(unittest.TestCase):
@@ -67,41 +62,37 @@ class TestDjsBuildOptIn(unittest.TestCase):
         self.refused({"SP16_BOARD": "djs1000"}, "SP16_BOARD must be sp16 or djs1000-experimental, not: djs1000")
 
 
-class TestDjsSkeletonDts(unittest.TestCase):
-    def setUp(self) -> None:
-        self.raw = DJS_DTS.read_text(encoding="utf-8")
-        self.code = strip_comments(self.raw)
+class TestDjsSkeletonCompiled(unittest.TestCase):
+    """The skeleton as the kernel build compiles it (cpp + dtc against the 6.12 headers)."""
 
-    def test_own_compatible_and_soc_include_only(self) -> None:
-        self.assertIn('compatible = "pioneer,djs1000-experimental", "fsl,imx6q";', self.code)
-        includes = re.findall(r'#include\s+[<"]([^>"]+)[>"]', self.code)
-        self.assertEqual(includes, ["imx6q.dtsi"])
-        self.assertNotIn("toraiz", self.code)
-
-    def test_no_sp16_board_facts(self) -> None:
-        props = set(re.findall(r"(pioneer,[a-z0-9-]+)\s*[;=]", self.code))
-        self.assertEqual(props, set(), f"SP-16 board properties in the DJS skeleton: {props}")
-        for needle in ("gpio-hog", "pinctrl-", "fsl,pins", "memory@", "device_type", "regulator-", "gpios"):
-            self.assertNotIn(needle, self.code, needle)
-        self.assertNotIn("stdout-path", self.code)
-
-    def test_only_disables_soc_nodes(self) -> None:
-        for label, body in re.findall(r"&(\w+)\s*\{([^}]*)\}", self.code):
-            self.assertEqual(body.strip(), 'status = "disabled";', label)
-
-
-class TestDjsFragment(unittest.TestCase):
-    def test_names_itself_and_only_switches_off(self) -> None:
-        vals = parse_config(DJS_FRAGMENT.read_text(encoding="utf-8"))
-        self.assertEqual(vals.pop("CONFIG_LOCALVERSION"), '"-djs1000-experimental"')
-        self.assertEqual(vals, {"CONFIG_SND_SOC_IMX_SP16": "n", "CONFIG_USB_S1R72V27": "n"})
-
-
-class TestLauncherStillRefusesDjs(unittest.TestCase):
-    def test_unit_case_accepts_sp16_only(self) -> None:
-        text = LAUNCH.read_text(encoding="utf-8")
-        self.assertIn("unsupported BOOTMENU_UNIT='${BOOTMENU_UNIT:-}' (expected 'sp16')", text)
-        self.assertNotIn("djs", text.lower())
+    def test_compiled_tree_has_no_sp16_board_facts(self) -> None:
+        linux = find_linux_src()
+        if linux is None or shutil.which("dtc") is None or shutil.which("cpp") is None:
+            self.skipTest("6.12.120 source (SP16_WORK_DIR), cpp or dtc not available")
+        assert linux is not None
+        imx_dts = linux / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx"
+        with tempfile.TemporaryDirectory(prefix="djs_dtb_") as tmp:
+            pre, dtb = Path(tmp) / "djs.pre.dts", Path(tmp) / "djs.dtb"
+            proc = run(["cpp", "-nostdinc", f"-I{linux / 'include'}", f"-I{imx_dts}", f"-I{DJS_DTS.parent}", "-undef",
+                        "-x", "assembler-with-cpp", str(DJS_DTS), "-o", str(pre)], Path(tmp))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc = run(["dtc", "-I", "dts", "-O", "dtb", "-q", "-o", str(dtb), str(pre)], Path(tmp))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc = run(["dtc", "-I", "dtb", "-O", "dts", "-q", str(dtb)], Path(tmp))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            tree = proc.stdout
+        self.assertIn('compatible = "pioneer,djs1000-experimental\\0fsl,imx6q";', tree)
+        self.assertNotIn("toraiz", tree)
+        props = sorted(set(re.findall(r"\b(pioneer,[a-z0-9-]+)\s*[;=]", tree)))
+        self.assertEqual(props, [], f"SP-16 board properties in the compiled DJS tree: {props}")
+        for needle in ("gpio-hog", "pinctrl-0", "device_type = \"memory\"", "stdout-path", "regulator-name = \"vgen"):
+            self.assertNotIn(needle, tree, needle)
+        for node in ("gpu@130000", "gpu@134000", "gpu@2204000", "vpu@2040000", "ipu@2400000", "ipu@2800000"):
+            m = re.search(re.escape(node) + r" \{(.*?)\n\t*\};", tree, flags=re.S)
+            self.assertIsNotNone(m, node)
+            assert m is not None
+            body = m.group(1)
+            self.assertIn('status = "disabled";', body, node)
 
 
 class TestDjsMinResolves(unittest.TestCase):
