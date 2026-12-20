@@ -78,3 +78,7 @@ above. The command line does not change (`sp16_contract=0.2` from a 0.2 menu is 
   `SP16_K612_MENU_START`, `SP16_K612_MENU_STALE`, `SP16_K612_MENU_PICK`, `SP16_K612_IN_PLACE`; the keeper:
   `SP16_WDOG_DISARMED`. Status JSON: `"contract":"0.3"`, phase `menu` while it runs. Test hooks
   `SP16_MENU_BEAT_SEC`, `SP16_DISARM_TRIES` (ignored as PID 1).
+- The screen: the menu draws on fb0 itself. After a valid choice its last picture (the picked app's splash, or its
+  own "restarting" picture) stays through the restart; after a menu failure, or when an app started in place ends,
+  fb0 is blacked as after a splash. `sh tools/qemu-init612.sh --menu IMAGE` runs the whole 0.3 flow as PID 1 with
+  the real keeper in QEMU.

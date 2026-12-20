@@ -105,6 +105,7 @@ APP_STUCK=0
 APP_FAILED=0      # 1: the app crashed (rc not 0) before GOOD_SEC: the red band
 MENU_RAN=0        # 1: the 6.12 menu ran (contract 0.3): its picture is on fb0
 MENU_STALE=0
+MENU_ANSWERED=0   # 1: the 6.12 menu wrote a valid choice (its picture on fb0 is meant to stay)
 QUIT_APP=""
 ROLE=app
 
@@ -412,6 +413,10 @@ finish() {
         # (the 6.12 menu's picture is on fb0: on a unit without bands it goes)
         [ "$MENU_RAN" = 1 ] && [ "$IS_DEV" != 1 ] && fb_black "failure after the 6.12 menu"
         band err
+    elif [ "$ROLE" = menu ] && [ "$MENU_ANSWERED" = 1 ]; then
+        # the 6.12 menu drew on fb0 itself ("Restarting for ...", or the
+        # picked app's splash): it stays up through the restart
+        log "SP16_K612_SCREEN: the 6.12 menu's last picture stays"
     elif [ "${SPLASH_SHOWN:-0}" = 1 ] || [ "$MENU_RAN" = 1 ]; then
         fb_black "normal finish: no splash again"
     fi
@@ -870,6 +875,7 @@ want_menu() {
     kill_group || { GO_WHY="the app's process group is still there"; return 1; }
     disarm_deadline "the 6.12 menu" || { GO_WHY="deadline not disarmed"; return 1; }
     QUIT_APP=$wm_quit
+    MENU_ANSWERED=0
     APP_ID=$MENU_ID
     MENU_RAN=1
     return 0
@@ -881,6 +887,7 @@ pick_in_place() {
     PICK=menu
     [ "$APP_RC" = 0 ] && [ "$APP_STUCK" = 0 ] && [ "$MENU_STALE" = 0 ] || { GO_WHY="the 6.12 menu ended without a choice (rc $APP_RC)"; return 1; }
     PICK=$(sp16_read_req "$NEXT_REQ") || { PICK=menu; GO_WHY="the 6.12 menu left no valid choice"; return 1; }
+    MENU_ANSWERED=1
     log "SP16_K612_MENU_PICK: '$PICK'"
     [ "$PICK" != menu ] || { GO_WHY="the 6.12 menu asked for the stock menu"; return 1; }
     [ "$PICK" != "$MENU_ID" ] || { PICK=menu; GO_WHY="the 6.12 menu picked itself"; return 1; }

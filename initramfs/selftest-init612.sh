@@ -334,6 +334,8 @@ rc=$(run_case)
 check "menu-stock: next" stock "$(cat "$S/bootmenu.next")"
 check "menu-stock: reason logged" yes "$(grep -q 'SP16_K612_FINISH: needs a restart: app.ini says kernel=stock' "$C/out.log" && echo yes)"
 check "menu-stock: nothing else ran" "demo|menu" "$(tr '\n' '|' < "$S/ran" | sed 's/|$//')"
+check "menu-stock: the menu's Restarting picture is not blacked" no "$(grep -q 'SP16_K612_SCREEN: fb0 black' "$C/out.log" && echo yes || echo no)"
+check "menu-stock: logged as kept" yes "$(grep -q "the 6.12 menu's last picture stays" "$C/out.log" && echo yes)"
 # M3. a 6.12 app with its own kernel image: restart
 mk_menu menu-own "$(menu_pick own)"
 rc=$(run_case)
@@ -351,6 +353,7 @@ check "menu-junk: one restart" 1 "$(grep -c -x reboot "$C/calls.log")"
 mk_menu menu-crash 'echo 1 > "$BOOTMENU_BEAT_FILE"; echo two > "$BOOTMENU_NEXT_FILE"; exit 4'
 rc=$(run_case)
 check "menu-crash: next = menu" menu "$(cat "$S/bootmenu.next")"
+check "menu-crash: failure after the menu: fb0 black (no device bands)" yes "$(fb_black "$C/fb0" && echo yes)"
 check "menu-crash: two not run" no "$(grep -q two "$S/ran" && echo yes || echo no)"
 mk_menu menu-silent-exit 'exit 0'
 rc=$(run_case)
