@@ -37,6 +37,7 @@
 0037-dma-imx-sdma-reuse-synchronized-ssi-rings.patch
 0041-dma-imx-sdma-allow-local-ssi-drain-timer.patch
 
+0081-dma-imx-sdma-keep-sp16-provider-bound.patch
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
 # ALSA cyclic callbacks and pointer reporting
 0040-alsa-pcm-trim-period-callback-work.patch
