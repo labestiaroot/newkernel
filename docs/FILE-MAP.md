@@ -70,6 +70,11 @@
 | `initramfs/sp16_wdog/sp16-wdog.c` | The single WDOG1 keeper for `sp16_app=` starts (restart by 1 s time-out, deadline, per-CPU heartbeats) | `coreDirs` (Production) |
 | `initramfs/selftest-init612.sh` | Host self-test of the app-start scripts (dash / BusyBox ash) | `coreDirs` (Production) |
 | `tools/qemu-init612.sh` | QEMU sabrelite check of the app start and restart path | `coreDirs` (Production) |
+| `kernel/configs/sp16-min.config` | Opt-in trimmed config (`SP16_KCONFIG=min`): SP-16 platform, drivers and userspace ABI on `allnoconfig`; `sp16.config` is applied after it | `coreDirs` (Production) |
+| `tools/sp16-min-kconfig.py` | `SP16_KCONFIG=min` fragment merge and must-keep check (fails the build when an asked symbol is dropped) | `coreDirs` (Production) |
+| `tools/sp16-dt-driver-check.py` | Static DT driver coverage: maps enabled DT nodes to the Kconfig symbols that build their drivers and compares configs | `coreDirs` (Production) |
+| `docs/MIN-CONFIG.md` | What the trimmed config keeps and drops, how to build and check it, results and known issues | Docs |
+| `tests/test_config_min.py` | Executable checks of the min merge/check tool, the DT coverage tool, the `SP16_KCONFIG` switch, and (with kernel source) the `allnoconfig` resolve | `testDirs` (QA Only — SoD) |
 | `initramfs/rt_audio/sp16-dsf-probe.c` | Prophet-6 `DAC7811` safe bring-up & Triple-SSI CLI (`--encode-code`, `--write-sim`, `--check-relay`, `--check-teardown`), installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` | `coreDirs` (Production) |
 | `tests/test_wave8_silicon_audio.py` | Wave 8 & Wave 7B patch/DTS forensic suite (`97/97` total tests across `tests/run-all.sh`) | `testDirs` (QA Only — SoD) |
 | `knowledge-vault/01-playbooks/pb-imx6q-mainline-kexec-zero-uart.md` | Wave 7B Zero-UART silicon handoff & `0x18000000` Virtual-UART debugging playbook | Institutional Memory |
