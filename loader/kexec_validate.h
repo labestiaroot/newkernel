@@ -48,6 +48,7 @@ extern "C" {
 #define SP16_ZIMAGE_EXT_MAGIC    0x45454545U
 #define SP16_ZIMAGE_TABLE_OFF    0x38U
 #define SP16_ZIMAGE_TABLE_BYTES  24U
+#define SP16_ZIMAGE_HEAP_BYTES   65536U
 #define SP16_ZIMAGE_KRNL_SIZE    0x5A534C4BU
 /* AUTO_ZRELADDR puts the kernel in the 128 MiB block of the zImage. */
 #define SP16_ZRELADDR_MASK       0xF8000000U

@@ -141,12 +141,14 @@ int sp16_kexec_parse_zimage_table(const uint8_t *table, size_t table_len,
 		return -EINVAL;
 	}
 	/* Word count including itself, then the tag and its values. */
-	if (sp16_read_le32(table) < 6U ||
+	if (sp16_read_le32(table) != SP16_ZIMAGE_TABLE_BYTES / 4U ||
+	    sp16_read_le32(table + 20) != SP16_ZIMAGE_HEAP_BYTES ||
 	    sp16_read_le32(table + 4) != SP16_ZIMAGE_KRNL_SIZE) {
 		return -EINVAL;
 	}
 	piggy_off = sp16_read_le32(table + 8);
-	if (piggy_off > image_len || image_len - piggy_off < 4U) {
+	if (piggy_off < SP16_ZIMAGE_TABLE_OFF + 4U ||
+	    piggy_off > image_len || image_len - piggy_off < 4U) {
 		return -EINVAL;
 	}
 	out->piggy_size_off = piggy_off;
@@ -174,8 +176,8 @@ int sp16_kexec_validate_layout(const struct sp16_kexec_layout *layout)
 	/* The decompressor works after the zImage, before the next payload. */
 	image_end = layout->load_addr + layout->image_bytes;
 	if (layout->next_dst != 0U &&
-	    (layout->next_dst - layout->load_addr >= layout->copy_bytes ||
-	     layout->next_dst < image_end ||
+	    (layout->next_dst < image_end ||
+	     layout->next_dst - layout->load_addr >= layout->copy_bytes ||
 	     layout->next_dst - image_end < SP16_ZIMAGE_BSS_PAD_BYTES)) {
 		return -EINVAL;
 	}
@@ -774,6 +776,11 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 			}
 			pad_prop = sp16_fdt_align4((size_t)prop_len);
 			if (pad_prop > (end - (cur + 12U))) {
+				return -EINVAL;
+			}
+			/* These can change the ARM decompressor's chosen RAM base. */
+			if (sp16_fdt_str_eq(fdt, h, nameoff, "linux,usable-memory") ||
+			    sp16_fdt_str_eq(fdt, h, nameoff, "linux,usable-memory-range")) {
 				return -EINVAL;
 			}
 			if (in_chosen && depth == 2U) {

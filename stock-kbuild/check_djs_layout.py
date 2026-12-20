@@ -216,7 +216,7 @@ def zimage_kernel_bytes(data, limit):
     if text != limit("DDR3_MIN_LOAD_ADDR") - limit("STOCK_PHYS_OFFSET"):
         raise ValueError("unexpected kernel text offset")
     # ARM 6.12 reserves MALLOC_SIZE above its stack. Keep the rest of the pad free.
-    if heap != 64 * 1024 or heap >= limit("ZIMAGE_BSS_PAD_BYTES"):
+    if heap != limit("ZIMAGE_HEAP_BYTES") or heap >= limit("ZIMAGE_BSS_PAD_BYTES"):
         raise ValueError("invalid decompressor heap")
     image = struct.unpack_from("<I", data, piggy)[0]
     if not image or image + bss > 0xffffffff:

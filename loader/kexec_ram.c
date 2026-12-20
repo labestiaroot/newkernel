@@ -231,6 +231,7 @@ struct sp16_kexec_state {
 	struct sp16_payload_buf dtb;
 	struct sp16_payload_buf initrd;
 	char cmdline[SP16_CMDLINE_MAX_LEN + 1U];
+	char bootargs[SP16_CMDLINE_MAX_LEN + 1U];
 	int staging_active;
 	int booting;
 	struct proc_dir_entry *proc_dir;
@@ -721,102 +722,62 @@ static int sp16_fb0_geometry_valid(const struct fb_info *info)
 	       info->fix.smem_len >= SP16_FB0_SMEM_MIN;
 }
 
-/* Any live fb0 scanout range, or zero bytes when there is none. */
-static void sp16_fb0_range(uint32_t *out_start, uint32_t *out_bytes)
+/* Sample before staging, then hold the same range through the jump. */
+static int sp16_fb0_lock(struct fb_info **locked)
 {
 	struct fb_info *info;
 
-	*out_start = 0U;
-	*out_bytes = 0U;
-	if (num_registered_fb <= 0) {
-		return;
+	*locked = NULL;
+	if (num_registered_fb == 0) {
+		return 0;
 	}
 	info = registered_fb[0];
-	if (info == NULL) {
-		return;
+	if (!info || !lock_fb_info(info)) {
+		return -EBUSY;
 	}
-	if (!lock_fb_info(info)) {
-		return;
-	}
-	*out_start = (uint32_t)info->fix.smem_start;
-	*out_bytes = (uint32_t)info->fix.smem_len;
-	unlock_fb_info(info);
-}
-
-static void sp16_fb0_query_cmdline_paddr(char *cmdline_buf, size_t cap,
-					 uint32_t *out_fb_paddr)
-{
-	struct fb_info *info;
-	uint32_t fb_paddr;
-
-	*out_fb_paddr = 0U;
-	if (num_registered_fb <= 0) {
-		return;
-	}
-	info = registered_fb[0];
-	if (info == NULL) {
-		return;
-	}
-	if (!lock_fb_info(info)) {
-		return;
-	}
-	if (!sp16_fb0_geometry_valid(info)) {
+	if (registered_fb[0] != info || !info->fix.smem_start || !info->fix.smem_len) {
 		unlock_fb_info(info);
-		return;
+		return -EBUSY;
 	}
-
-	fb_paddr = (uint32_t)info->fix.smem_start;
-	*out_fb_paddr = fb_paddr;
-	if (fb_paddr != 0U) {
-		if (sp16_kexec_append_fb_paddr(cmdline_buf, cap, fb_paddr) != 0) {
-			printk(KERN_WARNING
-			       "kexec_ram: skipped sp16_fb_paddr cmdline append (fb=0x%08x)\n",
-			       fb_paddr);
-		}
-	}
-	unlock_fb_info(info);
+	*locked = info;
+	return 0;
 }
 
-static void sp16_fb0_prepare_and_band0(char *cmdline_buf, size_t cap,
-				       uint32_t *out_fb_paddr)
+static int sp16_fb0_matches(const struct fb_info *info,
+			    const struct sp16_kexec_layout *layout)
 {
-	struct fb_info *info;
+	if (!info) {
+		return layout->fb_bytes == 0U;
+	}
+	return registered_fb[0] == info &&
+	       info->fix.smem_start == layout->fb_start &&
+	       info->fix.smem_len == layout->fb_bytes;
+}
+
+static int sp16_fb0_prepare_and_band0(struct fb_info *info,
+				      const struct sp16_kexec_layout *layout,
+				      uint32_t fb_paddr)
+{
 	struct fb_var_screeninfo var;
-	uint32_t fb_paddr;
 	u16 __iomem *fb_px;
 	size_t i;
 
-	*out_fb_paddr = 0U;
-	if (num_registered_fb <= 0) {
-		return;
+	if (!sp16_fb0_matches(info, layout)) {
+		return -EBUSY;
 	}
-	info = registered_fb[0];
-	if (info == NULL) {
-		return;
+	if (!fb_paddr) {
+		return 0;
 	}
-	if (!lock_fb_info(info)) {
-		return;
+	if (!info || !sp16_fb0_geometry_valid(info)) {
+		return -EBUSY;
 	}
-
-	if (!sp16_fb0_geometry_valid(info)) {
-		unlock_fb_info(info);
-		return;
-	}
-
 	if (info->var.xoffset != 0U || info->var.yoffset != 0U) {
 		var = info->var;
 		var.xoffset = 0U;
 		var.yoffset = 0U;
-		fb_pan_display(info, &var);
-	}
-
-	fb_paddr = (uint32_t)info->fix.smem_start;
-	*out_fb_paddr = fb_paddr;
-	if (fb_paddr != 0U) {
-		if (sp16_kexec_append_fb_paddr(cmdline_buf, cap, fb_paddr) != 0) {
-			printk(KERN_WARNING
-			       "kexec_ram: skipped sp16_fb_paddr cmdline append (fb=0x%08x)\n",
-			       fb_paddr);
+		if (fb_pan_display(info, &var) ||
+		    !sp16_fb0_matches(info, layout) || !sp16_fb0_geometry_valid(info)) {
+			return -EBUSY;
 		}
 	}
 
@@ -825,8 +786,7 @@ static void sp16_fb0_prepare_and_band0(char *cmdline_buf, size_t cap,
 		writew((u16)SP16_FB0_BAND0_AMBER, fb_px + i);
 	}
 	wmb();
-
-	unlock_fb_info(info);
+	return 0;
 }
 
 static int sp16_write_ramoops_marker(uint32_t fb_paddr, uint32_t wdt_armed_sec)
@@ -1291,6 +1251,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	uint8_t piggy_size[4];
 	struct sp16_zimage_sizes zsizes;
 	struct sp16_kexec_layout layout;
+	struct fb_info *fb;
 	int rc;
 
 	if (g_state.image.bytes < SP16_ZIMAGE_MIN_SIZE) {
@@ -1381,6 +1342,10 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	if (rc != 0) {
 		return rc;
 	}
+	if (zsizes.piggy_size_off < table_off + sizeof(size_table) ||
+	    zsizes.text_offset != SP16_DDR3_MIN_LOAD_ADDR - SP16_STOCK_PHYS_OFFSET) {
+		return -EINVAL;
+	}
 	rc = sp16_payload_read_bytes(&g_state.image,
 				     (size_t)zsizes.piggy_size_off,
 				     piggy_size, sizeof(piggy_size));
@@ -1394,13 +1359,11 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	initrd_dst = 0U;
 	total_dst_bytes = image_aligned;
 
-	/* Leave the decompressor its room before whatever follows the zImage. */
-	if (have_dtb || g_state.initrd.bytes > 0U) {
-		if ((0xFFFFFFFFU - total_dst_bytes) < SP16_ZIMAGE_BSS_PAD_BYTES) {
-			return -EINVAL;
-		}
-		total_dst_bytes += SP16_ZIMAGE_BSS_PAD_BYTES;
+	/* Scratch is live even when there is no following payload. */
+	if (0xFFFFFFFFU - total_dst_bytes < SP16_ZIMAGE_BSS_PAD_BYTES) {
+		return -EINVAL;
 	}
+	total_dst_bytes += SP16_ZIMAGE_BSS_PAD_BYTES;
 
 	if (have_dtb) {
 		if (dtb_src_len > (size_t)SP16_DTB_MAX_SIZE) {
@@ -1444,7 +1407,19 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	layout.kernel_image_bytes = sp16_le32(piggy_size);
 	layout.kernel_bss_bytes = zsizes.bss_bytes;
 	layout.text_offset = zsizes.text_offset;
-	sp16_fb0_range(&layout.fb_start, &layout.fb_bytes);
+	rc = sp16_fb0_lock(&fb);
+	if (rc) {
+		return rc;
+	}
+	fb_smem_start = 0U;
+	if (fb) {
+		layout.fb_start = fb->fix.smem_start;
+		layout.fb_bytes = fb->fix.smem_len;
+		if (sp16_fb0_geometry_valid(fb)) {
+			fb_smem_start = layout.fb_start;
+		}
+		unlock_fb_info(fb);
+	}
 	rc = sp16_kexec_validate_layout(&layout);
 	if (rc != 0) {
 		printk(KERN_ERR "kexec_ram: layout rejected (copy=%u kernel=%u+%u)\n",
@@ -1466,8 +1441,12 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return -EINVAL;
 	}
 
-	sp16_fb0_query_cmdline_paddr(g_state.cmdline, sizeof(g_state.cmdline),
-				     &fb_smem_start);
+	/* Do not retain a derived address across a failed handoff. */
+	memcpy(g_state.bootargs, g_state.cmdline, sizeof(g_state.bootargs));
+	if (fb_smem_start && sp16_kexec_append_fb_paddr(g_state.bootargs,
+			sizeof(g_state.bootargs), fb_smem_start)) {
+		return -EINVAL;
+	}
 
 	if (have_dtb) {
 		dtb_work = vmalloc(dtb_cap);
@@ -1488,7 +1467,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		}
 		patched_len = dtb_src_len;
 		rc = sp16_fdt_patch_chosen(
-			dtb_work, dtb_cap, &patched_len, g_state.cmdline,
+			dtb_work, dtb_cap, &patched_len, g_state.bootargs,
 			initrd_dst,
 			(g_state.initrd.bytes > 0U)
 				? (initrd_dst + (uint32_t)g_state.initrd.bytes)
@@ -1582,8 +1561,14 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 							 g_state.initrd.bytes);
 	}
 
-	sp16_fb0_prepare_and_band0(g_state.cmdline, sizeof(g_state.cmdline),
-				   &fb_smem_start);
+	rc = sp16_fb0_lock(&fb);
+	if (rc) {
+		goto release_pages;
+	}
+	rc = sp16_fb0_prepare_and_band0(fb, &layout, fb_smem_start);
+	if (rc) {
+		goto release_pages;
+	}
 
 	memcpy(tramp_virt, (const void *)sp16_kexec_trampoline_start, tramp_size);
 	memset(args, 0, sizeof(*args));
@@ -1605,25 +1590,15 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			   (unsigned long)tramp_virt + PAGE_SIZE);
 
 	if (ramoops_probe == 1U) {
-		rc = sp16_write_ramoops_marker(fb_smem_start,
-					       (uint32_t)wdt_timeout_sec);
-		if (rc != 0) {
-			sp16_free_order_va(chunks_page, chunks_order);
-			sp16_free_order_va(args_page, 0U);
-			sp16_free_order_va(tramp_page, 0U);
-			sp16_payload_free(&patched_dtb);
-			return rc;
+		rc = sp16_write_ramoops_marker(fb_smem_start, (uint32_t)wdt_timeout_sec);
+		if (rc) {
+			goto release_pages;
 		}
 	}
-
 	if (wdt_timeout_sec >= 10U && wdt_timeout_sec <= 128U) {
 		rc = sp16_arm_imx2_wdt((uint32_t)wdt_timeout_sec);
-		if (rc != 0) {
-			sp16_free_order_va(chunks_page, chunks_order);
-			sp16_free_order_va(args_page, 0U);
-			sp16_free_order_va(tramp_page, 0U);
-			sp16_payload_free(&patched_dtb);
-			return rc;
+		if (rc) {
+			goto release_pages;
 		}
 	}
 
@@ -1640,8 +1615,16 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	tramp_fn = (sp16_trampoline_fn_t)(unsigned long)tramp_phys;
 	sp16_kexec_ring0_quiesce_and_jump(flush_fn, setup_mm_fn,
 					  tramp_fn, args_phys);
+	rc = 0;
+release_pages:
+	if (fb) {
+		unlock_fb_info(fb);
+	}
+	sp16_free_order_va(chunks_page, chunks_order);
+	sp16_free_order_va(args_page, 0U);
+	sp16_free_order_va(tramp_page, 0U);
 	sp16_payload_free(&patched_dtb);
-	return 0;
+	return rc;
 }
 
 static int sp16_load_l1_image(const char *path)
