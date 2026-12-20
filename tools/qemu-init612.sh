@@ -3,7 +3,7 @@
 # menu starts a 6.12 app (boot contract 0.2), with a FAT "USB stick" that holds
 # sp16boot/apps/demo, then check the stick afterwards.
 #
-#   sh tools/qemu-init612.sh [--fallback] IMAGE
+#   sh tools/qemu-init612.sh [--fallback] [--menu] IMAGE
 #
 # Needs qemu-system-arm, python3 and mtools + dosfstools (mformat/mcopy/mtype,
 # mkfs.vfat). The FEC PHY does not link in QEMU, so the network part only
@@ -17,6 +17,10 @@
 # no device shutdown ("reboot: Restarting system") before it. QEMU's watchdog
 # model does not reset, so the run ends in "Reboot failed -- System halted"
 # after sysrq b (all CPUs stopped: reboot -f, the last resort, never runs).
+# --menu (boot contract 0.3): the demo quits deliberately ("menu"), the stick's
+# k612.menu names a menu app that beats and picks "two", a 6.12 app on the same
+# kernel; "two" starts in place (keeper deadline disarmed twice, no restart in
+# between) and asks for second_app, which then ends in the normal restart.
 # --fallback: reboot -f is replaced by "true" (an init environment word on the
 # command line); with sysrq b ahead of it the result is the same here.
 # QEMU_EXTRA: more command-line words (e.g. drm_kms_helper.fbdev_emulation=0:
@@ -24,8 +28,15 @@
 # QEMU_TIMEOUT: seconds before qemu is stopped (default 150).
 set -eu
 FALLBACK=0
-if [ "${1:-}" = "--fallback" ]; then FALLBACK=1; shift; fi
-IMAGE=${1:?usage: qemu-init612.sh [--fallback] IMAGE}
+MENU=0
+while :; do
+    case "${1:-}" in
+        --fallback) FALLBACK=1; shift ;;
+        --menu) MENU=1; shift ;;
+        *) break ;;
+    esac
+done
+IMAGE=${1:?usage: qemu-init612.sh [--fallback] [--menu] IMAGE}
 T=$(mktemp -d)
 trap 'rm -r "$T"' EXIT INT TERM
 
@@ -66,6 +77,35 @@ exit 0
 EOF
 echo 2 > "$T/s/sp16boot/k612.boots"
 mmd $M ::/sp16boot ::/sp16boot/apps ::/sp16boot/apps/demo
+if [ "$MENU" = 1 ]; then
+    # demo quits to the menu; m612 = the 6.12 menu; two = a 6.12 app on the same kernel
+    sed -i 's#^echo second_app > /run/sp16-next#echo menu > /run/sp16-next#' "$T/s/sp16boot/apps/demo/run.sh"
+    mkdir -p "$T/s/sp16boot/apps/m612" "$T/s/sp16boot/apps/two" "$T/s/sp16boot/kernel"
+    printf 'name=QEMU menu\nexe=menu.sh\nkernel=6.12\nhidden=1\n' > "$T/s/sp16boot/apps/m612/app.ini"
+    cat > "$T/s/sp16boot/apps/m612/menu.sh" <<'EOF'
+#!/bin/sh
+echo "QEMU_MENU_RUNNING role=$BOOTMENU_ROLE quit=$BOOTMENU_QUIT_APP" > /dev/console
+i=0; while [ $i -lt 3 ]; do echo $i > "$BOOTMENU_BEAT_FILE"; i=$((i + 1)); sleep 1; done
+echo two > "$BOOTMENU_NEXT_FILE"
+exit 0
+EOF
+    printf 'name=QEMU two\nexe=two.sh\nkernel=6.12\n' > "$T/s/sp16boot/apps/two/app.ini"
+    cat > "$T/s/sp16boot/apps/two/two.sh" <<'EOF'
+#!/bin/sh
+echo "QEMU_TWO_RUNNING app=$BOOTMENU_APP_ID" > /dev/console
+sleep 2
+echo second_app > /run/sp16-next
+exit 0
+EOF
+    printf 'not a kernel\n' > "$T/s/sp16boot/kernel/zImage-sp16-dtb"
+    echo "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  zImage-sp16-dtb" > "$T/s/sp16boot/kernel/zImage-sp16-dtb.sha256"
+    echo m612 > "$T/s/sp16boot/k612.menu"
+    mmd $M ::/sp16boot/apps/m612 ::/sp16boot/apps/two ::/sp16boot/kernel
+    mcopy $M "$T/s/sp16boot/apps/m612/app.ini" "$T/s/sp16boot/apps/m612/menu.sh" ::/sp16boot/apps/m612/
+    mcopy $M "$T/s/sp16boot/apps/two/app.ini" "$T/s/sp16boot/apps/two/two.sh" ::/sp16boot/apps/two/
+    mcopy $M "$T/s/sp16boot/kernel/zImage-sp16-dtb" "$T/s/sp16boot/kernel/zImage-sp16-dtb.sha256" ::/sp16boot/kernel/
+    mcopy $M "$T/s/sp16boot/k612.menu" ::/sp16boot/
+fi
 mcopy $M "$T/s/sp16boot/apps/demo/app.ini" "$T/s/sp16boot/apps/demo/run.sh" ::/sp16boot/apps/demo/
 mcopy $M "$T/s/sp16boot/k612.boots" ::/sp16boot/
 
@@ -91,6 +131,16 @@ need 'QEMU_DEMO_APP_RUNNING args=alpha beta'
 need 'SP16_K612_BOOTS_RESET'
 need 'SP16_K612_APP_EXIT: rc 0'
 need 'SP16_K612_NEXT: bootmenu.next = second_app'
+if [ "$MENU" = 1 ]; then
+    need 'SP16_K612_TO_MENU'
+    need 'SP16_K612_DISARMED: keeper'
+    need 'SP16_WDOG_DISARMED: deadline dropped'
+    need 'QEMU_MENU_RUNNING role=menu quit=demo'
+    need "SP16_K612_MENU_PICK: 'two'"
+    need 'SP16_K612_IN_PLACE: two'
+    need 'QEMU_TWO_RUNNING app=two'
+    if [ "$(grep -c 'SP16_K612_DISARMED: keeper' "$T/console.log")" = 2 ]; then echo "ok    disarmed twice (menu, in place)"; else echo "MISS  disarmed twice"; fails=$((fails + 1)); fi
+fi
 need 'read-only'
 need 'SP16_K612_DEADLINE'
 need 'write cache flushed (/dev/sda1)'

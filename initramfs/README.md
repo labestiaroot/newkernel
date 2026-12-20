@@ -45,3 +45,40 @@ back to stock 3 s after an app start instead of parking. Kernel command-line wor
 `SP16_*` test hooks of `sp16-app-init.sh` are ignored when it runs as PID 1 (except `SP16_REBOOT_CMD=true`).
 
 Without `sp16_app=` (hand launches, `sp16_qemu_smoke=1`) nothing above runs and the bring-up is unchanged.
+
+## After a quit: the 6.12 menu (boot contract 0.3, opt-in)
+Contract 0.3 adds one optional step; with nothing new in the session folder the start and the end are exactly as
+above. The command line does not change (`sp16_contract=0.2` from a 0.2 menu is fine).
+
+- **Opt-in:** `<session>/k612.menu`, one line (at most 64 bytes): the id of a `kernel=6.12` app that serves as the
+  menu on 6.12. Its `app.ini` passes the same checks as any app (an app may set `hidden=1` so the stock-side menu
+  does not list it). An invalid file or a menu app that fails a check: ignored with a log line (no menu, the
+  restart as above).
+- **When:** only after a deliberate quit: the app exited with rc 0, its thread group is gone, and it wrote `menu`
+  to `/run/sp16-next`. A crash, a kill, a stuck exit, a quit without that request, or a request for another id:
+  `bootmenu.next` and the restart, as above.
+- **Watchdog:** the deadline is armed when the app is gone, as always. To go on, the init sends the keeper
+  **`SIGWINCH`** (drop the deadline); the keeper answers `disarmed` in `/run/sp16-wdog.ack`, and ignores it once a
+  restart has begun or a CPU went silent. No answer within 3 s (a keeper without this): the restart. When the
+  menu (or an app started in place) is gone, the deadline is armed again first.
+- **The menu** runs like an app (cwd, `HOME`, `env=`, `setsid`) with `BOOTMENU_ROLE=menu`,
+  `BOOTMENU_QUIT_APP=<id that quit>`, `BOOTMENU_NEXT_FILE=/run/sp16-next` and `BOOTMENU_BEAT_FILE=/run/sp16-menu.beat`.
+  The app's leftover processes are killed first. It MUST write changing content to the beat file at least every
+  10 s (it may wait for input as long as it likes); 30 s without a change: it is stopped and the unit restarts
+  (`bootmenu.next=menu`). It writes its choice (one id, as `bootmenu.next`) to the next file and exits 0.
+- **The choice:** read with the `bootmenu.next` rules, never sourced; `apps/<id>/app.ini` is checked again by the
+  init. A `kernel=6.12` app whose kernel is the one running (its image, picked as the stock-side menu picks it
+  (`image=`, `<app>/zImage-sp16-dtb`, `<session>/kernel/zImage-sp16-dtb`), has a `.sha256` with the same digest as
+  the booted app's, and its `cmdline=` is the same) **starts in place**, with no restart, and is watched like the
+  first app (a deliberate quit runs the menu again). Anything else (a stock-kernel app, `official`, another
+  kernel or command line, an unknown id) ends as above with `bootmenu.next=<id>`, so the stock-side menu starts it
+  as if picked by hand. A menu that crashes, exits non-zero, leaves no valid choice or picks itself:
+  `bootmenu.next=menu`.
+- Markers: `SP16_K612_MENU`, `SP16_K612_TO_MENU`, `SP16_K612_DISARMED` / `SP16_K612_NO_DISARM`,
+  `SP16_K612_MENU_START`, `SP16_K612_MENU_STALE`, `SP16_K612_MENU_PICK`, `SP16_K612_IN_PLACE`; the keeper:
+  `SP16_WDOG_DISARMED`. Status JSON: `"contract":"0.3"`, phase `menu` while it runs. Test hooks
+  `SP16_MENU_BEAT_SEC`, `SP16_DISARM_TRIES` (ignored as PID 1).
+- The screen: the menu draws on fb0 itself. After a valid choice its last picture (the picked app's splash, or its
+  own "restarting" picture) stays through the restart; after a menu failure, or when an app started in place ends,
+  fb0 is blacked as after a splash. `sh tools/qemu-init612.sh --menu IMAGE` runs the whole 0.3 flow as PID 1 with
+  the real keeper in QEMU.
