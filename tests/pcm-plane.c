@@ -9,6 +9,9 @@
 typedef unsigned long snd_pcm_uframes_t;
 #define __force
 #define __user
+#ifndef __always_inline
+#define __always_inline inline __attribute__((__always_inline__))
+#endif
 #define unlikely(x) __builtin_expect(!!(x), 0)
 enum { SNDRV_PCM_STREAM_PLAYBACK, SNDRV_PCM_STREAM_CAPTURE };
 enum { ITER_SOURCE, ITER_DEST };
