@@ -105,12 +105,25 @@ and `==== driver bindings` with one `/sys/.../driver -> target` line per
 binding. Include the USB device and interface driver links. Keep all three
 sections from the same capture.
 
-A bootmenu capture normally shows secondary CPUs, the USB MIDI gadget and
-the storage device holding the report. The shutdown check reports these as
-blockers and returns 1. Missing sections also fail. Exit zero means only that
-these blockers were absent from the supplied snapshot. A host controller
-halt cannot establish that device-mode USB endpoints have drained. The
-check leaves the hardware untouched and never unloads modules.
+A bootmenu capture normally shows secondary CPUs. The shutdown check reports
+them as a blocker and returns 1. Missing sections also fail. Exit zero means
+only that no listed blocker was in the supplied snapshot. The check leaves the
+hardware untouched and never unloads modules.
+
+To look for activity after client shutdown, compare two independent RAM
+captures from the same boot. Take both with only CPU 0 online. Include
+the original single-CPU GIC rows under `==== relevant interrupts` in each.
+
+~~~sh
+python3 stock-kbuild/check_djs_shutdown.py "$AFTER" --baseline "$BEFORE"
+~~~
+
+Both samples must pass the snapshot checks. USB devices and the MIDI gadget may
+stay bound, since the loader stops both controllers itself. A changed module,
+binding, IRQ owner or counter blocks the comparison. Shared IRQ activity cannot
+identify which endpoint fired. Quiet interrupts cannot establish DMA completion.
+The checker cannot verify when a capture was taken. It never grants boot
+permission.
 
 ### Boot the DJS tree in QEMU
 
@@ -136,26 +149,10 @@ pins, audio, USB, display, power or stock handoff. It never touches a unit.
 
 ### DJS handoff requirements
 
-Keep the DJS launcher guard in place. Treat the following checks as ordered
-requirements for a future diagnostic. The offline commands above cannot
-complete them.
-
-1. Keep the stock drivers in control while checking the board, kernel, payload
-   and recovery path. Stage all inputs in RAM. Finish storage access before
-   releasing the USB stick. Confirm internal storage has no pending requests.
-2. Stop new MIDI submissions and close ALSA clients. Keep the USB MIDI module
-   loaded. Prevent reconnection, drain deferred work, then verify that both
-   device endpoints have stopped and their queues have emptied. Treat a flush
-   timeout or unknown endpoint state as a failure. A disconnect alone leaves
-   the controller able to accept a new configuration.
-3. Check the USB host separately after storage release. Confirm the host
-   schedules have stopped. Verify Ethernet, SDMA, SPI and card controller
-   completion through their owners. Account for active display scanout in
-   the memory map. A driver binding or interrupt count cannot show DMA idle.
-4. Verify CPU 0 is the only online CPU. Recheck the live allocations and all
-   idle conditions before transferring control. Stop before the irreversible
-   part of handoff if any check is unavailable. Do not use a hardware reset
-   as evidence of successful shutdown.
+The DJS uses the [loader](../loader/README.md)'s SP-16 shutdown. Keep the DJS
+launcher guard in place until a unit has passed it. Before the module loads, all
+inputs must be in RAM, all storage read-only, Ethernet down and CPU 0 the only
+one online. The offline commands above cannot certify a physical shutdown.
 
 ## SP-16 responsibilities
 - **`uImage` Unpacking & `__kcrctab` Extraction:** Unpacks a user-supplied BYO-UPD `uImage` (`4,732,596 B`, `0x27051956` header, `PAGE_OFFSET=0x80000000`), locates `__ksymtab`, `__ksymtab_gpl`, `__ksymtab_strings`, `__kcrctab`, and `__kcrctab_gpl`, and generates a clean Kbuild `Module.symvers` plus `symvers-manifest.json`.

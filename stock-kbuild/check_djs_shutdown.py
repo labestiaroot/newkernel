@@ -19,27 +19,63 @@ def blockers(lines):
         raise ValueError("missing or malformed module list")
     if "unavailable" in modules or len(set(modules)) != len(modules):
         raise ValueError("unreliable module list")
-    if any(name.replace("-", "_") == "g_midi" for name in modules):
-        yield "g_midi is loaded on the USB device port. Host halt cannot confirm gadget shutdown"
 
     bindings = section(lines, "driver bindings")
     if not bindings:
         raise ValueError("missing driver bindings")
+    seen = set()
     for line in bindings:
-        match = re.fullmatch(r"(/sys/\S+) -> (\S+)/([^/\s]+)", line)
+        match = re.fullmatch(r"(/sys/\S+/driver) -> \S+/([^/\s]+)", line)
+        if not match or match[1] in seen:
+            raise ValueError("malformed or duplicate driver binding")
+        seen.add(match[1])
+
+
+def interrupts(lines):
+    # With only CPU 0 online, each stock interrupt row has one counter.
+    rows = {}
+    for line in section(lines, "relevant interrupts"):
+        match = re.fullmatch(r"([0-9]+):\s+([0-9]+)\s+(GIC\s+.+)", line)
         if not match:
-            raise ValueError("malformed driver binding")
-        if match[3] in ("usb-storage", "uas"):
-            yield f"USB storage remains bound at {match[1]}. Verify staging and storage release"
+            raise ValueError("expected a single CPU interrupt sample")
+        irq, count, owner = match.groups()
+        number = int(irq)
+        if number in rows or int(count) > 0xffffffff:
+            raise ValueError("duplicate interrupt or invalid counter")
+        rows[number] = (int(count), " ".join(owner.split()))
+    if not rows:
+        raise ValueError("missing interrupt counters")
+    return rows
+
+
+def changes(before, after):
+    previous, current = interrupts(before), interrupts(after)
+    for irq in sorted(previous.keys() | current.keys()):
+        if irq not in previous or irq not in current or previous[irq][1] != current[irq][1]:
+            yield f"IRQ {irq} ownership changed"
+        elif previous[irq][0] != current[irq][0]:
+            yield f"IRQ {irq} counter changed for {current[irq][1]}"
+    for name in ("driver bindings", "loaded module names"):
+        if sorted(section(before, name)) != sorted(section(after, name)):
+            yield f"{name} changed during observation"
 
 
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--baseline", type=Path, help="earlier sample from the same single-CPU interval")
     args = parser.parse_args()
-    print("Offline snapshot only. Live DMA and endpoint state remain unverified.")
+    print("Offline only. Live hardware, DMA and endpoint state remain unverified.")
     try:
-        issues = list(blockers(read_report(args.report)))
+        current = read_report(args.report)
+        issues = list(blockers(current))
+        if args.baseline is not None:
+            if args.report.samefile(args.baseline):
+                raise ValueError("provide two separate captures")
+            before = read_report(args.baseline)
+            issues.extend(f"baseline: {issue}" for issue in blockers(before))
+            if not issues:
+                issues.extend(changes(before, current))
     except (OSError, ValueError) as exc:
         print(f"Rejected snapshot: {exc}", file=sys.stderr)
         return 1
