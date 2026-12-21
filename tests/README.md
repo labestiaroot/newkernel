@@ -37,10 +37,10 @@ In GitHub Actions (see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 - [`test_loader_handoff.py`](test_loader_handoff.py) (72) — The shutdown in the RAM loader that both units share, built for the SP-16 and for the DJS-1000 and run against stand-ins for the stock kernel: the order of the steps, every refusal, what it gives back and the step its log line names, the hold on the flash and the controllers that are stopped. Both builds make the same register writes, and the DJS module refuses to load. Linux or WSL.
 - [`test_djs_layout.py`](test_djs_layout.py) (15) — The DJS-1000 memory, shutdown and bundle checks run on synthetic captures.
 - [`test_djs_qemu.py`](test_djs_qemu.py) (5) — The DJS QEMU launcher with a simulated console.
-- [`test_djs_display.py`](test_djs_display.py) (18) — The CWX4352 panel as compiled for the DJS-1000 display and diagnostic trees and the SP-16 tree. Skipped unless the kernel headers (`SP16_WORK_DIR`) and `dtc` are available.
+- [`test_djs_peripherals.py`](test_djs_peripherals.py) (26) — The DJS-1000 screen and touch strip as compiled, with the diagnostic tree and the wiring the SP-16 tree shares. Skipped unless the kernel headers (`SP16_WORK_DIR`) and `dtc` are available.
 - The remaining `test_*.py` files hold audio route, board, kernel config, thermal and timer checks (44).
 
-**Total:** 416 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
+**Total:** 424 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
 
 ## Sandbox Isolation & Clean-Room Rules
 

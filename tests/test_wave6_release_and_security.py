@@ -1015,7 +1015,7 @@ exit 0
             calls = self._run_kernel_build_fixture(sandbox, with_ccache=False)
             targets = {arg for call in calls for arg in call["args"] if arg.endswith(".dtb")}
             self.assertEqual(targets, {"nxp/imx/imx6q-toraiz-sp16.dtb", "nxp/imx/imx6q-djs1000.dtb",
-                                       "nxp/imx/imx6q-djs1000-display.dtb"})
+                                       "nxp/imx/imx6q-djs1000-peripherals.dtb"})
             staged = sandbox / "work/src/linux-6.12.120/arch/arm/boot/dts/nxp/imx"
             for source in (sandbox / "kernel/dts").glob("*.dts*"):
                 self.assertEqual((staged / source.name).read_bytes(), source.read_bytes())

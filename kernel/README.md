@@ -8,7 +8,8 @@ Houses all target kernel configuration, Device Tree sources, pinned upstream ref
 ## Device trees
 
 The build compiles both boards. Only the SP-16 tree is packaged with the kernel.
-A second [DJS-1000 tree](dts/imx6q-djs1000-display.dts) enables the panel and has never booted.
+A second [DJS-1000 tree](dts/imx6q-djs1000-peripherals.dts) enables the screen and touch strip.
+It has never booted.
 The [DJS-1000 diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md) runs in QEMU.
 The DJS launcher allows preflight only.
 

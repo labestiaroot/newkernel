@@ -1,8 +1,9 @@
-"""The CWX4352 panel as compiled for the DJS-1000 and SP-16 device trees.
+"""The DJS-1000 screen and touch strip, and the SP-16 wiring they share, as compiled.
 
-The diagnostic DJS-1000 tree keeps the display off. The display tree turns on
-IPU1, LDB, PWM2 and the backlight and nothing else. Every check reads the DTB
-that cpp and dtc produce, so it needs the kernel headers (SP16_WORK_DIR).
+The diagnostic DJS-1000 tree keeps both off. The peripherals tree turns on
+IPU1, LDB, PWM2, the backlight and ECSPI3 and nothing else. Every check reads
+the DTB that cpp and dtc produce, so it needs the kernel headers
+(SP16_WORK_DIR).
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ else:
     from test_board_hw_pins import DTS_PATH, compile_dtb, find_linux_src, robust_tempdir
 
 DIAGNOSTIC = DTS_PATH.with_name("imx6q-djs1000.dts")
-DISPLAY = DTS_PATH.with_name("imx6q-djs1000-display.dts")
+PERIPHERALS = DTS_PATH.with_name("imx6q-djs1000-peripherals.dts")
 
 CCM = "clock-controller@20c4000"
 GPIO_BASES = {1: 0x209C000, 2: 0x20A0000, 3: 0x20A4000, 4: 0x20A8000,
@@ -39,6 +40,18 @@ BACKLIGHT_PADS = {
     (2, 11): "MX6QDL_PAD_SD4_DAT3__GPIO2_IO11",
     (5, 16): "MX6QDL_PAD_DISP0_DAT22__GPIO5_IO16",
 }
+
+# Touch strip pads shared by both boards, with their pad control values.
+STRIP_PADS = {
+    "MX6QDL_PAD_DISP0_DAT0__ECSPI3_SCLK": 0x100B1,
+    "MX6QDL_PAD_DISP0_DAT1__ECSPI3_MOSI": 0x100B1,
+    "MX6QDL_PAD_DISP0_DAT2__ECSPI3_MISO": 0x100B1,
+    "MX6QDL_PAD_DISP0_DAT4__GPIO4_IO25": 0x1B0B0,  # strip power
+    "MX6QDL_PAD_DISP0_DAT7__GPIO4_IO28": 0x1B0B0,  # strip interrupt
+}
+# Each board's select on DISP0_DAT3.
+DJS_STRIP_SELECT = {"MX6QDL_PAD_DISP0_DAT3__ECSPI3_SS0": 0x100B1}
+SP16_STRIP_SELECT = {"MX6QDL_PAD_DISP0_DAT3__GPIO4_IO24": 0x1B0B0}
 
 # Stock LDB-WVGA.
 PANEL_TIMING = {
@@ -152,7 +165,7 @@ class Tree:
         if "pinctrl-0" not in node.props:
             return []
         if node.strings("pinctrl-names")[:1] != ["default"]:
-            raise AssertionError(f"{node.path}: pinctrl-0 is not the default state")
+            raise AssertionError(f"{node.path}: pinctrl-0 has no default state name, so it is never applied")
         return [self.phandles[p] for p in node.cells("pinctrl-0")]
 
     @staticmethod
@@ -177,13 +190,13 @@ def compile_tree(source: Path) -> Tree:
 
 class CompiledTrees(unittest.TestCase):
     diagnostic: Tree
-    display: Tree
+    peripherals: Tree
     sp16: Tree
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.diagnostic = compile_tree(DIAGNOSTIC)
-        cls.display = compile_tree(DISPLAY)
+        cls.peripherals = compile_tree(PERIPHERALS)
         cls.sp16 = compile_tree(DTS_PATH)
 
     def status(self, tree: Tree, name: str) -> str:
@@ -206,7 +219,7 @@ class CompiledTrees(unittest.TestCase):
         return int(defines[name])
 
 
-class TestDiagnosticTreeKeepsDisplayOff(CompiledTrees):
+class TestDiagnosticTreeKeepsPeripheralsOff(CompiledTrees):
     def test_display_controllers_stay_disabled(self) -> None:
         tree = self.diagnostic
         for name in ("ipu@2400000", "ipu@2800000", "ldb", "pwm@2084000"):
@@ -224,6 +237,17 @@ class TestDiagnosticTreeKeepsDisplayOff(CompiledTrees):
             with self.subTest(line=line):
                 self.assertNotIn(pad_cells(pad)[0], claimed)
 
+    def test_touch_strip_bus_stays_disabled(self) -> None:
+        tree = self.diagnostic
+        bus = tree.named("spi@2010000")
+        self.assertEqual(bus.string("status"), "disabled")
+        self.assertNotIn("pinctrl-0", bus.props)
+        claimed = {pin[0] for n in tree.nodes.values() if tree.available(n)
+                   for group in tree.pin_groups(n) for pin in tree.pins(group)}
+        for pad in (*STRIP_PADS, *DJS_STRIP_SELECT):
+            with self.subTest(pad=pad):
+                self.assertNotIn(pad_cells(pad)[0], claimed)
+
     def test_no_ldb_clock_reparent(self) -> None:
         self.assertNotIn(self.clock_id("IMX6QDL_CLK_LDB_DI0_SEL"), self.clock_parents(self.diagnostic))
 
@@ -235,20 +259,20 @@ def pad_cells(name: str) -> tuple[int, ...]:
     return tuple(int(value, 16) for value in defines[name].split())
 
 
-class TestDisplayTree(CompiledTrees):
-    def test_enables_only_the_display_path(self) -> None:
-        base, shown = self.diagnostic, self.display
+class TestPeripheralsTree(CompiledTrees):
+    def test_enables_only_the_screen_and_strip(self) -> None:
+        base, shown = self.diagnostic, self.peripherals
         self.assertEqual(set(base.nodes) - set(shown.nodes), set())
         changed = {path.rsplit("/", 1)[-1] for path, node in base.nodes.items()
                    if node.props.get("status") != shown.nodes[path].props.get("status")}
-        self.assertEqual(changed, {"ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000"})
-        for name in ("ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000"):
+        self.assertEqual(changed, {"ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000", "spi@2010000"})
+        for name in ("ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000", "spi@2010000"):
             with self.subTest(node=name):
                 self.assertTrue(shown.available(shown.named(name)))
         self.assertEqual(self.status(shown, "ipu@2800000"), "disabled")
 
     def test_backlight_pwm_and_enable_line(self) -> None:
-        tree = self.display
+        tree = self.peripherals
         light = tree.named("pwm-backlight")
         self.assertTrue(tree.available(light))
         self.assertEqual(light.strings("compatible"), ["pwm-backlight"])
@@ -262,10 +286,10 @@ class TestDisplayTree(CompiledTrees):
         self.assertEqual(light.cells("default-brightness-level"), [len(levels) - 1])
 
     def test_current_select_divider_and_updater_hogs(self) -> None:
-        self.assertEqual(self.display.hogs(), sorted(BACKLIGHT_HOGS | {UCOM_HOG}))
+        self.assertEqual(self.peripherals.hogs(), sorted(BACKLIGHT_HOGS | {UCOM_HOG}))
 
     def test_backlight_pads_are_muxed_as_gpio_by_their_users(self) -> None:
-        tree = self.display
+        tree = self.peripherals
         for (bank, line), pad in BACKLIGHT_PADS.items():
             owner = tree.named("pwm-backlight") if (bank, line) == (1, 16) else tree.gpio(bank)
             with self.subTest(pad=pad):
@@ -274,12 +298,12 @@ class TestDisplayTree(CompiledTrees):
                 self.assertEqual(pad_cells(pad)[3], GPIO_MUX_MODE)
 
     def test_updater_select_stays_muxed(self) -> None:
-        tree = self.display
+        tree = self.peripherals
         muxed = [pin[:5] for group in tree.pin_groups(tree.gpio(5)) for pin in tree.pins(group)]
         self.assertIn(pad_cells("MX6QDL_PAD_CSI0_DAT7__GPIO5_IO25"), muxed)
 
     def test_no_pad_is_claimed_twice(self) -> None:
-        tree = self.display
+        tree = self.peripherals
         owners: dict[int, str] = {}
         for node in tree.nodes.values():
             if not tree.available(node):
@@ -292,19 +316,19 @@ class TestDisplayTree(CompiledTrees):
         self.assertIn(pad_cells("MX6QDL_PAD_SD1_DAT2__PWM2_OUT")[0], owners)
 
     def test_backlight_gpios_have_one_user(self) -> None:
-        tree = self.display
+        tree = self.peripherals
         controller, line, _flags = tree.named("pwm-backlight").cells("enable-gpios")
         lines = [(bank, hogged) for bank, hogged, _state in tree.hogs()]
         lines.append((tree.bank_of(controller), line))
         self.assertEqual(len(lines), len(set(lines)))
 
     def test_ldb_di0_runs_from_the_video_pll(self) -> None:
-        parents = self.clock_parents(self.display)
+        parents = self.clock_parents(self.peripherals)
         self.assertEqual(parents.get(self.clock_id("IMX6QDL_CLK_LDB_DI0_SEL")),
                          self.clock_id("IMX6QDL_CLK_PLL5_VIDEO_DIV"))
 
     def test_gpu_vpu_and_pu_power_stay_off(self) -> None:
-        tree = self.display
+        tree = self.peripherals
         for name in ("gpu@130000", "gpu@134000", "gpu@2204000", "vpu@2040000"):
             with self.subTest(node=name):
                 node = tree.named(name)
@@ -319,7 +343,7 @@ class TestDisplayTree(CompiledTrees):
                     self.assertNotIn(prop, props)
 
     def test_storage_and_usb_stay_disabled(self) -> None:
-        tree = self.display
+        tree = self.peripherals
         storage_and_usb = [n for n in tree.nodes.values()
                            if re.search(r"/(mmc|usb|nand-controller|sata|dma-controller)@[0-9a-f]+$", n.path)]
         names = {n.path.rsplit("/", 1)[-1] for n in storage_and_usb}
@@ -334,7 +358,7 @@ class TestDisplayTree(CompiledTrees):
 
     def test_only_wdog1_runs_with_a_60_second_timeout_on_every_board(self) -> None:
         for board, tree in (("sp16", self.sp16), ("djs1000", self.diagnostic),
-                            ("djs1000-display", self.display)):
+                            ("djs1000-peripherals", self.peripherals)):
             with self.subTest(board=board):
                 wdog = tree.named("watchdog@20bc000")
                 self.assertTrue(tree.available(wdog))
@@ -350,13 +374,79 @@ class TestDisplayTree(CompiledTrees):
         for name in sp16_only:
             with self.subTest(node=name):
                 self.assertTrue(self.sp16.has(name), "the name no longer matches the SP-16 tree")
-                self.assertFalse(self.display.has(name))
-        self.assertEqual(self.display.nodes["/"].strings("compatible"), ["pioneer,djs1000", "fsl,imx6q"])
+                self.assertFalse(self.peripherals.has(name))
+        self.assertEqual(self.peripherals.nodes["/"].strings("compatible"), ["pioneer,djs1000", "fsl,imx6q"])
+
+
+class StripBus(CompiledTrees):
+    def assert_strip_child(self, tree: Tree) -> None:
+        bus = tree.named("spi@2010000")
+        self.assertTrue(tree.available(bus))
+        self.assertEqual(list(bus.children), ["strip@0"])
+        strip = bus.children["strip@0"]
+        self.assertTrue(tree.available(strip))
+        self.assertEqual(strip.strings("compatible"), ["rohm,dh2228fv"])
+        self.assertEqual(strip.cells("reg"), [0])
+        self.assertEqual(strip.cells("spi-max-frequency"), [1_500_000])
+        self.assertIn("spi-cpol", strip.props)  # mode 3
+        self.assertIn("spi-cpha", strip.props)
+        self.assertNotIn("spi-cs-high", strip.props)
+
+    def assert_strip_pads(self, tree: Tree, select: dict[str, int]) -> None:
+        bus = tree.named("spi@2010000")
+        muxed = [pin for group in tree.pin_groups(bus) for pin in tree.pins(group)]
+        expected = {**STRIP_PADS, **select}
+        self.assertEqual(sorted((pin[:5], pin[5]) for pin in muxed),
+                         sorted((pad_cells(pad), value) for pad, value in expected.items()))
+
+
+class TestTouchStrip(StripBus):
+    def test_strip_is_on_native_ss0_without_dma(self) -> None:
+        tree = self.peripherals
+        self.assert_strip_child(tree)
+        bus = tree.named("spi@2010000")
+        for prop in ("cs-gpios", "dmas", "dma-names"):
+            with self.subTest(prop=prop):
+                self.assertNotIn(prop, bus.props)
+
+    def test_strip_pads_are_the_default_pin_state(self) -> None:
+        # Without the name Linux calls the state "0" and never applies it.
+        for board, tree in (("sp16", self.sp16), ("djs1000-peripherals", self.peripherals)):
+            with self.subTest(board=board):
+                self.assertEqual(tree.named("spi@2010000").strings("pinctrl-names"), ["default"])
+
+    def test_strip_pads_select_ss0_on_dat3(self) -> None:
+        self.assert_strip_pads(self.peripherals, DJS_STRIP_SELECT)
+
+    def test_strip_power_and_interrupt_are_left_to_userspace(self) -> None:
+        hogged = {(bank, line) for bank, line, _state in self.peripherals.hogs()}
+        self.assertFalse(hogged & {(4, 25), (4, 28)})
+
+    def test_panel_mcu_stays_on_cs1_with_no_updater_child(self) -> None:
+        tree = self.peripherals
+        bus = tree.named("spi@2008000")
+        self.assertTrue(tree.available(bus))
+        self.assertEqual(list(bus.children), ["subucom@1"])
+        self.assertEqual(bus.children["subucom@1"].cells("reg"), [1])
+        for prop in ("cs-gpios", "dmas", "dma-names"):
+            self.assertNotIn(prop, bus.props)
+
+    def test_filter_bus_stays_off(self) -> None:
+        tree = self.peripherals
+        self.assertFalse(tree.available(tree.named("spi@2018000")))
+        self.assertEqual(tree.named("spi@2018000").children, {})
+
+    def test_sp16_strip_keeps_its_gpio_select(self) -> None:
+        tree = self.sp16
+        self.assert_strip_child(tree)
+        controller, line, flags = tree.named("spi@2010000").cells("cs-gpios")
+        self.assertEqual((tree.bank_of(controller), line, flags), (4, 24, 1))  # active low
+        self.assert_strip_pads(tree, SP16_STRIP_SELECT)
 
 
 class TestSharedPanel(CompiledTrees):
     def boards(self) -> list[tuple[str, Tree]]:
-        return [("sp16", self.sp16), ("djs1000-display", self.display)]
+        return [("sp16", self.sp16), ("djs1000-peripherals", self.peripherals)]
 
     def timing(self, tree: Tree) -> dict[str, int]:
         node = tree.named("panel-timing")

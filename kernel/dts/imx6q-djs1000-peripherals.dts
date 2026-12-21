@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * DJS-1000 with the panel enabled. Compile only, never booted. The diagnostic
- * tree keeps the display off, so it stays the one to boot first.
+ * DJS-1000 with the screen and touch strip enabled. Compile only, never booted.
+ * The diagnostic tree keeps both off, so it stays the one to boot first.
  *
- * Wiring from Pioneer's GPL 3.0.101 board file and backlight driver.
+ * Wiring from Pioneer's GPL 3.0.101 board file and drivers.
  */
 
 #include "imx6q-djs1000.dts"
@@ -18,6 +18,18 @@
 	enable-gpios = <&gpio1 16 GPIO_ACTIVE_HIGH>;
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_backlight>;
+};
+
+/*
+ * AD7147 touch strip on native SS0, as stock. PIO, as for the panel. Userspace
+ * drives its power line, GPIO4_IO25.
+ */
+&ecspi3 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_ecspi3 &pinctrl_ecspi3_cs>;
+	status = "okay";
 };
 
 &gpio2 {
@@ -52,6 +64,12 @@
 };
 
 &iomuxc {
+	pinctrl_ecspi3_cs: ecspi3csgrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT3__ECSPI3_SS0	0x100b1
+		>;
+	};
+
 	pinctrl_backlight: backlightgrp {
 		fsl,pins = <
 			MX6QDL_PAD_SD1_DAT0__GPIO1_IO16		0x1b0b0
