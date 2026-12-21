@@ -1794,6 +1794,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
         app_dir_override: str | None = None,
         mute_tool: str = "",
         args: list[str] | None = None,
+        overrides: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env_vars = {
@@ -1819,6 +1820,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             "SHIM_KEEP_RW": keep_rw,
             "SHIM_FAIL_INSMOD": fail_insmod,
         }
+        env_vars.update(overrides or {})
         proc = POSIX.run(
             ["sh", POSIX.to_posix(LAUNCH_SCRIPT), *(args or [])],
             env_vars=env_vars,
@@ -1894,6 +1896,72 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             self.assertFalse(any(c.startswith(("mount ", "killall ", "insmod ")) for c in calls))
             self.assertFalse(paths["stage"].exists())
             self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    def test_djs_preflight_checks_live_release_payloads_and_offsets_without_writes(self) -> None:
+        release = "3.0.101-2790-gc248ed7-svn3142"
+        with robust_tempdir() as tmpdir:
+            root = Path(tmpdir)
+            disk = root / "disk"
+            paths = self._create_sandbox(disk)
+            # Keep the fake commands' observations outside the filesystem under test.
+            paths["log"] = paths["log"].rename(root / "calls.log")
+            payload = paths["app"] / "djs1000"
+            payload.mkdir()
+            (payload / "kexec_ram.ko").write_bytes((paths["app"] / "kexec_ram.ko").read_bytes())
+            (payload / "zImage-djs1000-dtb").write_bytes((paths["app"] / "zImage-sp16-dtb").read_bytes())
+            (payload / "loader.abi").write_bytes(
+                f"release {release}\noffset printk 16\noffset kallsyms_lookup_name 32\noffset __kmalloc 48\n".encode()
+            )
+            files = sorted(payload.iterdir())
+            hashes = {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
+            manifest = payload / "SHA256SUMS.txt"
+            manifest.write_bytes("".join(f"{digest}  {name}\n" for name, digest in hashes.items()).encode())
+            symbols = paths["proc"] / "kallsyms"
+            live = (
+                "80008000 T _stext\n80008010 T printk\n80008020 T kallsyms_lookup_name\n"
+                "80008030 T __kmalloc\n80008040 T setup_mm_for_reboot\n80008050 T v7_flush_kern_cache_all\n"
+            )
+            symbols.write_bytes(live.encode())
+
+            def check(ok: bool = False, *, unit: str = "djs1000", uname: str = release,
+                      launch: bool = False, image: str = "", **overrides: str) -> None:
+                paths["log"].write_bytes(b"")
+                before = snapshot_tree(disk)
+                listing = sorted(disk.rglob("*"))
+                proc, calls = self._run_launch(
+                    paths, unit=unit, uname_r=uname, image_name=image, overrides=overrides,
+                    args=[] if launch else ["--preflight-only"],
+                )
+                self.assertEqual(snapshot_tree(disk), before)
+                self.assertEqual(sorted(disk.rglob("*")), listing)
+                self.assertIn(calls, ([], ["uname -r"]))
+                if ok:
+                    self.assertEqual(calls, ["uname -r"])
+                self.assertEqual(proc.returncode == 0, ok, msg=proc.stdout + proc.stderr)
+
+            check(True)
+            check(launch=True)
+            check(unit="sp16")
+            check(uname=release.split("-svn")[0])
+            check(uname="6.12.0", SP16_UNAME_R=release)
+            check(SP16_SKIP_UNAME_CHECK="1")
+            check(image="zImage-sp16-dtb")
+            for file in files:
+                with self.subTest(bad_hash=file.name):
+                    digest = hashes[file.name].encode()
+                    original = manifest.read_bytes()
+                    manifest.write_bytes(original.replace(digest, b"0" * 64))
+                    check()
+                    manifest.write_bytes(original)
+            for line in live.splitlines(keepends=True):
+                with self.subTest(missing=line):
+                    symbols.write_bytes(live.replace(line, "").encode())
+                    check()
+            for address in ("80008010", "80008020", "80008030", "80008040", "80008050"):
+                with self.subTest(wrong_address=address):
+                    replacement = "00000000" if address in ("80008040", "80008050") else "80008100"
+                    symbols.write_bytes(live.replace(address, replacement).encode())
+                    check()
 
     def _mute_sandbox(self, root: Path, helper_rc: int = 0) -> dict[str, Path]:
         # Keep simulated RAM, the panel, and observations outside the disk snapshot.
