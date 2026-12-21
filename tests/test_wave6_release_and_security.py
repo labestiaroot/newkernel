@@ -1010,16 +1010,33 @@ exit 0
         self.assertTrue(log_file.is_file(), "kernel/build.sh never invoked make")
         return self._parse_fake_make_log(log_file.read_text(encoding="utf-8"))
 
-    def test_kernel_build_compiles_both_trees_but_exports_only_sp16(self) -> None:
+    def test_kernel_build_compiles_every_tree_but_exports_only_sp16(self) -> None:
         with self._kernel_build_fixture() as sandbox:
             calls = self._run_kernel_build_fixture(sandbox, with_ccache=False)
             targets = {arg for call in calls for arg in call["args"] if arg.endswith(".dtb")}
-            self.assertEqual(targets, {"nxp/imx/imx6q-toraiz-sp16.dtb", "nxp/imx/imx6q-djs1000.dtb"})
+            self.assertEqual(targets, {"nxp/imx/imx6q-toraiz-sp16.dtb", "nxp/imx/imx6q-djs1000.dtb",
+                                       "nxp/imx/imx6q-djs1000-display.dtb"})
             staged = sandbox / "work/src/linux-6.12.120/arch/arm/boot/dts/nxp/imx"
             for source in (sandbox / "kernel/dts").glob("*.dts*"):
                 self.assertEqual((staged / source.name).read_bytes(), source.read_bytes())
             exported = {file.name for file in (sandbox / "out").glob("*.dtb")}
             self.assertEqual(exported, {"imx6q-toraiz-sp16.dtb"})
+
+    def test_kernel_build_refuses_a_missing_device_tree_source(self) -> None:
+        for name in sorted(path.name for path in (REPO_ROOT / "kernel/dts").glob("*.dts*")):
+            with self.subTest(missing=name), self._kernel_build_fixture() as sandbox:
+                (sandbox / "kernel/dts" / name).unlink()
+                before = {p.relative_to(sandbox).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                          for p in sandbox.rglob("*") if p.is_file()}
+                proc = _POSIX.run(["sh", _POSIX.to_posix(sandbox / "driver.sh"),
+                                   _POSIX.to_posix(sandbox), "0"])
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(name, proc.stdout + proc.stderr)
+                after = {p.relative_to(sandbox).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                         for p in sandbox.rglob("*") if p.is_file()}
+                # The driver only adds its tool wrappers. The build writes nothing.
+                self.assertEqual({k: v for k, v in after.items() if not k.startswith("bin/")},
+                                 {k: v for k, v in before.items() if not k.startswith("bin/")})
 
     def test_kernel_build_rebuilds_object_after_patch_removal(self) -> None:
         with self._kernel_build_fixture() as sandbox:

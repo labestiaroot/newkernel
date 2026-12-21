@@ -658,9 +658,6 @@ class TestWave8DtsAudio(unittest.TestCase):
         usdhc3_block = extract_dts_block(self.dts_text, "&usdhc3 {")
         self.assertIn('status = "okay";', usdhc3_block)
 
-        self.assertIn("pwm_backlight: pwm-backlight {", self.dts_text)
-        self.assertNotIn("backlight: backlight {", self.dts_text)
-
         # PR #30: SEL_xDSF/THRU is set to 0 at probe and then released to the
         # app (patch 0016); see tests/test_board_hw_pins.py.
         dsf_block = extract_dts_block(self.dts_text, "dsf-thru-init {")

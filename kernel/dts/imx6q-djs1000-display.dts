@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * DJS-1000 with the panel enabled. Compile only, never booted. The diagnostic
+ * tree keeps the display off, so it stays the one to boot first.
+ *
+ * Wiring from Pioneer's GPL 3.0.101 board file and backlight driver.
+ */
+
+#include "imx6q-djs1000.dts"
+#include "imx6q-pioneer-cwx4352.dtsi"
+
+/*
+ * A constant-current LED driver sits between PWM2 and the panel. These lines
+ * select stock's duty mode, where PWM alone sets the brightness.
+ */
+&pwm_backlight {
+	pwms = <&pwm2 0 3030303 0>;
+	enable-gpios = <&gpio1 16 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_backlight>;
+};
+
+&gpio2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_backlight_iset>;
+
+	backlight-iset-hog {
+		gpio-hog;
+		gpios = <11 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "BL_ISET3";
+	};
+
+	backlight-iset-low-hog {
+		gpio-hog;
+		gpios = <9 GPIO_ACTIVE_HIGH>, <10 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "BL_ISET1_2";
+	};
+};
+
+/* gpio5 already takes a pinctrl state for the updater MCU select. */
+&gpio5 {
+	pinctrl-0 = <&pinctrl_ucom1_cs_hog &pinctrl_backlight_divon>;
+
+	backlight-divon-hog {
+		gpio-hog;
+		gpios = <16 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "BL_DIVON";
+	};
+};
+
+&iomuxc {
+	pinctrl_backlight: backlightgrp {
+		fsl,pins = <
+			MX6QDL_PAD_SD1_DAT0__GPIO1_IO16		0x1b0b0
+		>;
+	};
+
+	pinctrl_backlight_iset: backlightisetgrp {
+		fsl,pins = <
+			MX6QDL_PAD_SD4_DAT1__GPIO2_IO09		0x1b0b0
+			MX6QDL_PAD_SD4_DAT2__GPIO2_IO10		0x1b0b0
+			MX6QDL_PAD_SD4_DAT3__GPIO2_IO11		0x1b0b0
+		>;
+	};
+
+	pinctrl_backlight_divon: backlightdivongrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT22__GPIO5_IO16	0x1b0b0
+		>;
+	};
+};
+
+&clks {
+	assigned-clocks = <&clks IMX6QDL_CLK_LDB_DI0_SEL>;
+	assigned-clock-parents = <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>;
+};
+
+&ipu1 {
+	status = "okay";
+};

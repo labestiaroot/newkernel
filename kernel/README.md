@@ -8,6 +8,7 @@ Houses all target kernel configuration, Device Tree sources, pinned upstream ref
 ## Device trees
 
 The build compiles both boards. Only the SP-16 tree is packaged with the kernel.
+A second [DJS-1000 tree](dts/imx6q-djs1000-display.dts) enables the panel and has never booted.
 The [DJS-1000 diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md) runs in QEMU.
 The DJS launcher allows preflight only.
 
@@ -20,7 +21,8 @@ routing and memory reservations in the board files.
 | Panel and touch strip | ECSPI1 CS1 for the panel, ECSPI3 CS0 through a GPIO for the strip | Same buses. Stock uses native SS0 for the strip. Neither tree exposes the panel updater. |
 | Ethernet | FEC over RMII to a LAN8720A PHY | FEC over RMII to an RTL8304E switch. The USB Ethernet bridge is a separate path to the switch. |
 | USB | OTG hosts USB-A. USB-B uses an external controller. | H1 hosts USB-A. OTG serves USB-B through a hub. Both controllers stay disabled. |
-| Audio and display | AUD4 drives the multichannel DAC. | The backlight uses an AUD4 pad. Keep the SP-16 audio mux and backlight policy off this board. |
+| Display | [Shared panel](dts/imx6q-pioneer-cwx4352.dtsi) on LVDS0, PWM2 backlight | The same panel and PWM. A constant-current driver adds an enable line and four select lines. |
+| Audio | AUD4 drives the multichannel DAC. | The backlight uses an AUD4 pad. Keep the SP-16 audio mux off this board. |
 | Power | The board sets its own regulator and clock sequence. | Matching PMIC hardware does not establish safe voltages or startup timing. |
 
 ## Responsibilities

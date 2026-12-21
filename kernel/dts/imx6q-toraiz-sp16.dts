@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include "imx6q-pioneer-sampler.dtsi"
+#include "imx6q-pioneer-cwx4352.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/input/input.h>
@@ -55,44 +56,6 @@
 			compatible = "fixed-clock";
 			#clock-cells = <0>;
 			clock-frequency = <45158400>;
-		};
-	};
-
-	pwm_backlight: pwm-backlight {
-		compatible = "pwm-backlight";
-		pwms = <&pwm2 0 50000 0>;
-		brightness-levels = <0 19 44 91 158 248>;
-		default-brightness-level = <5>;
-	};
-
-	panel_cwx4352: panel-cwx4352 {
-		compatible = "panel-lvds";
-		backlight = <&pwm_backlight>;
-		label = "cwx4352";
-		width-mm = <152>;
-		height-mm = <91>;
-		data-mapping = "jeida-18";
-
-		panel-timing {
-			/* Stock LDB-WVGA timings (drivers/video/mxc/ldb.c:106-120) */
-			clock-frequency = <33000000>;
-			hactive = <800>;
-			vactive = <480>;
-			hback-porch = <16>;
-			hfront-porch = <210>;
-			vback-porch = <10>;
-			vfront-porch = <22>;
-			hsync-len = <30>;
-			vsync-len = <13>;
-			hsync-active = <0>;
-			vsync-active = <0>;
-			de-active = <1>;
-		};
-
-		port {
-			panel_cwx4352_in: endpoint {
-				remote-endpoint = <&lvds0_out>;
-			};
 		};
 	};
 
@@ -731,28 +694,6 @@
 	status = "disabled";
 };
 
-&ldb {
-	status = "okay";
-
-	lvds-channel@0 {
-		fsl,data-mapping = "spwg";
-		fsl,data-width = <18>;
-		status = "okay";
-
-		port@4 {
-			reg = <4>;
-
-			lvds0_out: endpoint {
-				remote-endpoint = <&panel_cwx4352_in>;
-			};
-		};
-	};
-};
-
-&pwm2 {
-	status = "okay";
-};
-
 &reg_arm {
 	vin-supply = <&sw1a_reg>;
 };
@@ -1088,4 +1029,8 @@
 			MX6QDL_PAD_EIM_WAIT__GPIO5_IO00		0x1b0b0
 		>;
 	};
+};
+
+&pwm_backlight {
+	pwms = <&pwm2 0 50000 0>;
 };

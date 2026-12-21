@@ -53,11 +53,14 @@ case "$SP16_KCONFIG" in
 esac
 SP16_DTS=imx6q-toraiz-sp16.dts
 DJS_DTS=imx6q-djs1000.dts
+DJS_DISPLAY_DTS=imx6q-djs1000-display.dts
 SHARED_DTSI=imx6q-pioneer-sampler.dtsi
+PANEL_DTSI=imx6q-pioneer-cwx4352.dtsi
 PATCH_SERIES="$SCRIPT_DIR/patches/series"
 
 for req in "$LOCK_FILE" "$CONFIG_FRAGMENT" "$SCRIPT_DIR/dts/$SP16_DTS" \
-  "$SCRIPT_DIR/dts/$DJS_DTS" "$SCRIPT_DIR/dts/$SHARED_DTSI" "$PATCH_SERIES"; do
+  "$SCRIPT_DIR/dts/$DJS_DTS" "$SCRIPT_DIR/dts/$DJS_DISPLAY_DTS" \
+  "$SCRIPT_DIR/dts/$SHARED_DTSI" "$SCRIPT_DIR/dts/$PANEL_DTSI" "$PATCH_SERIES"; do
   if [ ! -f "$req" ]; then
     echo "error: required kernel artifact missing: $req" >&2
     exit 1
@@ -194,7 +197,8 @@ if [ ! -d "$DTS_TARGET_DIR" ]; then
   exit 1
 fi
 cp "$SCRIPT_DIR/dts/$SP16_DTS" "$SCRIPT_DIR/dts/$DJS_DTS" \
-  "$SCRIPT_DIR/dts/$SHARED_DTSI" "$DTS_TARGET_DIR/"
+  "$SCRIPT_DIR/dts/$DJS_DISPLAY_DTS" "$SCRIPT_DIR/dts/$SHARED_DTSI" \
+  "$SCRIPT_DIR/dts/$PANEL_DTSI" "$DTS_TARGET_DIR/"
 
 INITRAMFS_CPIO=""
 if [ "$DTB_ONLY" = "0" ] && [ "$SKIP_INITRAMFS" != "1" ]; then
@@ -325,7 +329,9 @@ fi
 # Compile both boards, but only package the SP-16 for the stock loader.
 DTB_REL="nxp/imx/${SP16_DTS%.dts}.dtb"
 DJS_DTB_REL="nxp/imx/${DJS_DTS%.dts}.dtb"
-make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL" "$DJS_DTB_REL"
+# Compiled as a check only. No bundle takes the display tree yet.
+DJS_DISPLAY_DTB_REL="nxp/imx/${DJS_DISPLAY_DTS%.dts}.dtb"
+make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL" "$DJS_DTB_REL" "$DJS_DISPLAY_DTB_REL"
 
 BUILT_DTB="$BUILD_DIR/arch/arm/boot/dts/$DTB_REL"
 if [ ! -f "$BUILT_DTB" ]; then
