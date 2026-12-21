@@ -2741,6 +2741,45 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
             insmod = next(c for c in calls if c.startswith("insmod "))
             self.assertEqual(self._insmod_cmdline(insmod), f"{override} sp16_fb_paddr=0x18800000")
 
+    def test_stock_mac_forwarding_keeps_an_explicit_address_and_the_defaults(self) -> None:
+        def mac(*octets: str) -> str:  # no literal MAC addresses in the repository
+            return ":".join(octets)
+
+        def arg(*octets: str) -> str:
+            return "fec.macaddr=" + ",".join("0x" + o for o in octets)
+
+        good = ("0a", "1b", "2c", "3d", "4e", "5f")
+        defaults = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2"
+        explicit = "console=ttymxc0,115200 " + arg("02", "00", "00", "00", "00", "01")
+        custom = "console=ttymxc0,115200"
+        cases = (
+            ("defaults", mac(*good).upper(), "", f"{defaults} {arg(*good)}"),
+            ("appended", mac(*good), custom, f"{custom} {arg(*good)}"),
+            ("explicit wins", mac(*good), explicit, explicit),
+            ("zero", mac(*["00"] * 6), custom, custom),
+            ("multicast", mac("01", *good[1:]), custom, custom),
+            ("malformed", mac(*good[:5]), custom, custom),
+            ("no address file", None, custom, custom),
+            ("nothing at all", None, "", None),
+        )
+        for label, address, cmdline, expected in cases:
+            with self.subTest(label), robust_tempdir() as sandbox:
+                paths = self._create_sandbox(sandbox / "unit")
+                net = sandbox / "net"
+                (net / "eth0").mkdir(parents=True)
+                if address is not None:
+                    (net / "eth0/address").write_bytes((address + "\n").encode())
+                proc, calls = self._run_launch(
+                    paths, cmdline=cmdline,
+                    overrides={"SP16_SYS_NET_ROOT": POSIX.to_posix(net)})
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                insmod = [c for c in calls if c.startswith("insmod ")]
+                self.assertEqual(len(insmod), 1, msg=calls)
+                if expected is None:
+                    self.assertNotIn("cmdline=", insmod[0])
+                else:
+                    self.assertEqual(self._insmod_cmdline(insmod[0]), expected)
+
     def test_wave7b_bootmenu_tmp_quiesce_eth0_quiesce_and_atags_zero(self) -> None:
         base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         clean_mac = ":".join(["02", "11", "22", "33", "44", "55"])

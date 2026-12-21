@@ -25,7 +25,7 @@ In GitHub Actions (see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 - [`qemu-smoke.sh`](qemu-smoke.sh) — QEMU `sabrelite` headless smoke gate. It auto-splits an appended `zImage-sp16-dtb` into a raw `zImage` + `sp16.dtb` (ARM zImage header magic `0x016F2818`, `_start`/`_edata` size, trailing FDT `0xD00DFEED`) and launches QEMU with `-kernel <zImage> -dtb <sp16.dtb>` so QEMU patches `/chosen/bootargs` in RAM while `CONFIG_ARM_ATAG_DTB_COMPAT` remains disabled. Also accepts explicit `--dtb <path>`; a raw zImage without appended DTB and without `--dtb` fails closed with a clear error. Verifies `drm_kms_helper.fbdev_emulation=0`, `sp16_qemu_smoke=1`, and the expected console milestones.
 - [`test_wave0_gates.py`](test_wave0_gates.py) (21) — Wave 0 black-box gate tests (clean-room tool, changelog gate, markdown-link checker, governance/lockfile invariants, bootmenu zero-flash descriptor contract, exit-gate integrity).
 - [`test_wave1_stock_kbuild.py`](test_wave1_stock_kbuild.py) (9) — Wave 1 stock kernel build wrapper/Makefile/vermagic/ABI baseline contract tests.
-- [`test_wave2_loader.py`](test_wave2_loader.py) (32) — Wave 2 loader ABI, cross-compile, and runtime-guard boundary tests (including integrated Wave 7B HIL handoff regressions).
+- [`test_wave2_loader.py`](test_wave2_loader.py) (33) — Wave 2 loader ABI, cross-compile, and runtime-guard boundary tests (including integrated Wave 7B HIL handoff regressions).
 - [`test_wave3_diagnostics.py`](test_wave3_diagnostics.py) (11) — Wave 3 diagnostics/ramoops/fb-postcode compiled-C and CLI tests (including integrated Wave 7B handoff regressions).
 - [`test_wave4_mainline.py`](test_wave4_mainline.py) (20) — Wave 4 mainline 6.12 lockfile/DTS/initramfs/QEMU smoke-script guards (including integrated Wave 7B LDO-bypass/ATAG regressions).
 - [`test_wave5_peripherals.py`](test_wave5_peripherals.py) (4) — Wave 5 RT/audio/peripheral guard and DTB artifact tests.
@@ -37,10 +37,10 @@ In GitHub Actions (see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 - [`test_loader_handoff.py`](test_loader_handoff.py) (72) — The shutdown in the RAM loader that both units share, built for the SP-16 and for the DJS-1000 and run against stand-ins for the stock kernel: the order of the steps, every refusal, what it gives back and the step its log line names, the hold on the flash and the controllers that are stopped. Both builds make the same register writes, and the DJS module refuses to load. Linux or WSL.
 - [`test_djs_layout.py`](test_djs_layout.py) (15) — The DJS-1000 memory, shutdown and bundle checks run on synthetic captures.
 - [`test_djs_qemu.py`](test_djs_qemu.py) (5) — The DJS QEMU launcher with a simulated console.
-- [`test_djs_peripherals.py`](test_djs_peripherals.py) (49) — The DJS-1000 screen and touch strip as compiled, with the diagnostic tree and the wiring the SP-16 tree shares. Skipped unless the kernel headers (`SP16_WORK_DIR`) and `dtc` are available.
+- [`test_djs_peripherals.py`](test_djs_peripherals.py) (57) — The DJS-1000 screen and touch strip as compiled, with the diagnostic tree and the wiring the SP-16 tree shares. Skipped unless the kernel headers (`SP16_WORK_DIR`) and `dtc` are available.
 - The remaining `test_*.py` files hold audio route, board, kernel config, thermal and timer checks (43).
 
-**Total:** 442 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
+**Total:** 451 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
 
 ## Sandbox Isolation & Clean-Room Rules
 

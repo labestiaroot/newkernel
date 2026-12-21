@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * DJS-1000 with the screen, touch strip and audio enabled. Compile only,
+ * DJS-1000 with the screen, touch strip, audio and Ethernet enabled. Compile only,
  * never booted. The diagnostic tree keeps them off, so boot that one first.
  *
  * Wiring from Pioneer's GPL 3.0.101 board file and drivers.
@@ -9,6 +9,31 @@
 #include "imx6q-djs1000.dts"
 #include "imx6q-pioneer-cwx4352.dtsi"
 #include "imx6q-pioneer-audio.dtsi"
+
+/*
+ * FEC faces a switch, not a PHY. Its side of the link is fixed, so the carrier
+ * stays up with the LAN cable out. The MAC address comes from the launcher.
+ */
+&fec {
+	assigned-clocks = <&clks IMX6QDL_CLK_ENET_REF>;
+	assigned-clock-rates = <50000000>;
+	status = "okay";
+
+	fixed-link {
+		speed = <100>;
+		full-duplex;
+	};
+};
+
+/* Nothing else releases the switch from reset in this kernel. */
+&gpio2 {
+	ethernet-switch-reset-hog {
+		gpio-hog;
+		gpios = <14 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "ENET_xRST";
+	};
+};
 
 /* The two stock cards' second one, hw:ak4452audio. MasterOut is PCM 1. */
 / {

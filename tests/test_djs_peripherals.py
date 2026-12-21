@@ -1,8 +1,8 @@
-"""The DJS-1000 screen, touch strip and audio, and the SP-16 wiring they share.
+"""The DJS-1000 screen, touch strip, audio and Ethernet, and the SP-16 wiring they share.
 
 The diagnostic DJS-1000 tree keeps them off. The peripherals tree turns on
-IPU1, LDB, PWM2, the backlight, ECSPI3, I2C1, the AUDMUX, SSI2 and SSI3 and
-nothing else. Every check reads
+IPU1, LDB, PWM2, the backlight, ECSPI3, I2C1, the AUDMUX, SSI2, SSI3 and FEC
+and nothing else. Every check reads
 the DTB that cpp and dtc produce, so it needs the kernel headers
 (SP16_WORK_DIR).
 """
@@ -15,8 +15,10 @@ from pathlib import Path
 
 if __package__:
     from .test_board_hw_pins import DTS_PATH, compile_dtb, find_linux_src, robust_tempdir
+    from .test_config_dynticks import resolve_kconfig
 else:
     from test_board_hw_pins import DTS_PATH, compile_dtb, find_linux_src, robust_tempdir
+    from test_config_dynticks import resolve_kconfig
 
 DIAGNOSTIC = DTS_PATH.with_name("imx6q-djs1000.dts")
 PERIPHERALS = DTS_PATH.with_name("imx6q-djs1000-peripherals.dts")
@@ -27,6 +29,15 @@ GPIO_BASES = {1: 0x209C000, 2: 0x20A0000, 3: 0x20A4000, 4: 0x20A8000,
 GPIO_MUX_MODE = 5  # ALT5 is GPIO on every i.MX6Q pad
 
 UCOM_HOG = (5, 25, "output-high")
+# Holds the switch behind FEC out of reset.
+ENET_HOG = (2, 14, "output-high")
+ENET_RESET_PAD = "MX6QDL_PAD_SD4_DAT6__GPIO2_IO14"
+ENET_REF_PAD = "MX6QDL_PAD_GPIO_16__ENET_REF_CLK"
+RMII_PADS = [f"MX6QDL_PAD_ENET_{name}" for name in (
+    "MDIO__ENET_MDIO", "MDC__ENET_MDC", "RXD0__ENET_RX_DATA0", "RXD1__ENET_RX_DATA1",
+    "CRS_DV__ENET_RX_EN", "RX_ER__ENET_RX_ER", "TXD0__ENET_TX_DATA0", "TXD1__ENET_TX_DATA1",
+    "TX_EN__ENET_TX_EN")]
+FEC = "ethernet@2188000"
 BACKLIGHT_HOGS = {
     (2, 11, "output-high"),
     (2, 9, "output-low"),
@@ -316,13 +327,13 @@ def pad_cells(name: str) -> tuple[int, ...]:
 
 
 class TestPeripheralsTree(CompiledTrees):
-    def test_enables_only_the_screen_strip_and_audio(self) -> None:
+    def test_enables_only_screen_strip_audio_and_ethernet(self) -> None:
         base, shown = self.diagnostic, self.peripherals
         self.assertEqual(set(base.nodes) - set(shown.nodes), set())
         changed = {path.rsplit("/", 1)[-1] for path, node in base.nodes.items()
                    if node.props.get("status") != shown.nodes[path].props.get("status")}
         enabled = {"ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000", "spi@2010000",
-                   I2C1, AUDMUX, SSI2, SSI3}
+                   I2C1, AUDMUX, SSI2, SSI3, FEC}
         self.assertEqual(changed, enabled)
         for name in sorted(enabled):
             with self.subTest(node=name):
@@ -344,9 +355,10 @@ class TestPeripheralsTree(CompiledTrees):
         self.assertEqual(levels, [0, 19, 44, 91, 158, 248])
         self.assertEqual(light.cells("default-brightness-level"), [len(levels) - 1])
 
-    def test_gpio_hogs_are_the_backlight_audio_and_updater_lines(self) -> None:
+    def test_gpio_hogs_are_backlight_audio_updater_and_switch_reset(self) -> None:
         out2 = {line[:3] for line in OUT2_LINES.values()}
-        self.assertEqual(self.peripherals.hogs(), sorted(BACKLIGHT_HOGS | AUDIO_HOGS | out2 | {UCOM_HOG}))
+        self.assertEqual(self.peripherals.hogs(),
+                         sorted(BACKLIGHT_HOGS | AUDIO_HOGS | out2 | {UCOM_HOG, ENET_HOG}))
 
     def test_backlight_pads_are_muxed_as_gpio_by_their_users(self) -> None:
         tree = self.peripherals
@@ -700,6 +712,76 @@ class TestSp16Audio(AudioWiring):
                 self.assertIn((pad_cells(pad), 0x130B0), [(pin[:5], pin[5]) for pin in claimed])
         for hog in ("dsf-thru-hog", "midi-pass-hog"):  # a plain hog cannot be released
             self.assertFalse(self.sp16.has(hog))
+
+
+class TestEthernet(AudioWiring):
+    def test_diagnostic_tree_keeps_fec_and_the_switch_off(self) -> None:
+        tree = self.diagnostic
+        self.assertFalse(tree.available(tree.named(FEC)))
+        self.assertNotIn(ENET_HOG[:2], [hog[:2] for hog in tree.hogs()])
+
+    def test_fec_has_a_fixed_100_full_link_and_no_phy(self) -> None:
+        tree = self.peripherals
+        fec = tree.named(FEC)
+        self.assertTrue(tree.available(fec))
+        self.assertEqual(fec.string("phy-mode"), "rmii")
+        self.assertEqual(sorted(fec.children), ["fixed-link"])
+        link = fec.children["fixed-link"]
+        self.assertEqual(link.cells("speed"), [100])
+        self.assertIn("full-duplex", link.props)
+        for prop in ("phy-handle", "phy-reset-gpios"):
+            self.assertNotIn(prop, fec.props)
+
+    def test_reference_clock_is_50_mhz_out_of_the_soc(self) -> None:
+        tree = self.peripherals
+        fec = tree.named(FEC)
+        ccm = tree.named(CCM).cells("phandle")[0]
+        self.assertEqual(fec.cells("assigned-clocks"), [ccm, self.clock_id("IMX6QDL_CLK_ENET_REF")])
+        self.assertEqual(fec.cells("assigned-clock-rates"), [50_000_000])
+        pins = dict(self.muxed(tree, FEC))
+        self.assertEqual(pins[pad_cells(ENET_REF_PAD)], 0x4001B0A8)  # SION loops the clock back
+
+    def test_fec_pads_are_the_ones_the_sp16_uses(self) -> None:
+        muxed = [pin for pin, _value in self.muxed(self.peripherals, FEC)]
+        for pad in RMII_PADS:
+            with self.subTest(pad=pad):
+                self.assertIn(pad_cells(pad), muxed)
+        self.assertEqual(self.muxed(self.peripherals, FEC), self.muxed(self.sp16, FEC))
+
+    def test_switch_reset_line_is_muxed_as_gpio_and_has_one_user(self) -> None:
+        tree = self.peripherals
+        self.assertIn(pad_cells(ENET_RESET_PAD), self.claimed(tree))
+        self.assertEqual(pad_cells(ENET_RESET_PAD)[3], GPIO_MUX_MODE)
+        self.assertEqual(tree.named("ethernet-switch-reset-hog").string("line-name"), "ENET_xRST")
+        users = [node.path for node in tree.nodes.values() for name in node.props
+                 if name.endswith("-gpios") and tree.phandles.get(node.cells(name)[0]) is tree.gpio(2)
+                 and node.cells(name)[1] == ENET_HOG[1]]
+        self.assertEqual(users, [])
+
+    def test_no_tree_command_line_for_the_mac_argument_to_replace(self) -> None:
+        # The DJS launcher passes a command line that holds only the MAC address.
+        for tree in (self.diagnostic, self.peripherals):
+            chosen = tree.nodes.get("/chosen")
+            self.assertNotIn("bootargs", chosen.props if chosen else {})
+
+    def test_sp16_keeps_its_phy(self) -> None:
+        tree = self.sp16
+        fec = tree.named(FEC)
+        self.assertNotIn("fixed-link", fec.children)
+        phy = tree.phandles[fec.cells("phy-handle")[0]]
+        controller, line, flags = phy.cells("reset-gpios")
+        self.assertEqual((tree.bank_of(controller), line, flags), (2, 14, 1))
+        self.assertNotIn(ENET_HOG[:2], [hog[:2] for hog in tree.hogs()])
+
+
+class TestKernelConfig(unittest.TestCase):
+    def test_resolved_config_has_multicast_and_the_fixed_link_phy(self) -> None:
+        config = resolve_kconfig()
+        if config is None:
+            self.skipTest("6.12.120 source (SP16_WORK_DIR) or ARM cross compiler not available")
+        for symbol in ("CONFIG_IP_MULTICAST", "CONFIG_FEC", "CONFIG_FIXED_PHY"):
+            with self.subTest(symbol=symbol):
+                self.assertEqual(config.get(symbol), "y")
 
 
 class StripBus(CompiledTrees):
