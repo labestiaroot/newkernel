@@ -1,7 +1,8 @@
-"""The DJS-1000 screen and touch strip, and the SP-16 wiring they share, as compiled.
+"""The DJS-1000 screen, touch strip and audio, and the SP-16 wiring they share.
 
-The diagnostic DJS-1000 tree keeps both off. The peripherals tree turns on
-IPU1, LDB, PWM2, the backlight and ECSPI3 and nothing else. Every check reads
+The diagnostic DJS-1000 tree keeps them off. The peripherals tree turns on
+IPU1, LDB, PWM2, the backlight, ECSPI3, I2C1, the AUDMUX, SSI2 and SSI3 and
+nothing else. Every check reads
 the DTB that cpp and dtc produce, so it needs the kernel headers
 (SP16_WORK_DIR).
 """
@@ -40,6 +41,45 @@ BACKLIGHT_PADS = {
     (2, 11): "MX6QDL_PAD_SD4_DAT3__GPIO2_IO11",
     (5, 16): "MX6QDL_PAD_DISP0_DAT22__GPIO5_IO16",
 }
+
+# Converter reset, input limiter and audio clock enable.
+AUDIO_HOGS = {
+    (4, 30, "output-high"),
+    (5, 6, "output-low"),
+    (7, 12, "output-high"),
+}
+AUDIO_GPIO_PADS = {
+    4: "MX6QDL_PAD_DISP0_DAT9__GPIO4_IO30",
+    5: "MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06",
+    7: "MX6QDL_PAD_GPIO_17__GPIO7_IO12",
+}
+# AUD5 and AUD6 pads with their pad control values, shared by both boards.
+AUDIO_PADS = {
+    "MX6QDL_PAD_DISP0_DAT16__AUD5_TXC": 0x130B0,
+    "MX6QDL_PAD_DISP0_DAT17__AUD5_TXD": 0x110B0,
+    "MX6QDL_PAD_DISP0_DAT18__AUD5_TXFS": 0x130B0,
+    "MX6QDL_PAD_DISP0_DAT19__AUD5_RXD": 0x130B0,
+    "MX6QDL_PAD_DI0_PIN15__AUD6_TXC": 0x130B0,
+    "MX6QDL_PAD_DI0_PIN2__AUD6_TXD": 0x110B0,
+    "MX6QDL_PAD_DI0_PIN3__AUD6_TXFS": 0x130B0,
+    "MX6QDL_PAD_DI0_PIN4__AUD6_RXD": 0x130B0,
+}
+AUD4_PADS = {
+    "MX6QDL_PAD_DISP0_DAT20__AUD4_TXC": 0x130B0,
+    "MX6QDL_PAD_DISP0_DAT21__AUD4_TXD": 0x110B0,
+    "MX6QDL_PAD_DISP0_DAT22__AUD4_TXFS": 0x130B0,
+    "MX6QDL_PAD_DISP0_DAT23__AUD4_RXD": 0x130B0,
+}
+DSF_SELECT_PAD = "MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05"
+
+SSI1, SSI2, SSI3 = "ssi@2028000", "ssi@202c000", "ssi@2030000"
+AUDMUX = "audmux@21d8000"
+I2C1 = "i2c@21a0000"
+# AUDMUX port numbers as the registers count them, from zero.
+SSI2_PORT, AUD5_PORT, AUD6_PORT, SSI3_PORT = 1, 4, 5, 6
+PTCR_SYN = 1 << 11
+SAMPLE_RATE = 44_100
+BITS_PER_FRAME = 64  # two 32-bit slots
 
 # Touch strip pads shared by both boards, with their pad control values.
 STRIP_PADS = {
@@ -248,6 +288,16 @@ class TestDiagnosticTreeKeepsPeripheralsOff(CompiledTrees):
             with self.subTest(pad=pad):
                 self.assertNotIn(pad_cells(pad)[0], claimed)
 
+    def test_audio_stays_off(self) -> None:
+        tree = self.diagnostic
+        for name in (I2C1, AUDMUX, SSI1, SSI2, SSI3):
+            with self.subTest(node=name):
+                self.assertFalse(tree.available(tree.named(name)))
+        for name in ("sound-ak4452", "codec-ak5386-in", "dac@12", "dac@13"):
+            with self.subTest(node=name):
+                self.assertFalse(tree.has(name))
+        self.assertNotIn(self.clock_id("IMX6QDL_CLK_SSI2_SEL"), self.clock_parents(tree))
+
     def test_no_ldb_clock_reparent(self) -> None:
         self.assertNotIn(self.clock_id("IMX6QDL_CLK_LDB_DI0_SEL"), self.clock_parents(self.diagnostic))
 
@@ -260,16 +310,19 @@ def pad_cells(name: str) -> tuple[int, ...]:
 
 
 class TestPeripheralsTree(CompiledTrees):
-    def test_enables_only_the_screen_and_strip(self) -> None:
+    def test_enables_only_the_screen_strip_and_audio(self) -> None:
         base, shown = self.diagnostic, self.peripherals
         self.assertEqual(set(base.nodes) - set(shown.nodes), set())
         changed = {path.rsplit("/", 1)[-1] for path, node in base.nodes.items()
                    if node.props.get("status") != shown.nodes[path].props.get("status")}
-        self.assertEqual(changed, {"ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000", "spi@2010000"})
-        for name in ("ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000", "spi@2010000"):
+        enabled = {"ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000", "spi@2010000",
+                   I2C1, AUDMUX, SSI2, SSI3}
+        self.assertEqual(changed, enabled)
+        for name in sorted(enabled):
             with self.subTest(node=name):
                 self.assertTrue(shown.available(shown.named(name)))
-        self.assertEqual(self.status(shown, "ipu@2800000"), "disabled")
+        for name in ("ipu@2800000", SSI1):
+            self.assertEqual(self.status(shown, name), "disabled")
 
     def test_backlight_pwm_and_enable_line(self) -> None:
         tree = self.peripherals
@@ -285,8 +338,8 @@ class TestPeripheralsTree(CompiledTrees):
         self.assertEqual(levels, [0, 19, 44, 91, 158, 248])
         self.assertEqual(light.cells("default-brightness-level"), [len(levels) - 1])
 
-    def test_current_select_divider_and_updater_hogs(self) -> None:
-        self.assertEqual(self.peripherals.hogs(), sorted(BACKLIGHT_HOGS | {UCOM_HOG}))
+    def test_gpio_hogs_are_the_backlight_audio_and_updater_lines(self) -> None:
+        self.assertEqual(self.peripherals.hogs(), sorted(BACKLIGHT_HOGS | AUDIO_HOGS | {UCOM_HOG}))
 
     def test_backlight_pads_are_muxed_as_gpio_by_their_users(self) -> None:
         tree = self.peripherals
@@ -366,16 +419,263 @@ class TestPeripheralsTree(CompiledTrees):
                 # The i.MX driver numbers it. No alias moves it around.
                 self.assertNotIn("watchdog0", tree.nodes["/aliases"].props)
 
-    def test_no_sp16_audio_or_front_panel_line_nodes(self) -> None:
-        sp16_only = ("sound-ak4458", "sound-ak4452", "codec-ak5386-in", "codec-ak5386-dsf",
-                     "dac@10", "dac@12", "dac@13", "regulator-audio-dvdd", "regulator-audio-avdd",
-                     "dsf-thru-init", "input-limiter-init", "midi-pass-init",
-                     "audio-clk-gate-hog", "adda-reset-hog", "ramoops@4ff00000", "midi")
+    def test_every_pin_state_is_named_default(self) -> None:
+        for board, tree in (("sp16", self.sp16), ("djs1000-peripherals", self.peripherals)):
+            for node in tree.nodes.values():
+                if "pinctrl-0" in node.props:
+                    with self.subTest(board=board, node=node.path):
+                        self.assertEqual(node.strings("pinctrl-names"), ["default"])
+
+    def test_no_sp16_only_audio_or_front_panel_line_nodes(self) -> None:
+        sp16_only = ("sound-ak4458", "codec-ak5386-dsf", "dac@10",
+                     "regulator-audio-dvdd", "regulator-audio-avdd",
+                     "dsf-thru-init", "midi-pass-init", "ramoops@4ff00000", "midi")
         for name in sp16_only:
             with self.subTest(node=name):
                 self.assertTrue(self.sp16.has(name), "the name no longer matches the SP-16 tree")
                 self.assertFalse(self.peripherals.has(name))
         self.assertEqual(self.peripherals.nodes["/"].strings("compatible"), ["pioneer,djs1000", "fsl,imx6q"])
+
+
+class AudioWiring(CompiledTrees):
+    def targets(self, tree: Tree, node: str, prop: str) -> list[str]:
+        """Node names behind a list of phandles with no argument cells."""
+        return [tree.phandles[p].path.rsplit("/", 1)[-1] for p in tree.named(node).cells(prop)]
+
+    def muxed(self, tree: Tree, node: str) -> list[tuple[tuple[int, ...], int]]:
+        return sorted((pin[:5], pin[5]) for group in tree.pin_groups(tree.named(node))
+                      for pin in tree.pins(group))
+
+    def pads(self, table: dict[str, int]) -> list[tuple[tuple[int, ...], int]]:
+        return sorted((pad_cells(pad), value) for pad, value in table.items())
+
+    def claimed(self, tree: Tree) -> list[tuple[int, ...]]:
+        return [pin[:5] for node in tree.nodes.values() if tree.available(node)
+                for group in tree.pin_groups(node) for pin in tree.pins(group)]
+
+    def assert_converters(self, tree: Tree) -> None:
+        for name, address in (("dac@12", 0x12), ("dac@13", 0x13)):
+            with self.subTest(codec=name):
+                dac = tree.named(name)
+                self.assertTrue(tree.available(dac))
+                self.assertEqual(dac.path.rsplit("/", 2)[-2], I2C1)
+                self.assertEqual(dac.strings("compatible"), ["asahi-kasei,ak4452"])
+                self.assertEqual(dac.cells("reg"), [address])
+                self.assertEqual(dac.cells("#sound-dai-cells"), [0])
+                self.assertIn("pioneer,stock-codec-setup", dac.props)
+                # The reset line is hogged, so a driver could not take it.
+                self.assertNotIn("reset-gpios", dac.props)
+        adc = tree.named("codec-ak5386-in")
+        self.assertTrue(tree.available(adc))
+        self.assertEqual(adc.strings("compatible"), ["asahi-kasei,ak5386"])
+        self.assertEqual(adc.string("sound-name-prefix"), "In")
+        self.assertEqual(tree.named("dac@12").string("sound-name-prefix"), "Headphone")
+
+    def assert_clocking(self, tree: Tree, rate: int) -> None:
+        source = tree.named("anaclk1")
+        self.assertEqual(source.path, "/clocks/anaclk1")  # the CCM driver looks here
+        self.assertEqual(source.strings("compatible"), ["fixed-clock"])
+        self.assertEqual(source.cells("clock-frequency"), [rate])
+        ccm = tree.named(CCM).cells("phandle")[0]
+        for name, clock in ((SSI2, "IMX6QDL_CLK_SSI2"), (SSI3, "IMX6QDL_CLK_SSI3")):
+            with self.subTest(ssi=name):
+                ssi = tree.named(name)
+                self.assertTrue(tree.available(ssi))
+                self.assertEqual(ssi.cells("assigned-clocks"), [ccm, self.clock_id(clock)])
+                self.assertEqual(ssi.cells("assigned-clock-rates"), [rate])
+                self.assertIn("pioneer,fixed-baudclk", ssi.props)
+                self.assertEqual(ssi.cells("fsl,fifo-watermark"), [4])
+                engine = tree.phandles[ssi.cells("dmas")[0]]
+                self.assertTrue(tree.available(engine))
+        # fsl_ssi divides by 2 * (PM + 1) and needs PM above zero.
+        divider, rest = divmod(rate, 2 * SAMPLE_RATE * BITS_PER_FRAME)
+        self.assertEqual(rest, 0)
+        self.assertGreaterEqual(divider, 2)
+        parents = self.clock_parents(tree)
+        # The PLL4 bypass ids share the CCM clock numbering.
+        for child, parent in (("IMX6QDL_PLL4_BYPASS_SRC", "IMX6QDL_CLK_LVDS1_IN"),
+                              ("IMX6QDL_PLL4_BYPASS", "IMX6QDL_PLL4_BYPASS_SRC"),
+                              ("IMX6QDL_CLK_SSI2_SEL", "IMX6QDL_CLK_PLL4_AUDIO_DIV"),
+                              ("IMX6QDL_CLK_SSI3_SEL", "IMX6QDL_CLK_PLL4_AUDIO_DIV")):
+            with self.subTest(clock=child):
+                self.assertEqual(parents.get(self.any_clock_id(child)), self.any_clock_id(parent))
+
+    def any_clock_id(self, name: str) -> int:
+        defines = header_defines("include/dt-bindings/clock/imx6qdl-clock.h",
+                                 r"^#define\s+(IMX6QDL_\w+)\s+(\d+)")
+        return int(defines[name])
+
+    def port_configs(self, tree: Tree) -> dict[int, tuple[int, int]]:
+        """AUDMUX port to its (PTCR, PDCR)."""
+        mux = tree.named(AUDMUX)
+        self.assertTrue(tree.available(mux))
+        ports = {}
+        for child in mux.children.values():
+            port = child.cells("fsl,audmux-port")[0]
+            self.assertNotIn(port, ports)
+            ptcr, pdcr = child.cells("fsl,port-config")
+            ports[port] = (ptcr, pdcr)
+        return ports
+
+
+class TestDjsAudio(AudioWiring):
+    def test_one_card_with_the_master_output_second(self) -> None:
+        tree = self.peripherals
+        cards = [n for n in tree.nodes.values()
+                 if any(c.endswith("-audio") for c in n.strings("compatible"))]
+        self.assertEqual([n.path for n in cards], ["/sound-ak4452"])
+        card = cards[0]
+        self.assertTrue(tree.available(card))
+        self.assertEqual(card.strings("compatible"), ["pioneer,djs1000-io-audio"])
+        self.assertEqual(card.string("model"), "ak4452audio")
+        self.assertEqual(self.targets(tree, "sound-ak4452", "ssi-controller"), [SSI2, SSI3])
+        self.assertEqual(self.targets(tree, "sound-ak4452", "audio-codec"), ["dac@12", "dac@13"])
+        # One ADC: the second PCM has no capture side.
+        self.assertEqual(self.targets(tree, "sound-ak4452", "audio-adc"), ["codec-ak5386-in"])
+
+    def test_converters(self) -> None:
+        tree = self.peripherals
+        self.assert_converters(tree)
+        self.assertEqual(tree.named("dac@13").string("sound-name-prefix"), "Master")
+        self.assertEqual(sorted(tree.named(I2C1).children), ["dac@12", "dac@13"])
+
+    def test_clocks_run_at_half_the_sp16_rate(self) -> None:
+        self.assert_clocking(self.peripherals, 22_579_200)
+
+    def test_screen_clock_parent_is_kept_with_the_audio_ones(self) -> None:
+        self.assertEqual(len(self.clock_parents(self.peripherals)), 5)
+
+    def test_audmux_routes_ssi2_and_ssi3_as_on_the_sp16(self) -> None:
+        ports = self.port_configs(self.peripherals)
+        self.assertEqual(set(ports), {SSI2_PORT, AUD5_PORT, AUD6_PORT, SSI3_PORT})
+        shared = self.port_configs(self.sp16)
+        self.assertEqual(ports, {port: shared[port] for port in ports})
+        # AUD6 clock pads stay inputs.
+        self.assertEqual(ports[AUD6_PORT][0], PTCR_SYN)
+
+    def test_audmux_muxes_aud5_and_aud6_only(self) -> None:
+        self.assertEqual(self.muxed(self.peripherals, AUDMUX), self.pads(AUDIO_PADS))
+
+    def test_aud4_pads_are_not_used_for_audio(self) -> None:
+        claimed = self.claimed(self.peripherals)
+        for pad in AUD4_PADS:
+            with self.subTest(pad=pad):
+                self.assertNotIn(pad_cells(pad), claimed)
+
+    def test_converter_lines_are_muxed_as_gpio_by_their_banks(self) -> None:
+        tree = self.peripherals
+        for bank, pad in AUDIO_GPIO_PADS.items():
+            with self.subTest(pad=pad):
+                self.assertEqual(pad_cells(pad)[3], GPIO_MUX_MODE)
+                muxed = [pin[:5] for group in tree.pin_groups(tree.gpio(bank))
+                         for pin in tree.pins(group)]
+                self.assertIn(pad_cells(pad), muxed)
+
+    def test_only_the_input_limiter_is_released_to_userspace(self) -> None:
+        tree = self.peripherals
+        for name, released in (("input-limiter-init", True), ("adda-reset-hog", False),
+                               ("audio-clk-gate-hog", False)):
+            with self.subTest(hog=name):
+                self.assertEqual("pioneer,release-after-init" in tree.named(name).props, released)
+
+    def test_filter_select_line_is_left_alone(self) -> None:
+        tree = self.peripherals
+        self.assertNotIn((5, 5), [(bank, line) for bank, line, _state in tree.hogs()])
+        self.assertNotIn(pad_cells(DSF_SELECT_PAD)[0], [pad[0] for pad in self.claimed(tree)])
+        self.assertIn(pad_cells(DSF_SELECT_PAD), self.claimed(self.sp16))
+        bank5 = tree.gpio(5)
+        for node in tree.nodes.values():
+            for prop in node.props:
+                if prop.endswith("-gpios"):  # controller, line, flags
+                    cells = node.cells(prop)
+                    for controller, line in zip(cells[::3], cells[1::3]):
+                        with self.subTest(node=node.path, prop=prop):
+                            self.assertFalse(tree.phandles[controller] is bank5 and line == 5)
+
+
+class TestSp16Audio(AudioWiring):
+    def test_both_cards(self) -> None:
+        tree = self.sp16
+        for name, compatible, ssis, codecs, adcs in (
+                ("sound-ak4458", "pioneer,toraiz-sp16-main-audio", [SSI1], ["dac@10"], None),
+                ("sound-ak4452", "pioneer,toraiz-sp16-io-audio", [SSI2, SSI3],
+                 ["dac@12", "dac@13"], ["codec-ak5386-in", "codec-ak5386-dsf"])):
+            with self.subTest(card=name):
+                card = tree.named(name)
+                self.assertTrue(tree.available(card))
+                self.assertEqual(card.strings("compatible"), [compatible])
+                self.assertEqual(card.string("model"), name.removeprefix("sound-") + "audio")
+                self.assertEqual(self.targets(tree, name, "ssi-controller"), ssis)
+                self.assertEqual(self.targets(tree, name, "audio-codec"), codecs)
+                if adcs:
+                    self.assertEqual(self.targets(tree, name, "audio-adc"), adcs)
+
+    def test_shared_converters_keep_their_sp16_names_and_supplies(self) -> None:
+        tree = self.sp16
+        self.assert_converters(tree)
+        self.assertEqual(tree.named("dac@13").string("sound-name-prefix"), "Send")
+        analog = tree.named("regulator-audio-avdd")
+        digital = tree.named("regulator-audio-dvdd")
+        for name, props in (("dac@12", ("AVDD-supply", "DVDD-supply")),
+                            ("dac@13", ("AVDD-supply", "DVDD-supply")),
+                            ("codec-ak5386-in", ("va-supply", "vd-supply"))):
+            for prop, supply in zip(props, (analog, digital)):
+                with self.subTest(node=name, prop=prop):
+                    self.assertIs(tree.phandles[tree.named(name).cells(prop)[0]], supply)
+
+    def test_multichannel_dac_on_ssi1(self) -> None:
+        tree = self.sp16
+        dac = tree.named("dac@10")
+        self.assertTrue(tree.available(dac))
+        self.assertEqual(dac.strings("compatible"), ["asahi-kasei,ak4458"])
+        self.assertEqual(dac.cells("reg"), [0x10])
+        self.assertEqual(dac.cells("#sound-dai-cells"), [0])
+        self.assertIn("pioneer,stock-codec-setup", dac.props)
+        self.assertNotIn("reset-gpios", dac.props)
+        ssi = tree.named(SSI1)
+        self.assertTrue(tree.available(ssi))
+        self.assertIn("pioneer,fixed-baudclk", ssi.props)
+
+    def test_second_adc_is_the_filter_return(self) -> None:
+        tree = self.sp16
+        adc = tree.named("codec-ak5386-dsf")
+        self.assertTrue(tree.available(adc))
+        self.assertEqual(adc.strings("compatible"), ["asahi-kasei,ak5386"])
+        self.assertEqual(adc.string("sound-name-prefix"), "Return")
+
+    def test_ssi3_takes_its_clocks_from_ssi2(self) -> None:
+        ports = self.port_configs(self.sp16)
+        self.assertEqual(ports[SSI3_PORT][0], 0x8C400800)  # as measured on stock
+        self.assertEqual(ports[AUD6_PORT][0], PTCR_SYN)
+
+    def test_clocks_run_at_45_mhz(self) -> None:
+        self.assert_clocking(self.sp16, 45_158_400)
+
+    def test_audmux_keeps_all_six_ports_and_three_buses(self) -> None:
+        self.assertEqual(len(self.port_configs(self.sp16)), 6)
+        self.assertEqual(self.muxed(self.sp16, AUDMUX), self.pads({**AUD4_PADS, **AUDIO_PADS}))
+
+    def test_converter_lines(self) -> None:
+        self.assertLessEqual(AUDIO_HOGS, set(self.sp16.hogs()))
+        for name, line_name in (("adda-reset-hog", "ADDA_xRST"), ("input-limiter-init", "LMT_xOFF_ON"),
+                                ("audio-clk-gate-hog", "CLK_CONT")):
+            with self.subTest(hog=name):
+                self.assertEqual(self.sp16.named(name).string("line-name"), line_name)
+        claimed = self.claimed(self.sp16)
+        for pad in AUDIO_GPIO_PADS.values():
+            with self.subTest(pad=pad):
+                self.assertIn(pad_cells(pad), claimed)
+
+
+    def test_switchable_lines_idle_low(self) -> None:
+        # The 100k pull-down holds a released line low if it becomes an input.
+        claimed = [pin for node in self.sp16.nodes.values() if self.sp16.available(node)
+                   for group in self.sp16.pin_groups(node) for pin in self.sp16.pins(group)]
+        for pad in (DSF_SELECT_PAD, AUDIO_GPIO_PADS[5], "MX6QDL_PAD_GPIO_5__GPIO1_IO05"):
+            with self.subTest(pad=pad):
+                self.assertIn((pad_cells(pad), 0x130B0), [(pin[:5], pin[5]) for pin in claimed])
+        for hog in ("dsf-thru-hog", "midi-pass-hog"):  # a plain hog cannot be released
+            self.assertFalse(self.sp16.has(hog))
 
 
 class StripBus(CompiledTrees):

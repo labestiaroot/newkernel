@@ -231,15 +231,15 @@ class TestHogReleasePatch(PatchSandboxMixin, unittest.TestCase):
 
 
 LINES = {
-    # (DTS controller label, compiled node, hog node, line, name)
-    "SEL_xDSF_THRU": ("&gpio5 {", "gpio@20ac000 {", "dsf-thru-init {", 5),
-    "LMT_xOFF_ON": ("&gpio5 {", "gpio@20ac000 {", "input-limiter-init {", 6),
-    "MIDI_PASS": ("&gpio1 {", "gpio@209c000 {", "midi-pass-init {", 5),
+    # (compiled node, hog node, line)
+    "SEL_xDSF_THRU": ("gpio@20ac000 {", "dsf-thru-init {", 5),
+    "LMT_xOFF_ON": ("gpio@20ac000 {", "input-limiter-init {", 6),
+    "MIDI_PASS": ("gpio@209c000 {", "midi-pass-init {", 5),
 }
 
 
 class TestSwitchableLinesDts(unittest.TestCase):
-    def _assert_hog(self, block: str, line: int, name: str, compiled: bool) -> None:
+    def _assert_hog(self, block: str, line: int, name: str) -> None:
         self.assertIn("gpio-hog;", block)
         self.assertIn("output-low;", block)
         self.assertNotIn("output-high;", block)
@@ -250,20 +250,7 @@ class TestSwitchableLinesDts(unittest.TestCase):
         assert cells is not None
         first = cells.group(1).split()[0]
         self.assertEqual(int(first, 0), line)
-        if not compiled:
-            self.assertIn("GPIO_ACTIVE_HIGH", block)
-
-    def test_source_hogs_set_zero_then_release(self) -> None:
-        dts = DTS_PATH.read_text(encoding="utf-8")
-        self.assertNotIn("dsf-thru-hog {", dts)
-        self.assertNotIn("midi-pass-hog {", dts)
-        for name, (ctl, _node, hog, line) in LINES.items():
-            block = extract_block(extract_block(dts, ctl), hog)
-            self._assert_hog(block, line, name, compiled=False)
-        # pads idle at 0 if a line is ever left an input (100k pull-down)
-        for pad in ("MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05", "MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06",
-                    "MX6QDL_PAD_GPIO_5__GPIO1_IO05"):
-            self.assertRegex(dts, re.escape(pad) + r"\s+0x130b0")
+        self.assertEqual(int(cells.group(1).split()[1], 0), 0, "active high")
 
     def _compile_tree(self, source: Path) -> str:
         with robust_tempdir() as sandbox:
@@ -382,9 +369,9 @@ class TestSwitchableLinesDts(unittest.TestCase):
     def test_compiled_dtb_when_headers_present(self) -> None:
         tree = self._compile_tree(DTS_PATH)
         self._assert_shared_controls(tree, enabled=True)
-        for name, (_ctl, node, hog, line) in LINES.items():
+        for name, (node, hog, line) in LINES.items():
             ctl_block = extract_block(tree, node)
-            self._assert_hog(extract_block(ctl_block, hog), line, name, compiled=True)
+            self._assert_hog(extract_block(ctl_block, hog), line, name)
             names = re.search(r"gpio-line-names = ([^;]+);", ctl_block)
             self.assertIsNotNone(names, f"{node} has no gpio-line-names")
             assert names is not None

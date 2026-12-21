@@ -7,10 +7,10 @@
 
 #include "imx6q-pioneer-sampler.dtsi"
 #include "imx6q-pioneer-cwx4352.dtsi"
+#include "imx6q-pioneer-audio.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/input/input.h>
-#include <dt-bindings/sound/fsl-imx-audmux.h>
 
 / {
 	model = "Pioneer DJ TORAIZ SP-16 (DWX3864)";
@@ -37,25 +37,6 @@
 			console-size = <0x40000>;
 			ftrace-size = <0x20000>;
 			pmsg-size = <0x20000>;
-		};
-	};
-
-	clocks {
-		/*
-		 * Audio master clock on the LVDS1 (CLK1) input pads, feeding
-		 * PLL4 in bypass. 45.1584 MHz = 1024 x 44.1 kHz: stock runs the
-		 * SSIs from this clock undivided (PLL4 bypass, POST_DIV /1,
-		 * CS1CDR/CS2CDR /1/1) with SSI1 PM=1 (BCLK 256 fs) and SSI2
-		 * PM=7 (BCLK 64 fs), and measures 44099.85 Hz; 22.5792 MHz
-		 * would give 22.05 kHz with those dividers. On i.MX6Q
-		 * pll4_audio_div is a fixed /1 and PLL4 is bypassed, so nothing
-		 * between the pads and the SSIs can multiply: the 2x must be at
-		 * the pads (IC3502 CY2302 2x output, assumed, not yet scoped).
-		 */
-		anaclk1: anaclk1 {
-			compatible = "fixed-clock";
-			#clock-cells = <0>;
-			clock-frequency = <45158400>;
 		};
 	};
 
@@ -104,10 +85,7 @@
 	};
 
 	/* IC5203 Input ADC (SSI2 / AUD5, ERR-02). No control port: straps only. */
-	ak5386_in: codec-ak5386-in {
-		compatible = "asahi-kasei,ak5386";
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "In";
+	codec-ak5386-in {
 		va-supply = <&reg_audio_avdd>;
 		vd-supply = <&reg_audio_dvdd>;
 	};
@@ -141,7 +119,7 @@
 		compatible = "pioneer,toraiz-sp16-io-audio";
 		model = "ak4452audio";
 		ssi-controller = <&ssi2>, <&ssi3>;
-		audio-codec = <&ak4452_io>, <&ak4452_dsf>;
+		audio-codec = <&ak4452_a>, <&ak4452_b>;
 		audio-adc = <&ak5386_in>, <&ak5386_dsf>;
 	};
 };
@@ -157,9 +135,7 @@
 };
 
 &audmux {
-	pinctrl-names = "default";
-	pinctrl-0 = <&pinctrl_audmux>;
-	status = "okay";
+	pinctrl-0 = <&pinctrl_audmux &pinctrl_audmux_i2s>;
 
 	mux-ssi1 {
 		fsl,audmux-port = <MX51_AUDMUX_PORT1_SSI0>;
@@ -180,56 +156,23 @@
 			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT1_SSI0)
 		>;
 	};
+};
 
-	mux-ssi2 {
-		fsl,audmux-port = <MX51_AUDMUX_PORT2_SSI1>;
-		fsl,port-config = <
-			IMX_AUDMUX_V2_PTCR_SYN
-			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT5)
-		>;
-	};
-
-	mux-aud5 {
-		fsl,audmux-port = <MX51_AUDMUX_PORT5>;
-		fsl,port-config = <
-			(IMX_AUDMUX_V2_PTCR_TFSDIR |
-			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT2_SSI1) |
-			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
-			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT2_SSI1) |
-			 IMX_AUDMUX_V2_PTCR_SYN)
-			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT2_SSI1)
-		>;
-	};
-
-	/*
-	 * SSI3 is a clock consumer, as on stock: port 7 (SSI3) takes TX
-	 * frame sync and bit clock from port 2 (SSI2), PTCR = 0x8C400800.
-	 */
-	mux-ssi3 {
-		fsl,audmux-port = <MX51_AUDMUX_PORT7>;
-		fsl,port-config = <
-			(IMX_AUDMUX_V2_PTCR_TFSDIR |
-			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT2_SSI1) |
-			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
-			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT2_SSI1) |
-			 IMX_AUDMUX_V2_PTCR_SYN)
-			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT6)
-		>;
-	};
-
-	/*
-	 * AUD6: data only. PTCR = SYN (0x800): the AUD6_TXC/AUD6_TXFS pads
-	 * are INPUTS, never driven by the SoC (stock does the same). Do not
-	 * set TFSDIR/TCLKDIR here: the PCB clock routing of these pads is
-	 * not known and driving them could fight another clock driver.
-	 */
-	mux-aud6 {
-		fsl,audmux-port = <MX51_AUDMUX_PORT6>;
-		fsl,port-config = <
-			IMX_AUDMUX_V2_PTCR_SYN
-			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT7)
-		>;
-	};
+/*
+ * Audio master clock on the LVDS1 (CLK1) input pads, feeding
+ * PLL4 in bypass. 45.1584 MHz = 1024 x 44.1 kHz: stock runs the
+ * SSIs from this clock undivided (PLL4 bypass, POST_DIV /1,
+ * CS1CDR/CS2CDR /1/1) with SSI1 PM=1 (BCLK 256 fs) and SSI2
+ * PM=7 (BCLK 64 fs), and measures 44099.85 Hz; 22.5792 MHz
+ * would give 22.05 kHz with those dividers. On i.MX6Q
+ * pll4_audio_div is a fixed /1 and PLL4 is bypassed, so nothing
+ * between the pads and the SSIs can multiply: the 2x must be at
+ * the pads (IC3502 CY2302 2x output, assumed, not yet scoped).
+ * CLK_CONT enables IC3500 NJM2831F33 (V+3R3D_CLK) and IC3502
+ * CY2302SXI-1 (ERR-07).
+ */
+&anaclk1 {
+	clock-frequency = <45158400>;
 };
 
 /*
@@ -443,28 +386,6 @@
 	};
 };
 
-&gpio4 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&pinctrl_adda_rst_hog>;
-
-	/*
-	 * GPIO4_IO30 ADDA_xRST (active low) resets IC5400 AK4458VN AND both
-	 * AK4452s (IC6600 audio I/O, IC6000 DSF send). Hold it released (pad
-	 * HIGH) for the whole kernel lifetime instead of giving it to one
-	 * codec driver: 6.12 ak4458.c asserts its reset in runtime suspend,
-	 * which would also hold the two AK4452 cards in reset whenever the
-	 * 16-channel card is idle. The hog also keeps the line away from
-	 * userspace gpioset. Do not add reset-gpios to any codec node while
-	 * this hog exists (the line would be busy).
-	 */
-	adda-reset-hog {
-		gpio-hog;
-		gpios = <30 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "ADDA_xRST";
-	};
-};
-
 &gpio5 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&pinctrl_dsf_lines &pinctrl_ucom1_cs_hog>;
@@ -502,27 +423,6 @@
 		line-name = "SEL_xDSF_THRU";
 		pioneer,release-after-init;
 	};
-
-	input-limiter-init {
-		gpio-hog;
-		gpios = <6 GPIO_ACTIVE_HIGH>;
-		output-low;
-		line-name = "LMT_xOFF_ON";
-		pioneer,release-after-init;
-	};
-};
-
-&gpio7 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&pinctrl_audio_clk_hog>;
-
-	/* Enables IC3500 NJM2831F33 (V+3R3D_CLK) + IC3502 CY2302SXI-1 -> anaclk1 45.1584 MHz (ERR-07) */
-	audio-clk-gate-hog {
-		gpio-hog;
-		gpios = <12 GPIO_ACTIVE_HIGH>;
-		output-high;
-		line-name = "CLK_CONT";
-	};
 };
 
 /*
@@ -534,8 +434,6 @@
 };
 
 &i2c1 {
-	status = "okay";
-
 	ak4458: dac@10 {
 		compatible = "asahi-kasei,ak4458";
 		reg = <0x10>;
@@ -549,28 +447,19 @@
 		AVDD-supply = <&reg_audio_avdd>;
 		DVDD-supply = <&reg_audio_dvdd>;
 	};
+};
 
-	/* IC6600 Audio I/O stereo DAC (SSI2 / AUD5, ERR-04) */
-	ak4452_io: dac@12 {
-		compatible = "asahi-kasei,ak4452";
-		reg = <0x12>;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Headphone";
-		pioneer,stock-codec-setup;
-		AVDD-supply = <&reg_audio_avdd>;
-		DVDD-supply = <&reg_audio_dvdd>;
-	};
+/* IC6600 Audio I/O stereo DAC (SSI2 / AUD5, ERR-04) */
+&ak4452_a {
+	AVDD-supply = <&reg_audio_avdd>;
+	DVDD-supply = <&reg_audio_dvdd>;
+};
 
-	/* IC6000 Prophet-6 DSF Send stereo DAC (SSI3 / AUD6, ERR-04) */
-	ak4452_dsf: dac@13 {
-		compatible = "asahi-kasei,ak4452";
-		reg = <0x13>;
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Send";
-		pioneer,stock-codec-setup;
-		AVDD-supply = <&reg_audio_avdd>;
-		DVDD-supply = <&reg_audio_dvdd>;
-	};
+/* IC6000 Prophet-6 DSF Send stereo DAC (SSI3 / AUD6, ERR-04) */
+&ak4452_b {
+	sound-name-prefix = "Send";
+	AVDD-supply = <&reg_audio_avdd>;
+	DVDD-supply = <&reg_audio_dvdd>;
 };
 
 &i2c2 {
@@ -760,18 +649,11 @@
 &ssi2 {
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI2>;
 	assigned-clock-rates = <45158400>;
-	pioneer,fixed-baudclk;
-	fsl,fifo-watermark = <4>;
-	status = "okay";
 };
 
-/* SSI3 is a clock consumer (bit clock and frame sync from SSI2) */
 &ssi3 {
 	assigned-clocks = <&clks IMX6QDL_CLK_SSI3>;
 	assigned-clock-rates = <45158400>;
-	pioneer,fixed-baudclk;
-	fsl,fifo-watermark = <4>;
-	status = "okay";
 };
 
 &uart1 {
@@ -906,26 +788,6 @@
 			MX6QDL_PAD_DISP0_DAT21__AUD4_TXD	0x110b0
 			MX6QDL_PAD_DISP0_DAT22__AUD4_TXFS	0x130b0
 			MX6QDL_PAD_DISP0_DAT23__AUD4_RXD	0x130b0
-			/* AUD5 (SSI2 -> AK4452 / AK5386VT clock master) */
-			MX6QDL_PAD_DISP0_DAT16__AUD5_TXC	0x130b0
-			MX6QDL_PAD_DISP0_DAT17__AUD5_TXD	0x110b0
-			MX6QDL_PAD_DISP0_DAT18__AUD5_TXFS	0x130b0
-			MX6QDL_PAD_DISP0_DAT19__AUD5_RXD	0x130b0
-			/*
-			 * AUD6 (SSI3 -> AK4452 / AK5386VT Prophet-6): TXC/TXFS are
-			 * muxed as on stock but stay inputs (mux-aud6 PTCR = SYN)
-			 */
-			MX6QDL_PAD_DI0_PIN15__AUD6_TXC		0x130b0
-			MX6QDL_PAD_DI0_PIN2__AUD6_TXD		0x110b0
-			MX6QDL_PAD_DI0_PIN3__AUD6_TXFS		0x130b0
-			MX6QDL_PAD_DI0_PIN4__AUD6_RXD		0x130b0
-		>;
-	};
-
-	pinctrl_audio_clk_hog: audioclkhoggrp {
-		fsl,pins = <
-			/* GPIO7_IO12 CLK_CONT -> IC3500 NJM2831F33 + IC3502 CY2302SXI-1 (ERR-07) */
-			MX6QDL_PAD_GPIO_17__GPIO7_IO12		0x1b0b0
 		>;
 	};
 

@@ -1,0 +1,98 @@
+Subject: [PATCH] ASoC: imx-sp16: add the DJS-1000 I/O card
+
+The DJS-1000 has the same two AK4452 DACs and one AK5386 on SSI2 and
+SSI3, so its card is the SP-16's I/O card with other names. The second
+PCM is the master output and has no ADC. Its audio root clock is
+22.5792 MHz, half the SP-16's, which the fixed clock divider handles
+with no code change.
+
+--- a/sound/soc/fsl/Kconfig
++++ b/sound/soc/fsl/Kconfig
+@@ -290,7 +290,7 @@
+ 	  via SSI/I2S over either SPI or I2C.
+ 
+ config SND_SOC_IMX_SP16
+-	tristate "SoC Audio support for the Pioneer DJ TORAIZ SP-16"
++	tristate "SoC Audio support for the Pioneer DJ TORAIZ SP-16 and DJS-1000"
+ 	depends on OF && I2C
+ 	select SND_SOC_AK4458
+ 	select SND_SOC_AK5386
+@@ -298,8 +298,9 @@
+ 	select SND_SOC_IMX_AUDMUX
+ 	select SND_SOC_FSL_SSI
+ 	help
+-	  Say Y to build the two audio cards of the Pioneer DJ TORAIZ SP-16
+-	  (SSI1 + AK4458, SSI2/SSI3 + 2x AK4452 + 2x AK5386), set up like the
++	  Say Y to build the audio cards of the Pioneer DJ TORAIZ SP-16
++	  (SSI1 + AK4458, SSI2/SSI3 + 2x AK4452 + 2x AK5386) and DJS-1000
++	  (SSI2/SSI3 + 2x AK4452 + AK5386), set up like the
+ 	  stock kernel ("ak4458audio" and "ak4452audio").
+ 
+ config SND_SOC_IMX_SGTL5000
+--- a/sound/soc/fsl/imx-sp16.c
++++ b/sound/soc/fsl/imx-sp16.c
+@@ -1,8 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0
+ //
+-// ASoC machine driver for the Pioneer DJ TORAIZ SP-16 (i.MX6Q).
++// ASoC machine driver for the Pioneer DJ TORAIZ SP-16 and DJS-1000 (i.MX6Q).
+ //
+-// Two cards, named like the stock 3.0.101 kernel so applications keep using
++// Cards are named like the stock 3.0.101 kernels so applications keep using
+ // hw:ak4458audio,0 and hw:ak4452audio,{0,1}:
+ //
+ //  "ak4458audio" (pioneer,toraiz-sp16-main-audio)
+@@ -17,6 +17,10 @@
+ //                            end drives the clocks, which a generic card
+ //                            cannot express, hence this driver.
+ //
++//  "ak4452audio" (pioneer,djs1000-io-audio) is the DJS-1000's only card, wired
++//  like the SP-16's: PCM 0 is the same, PCM 1 is "MasterOut" on SSI3, with no
++//  ADC.
++//
+ // The AUDMUX routing itself comes from the audmux node in the device tree.
+ 
+ #include <linux/module.h>
+@@ -58,6 +62,14 @@
+ 	},
+ };
+ 
++static const struct sp16_card_desc djs1000_io_card = {
++	.num_links = 2,
++	.links = {
++		{ "HeadphoneOut & Input", SP16_LINK_I2S },
++		{ "MasterOut", SP16_LINK_I2S_EXT },
++	},
++};
++
+ static int sp16_tdm_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+@@ -115,8 +127,9 @@
+ 		return ret;
+ 
+ 	/*
+-	 * All three SSIs share an undivided 45.1584 MHz bypass clock (1024 fs
+-	 * at 44.1 kHz) with pioneer,fixed-baudclk. Lock the hardware rate to
++	 * The SSIs share an undivided bypass clock with pioneer,fixed-baudclk:
++	 * 45.1584 MHz on the SP-16, 22.5792 MHz on the DJS-1000. Both divide
++	 * exactly to 44.1 kHz. Lock the hardware rate to
+ 	 * 44.1 kHz so ALSA plug resamples other rates cleanly instead of
+ 	 * letting fsl_ssi pick an off-pitch integer PM divider.
+ 	 */
+@@ -273,6 +286,7 @@
+ static const struct of_device_id sp16_audio_dt_ids[] = {
+ 	{ .compatible = "pioneer,toraiz-sp16-main-audio", .data = &sp16_main_card },
+ 	{ .compatible = "pioneer,toraiz-sp16-io-audio", .data = &sp16_io_card },
++	{ .compatible = "pioneer,djs1000-io-audio", .data = &djs1000_io_card },
+ 	{ /* sentinel */ }
+ };
+ MODULE_DEVICE_TABLE(of, sp16_audio_dt_ids);
+@@ -287,6 +301,6 @@
+ };
+ module_platform_driver(sp16_audio_driver);
+ 
+-MODULE_DESCRIPTION("Pioneer DJ TORAIZ SP-16 ASoC machine driver");
++MODULE_DESCRIPTION("Pioneer DJ TORAIZ SP-16 and DJS-1000 ASoC machine driver");
+ MODULE_LICENSE("GPL");
+ MODULE_ALIAS("platform:imx-sp16-audio");

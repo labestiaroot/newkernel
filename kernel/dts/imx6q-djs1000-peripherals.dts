@@ -1,13 +1,47 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * DJS-1000 with the screen and touch strip enabled. Compile only, never booted.
- * The diagnostic tree keeps both off, so it stays the one to boot first.
+ * DJS-1000 with the screen, touch strip and audio enabled. Compile only,
+ * never booted. The diagnostic tree keeps them off, so boot that one first.
  *
  * Wiring from Pioneer's GPL 3.0.101 board file and drivers.
  */
 
 #include "imx6q-djs1000.dts"
 #include "imx6q-pioneer-cwx4352.dtsi"
+#include "imx6q-pioneer-audio.dtsi"
+
+/* The two stock cards' second one, hw:ak4452audio. MasterOut is PCM 1. */
+/ {
+	sound-ak4452 {
+		compatible = "pioneer,djs1000-io-audio";
+		model = "ak4452audio";
+		ssi-controller = <&ssi2>, <&ssi3>;
+		audio-codec = <&ak4452_a>, <&ak4452_b>;
+		audio-adc = <&ak5386_in>;
+	};
+};
+
+/*
+ * Stock declares 22.5792 MHz here, half the SP-16's rate, and divides by half
+ * as much (PM=3), for the same 44.1 kHz. Not measured on a unit.
+ */
+&anaclk1 {
+	clock-frequency = <22579200>;
+};
+
+&ak4452_b {
+	sound-name-prefix = "Master";
+};
+
+&ssi2 {
+	assigned-clocks = <&clks IMX6QDL_CLK_SSI2>;
+	assigned-clock-rates = <22579200>;
+};
+
+&ssi3 {
+	assigned-clocks = <&clks IMX6QDL_CLK_SSI3>;
+	assigned-clock-rates = <22579200>;
+};
 
 /*
  * A constant-current LED driver sits between PWM2 and the panel. These lines
@@ -53,7 +87,8 @@
 
 /* gpio5 already takes a pinctrl state for the updater MCU select. */
 &gpio5 {
-	pinctrl-0 = <&pinctrl_ucom1_cs_hog &pinctrl_backlight_divon>;
+	pinctrl-0 = <&pinctrl_ucom1_cs_hog &pinctrl_backlight_divon
+		     &pinctrl_input_limiter>;
 
 	backlight-divon-hog {
 		gpio-hog;
@@ -64,6 +99,12 @@
 };
 
 &iomuxc {
+	pinctrl_input_limiter: inputlimitergrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06	0x130b0
+		>;
+	};
+
 	pinctrl_ecspi3_cs: ecspi3csgrp {
 		fsl,pins = <
 			MX6QDL_PAD_DISP0_DAT3__ECSPI3_SS0	0x100b1
@@ -91,9 +132,18 @@
 	};
 };
 
+/* Audio runs from anaclk1 through a bypassed PLL4, as on the SP-16. */
 &clks {
-	assigned-clocks = <&clks IMX6QDL_CLK_LDB_DI0_SEL>;
-	assigned-clock-parents = <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>;
+	assigned-clocks = <&clks IMX6QDL_PLL4_BYPASS_SRC>,
+			  <&clks IMX6QDL_PLL4_BYPASS>,
+			  <&clks IMX6QDL_CLK_SSI2_SEL>,
+			  <&clks IMX6QDL_CLK_SSI3_SEL>,
+			  <&clks IMX6QDL_CLK_LDB_DI0_SEL>;
+	assigned-clock-parents = <&clks IMX6QDL_CLK_LVDS1_IN>,
+				 <&clks IMX6QDL_PLL4_BYPASS_SRC>,
+				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
+				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
+				 <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>;
 };
 
 &ipu1 {

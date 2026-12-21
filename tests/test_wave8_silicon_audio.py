@@ -574,72 +574,6 @@ class TestWave8DtsAudio(unittest.TestCase):
     def setUp(self) -> None:
         self.dts_text = DTS_PATH.read_text(encoding="utf-8")
 
-    def test_i2c1_dacs(self) -> None:
-        i2c1_block = extract_dts_block(self.dts_text, "&i2c1 {")
-        cases = [
-            ("dac@10 {", "asahi-kasei,ak4458"),
-            ("dac@12 {", "asahi-kasei,ak4452"),
-            ("dac@13 {", "asahi-kasei,ak4452"),
-        ]
-        for header, compat in cases:
-            node = extract_dts_block(i2c1_block, header)
-            self.assertIn(f'compatible = "{compat}";', node)
-            self.assertIn("#sound-dai-cells = <0>;", node)
-
-    def test_root_adc_nodes(self) -> None:
-        for header in ("codec-ak5386-in {", "codec-ak5386-dsf {"):
-            node = extract_dts_block(self.dts_text, header)
-            self.assertIn('compatible = "asahi-kasei,ak5386";', node)
-
-    def test_audmux_six_ports(self) -> None:
-        audmux_block = extract_dts_block(self.dts_text, "&audmux {")
-        for name in ("mux-ssi1", "mux-aud4", "mux-ssi2", "mux-aud5", "mux-ssi3", "mux-aud6"):
-            sub = extract_dts_block(audmux_block, f"{name} {{")
-            self.assertIn("fsl,audmux-port", sub)
-            self.assertIn("fsl,port-config", sub)
-        self.assertEqual(audmux_block.count("fsl,audmux-port"), 6)
-        self.assertEqual(audmux_block.count("fsl,port-config"), 6)
-
-    def test_sound_sp16_node(self) -> None:
-        sound_ak4458 = extract_dts_block(self.dts_text, "sound-ak4458 {")
-        self.assertIn('compatible = "pioneer,toraiz-sp16-main-audio";', sound_ak4458)
-        self.assertIn('model = "ak4458audio";', sound_ak4458)
-
-        sound_ak4452 = extract_dts_block(self.dts_text, "sound-ak4452 {")
-        self.assertIn('compatible = "pioneer,toraiz-sp16-io-audio";', sound_ak4452)
-        self.assertIn('model = "ak4452audio";', sound_ak4452)
-
-        # imx-sp16 machine driver fixes the SSI clocks (pioneer,fixed-baudclk).
-        self.assertGreaterEqual(self.dts_text.count("pioneer,fixed-baudclk;"), 3)
-
-        # Stock codec setup on all three AK445x codecs.
-        i2c1_block = extract_dts_block(self.dts_text, "&i2c1 {")
-        for header in ("dac@10 {", "dac@12 {", "dac@13 {"):
-            codec_node = extract_dts_block(i2c1_block, header)
-            self.assertIn("pioneer,stock-codec-setup;", codec_node)
-
-        # sound-name-prefix present on the codecs / ADCs.
-        for prefix in ('sound-name-prefix = "Headphone";',
-                       'sound-name-prefix = "Send";',
-                       'sound-name-prefix = "In";',
-                       'sound-name-prefix = "Return";'):
-            self.assertIn(prefix, self.dts_text)
-
-        # Audio master clock is 45.1584 MHz (1024 fs).
-        anaclk1_block = extract_dts_block(self.dts_text, "anaclk1 {")
-        freq_line = next(
-            ln for ln in anaclk1_block.splitlines() if "clock-frequency =" in ln
-        )
-        self.assertEqual(parse_dts_cells(freq_line), [45158400])
-
-        # SSI3/AUD6 are clock consumers of SSI2/AUD5.
-        audmux_block = extract_dts_block(self.dts_text, "&audmux {")
-        mux_ssi3 = extract_dts_block(audmux_block, "mux-ssi3 {")
-        mux_aud6 = extract_dts_block(audmux_block, "mux-aud6 {")
-        self.assertIn("fsl,audmux-port", mux_ssi3)
-        self.assertIn("fsl,audmux-port", mux_aud6)
-        self.assertIn("IMX_AUDMUX_V2_PTCR_SYN", mux_aud6)
-
     def test_usbh1_uart2_gpmi_usdhc3_backlight_dsf(self) -> None:
         usbh1_block = extract_dts_block(self.dts_text, "&usbh1 {")
         self.assertIn("disable-over-current;", usbh1_block)
@@ -847,7 +781,7 @@ class TestWave8Stage5BRegressions(unittest.TestCase):
         self.assertNotEqual(cfg.get("CONFIG_ARM_IMX6Q_CPUFREQ"), "y")
         self.assertNotEqual(cfg.get("CONFIG_ARM_IMX6Q_CPUFREQ"), "m")
 
-    def test_stage5b_dts_usbotg_host_and_adda_reset_hog(self) -> None:
+    def test_stage5b_dts_usbotg_host(self) -> None:
         self.assertTrue(DTS_PATH.is_file(), f"Missing {DTS_PATH}")
         dts = DTS_PATH.read_text(encoding="utf-8")
 
@@ -858,26 +792,6 @@ class TestWave8Stage5BRegressions(unittest.TestCase):
         # No OTG/peripheral mode regression.
         self.assertNotIn('dr_mode = "otg"', usbotg)
         self.assertNotIn('dr_mode = "peripheral"', usbotg)
-
-        # ADDA_xRST hog on &gpio4: GPIO4_IO30 output-high, not on ak4458 reset-gpios.
-        gpio4 = extract_dts_block(dts, "&gpio4 {")
-        hog = extract_dts_block(gpio4, "adda-reset-hog {")
-        self.assertIn("gpio-hog;", hog)
-        # GPIO4_IO30 is index 30 in the gpio4 controller.
-        self.assertIn("gpios = <30 GPIO_ACTIVE_HIGH>;", hog)
-        self.assertIn("output-high;", hog)
-        self.assertIn('line-name = "ADDA_xRST";', hog)
-
-        # ak4458 must NOT carry reset-gpios property (shared line would be busy / runtime suspend hazard).
-        i2c1 = extract_dts_block(dts, "&i2c1 {")
-        ak4458 = extract_dts_block(i2c1, "ak4458: dac@10 {")
-        # Structural check: no reset-gpios DTS property assignment (ignore comments).
-        self.assertIsNone(
-            re.search(r"(?m)^\s*reset-gpios\s*[=;]", ak4458),
-            "ak4458 must not declare a reset-gpios property while ADDA_xRST is hogged",
-        )
-        # Ensure the hog is the documented owner.
-        self.assertIn("adda-reset-hog", gpio4)
 
     def test_stage5b_kernel_firmware_artifacts_and_no_bins(self) -> None:
         readme = self.FIRMWARE_DIR / "README.md"
