@@ -1,6 +1,7 @@
 """Exercise the offline DJS-1000 memory check with synthetic bootmenu captures."""
 
 import hashlib
+import json
 import shutil
 import struct
 import subprocess
@@ -12,8 +13,10 @@ from pathlib import Path
 
 if __package__:
     from .test_board_hw_pins import DTS_PATH, compile_dtb
+    from .test_wave1_stock_kbuild import EXPECTED_VERMAGIC_EXACT, build_synthetic_ko
 else:
     from test_board_hw_pins import DTS_PATH, compile_dtb
+    from test_wave1_stock_kbuild import EXPECTED_VERMAGIC_EXACT, build_synthetic_ko
 
 
 CHECK = Path(__file__).resolve().parents[1] / "stock-kbuild" / "check_djs_layout.py"
@@ -399,3 +402,77 @@ class TestDjsLayout(unittest.TestCase):
                     )
                     proc = run_check(CHECK, root, REPORT, *args)
                     self.assertNotEqual(proc.returncode, 0)
+
+
+@unittest.skipUnless(shutil.which("fdtget") and shutil.which("dtc"), "FDT tools not available")
+class TestDjsLoaderBundle(unittest.TestCase):
+    def test_bundle_matches_build_and_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build"
+            dtb = make_build(build, minimal_dtb=True)
+            output = root / "djs1000"
+            module = root / "kexec_ram.ko"
+            manifest = root / "manifest.json"
+            symvers = root / "Module.symvers"
+            report = root / "stock.txt"
+            capture = REPORT.replace(
+                "==== end", "==== runtime lookup names only\nsetup_mm_for_reboot T visible\n"
+                "v7_flush_kern_cache_all T visible\n==== end"
+            )
+            report.write_bytes(capture.encode())
+            release = "3.0.101-2790-gc248ed7-svn3142"
+            vermagic = release + " " + EXPECTED_VERMAGIC_EXACT.split(" ", 1)[1]
+            versions = [("printk", 0x27E1A049), ("kallsyms_lookup_name", 2),
+                        ("__kmalloc", 3), ("module_layout", 0x39B98A92)]
+            symvers.write_bytes("".join(
+                f"0x{crc:08x}\t{name}\tvmlinux\tEXPORT_SYMBOL\n" for name, crc in versions
+            ).encode())
+            symbols = [
+                {"name": name, "crcHex": f"0x{crc:08x}", "vmlinuxOffset": f"0x{i * 16:08x}"}
+                for i, (name, crc) in enumerate(versions, start=1)
+            ]
+            data = {"board": "djs1000", "vermagic": vermagic.rstrip(), "symbols": symbols}
+            manifest.write_bytes(json.dumps(data).encode())
+
+            def check(ok: bool = False) -> None:
+                before = snapshot(root)
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(CHECK.with_name("prepare_djs_loader.py")),
+                     "--module", str(module), "--symvers", str(symvers), "--manifest", str(manifest),
+                     "--build-dir", str(build), "--report", str(report), "--output", str(output)],
+                    cwd=root, capture_output=True, text=True, check=False,
+                )
+                if not ok:
+                    self.assertEqual(snapshot(root), before)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
+
+            for board in (None, "sp16"):
+                module.write_bytes(build_synthetic_ko(vermagic=vermagic, sampler_board=board, versions=versions))
+                check()
+            module.write_bytes(build_synthetic_ko(sampler_board="djs1000", versions=versions))
+            check()
+            module.write_bytes(build_synthetic_ko(vermagic=vermagic, sampler_board="djs1000", versions=versions))
+            manifest.write_bytes(json.dumps(dict(data, board="sp16")).encode())
+            check()
+            bad = [dict(symbols[0], vmlinuxOffset="0xffffffff"), *symbols[1:]]
+            manifest.write_bytes(json.dumps(dict(data, symbols=bad)).encode())
+            check()
+            manifest.write_bytes(json.dumps(data).encode())
+            report.write_bytes(capture.replace(release, "3.0.101").encode())
+            check()
+            report.write_bytes(capture.encode())
+            check(True)
+            expected = {"kexec_ram.ko", "zImage-djs1000-dtb", "loader.abi"}
+            self.assertEqual({p.name for p in output.iterdir()}, expected | {"SHA256SUMS.txt"})
+            self.assertEqual((output / module.name).read_bytes(), module.read_bytes())
+            packed = (build / "arch/arm/boot/zImage").read_bytes() + dtb.read_bytes()
+            self.assertEqual((output / "zImage-djs1000-dtb").read_bytes(), packed)
+            abi = (output / "loader.abi").read_text().splitlines()
+            self.assertIn(f"release {release}", abi)
+            for i, (name, _) in enumerate(versions[:3], start=1):
+                self.assertIn(f"offset {name} {i * 16}", abi)
+            sums = (output / "SHA256SUMS.txt").read_text().splitlines()
+            self.assertCountEqual(sums, [f"{hashlib.sha256((output / f).read_bytes()).hexdigest()}  {f}"
+                                         for f in expected])
