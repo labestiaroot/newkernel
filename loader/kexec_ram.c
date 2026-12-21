@@ -8,6 +8,10 @@
  */
 
 #include <linux/init.h>
+#ifdef SP16_DJS1000
+#include <linux/utsname.h>
+#include <generated/utsrelease.h>
+#endif
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/kernel.h>
@@ -2256,6 +2260,12 @@ SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 {
 	int rc;
 
+#ifdef SP16_DJS1000
+	/* With symbol versioning, module loading alone need not match the release. */
+	if (strcmp(utsname()->release, UTS_RELEASE)) {
+		return -EINVAL;
+	}
+#endif
 	memset(&g_state, 0, sizeof(g_state));
 	mutex_init(&g_state.lock);
 
@@ -2349,5 +2359,10 @@ module_exit(sp16_kexec_ram_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("newkernel");
+#ifdef SP16_DJS1000
+MODULE_INFO(sampler_board, "djs1000");
+MODULE_DESCRIPTION("DJS-1000 volatile DDR3 RAM kexec loader");
+#else
 MODULE_DESCRIPTION("TORAIZ SP-16 volatile DDR3 RAM kexec loader");
+#endif
 #endif

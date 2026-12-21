@@ -272,12 +272,56 @@ is_single_filename() {
     return 0
 }
 
+# Compare stock text offsets without recording any kernel addresses.
+check_djs_symbols() {
+    awk -v release="$1" '
+        function address(s,   v,i) {
+            if (length(s) != 8 || s ~ /[^0-9a-fA-F]/) return 0
+            for (i = 1; i <= 8; ++i)
+                v = v * 16 + index("0123456789abcdef", tolower(substr(s,i,1))) - 1
+            return v
+        }
+        BEGIN {
+            need["_stext"] = need["setup_mm_for_reboot"] = need["v7_flush_kern_cache_all"] = 1
+            need["printk"] = need["kallsyms_lookup_name"] = need["__kmalloc"] = 2
+        }
+        FILENAME == ARGV[1] {
+            if ($1 == "release" && NF == 2 && $2 == release) releases++
+            else if ($1 == "offset" && NF == 3 && need[$2] == 2 &&
+                     $3 ~ /^[0-9]+$/ && !($2 in delta)) delta[$2] = $3 + 0
+            else bad = 1
+            next
+        }
+        NF == 3 && ($3 in need) {
+            if ($2 !~ /^[Tt]$/ || ($3 in live)) bad = 1
+            live[$3] = address($1)
+        }
+        END {
+            if (bad || releases != 1) exit 1
+            for (s in need) {
+                if (!live[s]) exit 1
+                if (need[s] == 2 && (!(s in delta) || live[s] - live["_stext"] != delta[s])) exit 1
+            }
+        }
+    ' "$2" "$PROC_ROOT/kallsyms"
+}
+
 # 1. Unit & kernel guard (zero disk mutations prior to this check)
 case "${BOOTMENU_UNIT:-}" in
     sp16)
         ;;
+    djs1000)
+        if [ "$PREFLIGHT_ONLY" != 1 ] || [ "$SKIP_UNAME_CHECK" != 0 ] ||
+           [ -n "${SP16_UNAME_R:-}${SP16_IMAGE_NAME:-}$MUTE_TOOL" ] ||
+           [ "$WDT_TIMEOUT_SEC" != 0 ] || [ "$RAMOOPS_PROBE" != 0 ] || [ -L "$APP_DIR" ]; then
+            echo "launch-kernel: DJS supports read-only preflight without overrides only" >&2
+            exit "$EXIT_UNIT_GUARD"
+        fi
+        APP_DIR="$APP_DIR/djs1000"
+        IMAGE_NAME=zImage-djs1000-dtb
+        ;;
     *)
-        echo "launch-kernel: unsupported BOOTMENU_UNIT='${BOOTMENU_UNIT:-}' (expected 'sp16')" >&2
+        echo "launch-kernel: unsupported BOOTMENU_UNIT='${BOOTMENU_UNIT:-}' (expected sp16 or DJS preflight)" >&2
         exit "$EXIT_UNIT_GUARD"
         ;;
 esac
@@ -287,8 +331,12 @@ if [ "$SKIP_UNAME_CHECK" != "1" ]; then
     if [ -z "$KERNEL_REL" ]; then
         KERNEL_REL=$(uname -r 2>/dev/null || true)
     fi
-    case "$KERNEL_REL" in
-        3.0.101*)
+    case "$BOOTMENU_UNIT:$KERNEL_REL" in
+        sp16:3.0.101*-svn*)
+            echo "launch-kernel: stock release does not match SP-16" >&2
+            exit "$EXIT_UNIT_GUARD"
+            ;;
+        sp16:3.0.101*|djs1000:3.0.101*-svn*)
             ;;
         *)
             echo "launch-kernel: unsupported kernel release '$KERNEL_REL' (expected 3.0.101*)" >&2
@@ -372,6 +420,22 @@ fi
 
 verify_sha256 "$SUMS_FILE" "kexec_ram.ko" "$KO_FILE" || exit "$EXIT_MISSING_PAYLOAD"
 verify_sha256 "$SUMS_FILE" "$IMAGE_NAME" "$IMG_FILE" || exit "$EXIT_MISSING_PAYLOAD"
+if [ "$BOOTMENU_UNIT" = djs1000 ]; then
+    profile="$APP_DIR/loader.abi"
+    if [ -L "$profile" ] || [ ! -f "$profile" ]; then
+        echo "launch-kernel: missing DJS loader profile" >&2
+        exit "$EXIT_MISSING_PAYLOAD"
+    fi
+    verify_sha256 "$SUMS_FILE" loader.abi "$profile" || exit "$EXIT_MISSING_PAYLOAD"
+    if ! check_djs_symbols "$KERNEL_REL" "$profile"; then
+        echo "launch-kernel: DJS release or live kernel symbols disagree with the build" >&2
+        exit "$EXIT_UNIT_GUARD"
+    fi
+    check_watchdog_passive || exit "$EXIT_UNIT_GUARD"
+    echo "launch-kernel: DJS preflight OK. Hardware handoff remains disabled."
+    exit "$EXIT_OK"
+fi
+
 case "$FB_TOOL" in
     "$APP_DIR"/*)
         if [ -e "$FB_TOOL" ]; then

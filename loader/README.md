@@ -5,6 +5,15 @@
 ## Charter & Scope
 Implements the out-of-tree Linux `3.0.101-2790-gc248ed7` kernel module `kexec_ram.ko` that enables Strategy A non-destructive volatile DDR3 kernel replacement when `CONFIG_KEXEC` is disabled in the stock TORAIZ SP-16 kernel.
 
+## DJS-1000 build
+
+The default build targets the SP-16. For the [DJS preflight](../stock-kbuild/README.md#prepare-a-djs-preflight),
+`build-loader.sh --board djs1000` builds against the DJS stock tree. The module
+carries a board tag and checks the running release at initialization. The SP-16
+and DJS modules are not interchangeable. Both run the same shutdown and jump.
+Only read-only preflight is available through the DJS launcher. No physical DJS
+handoff has been verified.
+
 ## Responsibilities
 - **Exact ABI & `vermagic` Compliance:** Built against `stock-kbuild/` extracted `Module.symvers` (`__kcrctab`) so `insmod` succeeds with `vermagic` `3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7` without `MODULE_FORCE_LOAD`.
 - **Dual Staging Interface:**

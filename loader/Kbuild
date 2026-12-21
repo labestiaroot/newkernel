@@ -6,3 +6,7 @@ ccflags-y += -I$(src) -Werror=implicit-function-declaration
 # of Debian's GCC.
 ccflags-y += -fno-pie -fno-pic
 asflags-y += -I$(src)
+
+ifeq ($(SP16_LOADER_BOARD),djs1000)
+ccflags-y += -DSP16_DJS1000
+endif

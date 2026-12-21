@@ -1,6 +1,15 @@
 #!/bin/sh
 set -eu
 
+board=sp16
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 2 ] || [ "$1" != "--board" ]; then
+    echo "usage: build-loader.sh [--board sp16|djs1000]" >&2
+    exit 1
+  fi
+  board=$2
+fi
+
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 
@@ -16,6 +25,14 @@ OUT_DIR=$(resolve_path "${OUT_DIR:-out}")
 KSRC_DIR="$WORK_DIR/src/linux-3.0.101"
 BUILD_DIR="$WORK_DIR/build-kexec-ram"
 SYMVERS_FILE="$REPO_ROOT/stock-kbuild/Module.symvers"
+extractor="$REPO_ROOT/stock-kbuild/extract_symvers.py"
+expected=$(python3 "$extractor" --board "$board" --print-release)
+if [ "$board" = djs1000 ]; then
+  KSRC_DIR=$(resolve_path "${DJS_KSRC_DIR:?set DJS_KSRC_DIR to a prepared stock DJS tree}")
+  SYMVERS_FILE="$KSRC_DIR/Module.symvers"
+  BUILD_DIR="$BUILD_DIR/djs1000"
+  OUT_DIR="$OUT_DIR/djs1000"
+fi
 CROSS_COMPILE=${CROSS_COMPILE:-arm-linux-gnueabi-}
 
 if ! command -v "${CROSS_COMPILE}gcc" >/dev/null 2>&1; then
@@ -36,11 +53,20 @@ if [ ! -f "$SYMVERS_FILE" ]; then
 fi
 
 if [ ! -f "$KSRC_DIR/Module.symvers" ] || [ ! -f "$KSRC_DIR/include/config/kernel.release" ]; then
+  if [ "$board" != sp16 ]; then
+    echo "error: prepare the DJS kernel and matching symbols first" >&2
+    exit 1
+  fi
   sh "$REPO_ROOT/stock-kbuild/build-symvers.sh"
 fi
 
 if [ ! -f "$KSRC_DIR/Module.symvers" ]; then
   echo "error: kernel tree Module.symvers missing after stock-kbuild: $KSRC_DIR/Module.symvers" >&2
+  exit 1
+fi
+
+if [ "$(cat "$KSRC_DIR/include/config/kernel.release")" != "$expected" ]; then
+  echo "error: kernel tree does not match $board ($expected)" >&2
   exit 1
 fi
 
@@ -71,11 +97,17 @@ KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-builder}
 KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-sp16-cleanroom}
 export KBUILD_BUILD_USER KBUILD_BUILD_HOST
 
+extra_symbols=$SYMVERS_FILE
+if [ "$board" = djs1000 ]; then
+  # Kbuild reads this board's own Module.symvers directly.
+  extra_symbols=
+fi
 make -C "$KSRC_DIR" \
   ARCH=arm \
   CROSS_COMPILE="$CROSS_COMPILE" \
   M="$BUILD_DIR" \
-  KBUILD_EXTRA_SYMBOLS="$SYMVERS_FILE" \
+  SP16_LOADER_BOARD="$board" \
+  KBUILD_EXTRA_SYMBOLS="$extra_symbols" \
   modules
 
 if [ ! -f "$BUILD_DIR/kexec_ram.ko" ]; then
@@ -83,10 +115,9 @@ if [ ! -f "$BUILD_DIR/kexec_ram.ko" ]; then
   exit 1
 fi
 
-cp "$BUILD_DIR/kexec_ram.ko" "$OUT_DIR/kexec_ram.ko"
-
-python3 "$REPO_ROOT/stock-kbuild/extract_symvers.py" \
-  --check-abi "$OUT_DIR/kexec_ram.ko" \
+python3 "$extractor" --board "$board" \
+  --check-abi "$BUILD_DIR/kexec_ram.ko" \
   --symvers "$SYMVERS_FILE"
 
+cp "$BUILD_DIR/kexec_ram.ko" "$OUT_DIR/kexec_ram.ko"
 echo "build-loader OK: $OUT_DIR/kexec_ram.ko"

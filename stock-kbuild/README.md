@@ -25,9 +25,32 @@ release and the stock modules' version strings and symbol CRCs. The second comma
 checks a candidate module against the supplied table. Use the table from the
 first command. A symbol table alone does not identify its board.
 
-A pass covers the module ABI only. The stock build and boot scripts still target
-the SP-16. Memory reservations, hardware shutdown and the DJS loader handoff
-require separate verification.
+A pass covers the module ABI only. Memory reservations, hardware shutdown
+and the DJS loader handoff require separate verification.
+
+### Prepare a DJS preflight
+
+Use a prepared DJS GPL tree with the matching stock configuration and release.
+Place the verified DJS `Module.symvers` at its root. Keep this tree separate
+from the SP-16 tree. Use the export manifest from the same extraction and a
+complete stock report with the runtime lookup names. Choose a new private
+output directory outside the checkout.
+
+~~~sh
+DJS_KSRC_DIR="$DJS_TREE" OUT_DIR="$MODULE_OUT" sh loader/build-loader.sh --board djs1000
+python3 stock-kbuild/prepare_djs_loader.py \
+  --module "$MODULE_OUT/djs1000/kexec_ram.ko" --symvers "$DJS_TREE/Module.symvers" \
+  --manifest "$WORK_DIR/manifest.json" --build-dir "$WORK_DIR/build-kernel-6.12" \
+  --report "$REPORT" --output "$PRIVATE_DIR/djs1000"
+~~~
+
+The tool checks the module ABI and board tag, the exported CRCs, the stock
+report and the DJS build layout. It appends the DJS DTB to the shared zImage.
+The output contains the image, module, stock release and symbol offsets in
+`loader.abi`, and their SHA-256 manifest. Keep the input files from one stable
+build. Digests detect accidental changes, but do not authenticate the source.
+The bundle contains no launch script and is excluded from SP-16 packaging.
+See [read-only preflight](../bootmenu-app/README.md#djs-read-only-preflight).
 
 ### Check a proposed DJS memory layout
 
