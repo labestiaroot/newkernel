@@ -22,6 +22,7 @@
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0022-asoc-imx-sp16-enforce-wire-geometry.patch
 0023-arm-init-static-keys-before-early-irq-options.patch
+0045-arm-jump-label-use-early-patch-before-irqs.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
 0013-regulator-anatop-pioneer-force-ldo-bypass.patch
 0014-pmdomain-imx-gpc-pioneer-always-on.patch
