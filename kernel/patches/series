@@ -9,6 +9,7 @@
 0004-asoc-fsl-ssi-fixed-baudclk.patch
 0043-dma-imx-sdma-serialize-channel-routing.patch
 0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch
+0068-asoc-skip-empty-sp16-delay-walks.patch
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
 0030-dma-imx-sdma-check-active-cookie-first.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
@@ -26,11 +27,13 @@
 0013-regulator-anatop-pioneer-force-ldo-bypass.patch
 0014-pmdomain-imx-gpc-pioneer-always-on.patch
 0015-spi-spidev-allow-cs-word.patch
+0016-gpiolib-of-hog-release-after-init.patch
 0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch
 0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch
 0021-dma-imx-sdma-count-cyclic-faults.patch
 0026-alsa-pcm-report-stream-progress.patch
 0027-asoc-fsl-ssi-read-fifo-faults.patch
+0066-asoc-fsl-ssi-skip-empty-start-masks.patch
 0025-dma-imx-sdma-guard-cyclic-completion.patch
 0029-dma-imx-sdma-check-startup-errors.patch
 0028-alsa-avoid-common-period-divisions.patch
@@ -40,4 +43,19 @@
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
 # ALSA cyclic callbacks and pointer reporting
 0040-alsa-pcm-trim-period-callback-work.patch
+0072-alsa-pcm-split-software-timestamp-at-seconds.patch
+0075-alsa-pcm-skip-stride-for-channel-zero.patch
 0042-alsa-reuse-cyclic-pointer-geometry.patch
+0050-usb-gadget-u_audio-larger-pcm-buffer.patch
+0051-usb-gadget-f_uac2-more-than-27-playback-channels.patch
+0052-usb-gadget-s1r72v27-iso-in-rearm-stats.patch
+0063-alsa-pcm-avoid-repeated-status-clear.patch
+0064-alsa-pcm-reuse-status-availability.patch
+0053-usb-gadget-u_audio-compare-scaled-residue.patch
+0054-alsa-pcm-prepare-transfer-divisor.patch
+0076-alsa-pcm-report-post-refresh-status.patch
+0071-alsa-pcm-propagate-drain-start-failures.patch
+0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
+0055-usb-gadget-u_audio-avoid-packet-remainders.patch
+0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
+0057-usb-gadget-u_audio-factor-iso-interval.patch

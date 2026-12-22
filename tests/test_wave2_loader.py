@@ -945,6 +945,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
         cmdline: str = "",
         image_name: str = "zImage-sp16-dtb",
         app_dir_override: str | None = None,
+        mute_tool: str = "",
         args: list[str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -957,6 +958,9 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
             "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
             "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+            "SP16_BOOTMENU_TMP_DIR": POSIX.to_posix(paths["app"].parent / "flags"),
+            "SP16_SUBUCOM_DEV": POSIX.to_posix(paths["stage"].parent / "panel"),
+            "SP16_MUTE_TOOL": mute_tool,
             "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
             "SP16_SKIP_UNAME_CHECK": "0",
             "SP16_UNAME_R": "",
@@ -1043,6 +1047,86 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             self.assertFalse(any(c.startswith(("mount ", "killall ", "insmod ")) for c in calls))
             self.assertFalse(paths["stage"].exists())
             self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    def _mute_sandbox(self, root: Path, helper_rc: int = 0) -> dict[str, Path]:
+        # Keep simulated RAM, the panel, and observations outside the disk snapshot.
+        paths = self._create_sandbox(root / "disk")
+        paths["stage"] = root / "stage"
+        for name in ("log", "console"):
+            paths[name] = paths[name].rename(root / name)
+        (root / "disk" / "flags").mkdir()
+        (root / "panel").touch()
+        helper = paths["app"] / "mute-helper"
+        helper.write_text(
+            '#!/bin/sh\necho "mute $# $1" >> "$SHIM_LOG"\n'
+            'cat > "$SHIM_LOG.frame"\n'
+            f"exit {helper_rc}\n",
+            encoding="utf-8", newline="\n",
+        )
+        helper.chmod(0o755)
+        return paths
+
+    def test_mute_preflight_validates_without_invoking_or_staging(self) -> None:
+        for case in ("valid", "missing-helper", "directory-helper", "missing-target"):
+            with self.subTest(case=case), robust_tempdir() as root:
+                paths = self._mute_sandbox(root)
+                helper = paths["app"] / "mute-helper"
+                if case in ("missing-helper", "directory-helper"):
+                    helper.unlink()
+                    if case == "directory-helper":
+                        helper.mkdir()
+                if case == "missing-target":
+                    (root / "panel").unlink()
+                before = snapshot_tree(root / "disk")
+                proc, calls = self._run_launch(
+                    paths, mute_tool=POSIX.to_posix(helper), args=["--preflight-only"]
+                )
+                self.assertEqual(proc.returncode, 0 if case == "valid" else 1, proc.stderr)
+                self.assertEqual(calls, ["uname -r"])
+                self.assertFalse(paths["stage"].exists())
+                self.assertEqual(snapshot_tree(root / "disk"), before)
+
+    def test_mute_failure_after_staging_blocks_shutdown(self) -> None:
+        for case in ("reject", "target-lost", "delay-failed"):
+            with self.subTest(case=case), robust_tempdir() as root:
+                paths = self._mute_sandbox(root, helper_rc=78 if case == "reject" else 0)
+                if case == "target-lost":
+                    (paths["bin"] / "sync").write_text(
+                        '#!/bin/sh\nmv "$SP16_SUBUCOM_DEV" "$SP16_SUBUCOM_DEV.gone" 2>/dev/null || :\n',
+                        encoding="utf-8", newline="\n",
+                    )
+                if case == "delay-failed":
+                    for name in ("usleep", "sleep"):
+                        wait = paths["bin"] / name
+                        wait.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8", newline="\n")
+                        wait.chmod(0o755)
+                before = snapshot_tree(root / "disk")
+                proc, calls = self._run_launch(paths, mute_tool="mute-helper")
+                self.assertEqual(proc.returncode, 4, proc.stderr)
+                self.assertTrue(any(c.startswith("mount -t tmpfs ") for c in calls))
+                self.assertEqual(sum(c.startswith("mute ") for c in calls), int(case != "target-lost"))
+                self.assertFalse(any(c.startswith(("killall ", "mount -o ", "umount ", "insmod ")) for c in calls))
+                self.assertEqual(snapshot_tree(root / "disk"), before)
+
+    def test_mute_frame_precedes_shutdown_with_and_without_helper(self) -> None:
+        for tool in ("mute-helper", ""):
+            with self.subTest(tool=tool), robust_tempdir() as root:
+                paths = self._mute_sandbox(root)
+                proc, calls = self._run_launch(paths, mute_tool=tool)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertTrue(any(c.startswith("insmod ") for c in calls))
+                panel = root / "panel"
+                if tool:
+                    call = f"mute 1 {POSIX.to_posix(panel)}"
+                    self.assertEqual(calls.count(call), 1)
+                    self.assertLess(calls.index(call), calls.index("killall -TERM EP085_Main_R"))
+                    self.assertEqual(panel.read_bytes(), b"")
+                    frame = (root / "log.frame").read_bytes()
+                else:
+                    self.assertFalse(any(c.startswith("mute ") for c in calls))
+                    frame = panel.read_bytes()
+                self.assertEqual(len(frame), 128)
+                self.assertEqual(frame[102], 1)
 
     def test_remount_ro_failure_exits_3_and_never_calls_insmod(self) -> None:
         with robust_tempdir() as tmpdir:

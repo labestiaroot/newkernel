@@ -1,0 +1,80 @@
+Subject: ALSA: pcm: prepare an exact transfer divisor for 32-bit rings
+
+The ALSA read and write loop takes the application pointer modulo
+the ring length under the stream lock. On Cortex-A9 that calls a
+software division helper on every contiguous chunk. Testing for a
+power of two alone penalizes other geometries.
+
+Prepare the kernel's exact reciprocal when setting up the buffer.
+Use it only while the size still matches. Keep normal division for
+other pointer widths or missing setup. Preserve the single pointer
+snapshot, boundary handling, partial transfers and wait behavior.
+
+---
+--- a/include/sound/pcm.h
++++ b/include/sound/pcm.h
+@@ -16,6 +16,7 @@
+ #include <linux/mm.h>
+ #include <linux/bitops.h>
+ #include <linux/pm_qos.h>
++#include <linux/reciprocal_div.h>
+ #include <linux/refcount.h>
+ #include <linux/uio.h>
+ 
+@@ -452,6 +453,11 @@
+ 	/* -- OSS things -- */
+ 	struct snd_pcm_oss_runtime oss;
+ #endif
++#if BITS_PER_LONG == 32
++	/* Exact application offset for the configured ring length. */
++	snd_pcm_uframes_t xfer_buffer_size;
++	struct reciprocal_value xfer_recip;
++#endif
+ };
+ 
+ struct snd_pcm_group {		/* keep linked substreams */
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -834,6 +834,11 @@
+ 	runtime->period_size = params_period_size(params);
+ 	runtime->periods = params_periods(params);
+ 	runtime->buffer_size = params_buffer_size(params);
++#if BITS_PER_LONG == 32
++	runtime->xfer_buffer_size = runtime->buffer_size;
++	if (runtime->buffer_size)
++		runtime->xfer_recip = reciprocal_value(runtime->buffer_size);
++#endif
+ 	runtime->info = params->info;
+ 	runtime->rate_num = params->rate_num;
+ 	runtime->rate_den = params->rate_den;
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -2278,6 +2278,19 @@
+ 	return 0;
+ }
+ 
++static inline snd_pcm_uframes_t pcm_appl_offset(struct snd_pcm_runtime *runtime,
++						 snd_pcm_uframes_t appl_ptr)
++{
++#if BITS_PER_LONG == 32
++	if (likely(runtime->xfer_buffer_size == runtime->buffer_size)) {
++		u32 wraps = reciprocal_divide(appl_ptr, runtime->xfer_recip);
++
++		return appl_ptr - wraps * runtime->buffer_size;
++	}
++#endif
++	return appl_ptr % runtime->buffer_size;
++}
++
+ /* the common loop for read/write data */
+ snd_pcm_sframes_t __snd_pcm_lib_xfer(struct snd_pcm_substream *substream,
+ 				     void *data, bool interleaved,
+@@ -2373,7 +2386,7 @@
+ 		}
+ 		frames = size > avail ? avail : size;
+ 		appl_ptr = READ_ONCE(runtime->control->appl_ptr);
+-		appl_ofs = appl_ptr % runtime->buffer_size;
++		appl_ofs = pcm_appl_offset(runtime, appl_ptr);
+ 		cont = runtime->buffer_size - appl_ofs;
+ 		if (frames > cont)
+ 			frames = cont;
