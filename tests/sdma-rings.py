@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Run SSI ring retirement and reuse from a trusted patched Linux 6.12.120 imx-sdma.c.
 
-Usage: python3 tests/sdma-rings.py [--arm] [--baseline] [--no-sync-slack] PATH/TO/imx-sdma.c
+Usage: python3 tests/sdma-rings.py [--arm] [--baseline] PATH/TO/imx-sdma.c
 Use --baseline for four-period cache trees before configuration-time reservation.
-Add --no-sync-slack for the patch that removes slack only on retained drains.
 The host models time, interrupts, allocation and the virt-dma queues.
 """
 import argparse
@@ -31,7 +30,6 @@ def main():
     parser.add_argument("driver", type=Path)
     parser.add_argument("--arm", action="store_true", help="use arm-linux-gnueabihf-gcc and qemu-arm")
     parser.add_argument("--baseline", action="store_true", help="exercise the original four-period cache")
-    parser.add_argument("--no-sync-slack", action="store_true", help="expect exact synchronous deadlines")
     args = parser.parse_args()
     compiler = ["arm-linux-gnueabihf-gcc", "-static"] if args.arm else ["cc"]
     runner = ["qemu-arm"] if args.arm else []
@@ -53,7 +51,7 @@ def main():
             ("" if args.baseline else section(source, "static void sdma_reserve_ssi_ring(")) +
             section(source, "static int sdma_config("))
         subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        f"-DNO_SYNC_SLACK={int(args.no_sync_slack)}", f"-DBASELINE={int(args.baseline)}",
+                        f"-DBASELINE={int(args.baseline)}",
                         "-I", root,
                         Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
         before = snapshot(root)

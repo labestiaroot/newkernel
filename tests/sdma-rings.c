@@ -8,10 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef NO_SYNC_SLACK
-#define NO_SYNC_SLACK 0
-#endif
-
 #define CHECK(expr) do { \
 	if (!(expr)) { \
 		fprintf(stderr, "SDMA line %d: %s\n", __LINE__, #expr); \
@@ -208,7 +204,7 @@ static void no_take(void)
 
 static int schedule_hrtimeout_range(ktime_t *end, int slack, enum hrtimer_mode mode)
 {
-	CHECK(!ch.vc.lock && slack == (draining && NO_SYNC_SLACK ? 0 : 100 * NSEC_PER_USEC));
+	CHECK(!ch.vc.lock && slack == 0);
 	CHECK(mode == (draining && ssi_local_timer ? HRTIMER_MODE_ABS_PINNED : HRTIMER_MODE_ABS));
 	CHECK(*end == ch.ssi_stopped + 1000 && now < *end);
 	if (draining)
