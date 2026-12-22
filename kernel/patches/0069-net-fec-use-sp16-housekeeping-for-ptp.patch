@@ -1,53 +1,62 @@
-Subject: net: fec: run SP-16 PTP maintenance on housekeeping workers
+Subject: net: fec: run SP-16 PTP maintenance off the audio CPU
 
 A delayed PTP refresh can wake a bound worker on the CPU reserved for
 audio even with an unbound CPU mask. In a five-stream SP-16 guest trace
 this worker ran between two PCM service markers on CPU 3.
 
-Select one stable system queue per device. On SP-16 let the existing
-unbound mask place the callback. Use the original per-CPU pool on
-other machines. Keep every HZ refresh, the clock check, counter read
-and synchronous cancellation. The delayed-work timer can still fire
-on the audio CPU.
+Select one stable system queue and one timer CPU per device. On SP-16
+use the unbound system queue and arm its delayed-work timer on CPU 0
+(a housekeeping CPU; the audio CPU is 3) with queue_delayed_work_on.
+Use the original per-CPU pool and WORK_CPU_UNBOUND elsewhere. Keep
+every HZ refresh, the clock check, counter read and synchronous
+cancellation.
 
 ---
 --- a/drivers/net/ethernet/freescale/fec.h
 +++ b/drivers/net/ethernet/freescale/fec.h
-@@ -657,6 +657,7 @@
+@@ -657,6 +657,8 @@
  	int hwts_rx_en;
  	int hwts_tx_en;
  	struct delayed_work time_keep;
 +	struct workqueue_struct *time_keep_wq;
++	int time_keep_cpu;
  	struct regulator *reg_phy;
  	struct fec_stop_mode_gpr stop_gpr;
  	struct pm_qos_request pm_qos_req;
 --- a/drivers/net/ethernet/freescale/fec_ptp.c
 +++ b/drivers/net/ethernet/freescale/fec_ptp.c
-@@ -690,7 +690,7 @@
+@@ -690,7 +692,8 @@
  	}
  	mutex_unlock(&fep->ptp_clk_mutex);
  
 -	schedule_delayed_work(&fep->time_keep, HZ);
-+	queue_delayed_work(fep->time_keep_wq, &fep->time_keep, HZ);
++	queue_delayed_work_on(fep->time_keep_cpu, fep->time_keep_wq,
++			      &fep->time_keep, HZ);
  }
  
  /* This function checks the pps event and reloads the timer compare counter. */
-@@ -774,6 +774,9 @@
+@@ -774,6 +777,14 @@
  
  	fec_ptp_start_cyclecounter(ndev);
  
-+	/* Keep recurring PTP work on one queue across timer migrations. */
-+	fep->time_keep_wq = of_machine_is_compatible("pioneer,toraiz-sp16") ?
-+		system_unbound_wq : system_percpu_wq;
++	/* Keep recurring PTP work on one queue and its timer off the audio CPU. */
++	if (of_machine_is_compatible("pioneer,toraiz-sp16")) {
++		fep->time_keep_wq = system_unbound_wq;
++		fep->time_keep_cpu = 0;
++	} else {
++		fep->time_keep_wq = system_percpu_wq;
++		fep->time_keep_cpu = WORK_CPU_UNBOUND;
++	}
  	INIT_DELAYED_WORK(&fep->time_keep, fec_time_keep);
  
  	hrtimer_init(&fep->perout_timer, CLOCK_REALTIME, HRTIMER_MODE_REL);
-@@ -799,7 +802,7 @@
+@@ -799,7 +810,8 @@
  		dev_err(&pdev->dev, "ptp_clock_register failed\n");
  	}
  
 -	schedule_delayed_work(&fep->time_keep, HZ);
-+	queue_delayed_work(fep->time_keep_wq, &fep->time_keep, HZ);
++	queue_delayed_work_on(fep->time_keep_cpu, fep->time_keep_wq,
++			      &fep->time_keep, HZ);
  }
  
  void fec_ptp_save_state(struct fec_enet_private *fep)
