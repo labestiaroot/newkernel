@@ -1,12 +1,14 @@
-Subject: dmaengine: imx-sdma: avoid slack during synchronous SSI drains
+Subject: dmaengine: imx-sdma: avoid slack during SSI stop drains
 
-A retained two-period ring has a caller waiting for the confirmed
-stop deadline. Do not offer the timer core an additional 100 us for
-coalescing on this path. Keep the full absolute 1 ms drain, early
-wakeup retry, optional local timer and synchronization with the IRQ.
+The ALSA stop and prepare path reaches sdma_channel_synchronize, which
+flush_work()es the terminate worker, and a retained two-period ring
+then waits in the caller. Both waits cover the same confirmed 1 ms
+drain, so do not offer the timer core an additional 100 us for
+coalescing on either. Keep the full absolute 1 ms drain, early wakeup
+retry, optional local timer and synchronization with the IRQ.
 
-Keep slack on asynchronous worker drains and leave ring retention
-off by default. Other peripherals and unconfirmed stops are unchanged.
+Leave ring retention off by default, other peripherals and unconfirmed
+stops unchanged.
 
 ---
 --- a/drivers/dma/imx-sdma.c
@@ -34,7 +36,7 @@ off by default. Other peripherals and unconfirmed stops are unchanged.
  
  	if (stopped)
 -		sdma_wait_ssi_stop(stopped, HRTIMER_MODE_ABS);
-+		sdma_wait_ssi_stop(stopped, 100 * NSEC_PER_USEC, HRTIMER_MODE_ABS);
++		sdma_wait_ssi_stop(stopped, 0, HRTIMER_MODE_ABS);
  	else
  		usleep_range(1000, 2000);
  
@@ -44,7 +46,7 @@ off by default. Other peripherals and unconfirmed stops are unchanged.
  	 * A local one-shot can avoid a remote timer and cross-CPU wakeup.
 -	 * Keep the worker, interrupt routing and drain interval unchanged.
 +	 * The caller waits here. Request the full 1 ms deadline without
-+	 * the optional coalescing window used by asynchronous workers.
++	 * an added coalescing window; the terminate worker does the same.
  	 */
 -	sdma_wait_ssi_stop(stopped, ssi_local_timer ? HRTIMER_MODE_ABS_PINNED :
 -						     HRTIMER_MODE_ABS);
