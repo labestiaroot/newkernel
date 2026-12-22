@@ -1,0 +1,88 @@
+Subject: ASoC: skip empty delay walks on fixed SP-16 PCM links
+
+A pointer refresh scans the CPU and codec DAIs and then all components
+to find delay callbacks. On the two fixed SP-16 cards without any such
+callbacks those walks always produce zero. Select the pointer wrapper
+at PCM creation, alongside the other operations installed for the link.
+
+Retain the first component pointer lookup on every call. Store zero
+after the provider returns, including XRUN, as the generic path does.
+Keep dynamic links, other cards and any delay provider on that path.
+
+---
+--- a/sound/soc/soc-pcm.c
++++ b/sound/soc/soc-pcm.c
+@@ -13,6 +13,7 @@
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+ #include <linux/delay.h>
++#include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
+@@ -1336,6 +1337,41 @@
+ 	runtime->delay = cpu_delay + codec_delay;
+ 
+ 	return offset;
++}
++
++/* The pointer provider can set delay. Preserve the final zero store. */
++static snd_pcm_uframes_t soc_pcm_pointer_no_delay(struct snd_pcm_substream *substream)
++{
++	snd_pcm_uframes_t offset = snd_soc_pcm_component_pointer(substream);
++
++	substream->runtime->delay = 0;
++	return offset;
++}
++
++static void soc_pcm_set_pointer(struct snd_soc_pcm_runtime *rtd)
++{
++	struct device_node *np = rtd->card->dev->of_node;
++	struct snd_soc_component *component;
++	struct snd_soc_dai *dai;
++	int i;
++
++	rtd->ops.pointer = soc_pcm_pointer;
++
++	/* Only the fixed SP-16 links have been checked for stable ops. */
++	if (!np || rtd->dai_link->dynamic ||
++	    (!of_device_is_compatible(np, "pioneer,toraiz-sp16-main-audio") &&
++	     !of_device_is_compatible(np, "pioneer,toraiz-sp16-io-audio")))
++		return;
++
++	for_each_rtd_dais(rtd, i, dai)
++		if (dai->driver->ops && dai->driver->ops->delay)
++			return;
++
++	for_each_rtd_components(rtd, i, component)
++		if (component->driver->delay)
++			return;
++
++	rtd->ops.pointer = soc_pcm_pointer_no_delay;
+ }
+ 
+ /* connect a FE and BE */
+@@ -3054,6 +3090,7 @@
+ 	}
+ 
+ 	/* ASoC PCM operations */
++	soc_pcm_set_pointer(rtd);
+ 	if (rtd->dai_link->dynamic) {
+ 		rtd->ops.open		= dpcm_fe_dai_open;
+ 		rtd->ops.hw_params	= dpcm_fe_dai_hw_params;
+@@ -3061,7 +3098,6 @@
+ 		rtd->ops.trigger	= dpcm_fe_dai_trigger;
+ 		rtd->ops.hw_free	= dpcm_fe_dai_hw_free;
+ 		rtd->ops.close		= dpcm_fe_dai_close;
+-		rtd->ops.pointer	= soc_pcm_pointer;
+ 	} else {
+ 		rtd->ops.open		= soc_pcm_open;
+ 		rtd->ops.hw_params	= soc_pcm_hw_params;
+@@ -3069,7 +3105,6 @@
+ 		rtd->ops.trigger	= soc_pcm_trigger;
+ 		rtd->ops.hw_free	= soc_pcm_hw_free;
+ 		rtd->ops.close		= soc_pcm_close;
+-		rtd->ops.pointer	= soc_pcm_pointer;
+ 	}
+ 
+ 	for_each_rtd_components(rtd, i, component) {

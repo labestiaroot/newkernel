@@ -441,6 +441,14 @@ class TestWave6ReleaseWorkflowContract(unittest.TestCase):
             self.assertIsInstance(parsed, dict, f"{wf_name} must parse cleanly")
             text = wf_path.read_text(encoding="utf-8")
             self.assertNotIn("docker/setup-buildx-action", text, f"{wf_name} must have zero docker/setup-buildx-action references")
+            if wf_name == "ci-images.yml":
+                img_push = _triggers(parsed).get("push", {})
+                self.assertIsInstance(img_push, dict)
+                self.assertEqual(
+                    img_push.get("branches"),
+                    ["main"],
+                    "ci-images.yml push trigger must be restricted to main to prevent feature branches overwriting :latest",
+                )
 
         # all uses: across ALL workflows remain 40-char SHA pinned
         for wf_path in sorted(WORKFLOWS_DIR.glob("*.yml")):
@@ -538,7 +546,8 @@ FAKE_GH_FIXTURE="$FIXTURE"
 FAKE_GH_LOG="$LOG"
 REPO="$REPO_ARG"
 HEAD_SHA="$HEAD_SHA_ARG"
-export FAKE_GH_FIXTURE FAKE_GH_LOG REPO HEAD_SHA
+ALLOWED_AUTHORS="${6:-}"
+export FAKE_GH_FIXTURE FAKE_GH_LOG REPO HEAD_SHA ALLOWED_AUTHORS
 resolved=$(command -v gh)
 if [ "$resolved" != "$SANDBOX/bin/gh" ]; then
     echo "fake gh is not first on PATH: $resolved" >&2
@@ -601,7 +610,7 @@ exec "$PYTHON" decision.py
         compile(script, "<cd-automerge-inline>", "exec")
         return script
 
-    def _run_decision(self, script: str, *, fixture: dict, repo: str, head_sha: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+    def _run_decision(self, script: str, *, fixture: dict, repo: str, head_sha: str, allowed_authors: str = "") -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
         if not _POSIX.available:
             self.skipTest("POSIX shell (or WSL on Windows) is required to execute the auto-merge logic")
         sandbox = Path(tempfile.mkdtemp(prefix="sp16_cdmerge_"))
@@ -626,6 +635,7 @@ exec "$PYTHON" decision.py
                     _POSIX.to_posix(log_path),
                     repo,
                     head_sha,
+                    allowed_authors,
                 ]
             )
             calls: list[list[str]] = []
@@ -639,13 +649,18 @@ exec "$PYTHON" decision.py
 
     def _pr(self, *, number: int = 42, head_sha: str = "a" * 40, draft: bool = False,
             labels: list[str] | None = None, association: str = "OWNER",
-            head_owner: str = "octo") -> dict:
+            head_owner: str = "octo", head_full_name: str | None = None,
+            author_login: str = "octo") -> dict:
+        head_repo: dict = {"owner": {"login": head_owner}}
+        if head_full_name is not None:
+            head_repo["full_name"] = head_full_name
         return {
             "number": number,
             "draft": draft,
+            "user": {"login": author_login},
             "labels": [{"name": name} for name in (labels or [])],
             "author_association": association,
-            "head": {"sha": head_sha, "repo": {"owner": {"login": head_owner}}},
+            "head": {"sha": head_sha, "repo": head_repo},
         }
 
     def _check_runs(self, runs: list[dict]) -> dict:
@@ -694,6 +709,18 @@ exec "$PYTHON" decision.py
         step = job["steps"][0]
         self.assertEqual(step.get("env", {}).get("REPO"), "${{ github.repository }}")
         self.assertEqual(step.get("env", {}).get("HEAD_SHA"), "${{ github.event.workflow_run.head_sha }}")
+        self.assertIn(
+            "github.event.workflow_run.head_repository.full_name == github.repository",
+            str(job.get("if", "")),
+            "auto-merge job if: must short-circuit fork PRs before starting a runner",
+        )
+        allowed_authors_raw = str(step.get("env", {}).get("ALLOWED_AUTHORS", ""))
+        allowed_authors = {u.strip().lower() for u in allowed_authors_raw.split(",") if u.strip()}
+        self.assertEqual(
+            allowed_authors,
+            {"labestiaroot", "hdslave", "tristantinus", "jpanneton"},
+            f"ALLOWED_AUTHORS must pin the core devteam allowlist: {allowed_authors_raw!r}",
+        )
 
     def test_happy_path_merges_trusted_pr(self) -> None:
         doc = self._load()
@@ -789,6 +816,45 @@ exec "$PYTHON" decision.py
             self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
             self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], f"Fork owner mismatch must not merge: {calls}")
             self.assertIn("does not match", proc.stdout.lower())
+
+        with self.subTest(head_full_name="octo/other-repo"):
+            fixture = {
+                "prs": [self._pr(number=17, head_sha=head_sha, head_owner="octo", head_full_name="octo/other-repo")],
+                "check_runs": self._check_runs([{"name": "lint", "status": "completed", "conclusion": "success"}]),
+            }
+            proc, calls = self._run_decision(script, fixture=fixture, repo="octo/demo", head_sha=head_sha)
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], f"Repo full_name mismatch must not merge: {calls}")
+            self.assertIn("does not match", proc.stdout.lower())
+
+        with self.subTest(unlisted_collaborator="triage-helper"):
+            fixture = {
+                "prs": [self._pr(number=18, head_sha=head_sha, association="COLLABORATOR", author_login="triage-helper", head_full_name="octo/demo")],
+                "check_runs": self._check_runs([{"name": "lint", "status": "completed", "conclusion": "success"}]),
+            }
+            proc, calls = self._run_decision(
+                script, fixture=fixture, repo="octo/demo", head_sha=head_sha,
+                allowed_authors="octo,dev2",
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertEqual([c for c in calls if c[:2] == ["pr", "merge"]], [], f"Author outside ALLOWED_AUTHORS must not merge: {calls}")
+            self.assertIn("not in allowed_authors", proc.stdout.lower())
+
+        with self.subTest(listed_collaborator="dev2"):
+            fixture = {
+                "prs": [self._pr(number=19, head_sha=head_sha, association="COLLABORATOR", author_login="Dev2", head_full_name="octo/demo")],
+                "check_runs": self._check_runs([{"name": "lint", "status": "completed", "conclusion": "success"}]),
+                "merge": {"stdout": "merged", "stderr": "", "rc": 0},
+            }
+            proc, calls = self._run_decision(
+                script, fixture=fixture, repo="octo/demo", head_sha=head_sha,
+                allowed_authors="octo,dev2",
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertEqual(
+                [c for c in calls if c[:2] == ["pr", "merge"]],
+                [["pr", "merge", "19", "--repo", "octo/demo", "--squash", "--delete-branch"]],
+            )
 
     def test_failed_or_in_progress_check_run_refuses_merge(self) -> None:
         doc = self._load()

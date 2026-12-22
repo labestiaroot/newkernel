@@ -1,0 +1,25 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0050] usb: gadget: u_audio: larger PCM buffer for many channels
+
+USB AUDIO OUT streams up to 40 channels of 24-bit audio (120 bytes a
+frame) from the SP-16. u_audio caps the ALSA buffer at 16 pages (64 KiB =
+546 frames, 12 ms) and the period at one page (34 frames), so the writer
+wakes every 0.8 ms and has 12 ms of slack. Allow 64 pages (256 KiB, 49 ms
+at 40 channels) and 4-page periods. Memory is only taken for the stream
+that is opened (the preallocation is a vmalloc'd maximum).
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -23,8 +23,8 @@
+ 
+ #include "u_audio.h"
+ 
+-#define BUFF_SIZE_MAX	(PAGE_SIZE * 16)
+-#define PRD_SIZE_MAX	PAGE_SIZE
++#define BUFF_SIZE_MAX	(PAGE_SIZE * 64)
++#define PRD_SIZE_MAX	(PAGE_SIZE * 4)
+ #define MIN_PERIODS	4
+ 
+ enum {

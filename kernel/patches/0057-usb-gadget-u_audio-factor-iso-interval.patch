@@ -1,0 +1,41 @@
+Subject: usb: gadget: u_audio: factor the IN packet rate for ARM
+
+The gadget endpoints use 1000 or 8000 service slots per second
+divided by a power of two, giving an odd factor of 125 for all
+current intervals. Cancel the power of two from the rate product
+before dividing by the constant 125 times the pitch scale. This
+lets the compiler avoid the variable 64-bit division helper on
+Cortex-A9. Integer floor division composes exactly here.
+
+Keep the original arithmetic for other packet rates. No pitch or
+sample rate is cached, and the fractional calculation is unchanged.
+
+---
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -204,11 +204,23 @@
+ 		 */
+ 		unsigned long long p_interval_mil = uac->p_interval * 1000000ULL;
+ 		unsigned long long frame_mil = uac->p_framesize * p_interval_mil;
++		unsigned int shift = __ffs(uac->p_interval);
+ 
+ 		pitched_rate_mil = (unsigned long long) prm->srate * prm->pitch;
+ 		div_result = pitched_rate_mil;
+-		do_div(div_result, uac->p_interval);
+-		do_div(div_result, 1000000);
++
++		/*
++		 * UAC1 and UAC2 use 125 * 2^n packets per second. Cancel
++		 * the power of two first so the remaining divisor is a
++		 * constant. Keep the full product for the residue below.
++		 */
++		if (likely((uac->p_interval >> shift) == 125)) {
++			div_result >>= shift;
++			do_div(div_result, 125000000);
++		} else {
++			do_div(div_result, uac->p_interval);
++			do_div(div_result, 1000000);
++		}
+ 		frames = (unsigned int) div_result;
+ 
+ 		pr_debug("p_srate %d, pitch %d, interval_mil %llu, frames %d\n",

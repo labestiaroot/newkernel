@@ -55,6 +55,10 @@ static void guest_setup(void)
 	REQUIRE(!memcmp(tag, GUEST_TAG, sizeof(GUEST_TAG)));
 	close(fd);
 	guest_verified = true;
+	if (ICOUNT_SMOKE) {
+		REQUIRE(sysconf(_SC_NPROCESSORS_ONLN) == 4);
+		puts("PCM_CPUS 4");
+	}
 
 	REQUIRE(mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) == 0);
 	CPU_ZERO(&cpus);
@@ -143,23 +147,32 @@ static void open_streams(unsigned int periods)
 	}
 }
 
-static uint64_t timestamp(void)
+static uint64_t clock_ns(clockid_t clock)
 {
 	struct timespec now;
 
-	REQUIRE(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+	REQUIRE(clock_gettime(clock, &now) == 0);
 	return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+static uint64_t timestamp(void)
+{
+	return clock_ns(CLOCK_MONOTONIC);
+}
+
+static void expect_stream(int index, snd_pcm_state_t state)
+{
+	struct snd_pcm_status status = { 0 };
+
+	current = index;
+	REQUIRE(ioctl(pcm[index], SNDRV_PCM_IOCTL_STATUS, &status) == 0);
+	REQUIRE(status.state == state);
 }
 
 static void expect_state(snd_pcm_state_t state)
 {
-	for (int i = 0; i < STREAMS; i++) {
-		struct snd_pcm_status status = { 0 };
-
-		current = i;
-		REQUIRE(ioctl(pcm[i], SNDRV_PCM_IOCTL_STATUS, &status) == 0);
-		REQUIRE(status.state == state);
-	}
+	for (int i = 0; i < STREAMS; i++)
+		expect_stream(i, state);
 }
 
 static void drop_all(void)
@@ -302,6 +315,107 @@ static void end_trace(unsigned int periods)
 	REQUIRE((RING_CACHE && periods == 2) || starts[0] + starts[1] + starts[2] > 0);
 }
 
+struct elapsed {
+	uint64_t wall, thread;
+};
+
+static struct elapsed measure(int fd, unsigned long request)
+{
+	uint64_t cpu = clock_ns(CLOCK_THREAD_CPUTIME_ID);
+	uint64_t start = timestamp();
+
+	if (request) {
+		REQUIRE(ioctl(fd, request) == 0);
+	} else {
+		struct timespec delay = { .tv_nsec = 2100000 };
+
+		REQUIRE(clock_nanosleep(CLOCK_MONOTONIC, 0, &delay, NULL) == 0);
+	}
+	uint64_t wall = timestamp() - start;
+	return (struct elapsed){ wall, clock_ns(CLOCK_THREAD_CPUTIME_ID) - cpu };
+}
+
+struct counters {
+	unsigned int events, retries, hangs;
+};
+
+/* Read only at trial boundaries, never between DROP and PREPARE. */
+static struct counters timer_sample(void)
+{
+	struct counters result = { 0 };
+	FILE *file = fopen("/proc/timer_list", "r");
+	char line[256];
+	int cpu = -1, fields = 0;
+
+	REQUIRE(file);
+	while (fgets(line, sizeof(line), file)) {
+		if (sscanf(line, "cpu: %d", &cpu) == 1 || cpu != CONTROL_CPU)
+			continue;
+		if (sscanf(line, " .nr_events : %u", &result.events) == 1)
+			fields |= 1;
+		if (sscanf(line, " .nr_retries : %u", &result.retries) == 1)
+			fields |= 2;
+		if (sscanf(line, " .nr_hangs : %u", &result.hangs) == 1)
+			fields |= 4;
+	}
+	REQUIRE(feof(file) && fields == 7);
+	fclose(file);
+	return result;
+}
+
+static void capture_gap(void)
+{
+	enum { IMMEDIATE, DELAYED, SLEEP_ONLY, TRIALS, RETURN_CAPTURE = 4 };
+	static struct sample {
+		struct elapsed start, drop, gap, prepare;
+	} samples[TRIALS][RESTARTS];
+	struct counters timer[TRIALS + 1];
+	int fd = pcm[RETURN_CAPTURE];
+
+	/* After the group run, leave four peers open and prepared throughout. */
+	for (int i = 0; i < STREAMS; i++) {
+		current = i;
+		REQUIRE(ioctl(pcm[i], SNDRV_PCM_IOCTL_PREPARE) == 0);
+	}
+	expect_state(SNDRV_PCM_STATE_PREPARED);
+	timer[0] = timer_sample();
+	for (int trial = 0; trial < TRIALS; trial++) {
+		for (round_id = 1; round_id <= RESTARTS; round_id++) {
+			struct sample *s = &samples[trial][round_id - 1];
+
+			if (trial != SLEEP_ONLY) {
+				s->start = measure(fd, SNDRV_PCM_IOCTL_START);
+				expect_stream(RETURN_CAPTURE, SNDRV_PCM_STATE_RUNNING);
+				s->drop = measure(fd, SNDRV_PCM_IOCTL_DROP);
+			}
+			if (trial != IMMEDIATE)
+				s->gap = measure(fd, 0);
+			if (trial != SLEEP_ONLY)
+				s->prepare = measure(fd, SNDRV_PCM_IOCTL_PREPARE);
+			REQUIRE(sched_getcpu() == CONTROL_CPU);
+		}
+		timer[trial + 1] = timer_sample();
+		expect_state(SNDRV_PCM_STATE_PREPARED);
+	}
+
+	/* Keep the console out of all three windows. */
+	for (int trial = 0; trial < TRIALS; trial++) {
+		struct counters a = timer[trial], b = timer[trial + 1];
+
+		REQUIRE(b.events >= a.events && b.retries >= a.retries && b.hangs >= a.hangs);
+		printf("PCM_TIMERS %d %u %u %u END\n", trial, b.events - a.events,
+		       b.retries - a.retries, b.hangs - a.hangs);
+		for (int i = 0; i < RESTARTS; i++) {
+			struct sample *s = &samples[trial][i];
+
+			printf("PCM_GAP %d %d %llu %llu %llu %llu %llu %llu %llu %llu END\n",
+			       trial, i + 1, s->start.wall, s->start.thread, s->drop.wall,
+			       s->drop.thread, s->gap.wall, s->gap.thread, s->prepare.wall,
+			       s->prepare.thread);
+		}
+	}
+}
+
 static void run_stage(unsigned int periods)
 {
 	static uint64_t times[RESTARTS + 1][5];
@@ -316,6 +430,8 @@ static void run_stage(unsigned int periods)
 	if (CHECK_WORK)
 		end_trace(periods);
 	drop_all();
+	if (CAPTURE_GAP)
+		capture_gap();
 	for (int i = STREAMS - 1; i >= 0; i--) {
 		current = i;
 		REQUIRE(close(pcm[i]) == 0);

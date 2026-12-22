@@ -14,7 +14,7 @@ concurrency:
 jobs:
   auto-merge:
     name: Auto-merge qualifying PR
-    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -28,6 +28,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          ALLOWED_AUTHORS: labestiaroot,hdslave,tristantinus,jpanneton
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -39,6 +40,11 @@ jobs:
           repo = os.environ["REPO"]
           head_sha = os.environ["HEAD_SHA"]
           allowed_associations = {"OWNER", "COLLABORATOR", "MEMBER"}
+          allowed_authors = {
+              u.strip().lower()
+              for u in os.environ.get("ALLOWED_AUTHORS", "").split(",")
+              if u.strip()
+          }
           blocked_labels = {"do-not-merge", "hold", "wip"}
 
 
@@ -104,9 +110,20 @@ jobs:
               print(f"PR #{pr_num} authorAssociation '{association}' is not allowed; skipping.")
               raise SystemExit(0)
 
-          head_owner = (((pr.get("head") or {}).get("repo") or {}).get("owner") or {}).get("login", "").lower()
+          author_login = ((pr.get("user") or {}).get("login") or "").lower()
+          if allowed_authors and author_login not in allowed_authors:
+              print(f"PR #{pr_num} author '{author_login}' is not in ALLOWED_AUTHORS; skipping.")
+              raise SystemExit(0)
+
+          head_repo = (pr.get("head") or {}).get("repo") or {}
+          head_owner = ((head_repo.get("owner") or {}).get("login") or "").lower()
           if head_owner != owner:
               print(f"PR #{pr_num} head repository owner '{head_owner}' does not match repository owner '{owner}'; skipping.")
+              raise SystemExit(0)
+
+          head_full_name = (head_repo.get("full_name") or "").lower()
+          if head_full_name and head_full_name != repo.lower():
+              print(f"PR #{pr_num} head repository '{head_full_name}' does not match repository '{repo}'; skipping.")
               raise SystemExit(0)
 
           check_runs = []
