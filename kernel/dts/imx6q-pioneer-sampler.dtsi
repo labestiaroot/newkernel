@@ -202,3 +202,9 @@
 		>;
 	};
 };
+
+/* Feeds a watchdog that the loader armed, and restarts after a panic. */
+&wdog1 {
+	status = "okay";
+	timeout-sec = <60>;
+};

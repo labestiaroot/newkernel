@@ -957,11 +957,6 @@
 	status = "disabled";
 };
 
-&wdog1 {
-	status = "okay";
-	timeout-sec = <60>;
-};
-
 &iomuxc {
 	pinctrl_audmux: audmuxgrp {
 		fsl,pins = <

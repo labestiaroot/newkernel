@@ -169,8 +169,7 @@ python3 stock-kbuild/qemu_djs.py --build-dir "$WORK_DIR/build-kernel-6.12"
 
 The runner first applies the build checks above. It then copies the DJS tree
 to a temporary directory and, in the copy only, enables the `serial0` UART
-without DMA and points `/chosen` at it. It also enables watchdog reset in
-the copy so QEMU can exit. SabreLite boots the zImage on four cores and
+without DMA and points `/chosen` at it. SabreLite boots the zImage on four cores and
 1 GiB with no network or storage. The [diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md)
 checks the kernel, model, online CPUs, mounts, RAM and timer interrupts
 before accepting the smoke pass.

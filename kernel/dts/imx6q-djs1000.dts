@@ -10,10 +10,6 @@
 / {
 	model = "Pioneer DJ DJS-1000";
 	compatible = "pioneer,djs1000", "fsl,imx6q";
-
-	aliases {
-		watchdog0 = &wdog1;
-	};
 };
 
 /*
@@ -96,11 +92,6 @@
 
 &vpu {
 	/delete-property/ power-domains;
-	status = "disabled";
-};
-
-/* Only the temporary QEMU tree needs watchdog reset. */
-&wdog1 {
 	status = "disabled";
 };
 

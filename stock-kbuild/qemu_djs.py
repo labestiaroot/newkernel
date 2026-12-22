@@ -53,11 +53,6 @@ def console_tree(source, copy):
         raise ValueError("serial0 alias does not name a node")
     fdt("fdtput", "-t", "s", str(copy), uart, "status", "okay")
     fdt("fdtput", "-d", str(copy), uart, "dmas", "dma-names")
-    # Linux uses the i.MX watchdog to reset SabreLite on smoke completion.
-    reset = fdt("fdtget", "-t", "s", str(copy), "/aliases", "watchdog0")
-    if not reset.startswith("/") or fdt("fdtget", "-t", "s", str(copy), reset, "status") != "disabled":
-        raise ValueError("expected a disabled watchdog0 for QEMU reset")
-    fdt("fdtput", "-t", "s", str(copy), reset, "status", "okay")
     fdt("fdtput", "-p", "-t", "s", str(copy), "/chosen", "stdout-path", "serial0:115200n8")
 
 
