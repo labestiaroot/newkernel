@@ -2263,8 +2263,12 @@ SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 #ifdef SP16_DJS1000
 	/* With symbol versioning, module loading alone need not match the release. */
 	if (strcmp(utsname()->release, UTS_RELEASE)) {
+		printk(KERN_ERR "kexec_ram: refused, built for " UTS_RELEASE "\n");
 		return -EINVAL;
 	}
+	/* Block both image_path and procfs entry before touching hardware. */
+	printk(KERN_ERR "kexec_ram: DJS preflight only, module loading disabled\n");
+	return -EPERM;
 #endif
 	memset(&g_state, 0, sizeof(g_state));
 	mutex_init(&g_state.lock);
@@ -2361,6 +2365,7 @@ MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("newkernel");
 #ifdef SP16_DJS1000
 MODULE_INFO(sampler_board, "djs1000");
+MODULE_INFO(djs_handoff, "blocked");
 MODULE_DESCRIPTION("DJS-1000 volatile DDR3 RAM kexec loader");
 #else
 MODULE_DESCRIPTION("TORAIZ SP-16 volatile DDR3 RAM kexec loader");
