@@ -41,6 +41,7 @@ struct sdma_engine {
 	bool fw_loaded;
 	struct workqueue_struct *terminate_wq, *ssi_terminate_wq;
 	unsigned char *regs;
+	unsigned long deferred;
 };
 struct list_head { struct sdma_desc *item[2]; unsigned int n; };
 struct virt_dma_desc {
@@ -52,6 +53,8 @@ struct virt_dma_chan {
 	bool lock, cyclic;
 	struct list_head desc_allocated, desc_issued, desc_submitted, desc_completed, desc_terminated;
 };
+#define BIT(n) (1UL << (n))
+#define atomic_andnot(v, p) (*(p) &= ~(v))
 #define module_param(name, type, mode)
 #define MODULE_PARM_DESC(name, desc)
 #include <ring-types.h>
@@ -268,7 +271,10 @@ static void stop(bool retain)
 	unsigned int before = irqs;
 	ktime_t stopped = now;
 
+	engine.deferred = ~0UL;
 	CHECK(!sdma_terminate_all(chan) && !ch.desc && !ch.vc.lock);
+	/* The IRQ thread must not complete what replaces this descriptor. */
+	CHECK(engine.deferred == ~BIT(ch.channel));
 	CHECK(ch.terminate_worker.pending == !retain);
 	CHECK(ch.ring_stopped == (retain ? stopped : 0));
 	if (retain)
