@@ -20,8 +20,10 @@ and stock kernel need:
   outputs must be muted before anything is shut down.
 - **Boot arguments.** The DJS device tree has none, so none are repeated when
   the launcher adds the Ethernet address.
-- **No overrides.** The payload, tool, command line, kernel release, watchdog
-  and `ramoops` overrides are refused.
+- **Watchdog.** The screen is blank during the jump, so the launcher always asks
+  the loader for a 60 second watchdog. A start that stalls resets to stock.
+- **No overrides.** Every `SP16_*` override the launcher knows is refused,
+  including the paths.
 
 `--preflight-only` makes all the checks and changes nothing. Plain launch is
 disabled by `DJS_LAUNCH_APPROVED=0` in the launcher. The environment cannot
@@ -30,7 +32,7 @@ that controllers are idle or authorize a kernel jump. See the
 [handoff constraints](../docs/01-bringup/DJS1000-DIAGNOSTIC.md).
 
 [`panel-mute`](panel-mute/panel-mute.c) is a mute helper for `SP16_MUTE_TOOL`. It
-sends the request, then waits until the panel answers. Build it with
+sends the request, then waits for three valid frames that arrived after it. Build it with
 `make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi-`. It must be
 static, since the stock userland has an older libc. It has not been tried on a
 unit.
@@ -39,5 +41,7 @@ unit.
 - **Unit & Payload Preflight (`launch-kernel.sh`):** Verifies `BOOTMENU_UNIT` is `sp16` or `djs1000` (exit `1`), validates `zImage-dtb` + `kexec_ram.ko` integrity via `openssl dgst -sha256` (exit `2`, never `sha256sum`), stages payloads in a dedicated `128 MiB` `tmpfs` (never `10 MiB` `/tmp`), and supports `--preflight-only` dry runs (exit `0`).
 - **Mute helper.** With `SP16_MUTE_TOOL` set, preflight checks the executable and target without running the helper. Launch checks both again and sends the existing 128-byte request on standard input. The helper receives the target path as its only argument. It must reject an incomplete request and report failure with a nonzero exit code. An invalid helper or target at preflight returns 1. After RAM staging, a failed recheck, helper failure or failed settling delay returns 4 before daemon shutdown. Volatile staging files may remain and the mute state is unknown. The launcher does not bound a hung helper.
 - **Physical isolation.** A helper exit code cannot confirm physical mute. The default path without a helper still skips raw writes to a character device. Neither preflight nor a successful launch qualifies a muted audio trial. That requires independent isolation and mute verification through handoff, abort and return.
-- **Shutdown and read-only remount.** The launcher detaches the log, requests graceful stock shutdown and checks the storage remounts before module loading. A failed remount and unmount, or a remaining writable mount, stops the handoff with exit 3.
+- **Shutdown.** The launcher detaches the log, mutes, then asks the stock software to stop. It waits up to 10 seconds for the stock application to exit and for the panel to be free, and returns 4 otherwise. It then mutes again, so that no other program can send the last request.
+- **Read-only storage.** Every mounted filesystem that can write to storage is remounted read-only or unmounted. One that stays writable, unreadable mounts or active swap stop the handoff with exit 3. The one exception is a busy UBIFS volume on the internal flash. Stock loop-mounts system images from such a volume, which can keep it busy for good. It is synced, and the module stops the flash itself.
+- **Internal flash.** On both units the module suspends the stock NAND driver before the jump. This waits for the running operation and holds back every later one, including UBI's own background writes. The module then checks that the flash DMA has no work left and refuses the handoff otherwise.
 - **Module load.** The launcher uses `insmod` with the staged image and returns exit 4 for a reported module load or staging failure. Keep the script compatible with BusyBox 1.20.2 ash.

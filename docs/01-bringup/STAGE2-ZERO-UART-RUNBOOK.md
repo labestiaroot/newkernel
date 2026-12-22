@@ -142,7 +142,7 @@ Run these mandatory pre-checks **before** arming a Stage 2 watchdog test:
    - Runs `sp16-fb-postcode --query-paddr --pan-reset`.
    - Detaches stdio / `$LOG_RUN` to `/dev/console` (`exec </dev/null >/dev/console 2>&1`).
    - Stops `EP085_Main_R` via `SIGTERM` only (never `SIGSEGV`/`SIGABRT`), plus `run.sh`, `dropbear`, `Xfbdev`, `udevd`, `syslogd`, `klogd`.
-   - Runs `sync` and `mount -o remount,ro` on `/mnt/emmc` and `/media/usb1/sda1`.
+   - Runs `sync` and makes every mounted storage filesystem read-only, including `/mnt/emmc`, `/media/usb1/sda1` and the UBIFS volumes.
    - Offlines `cpu1..cpu3` (`0 > /sys/devices/system/cpu/cpu{1..3}/online`).
    - Loads `kexec_ram.ko` with `wdt_timeout_sec=60` and `ramoops_probe=1`.
 3. **Ordered Pre-Jump Hooks Inside `kexec_ram.ko`:**

@@ -44,11 +44,10 @@ done
 
 SCRIPT_DIR=$(dirname "$0")
 APP_DIR=${BOOTMENU_APP_DIR:-$SCRIPT_DIR}
-BOOTMENU_STICK=${BOOTMENU_STICK:-/media/usb1/sda1}
 STAGE_DIR=${SP16_STAGE_DIR:-/dev/kexec-stage}
-EMMC_DIR=${SP16_EMMC_DIR:-/mnt/emmc}
 PROC_ROOT=${SP16_PROC_ROOT:-/proc}
 SYS_CPU_ROOT=${SP16_SYS_CPU_ROOT:-/sys/devices/system/cpu}
+SYS_BLOCK_ROOT=${SP16_SYS_BLOCK_ROOT:-/sys/block}
 BOOTMENU_TMP_DIR=${SP16_BOOTMENU_TMP_DIR:-/tmp/bootmenu}
 SYS_NET_ROOT=${SP16_SYS_NET_ROOT:-}
 if [ -z "$SYS_NET_ROOT" ]; then
@@ -65,10 +64,9 @@ SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
 
 [ "$APP_DIR" != "/" ] && APP_DIR=${APP_DIR%/}
 [ "$STAGE_DIR" != "/" ] && STAGE_DIR=${STAGE_DIR%/}
-[ "$EMMC_DIR" != "/" ] && EMMC_DIR=${EMMC_DIR%/}
-[ "$BOOTMENU_STICK" != "/" ] && BOOTMENU_STICK=${BOOTMENU_STICK%/}
 [ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
 [ "$SYS_CPU_ROOT" != "/" ] && SYS_CPU_ROOT=${SYS_CPU_ROOT%/}
+[ "$SYS_BLOCK_ROOT" != "/" ] && SYS_BLOCK_ROOT=${SYS_BLOCK_ROOT%/}
 [ "$BOOTMENU_TMP_DIR" != "/" ] && BOOTMENU_TMP_DIR=${BOOTMENU_TMP_DIR%/}
 [ -n "$SYS_NET_ROOT" ] && [ "$SYS_NET_ROOT" != "/" ] && SYS_NET_ROOT=${SYS_NET_ROOT%/}
 
@@ -184,22 +182,104 @@ check_mute_helper() {
     return 0
 }
 
-check_watchdog_passive() {
-    for cwp_fd_dir in "$PROC_ROOT"/[0-9]*/fd; do
-        [ -d "$cwp_fd_dir" ] || continue
-        # shellcheck disable=SC2010
-        if ls -l "$cwp_fd_dir" 2>/dev/null | grep -F '/dev/watch''dog' >/dev/null 2>&1; then
-            echo "launch-kernel: ERROR: open watchdog fd detected in $cwp_fd_dir" >&2
-            return 1
-        fi
-    done
-    return 0
+# A process that has exited but was not collected yet no longer counts.
+process_gone() {
+    [ -d "$1" ] || return 0
+    pg_stat=$(cat "$1/stat" 2>/dev/null) || pg_stat=
+    case "${pg_stat##*) }" in
+        [ZX]*) return 0 ;;
+    esac
+    [ ! -d "$1" ]
 }
 
+# Prints the fd directory of a process that has the device open, never opening
+# it. Returns 1 when no process has it and 2 when a live one cannot be read.
+find_open_fd() {
+    fof_unread=
+    for fof_dir in "$PROC_ROOT"/[0-9]*; do
+        # A file closed during the listing also fails it, so try again.
+        for fof_try in 1 2 3; do
+            fof_rc=0
+            fof_list=$(ls -l "$fof_dir/fd" 2>/dev/null) || fof_rc=1
+            case "$fof_list" in
+                *"$1"*)
+                    printf '%s\n' "$fof_dir/fd"
+                    return 0
+                    ;;
+            esac
+            [ "$fof_rc" -ne 0 ] || break
+            ! process_gone "$fof_dir" || { fof_rc=0; break; }
+        done
+        [ "$fof_rc" -eq 0 ] || fof_unread="$fof_dir/fd"
+    done
+    [ -n "$fof_unread" ] || return 1
+    printf '%s\n' "$fof_unread"
+    return 2
+}
+
+check_watchdog_passive() {
+    cwp_rc=0
+    cwp_fd_dir=$(find_open_fd '/dev/watch''dog') || cwp_rc=$?
+    case "$cwp_rc" in
+        0)
+            echo "launch-kernel: ERROR: open watchdog fd detected in $cwp_fd_dir" >&2
+            return 1
+            ;;
+        1)
+            return 0
+            ;;
+    esac
+    echo "launch-kernel: ERROR: cannot tell who has the watchdog open: $cwp_fd_dir" >&2
+    return 1
+}
+
+# Succeeds only when every process could be read, none is the stock application
+# and none has the panel open.
+stock_stopped() {
+    for ss_dir in "$PROC_ROOT"/[0-9]*; do
+        ! process_gone "$ss_dir" || continue
+        case "$pg_stat" in
+            *"(EP085_Main_R)"*|*"(EP113_Main_R)"*) return 1 ;;
+            "") return 1 ;;
+        esac
+    done
+    ss_rc=0
+    find_open_fd "$SUBUCOM_DEV" >/dev/null || ss_rc=$?
+    [ "$ss_rc" -eq 1 ]
+}
+
+# Requests HardMute and waits at least 12 ms before anything stops the SPI
+# consumers. Helper success alone cannot verify physical isolation.
+request_mute() {
+    if [ -n "$MUTE_TOOL" ]; then
+        check_mute_helper || exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+        if ! "$MUTE_FRAME" | "$MUTE_TOOL" "$SUBUCOM_DEV" >/dev/null 2>&1; then
+            echo "launch-kernel: mute helper failed, refusing handoff" >&2
+            exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+        fi
+        if ! usleep 15000 2>/dev/null && ! sleep 1; then
+            echo "launch-kernel: mute settling delay failed, refusing handoff" >&2
+            exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+        fi
+    elif [ -e "$SUBUCOM_DEV" ]; then
+        if [ -L "$SUBUCOM_DEV" ]; then
+            echo "launch-kernel: symlink rejected at subucom device: $SUBUCOM_DEV" >&2
+            exit "$EXIT_UNIT_GUARD"
+        fi
+        if [ -f "$SUBUCOM_DEV" ] && [ -w "$SUBUCOM_DEV" ]; then
+            "$MUTE_FRAME" > "$SUBUCOM_DEV" 2>/dev/null || true
+            usleep 15000 2>/dev/null || sleep 1
+        elif [ -c "$SUBUCOM_DEV" ]; then
+            echo "launch-kernel: skipping raw subucom write on char device $SUBUCOM_DEV (SPI timer off)"
+        fi
+    fi
+}
+
+# Fails with 1 for "not mounted" and with 2 when the mounts cannot be read.
 is_mounted() {
     im_mp="$1"
     im_mounts="$PROC_ROOT/mounts"
-    [ -r "$im_mounts" ] || return 1
+    [ -r "$im_mounts" ] || return 2
     awk -v mp="$im_mp" '
         $2 == mp { found = 1; exit 0 }
         END { exit(found ? 0 : 1) }
@@ -216,35 +296,65 @@ is_tmpfs_mounted() {
     ' "$itm_mounts"
 }
 
-is_mounted_rw() {
-    imr_mp="$1"
-    imr_mounts="$PROC_ROOT/mounts"
-    [ -r "$imr_mounts" ] || return 0
-    awk -v mp="$imr_mp" '
-        $2 == mp {
-            found = 1
-            seen_rw = 0
-            seen_ro = 0
+# Prints the mount point of every mount that can still write to
+# storage in the unit or on a stick. Filesystems that live in RAM, on the network
+# or never write are left out. Any type not named here counts as storage.
+list_writable_storage() {
+    [ -r "$PROC_ROOT/mounts" ] || return 1
+    awk '
+        BEGIN {
+            split("rootfs tmpfs ramfs devtmpfs devpts proc sysfs debugfs securityfs " \
+                  "configfs usbfs cgroup mqueue fusectl binfmt_misc rpc_pipefs " \
+                  "squashfs cramfs romfs iso9660 nfs nfs4 cifs smbfs", names, " ")
+            for (i in names) harmless[names[i]] = 1
+        }
+        NF < 4 { bad = 1; exit }
+        $3 in harmless { next }
+        {
+            rw = ro = 0
             n = split($4, opts, ",")
             for (i = 1; i <= n; i++) {
-                if (opts[i] == "rw") {
-                    seen_rw = 1
-                } else if (opts[i] == "ro") {
-                    seen_ro = 1
-                }
+                if (opts[i] == "rw") rw = 1
+                if (opts[i] == "ro") ro = 1
             }
-            is_rw = (seen_rw || !seen_ro) ? 1 : 0
+            if (rw || !ro) print $2
+        }
+        END { exit(bad ? 1 : 0) }
+    ' "$PROC_ROOT/mounts"
+}
+
+# Both stock systems run from squashfs images in the ubi11:misc volume and open
+# those files for writing, so the volume can never be remounted or unmounted.
+# Squashfs never writes. This succeeds only for that volume, when every loop
+# device in use is mounted as squashfs and no process has a file open there.
+only_system_images() {
+    osi_loops=
+    for osi_dir in "$SYS_BLOCK_ROOT"/loop[0-9]*; do
+        [ -d "$osi_dir" ] || continue
+        osi_size=$(cat "$osi_dir/size" 2>/dev/null) || return 1
+        [ "$osi_size" != 0 ] || continue
+        osi_loops="$osi_loops ${osi_dir##*/loop}"
+    done
+    [ -n "$osi_loops" ] || return 1
+    awk -v mnt="$1" -v loops="$osi_loops" '
+        {
+            for (i = 7; i <= NF && $i != "-"; i++) ;
+            if (i + 2 > NF) { bad = 1; exit }
+            if ($5 == mnt && $(i + 1) == "ubifs" && $(i + 2) == "ubi11:misc") volume = 1
+            else if ($5 == mnt) bad = 1
+            if ($3 !~ /^7:/) next
+            if ($(i + 1) == "squashfs") image[substr($3, 3)] = 1
+            else bad = 1
         }
         END {
-            if (!found) {
-                exit 1
-            }
-            exit(is_rw ? 0 : 1)
+            n = split(loops, used, " ")
+            for (i = 1; i <= n; i++) if (!(used[i] in image)) bad = 1
+            exit(volume && !bad ? 0 : 1)
         }
-    ' "$imr_mounts"
-    imr_rc=$?
-    [ "$imr_rc" -eq 1 ] && return 1
-    return 0
+    ' "$PROC_ROOT/self/mountinfo" 2>/dev/null || return 1
+    osi_rc=0
+    find_open_fd " -> ${1%/}/" >/dev/null || osi_rc=$?
+    [ "$osi_rc" -eq 1 ]
 }
 
 has_traversal() {
@@ -330,7 +440,9 @@ case "${BOOTMENU_UNIT:-}" in
         fi
         if [ "$SKIP_UNAME_CHECK" != 0 ] ||
            [ -n "${SP16_UNAME_R:-}${SP16_IMAGE_NAME:-}${SP16_FB_TOOL:-}$CMDLINE$MUTE_TOOL" ] ||
-           [ "$WDT_TIMEOUT_SEC" != 0 ] || [ "$RAMOOPS_PROBE" != 0 ] || [ -L "$APP_DIR" ]; then
+           [ -n "${SP16_STAGE_DIR:-}${SP16_PROC_ROOT:-}${SP16_SYS_CPU_ROOT:-}" ] ||
+           [ -n "${SP16_SYS_BLOCK_ROOT:-}${SP16_BOOTMENU_TMP_DIR:-}${SP16_SYS_NET_ROOT:-}${SP16_CONSOLE_DEV:-}${SP16_SUBUCOM_DEV:-}" ] ||
+           [ -n "${SP16_WDT_TIMEOUT_SEC:-}" ] || [ "$RAMOOPS_PROBE" != 0 ] || [ -L "$APP_DIR" ]; then
             echo "launch-kernel: DJS accepts no overrides" >&2
             exit "$EXIT_UNIT_GUARD"
         fi
@@ -341,6 +453,9 @@ case "${BOOTMENU_UNIT:-}" in
         # Without a helper the launcher skips the request on a real panel device.
         MUTE_TOOL="$APP_DIR/panel-mute"
         MUTE_FRAME=emit_djs_mute_frame
+        # The loader blanks the screen, so a stalled start shows nothing.
+        # The watchdog then resets the unit to stock.
+        WDT_TIMEOUT_SEC=60
         ;;
     *)
         echo "launch-kernel: unsupported BOOTMENU_UNIT='${BOOTMENU_UNIT:-}' (expected sp16 or djs1000)" >&2
@@ -389,7 +504,7 @@ case "$RAMOOPS_PROBE" in
         ;;
 esac
 
-for guard_path in "$APP_DIR" "$STAGE_DIR" "$FB_TOOL" "$CONSOLE_DEV" "$EMMC_DIR" "$BOOTMENU_STICK" "$SUBUCOM_DEV" "$PROC_ROOT" "$SYS_CPU_ROOT" "$BOOTMENU_TMP_DIR" "$SYS_NET_ROOT"; do
+for guard_path in "$APP_DIR" "$STAGE_DIR" "$FB_TOOL" "$CONSOLE_DEV" "$SUBUCOM_DEV" "$PROC_ROOT" "$SYS_CPU_ROOT" "$SYS_BLOCK_ROOT" "$BOOTMENU_TMP_DIR" "$SYS_NET_ROOT"; do
     [ -n "$guard_path" ] || continue
     if has_traversal "$guard_path" || is_forbidden_device_path "$guard_path"; then
         echo "launch-kernel: forbidden or traversal path rejected: $guard_path" >&2
@@ -485,22 +600,34 @@ if [ -L "$STAGE_DIR" ]; then
     echo "launch-kernel: symlink rejected at stage dir: $STAGE_DIR" >&2
     exit "$EXIT_MISSING_PAYLOAD"
 fi
+if [ ! -r "$PROC_ROOT/mounts" ]; then
+    echo "launch-kernel: unreadable $PROC_ROOT/mounts; refusing unsafe launch" >&2
+    exit "$EXIT_RO_REMOUNT_FAIL"
+fi
 if ! mkdir -p "$STAGE_DIR"; then
     echo "launch-kernel: failed to create stage dir: $STAGE_DIR" >&2
     exit "$EXIT_INSMOD_OR_STAGE_FAIL"
 fi
 
-if is_mounted "$STAGE_DIR"; then
-    if ! is_tmpfs_mounted "$STAGE_DIR"; then
-        echo "launch-kernel: stage dir is mounted non-tmpfs: $STAGE_DIR" >&2
+is_mounted "$STAGE_DIR"
+case $? in
+    0)
+        if ! is_tmpfs_mounted "$STAGE_DIR"; then
+            echo "launch-kernel: stage dir is mounted non-tmpfs: $STAGE_DIR" >&2
+            exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+        fi
+        ;;
+    1)
+        if ! mount -t tmpfs -o size=128m,mode=0755 tmpfs "$STAGE_DIR"; then
+            echo "launch-kernel: failed to mount tmpfs at $STAGE_DIR" >&2
+            exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+        fi
+        ;;
+    *)
+        echo "launch-kernel: cannot tell whether $STAGE_DIR is mounted" >&2
         exit "$EXIT_INSMOD_OR_STAGE_FAIL"
-    fi
-else
-    if ! mount -t tmpfs -o size=128m,mode=0755 tmpfs "$STAGE_DIR"; then
-        echo "launch-kernel: failed to mount tmpfs at $STAGE_DIR" >&2
-        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
-    fi
-fi
+        ;;
+esac
 
 if ! cp "$KO_FILE" "$STAGE_DIR/kexec_ram.ko"; then
     echo "launch-kernel: failed to stage kexec_ram.ko" >&2
@@ -596,30 +723,8 @@ if [ -d /proc/self/fd ]; then
 fi
 exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- || true
 
-# 7a. Request HardMute and wait at least 12 ms before stopping SPI
-# consumers. Helper success alone cannot verify physical isolation.
-if [ -n "$MUTE_TOOL" ]; then
-    check_mute_helper || exit "$EXIT_INSMOD_OR_STAGE_FAIL"
-    if ! "$MUTE_FRAME" | "$MUTE_TOOL" "$SUBUCOM_DEV" >/dev/null 2>&1; then
-        echo "launch-kernel: mute helper failed, refusing handoff" >&2
-        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
-    fi
-    if ! usleep 15000 2>/dev/null && ! sleep 1; then
-        echo "launch-kernel: mute settling delay failed, refusing handoff" >&2
-        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
-    fi
-elif [ -e "$SUBUCOM_DEV" ]; then
-    if [ -L "$SUBUCOM_DEV" ]; then
-        echo "launch-kernel: symlink rejected at subucom device: $SUBUCOM_DEV" >&2
-        exit "$EXIT_UNIT_GUARD"
-    fi
-    if [ -f "$SUBUCOM_DEV" ] && [ -w "$SUBUCOM_DEV" ]; then
-        "$MUTE_FRAME" > "$SUBUCOM_DEV" 2>/dev/null || true
-        usleep 15000 2>/dev/null || sleep 1
-    elif [ -c "$SUBUCOM_DEV" ]; then
-        echo "launch-kernel: skipping raw subucom write on char device $SUBUCOM_DEV (SPI timer off)"
-    fi
-fi
+# 7a. Mute before the stock software stops
+request_mute
 
 # Ignore TERM/HUP from parent bootmenu/run.sh exit traps during daemon teardown
 trap '' TERM HUP
@@ -639,39 +744,66 @@ for proc in bootmenu run.sh dropbear Xfbdev udevd; do
     killall -KILL "$proc" 2>/dev/null || true
 done
 
+# The stock application may take a while to exit, and may still talk to the
+# panel. Only a request sent once nothing else can send is the last one.
+tries=10
+until stock_stopped; do
+    if [ "$tries" -eq 0 ]; then
+        echo "launch-kernel: the stock software still runs or cannot be checked, refusing handoff" >&2
+        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+    fi
+    tries=$((tries - 1))
+    sleep 1
+done
+request_mute
+
 # 7c. Quiesce stock eth0 before kexec handoff
 if [ -n "$SYS_NET_ROOT" ] && [ -d "$SYS_NET_ROOT/eth0" ]; then
     ifconfig eth0 down 2>/dev/null || ip link set eth0 down 2>/dev/null || true
 fi
 
-# 8. Sync & remount storage read-only BEFORE insmod (fail-closed if mounts unreadable)
+# 8. Make all storage read-only BEFORE insmod (fail-closed if mounts unreadable)
 sync
-if [ ! -r "$PROC_ROOT/mounts" ]; then
+# Both stock kernels have swap support, so the table is always there. Its first
+# line is a header.
+if ! awk '
+    NR == 1 && $1 == "Filename" { header = 1; next }
+    { bad = 1 }
+    END { exit(header && !bad ? 0 : 1) }
+' "$PROC_ROOT/swaps" 2>/dev/null; then
+    echo "launch-kernel: swap is in use or cannot be checked" >&2
+    exit "$EXIT_RO_REMOUNT_FAIL"
+fi
+if ! writable=$(list_writable_storage); then
     echo "launch-kernel: unreadable $PROC_ROOT/mounts; refusing unsafe launch" >&2
     exit "$EXIT_RO_REMOUNT_FAIL"
 fi
-for mnt in "$EMMC_DIR" "$BOOTMENU_STICK"; do
+cd / 2>/dev/null || true
+while read -r mnt; do
     [ -n "$mnt" ] || continue
-    [ "$mnt" != "/" ] && mnt=${mnt%/}
-    if is_mounted "$mnt"; then
-        cur_pwd=$(pwd 2>/dev/null || true)
-        case "$cur_pwd" in
-            "$mnt"|"$mnt"/*)
-                cd / 2>/dev/null || true
-                ;;
-        esac
-        if ! mount -o remount,ro "$mnt" 2>/dev/null; then
-            if ! umount "$mnt" 2>/dev/null; then
-                echo "launch-kernel: failed to remount RO or unmount $mnt" >&2
-                exit "$EXIT_RO_REMOUNT_FAIL"
-            fi
-        fi
-        if is_mounted_rw "$mnt"; then
-            echo "launch-kernel: mount point still rw after remount,ro: $mnt" >&2
-            exit "$EXIT_RO_REMOUNT_FAIL"
-        fi
+    if ! mount -o remount,ro "$mnt" 2>/dev/null </dev/null &&
+       ! umount "$mnt" 2>/dev/null </dev/null && ! only_system_images "$mnt"; then
+        echo "launch-kernel: failed to remount RO or unmount $mnt" >&2
+        exit "$EXIT_RO_REMOUNT_FAIL"
     fi
-done
+done <<EOF
+$writable
+EOF
+sync
+if ! writable=$(list_writable_storage); then
+    echo "launch-kernel: unreadable $PROC_ROOT/mounts; refusing unsafe launch" >&2
+    exit "$EXIT_RO_REMOUNT_FAIL"
+fi
+while read -r mnt; do
+    [ -n "$mnt" ] || continue
+    if ! only_system_images "$mnt"; then
+        echo "launch-kernel: mount point still rw after remount,ro: $mnt" >&2
+        exit "$EXIT_RO_REMOUNT_FAIL"
+    fi
+    echo "launch-kernel: $mnt only holds the running system images"
+done <<EOF
+$writable
+EOF
 
 # 9. Offline secondary CPUs (cpu1..cpu3) & load kexec_ram.ko
 for cpu_num in 1 2 3; do
