@@ -186,6 +186,6 @@ Peripherals, with the second tree:
 8. Ethernet traffic, the MAC address and a cable replug.
 9. USB-A devices, the USB-B hub, hotplug and DIN MIDI.
 
-The boot stops after the Stage 3 result on a DJS. It starts no shell, network
-or app, so checks 6 to 9 also need a DJS bring-up environment that does not
-exist yet.
+Without an app to start, the boot stops after the Stage 3 result. Checks 6 to 9
+need a bundle built with `--tree peripherals` and an app started with
+[`--app`](../../bootmenu-app/README.md#starting-an-app).

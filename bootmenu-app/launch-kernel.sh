@@ -14,14 +14,16 @@ EXIT_INSMOD_OR_STAGE_FAIL=4
 DJS_LAUNCH_APPROVED=0
 
 PREFLIGHT_ONLY=0
+START_APP=""
 
 show_help() {
     printf '%s\n' \
-        "Usage: launch-kernel.sh [--preflight-only] [--help]" \
+        "Usage: launch-kernel.sh [--preflight-only] [--app ID] [--help]" \
         "" \
         "Options:" \
         "  --preflight-only   Validate unit, kernel, payloads, SHA-256, and passive" \
         "                     watchdog state without mounting, killing, or insmod." \
+        "  --app ID           Start apps/ID of the session folder on Linux 6.12." \
         "  --help             Show this help message and exit 0."
 }
 
@@ -29,6 +31,20 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --preflight-only)
             PREFLIGHT_ONLY=1
+            ;;
+        --app)
+            shift
+            case "${1:-}" in
+                ""|*[!a-z0-9_-]*)
+                    echo "launch-kernel: --app needs an app id" >&2
+                    exit "$EXIT_UNIT_GUARD"
+                    ;;
+            esac
+            if [ "${#1}" -gt 32 ]; then
+                echo "launch-kernel: an app id has at most 32 characters" >&2
+                exit "$EXIT_UNIT_GUARD"
+            fi
+            START_APP=$1
             ;;
         --help)
             show_help
@@ -501,12 +517,37 @@ check_board_tree() {
     '
 }
 
+# Name the volume and folder that hold the session, as the app start finds them.
+app_start_args() {
+    session=$(cd -P "${BOOTMENU_STICK:-/nonexistent}" 2>/dev/null && pwd -P) || return 1
+    [ -f "$session/apps/$START_APP/app.ini" ] || return 1
+    awk -v session="$session" -v app="$START_APP" '
+        {
+            at = $2 == "/" ? "/" : $2 "/"
+            # The last mount on a path hides the earlier ones.
+            if (index(session "/", at) == 1 && length(at) >= best) {
+                best = length(at)
+                device = $1
+            }
+        }
+        END {
+            if (device ~ /^\/dev\/sd[a-z]1?$/) source = "usb"
+            else if (device == "/dev/mmcblk0p1") source = "emmc"
+            else exit 1
+            folder = substr(session, best + 1)
+            if (folder ~ /[^A-Za-z0-9._\/-]/ || folder ~ /\.\./) exit 1
+            printf "panic=10 sp16_app=%s sp16_source=%s sp16_folder=%s sp16_contract=0.2\n", app, source, folder
+        }
+    ' "$PROC_ROOT/mounts"
+}
+
 # 1. Unit & kernel guard (zero disk mutations prior to this check)
+RT_BOOTARGS="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2"
 case "${BOOTMENU_UNIT:-}" in
     sp16)
         BOARD_ID=pioneer,toraiz-sp16
         # Match /chosen when adding runtime arguments to an otherwise empty command line.
-        DEFAULT_BOOTARGS="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2"
+        DEFAULT_BOOTARGS=$RT_BOOTARGS
         MUTE_FRAME=emit_tx102_mute_frame
         ;;
     djs1000)
@@ -525,8 +566,8 @@ case "${BOOTMENU_UNIT:-}" in
         APP_DIR="$APP_DIR/djs1000"
         BOARD_ID=pioneer,djs1000
         IMAGE_NAME=zImage-djs1000-dtb
-        # The DJS tree has no bootargs.
-        DEFAULT_BOOTARGS=""
+        # The DJS tree has no bootargs. Only an app needs the audio core set aside.
+        DEFAULT_BOOTARGS=${START_APP:+$RT_BOOTARGS}
         # Without a helper the launcher skips the request on a real panel device.
         MUTE_TOOL="$APP_DIR/panel-mute"
         MUTE_FRAME=emit_djs_mute_frame
@@ -539,6 +580,29 @@ case "${BOOTMENU_UNIT:-}" in
         exit "$EXIT_UNIT_GUARD"
         ;;
 esac
+if [ -n "$START_APP" ]; then
+    case " $CMDLINE " in
+        *" sp16_app="*)
+            echo "launch-kernel: SP16_CMDLINE already names an app" >&2
+            exit "$EXIT_UNIT_GUARD"
+            ;;
+    esac
+    if ! app_args=$(app_start_args); then
+        echo "launch-kernel: cannot find apps/$START_APP on the stick or the internal volume" >&2
+        exit "$EXIT_MISSING_PAYLOAD"
+    fi
+    # Linux 6.12 opens the first USB disk, so there must be no other one.
+    set -- "$SYS_BLOCK_ROOT"/sd*
+    case "$app_args" in
+        *" sp16_source=usb "*)
+            if [ "$#" -gt 1 ]; then
+                echo "launch-kernel: leave only one USB stick in the unit" >&2
+                exit "$EXIT_MISSING_PAYLOAD"
+            fi
+            ;;
+    esac
+    CMDLINE="${CMDLINE:-$DEFAULT_BOOTARGS} $app_args"
+fi
 # From here on APP_DIR is the unit's own bundle.
 FB_TOOL=${SP16_FB_TOOL:-$APP_DIR/sp16-fb-postcode}
 

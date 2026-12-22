@@ -89,7 +89,7 @@ def boot(paths, dtb, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--build-dir", type=Path, required=True, help="ARM kernel output directory")
-    parser.add_argument("--timeout", type=int, default=120, help="seconds before QEMU is stopped")
+    parser.add_argument("--timeout", type=int, default=300, help="seconds before QEMU is stopped")
     add_tree_argument(parser)
     args = parser.parse_args()
     try:
