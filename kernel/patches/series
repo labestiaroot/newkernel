@@ -62,6 +62,8 @@
 0054-alsa-pcm-prepare-transfer-divisor.patch
 0076-alsa-pcm-report-post-refresh-status.patch
 0071-alsa-pcm-propagate-drain-start-failures.patch
+0077-dma-imx-sdma-balance-channel-release.patch
+0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
