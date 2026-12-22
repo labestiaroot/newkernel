@@ -4,7 +4,9 @@
 # line carries sp16_app=. Order:
 #   1 watchdog keeper (started by /init before this; checked here)
 #   2 storage (eMMC FAT or stick, read-write) so the splash can be read; splash
-#   3 network: DHCP first, else sp16_ip=, else link-local; test-device services
+#   3 network, in the background (the app does not wait for DHCP): sp16_ip=
+#     at once when the command line carries one, then DHCP; no lease: sp16_ip=,
+#     else link-local; then the test-device services
 #   4 apps/<id>/app.ini
 #   5 the app, with the contract environment
 #   6 after 10 s running: k612.boots = 0
@@ -88,6 +90,9 @@ MNT_DEV=""
 PHASE=start
 APP_PID=""
 NET_DONE=0
+NET_BG=0           # 1: net_up runs as a background job (no fb0 band from it)
+NET_PID=""         # that job
+EARLY_CIDR=""      # sp16_ip= put on eth0 before the app (net_early)
 FINISHING=0
 DEADLINE_ARMED=0
 APP_STUCK=0
@@ -422,10 +427,20 @@ finish() {
         fb_black "normal finish: no splash again"
     fi
     if [ "$f_hold" = 1 ] && [ "$IS_DEV" = 1 ]; then
-        [ "$NET_DONE" = 1 ] || net_up
+        if [ -n "$NET_PID" ] && kill -0 "$NET_PID" 2>/dev/null; then
+            wait "$NET_PID" 2>/dev/null
+        elif [ -z "$NET_PID" ] && [ "$NET_DONE" != 1 ]; then
+            net_up
+        fi
         band err    # again: net_up's ssh band 5 shares the bottom rows
         log "test device: holding 120 s for a look over the network before the restart"
         [ "$SANDBOX" = 1 ] || sleep 120
+    fi
+    # the network job, if it is still running, must not hold the volume (its
+    # log lines, the session's ssh keys) while it goes read-only
+    if [ -n "$NET_PID" ] && kill -0 "$NET_PID" 2>/dev/null; then
+        kill "$NET_PID" 2>/dev/null
+        log "network job $NET_PID stopped before the read-only step"
     fi
     # from here on a hang (sync, remount, flush) still ends in a reset
     arm_deadline "finish"
@@ -505,6 +520,23 @@ open_session_log() {
 }
 
 # ---- 3. network -------------------------------------------------------------
+# sp16_ip= as the first address, before DHCP: the launcher passes the address
+# the unit had a moment ago, so the app finds eth0 addressed at its start even
+# though DHCP runs in the background (a lease replaces it: the udhcpc script
+# flushes first). Nothing to do without a valid sp16_ip=.
+net_early() {
+    [ -n "$CMD_IP" ] || return 0
+    case "$CMD_IP" in */*) ne_cidr=$CMD_IP ;; *) ne_cidr=$CMD_IP/16 ;; esac
+    sp16_valid_cidr "$ne_cidr" || return 0
+    if [ "$SANDBOX" = 1 ]; then log "sandbox: would add sp16_ip= to eth0 before DHCP"; return 0; fi
+    "$IP_CMD" link set lo up 2>/dev/null
+    "$IP_CMD" link set eth0 up 2>/dev/null
+    "$IP_CMD" addr flush dev eth0 2>/dev/null
+    if "$IP_CMD" addr add "$ne_cidr" dev eth0 2>/dev/null; then
+        EARLY_CIDR=$ne_cidr     # sp16-udhcpc.sh keeps it on its first deconfig
+        log "SP16_K612_NET_EARLY: eth0 by sp16_ip until DHCP answers"
+    fi
+}
 net_up() {
     NET_DONE=1
     if [ "$SANDBOX" = 1 ]; then
@@ -526,7 +558,7 @@ net_up() {
     nu_how=""
     if [ "$nu_c" = 1 ] && command -v udhcpc >/dev/null 2>&1 && [ -x "$UDHCPC_SCRIPT" ]; then
         # -n: give up after 3 tries; with a lease it goes to the background and renews
-        if udhcpc -i eth0 -n -t 3 -T 2 -p "$RUN/udhcpc.pid" -s "$UDHCPC_SCRIPT" >> "$INIT_LOG" 2>&1; then
+        if SP16_EARLY_CIDR=$EARLY_CIDR udhcpc -i eth0 -n -t 3 -T 2 -p "$RUN/udhcpc.pid" -s "$UDHCPC_SCRIPT" >> "$INIT_LOG" 2>&1; then
             nu_how=dhcp
         fi
     fi
@@ -581,7 +613,9 @@ start_ssh() {
     # RAM-only host key (-R); keys only (-s -g); no forwarding (-j -k)
     if "$DROPBEAR_BIN" -R -s -g -j -k; then
         log "SP16_K612_SSH: dropbear on port 22"
-        band 5
+        # not from the background job: the app may already own the screen, and
+        # a band on fb0 would come back when a KMS app exits
+        [ "${NET_BG:-0}" = 1 ] || band 5
     else
         log "dropbear failed to start"
     fi
@@ -675,9 +709,14 @@ fi
 display_release "after the splash step"
 band 4
 
-# ---- 3. network and the test-device services --------------------------------
-net_up
-add_session_keys
+# ---- 3. network and the test-device services (background) ------------------
+# add_session_keys stays after start_ssh (which empties authorized_keys first),
+# so both run in the same background job, in that order
+net_early
+NET_BG=1
+( net_up; add_session_keys ) < /dev/null &
+NET_PID=$!
+log "SP16_K612_NET_BG: DHCP and the test-device services in the background"
 status network
 
 # ---- 4. app.ini --------------------------------------------------------------

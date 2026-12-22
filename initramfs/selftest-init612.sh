@@ -165,6 +165,10 @@ check "happy: http cgi staged" yes "$([ -x "$C/run/www/cgi-bin/status" ] && echo
 check "happy: no tmp files left" "" "$(find "$C/vol" -name '*.tmp')"
 check "happy: sysrq b written (fake /proc)" b "$(cat "$C/proc/sysrq-trigger" 2>/dev/null)"
 check "happy: cache flush before the restart" "fsync $C/vol|reboot" "$(grep -E '^(fsync|reboot)' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
+check "happy: the app start does not wait for the network (background job logged before APP_START)" yes \
+    "$(awk '/SP16_K612_NET_BG/ { b = NR } /SP16_K612_APP_START/ { a = NR } END { print (b && a && b < a) ? "yes" : "no" }' "$C/out.log")"
+check "happy: session ssh keys added after dropbear (same background job)" yes \
+    "$(awk '/SP16_K612_SSH:/ { d = NR } /session ssh keys added|the session.s ssh keys|no ssh\/authorized_keys/ { k = NR } END { print (d && k && d < k) ? "yes" : "no" }' "$C/out.log")"
 for m in SP16_K612_INIT SP16_K612_APPINI SP16_K612_APP_START SP16_K612_BOOTS_RESET SP16_K612_APP_EXIT SP16_K612_NEXT SP16_K612_RESTART SP16_K612_SYSRQ_B SP16_K612_REBOOT_F; do
     grep -q "$m" "$C/out.log" && ok || bad "happy: marker $m missing"
 done
@@ -227,7 +231,9 @@ printf 'name=Demo\nexe=quit\nkernel=6.12\n' > "$S/apps/demo/app.ini"
 printf '#!/bin/sh\nexit 0\n' > "$S/apps/demo/quit"; chmod 755 "$S/apps/demo/quit"
 rc=$(run_case)
 check "devquiet: exit" 0 "$rc"
-check "devquiet: progress bands 4 and 5 while starting" "4|5" "$(sed -n 's/^--band \([0-9a-z]*\) .*/\1/p' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
+# band 5 (ssh up) is not painted: the network runs in the background and the
+# app may already own the screen (a band on fb0 comes back when a KMS app exits)
+check "devquiet: progress band 4 only while starting (no band from the background network)" "4" "$(sed -n 's/^--band \([0-9a-z]*\) .*/\1/p' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
 check "devquiet: no red band after a normal quit" no "$(grep -q -- '--band err' "$C/calls.log" && echo yes || echo no)"
 check "devquiet: fb0 black" yes "$(fb_black "$C/fb0" && echo yes)"
 check "devquiet: not a failure" no "$(grep -q SP16_K612_APP_FAILED "$C/out.log" && echo yes || echo no)"
@@ -451,6 +457,23 @@ CEOF
 else
     echo "note: no C compiler ($CC): sp16-splash / sp16-wdog checks skipped"
 fi
+
+# the udhcpc event script: its first deconfig keeps the init's early address
+# (sp16_ip= on eth0 before the app), flushes anything else; bound replaces it
+U=$(mktemp -d)
+printf '#!/bin/sh\necho "ip $*" >> "$U_LOG"\n[ "$1 $2 $3" = "-4 addr show" ] && cat "$U_SHOW" 2>/dev/null\nexit 0\n' > "$U/ip"
+chmod 755 "$U/ip"
+udh() { env U_LOG="$U/log" U_SHOW="$U/show" SP16_IP_CMD="$U/ip" interface=eth0 "$@" sh "$HERE/sp16-udhcpc.sh" deconfig > /dev/null 2>&1; }
+echo "    inet 192.0.2.7/24 brd 192.0.2.255 scope global eth0" > "$U/show"
+: > "$U/log"; udh SP16_EARLY_CIDR=192.0.2.7/24
+check "udhcpc deconfig: the early address is kept (no flush)" no "$(grep -q 'addr flush' "$U/log" && echo yes || echo no)"
+: > "$U/log"; udh SP16_EARLY_CIDR=198.51.100.9/24
+check "udhcpc deconfig: another address is flushed" yes "$(grep -q 'addr flush dev eth0' "$U/log" && echo yes || echo no)"
+: > "$U/log"; udh SP16_EARLY_CIDR=
+check "udhcpc deconfig: no early address: flushed as before" yes "$(grep -q 'addr flush dev eth0' "$U/log" && echo yes || echo no)"
+: > "$U/log"; env U_LOG="$U/log" SP16_IP_CMD="$U/ip" interface=eth0 ip=192.0.2.8 mask=24 SP16_EARLY_CIDR=192.0.2.7/24 sh "$HERE/sp16-udhcpc.sh" bound > /dev/null 2>&1
+check "udhcpc bound: the lease replaces the early address" "ip addr flush dev eth0|ip addr add 192.0.2.8/24 dev eth0" "$(head -n 2 "$U/log" | tr '\n' '|' | sed 's/|$//')"
+rm -r "$U"
 
 echo "selftest-init612: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
