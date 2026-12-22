@@ -1,0 +1,30 @@
+Subject: ALSA: pcm: stop a transfer if the initial pointer update fails
+
+The hardware pointer refresh can stop a running stream with an XRUN.
+Ignoring that error sends the transfer into the availability loop
+after the stop wakeup. With no available frames this can yield EAGAIN
+or sleep waiting for a stream that already stopped. With frames left
+it can copy stale capture data before the next state check.
+
+Return the original error through the normal unlock path. No frames
+have transferred yet, so clear twake without waiting, touching the
+buffer or advancing the application pointer.
+
+---
+diff --git a/sound/core/pcm_lib.c b/sound/core/pcm_lib.c
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -2377,8 +2377,11 @@
+ 		goto _end_unlock;
+ 
+ 	runtime->twake = runtime->control->avail_min ? : 1;
+-	if (runtime->state == SNDRV_PCM_STATE_RUNNING)
+-		snd_pcm_update_hw_ptr(substream);
++	if (runtime->state == SNDRV_PCM_STATE_RUNNING) {
++		err = snd_pcm_update_hw_ptr(substream);
++		if (err < 0)
++			goto _end_unlock;
++	}
+ 
+ 	/*
+ 	 * If size < start_threshold, wait indefinitely. Another

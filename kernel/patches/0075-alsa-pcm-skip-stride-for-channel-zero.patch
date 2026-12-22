@@ -1,0 +1,29 @@
+Subject: ALSA: pcm: skip the plane stride calculation for channel zero
+
+Interleaved transfers always pass channel zero with a byte offset.
+The default read, write and silence helpers still call __aeabi_uidiv
+on ARM to compute a plane stride that is multiplied by zero.
+
+Skip the stride calculation for that case. Other channels retain
+the same integer division before multiplication, including for
+buffers with a partial channel stride. Driver callbacks are unchanged.
+
+---
+diff --git a/sound/core/pcm_lib.c b/sound/core/pcm_lib.c
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -2086,8 +2086,12 @@
+ static void *get_dma_ptr(struct snd_pcm_runtime *runtime,
+ 			   int channel, unsigned long hwoff)
+ {
+-	return runtime->dma_area + hwoff +
+-		channel * (runtime->dma_bytes / runtime->channels);
++	void *ptr = runtime->dma_area + hwoff;
++
++	/* Interleaved transfers and the first plane have no channel offset. */
++	if (unlikely(channel))
++		ptr += channel * (runtime->dma_bytes / runtime->channels);
++	return ptr;
+ }
+ 
+ /* default copy ops for write; used for both interleaved and non- modes */
