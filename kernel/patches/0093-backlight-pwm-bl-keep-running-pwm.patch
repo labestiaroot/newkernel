@@ -1,0 +1,141 @@
+From: sp16 <sp16@localhost>
+Subject: backlight: pwm_bl: optionally keep a PWM that already runs at probe
+
+After a kexec the backlight PWM still runs at the level the previous kernel set (on the SP-16 the stock side was at
+10 of 248). pwm_backlight_probe() first applies duty 0 with the DT period (pwm_init_state + apply), then
+default-brightness-level (248 of 248): the panel goes dark for a moment, then jumps to full brightness, and changes
+again when the app sets its own level.
+
+With pwm_bl.keep_running=1 (off by default) and a PWM that runs with a duty cycle at probe (and no enable GPIO or
+supply to manage), nothing is applied at probe: the brightness reads as the level nearest to the running duty cycle,
+and the running period and duty cycle stay until a different brightness, or blank, is asked for. A panel enable at
+the first modeset asks for that same level and changes nothing. The first real change goes back to the DT period.
+
+--- a/drivers/video/backlight/pwm_bl.c	2026-12-20 10:31:38
++++ b/drivers/video/backlight/pwm_bl.c	2026-12-20 10:31:38
+@@ -34,8 +34,21 @@
+ 	void			(*notify_after)(struct device *,
+ 					int brightness);
+ 	void			(*exit)(struct device *);
++	bool			keep_boot;	/* the running duty cycle is kept */
++	int			boot_brightness;
+ };
+ 
++/*
++ * pwm_bl.keep_running=1 (off by default): a PWM that already runs when the
++ * backlight is probed (left on by the previous kernel, e.g. across kexec) keeps
++ * its period and duty cycle. The brightness reads as the level nearest to it,
++ * and nothing changes on the backlight until a different brightness, or blank,
++ * is asked for (a panel enable at the first modeset asks for the same level).
++ */
++static bool keep_running;
++module_param(keep_running, bool, 0444);
++MODULE_PARM_DESC(keep_running, "Keep a PWM that already runs at probe as it is until the brightness changes");
++
+ static void pwm_backlight_power_on(struct pwm_bl_data *pb)
+ {
+ 	int err;
+@@ -96,6 +109,21 @@
+ 
+ 	if (pb->notify)
+ 		brightness = pb->notify(pb->dev, brightness);
++
++	if (pb->keep_boot) {
++		if (brightness == pb->boot_brightness)
++			return 0;
++		/* the first real change: back to the period from the DT */
++		pb->keep_boot = false;
++		if (brightness > 0) {
++			pwm_init_state(pb->pwm, &state);
++			state.duty_cycle = compute_duty_cycle(pb, brightness, &state);
++			state.enabled = true;
++			pwm_apply_might_sleep(pb->pwm, &state);
++			pwm_backlight_power_on(pb);
++			goto out;
++		}
++	}
+ 
+ 	if (brightness > 0) {
+ 		pwm_get_state(pb->pwm, &state);
+@@ -121,6 +149,7 @@
+ 		pwm_apply_might_sleep(pb->pwm, &state);
+ 	}
+ 
++out:
+ 	if (pb->notify_after)
+ 		pb->notify_after(pb->dev, brightness);
+ 
+@@ -392,6 +421,28 @@
+ 	}
+ 
+ 	return true;
++}
++
++/* the brightness (>= 1) whose duty cycle is nearest to the running one */
++static int pwm_backlight_nearest(struct pwm_bl_data *pb,
++				 const struct pwm_state *run,
++				 unsigned int max_brightness)
++{
++	u64 want = (u64)run->duty_cycle * pb->scale;	/* in scale * period units */
++	u64 best_d = U64_MAX;
++	unsigned int i;
++	int best = max_brightness;
++
++	for (i = 1; i <= max_brightness; i++) {
++		u64 have = (u64)(pb->levels ? pb->levels[i] : i) * run->period;
++		u64 d = have > want ? have - want : want - have;
++
++		if (d < best_d) {
++			best_d = d;
++			best = i;
++		}
++	}
++	return best;
+ }
+ 
+ static int pwm_backlight_initial_power_state(const struct pwm_bl_data *pb)
+@@ -444,7 +495,7 @@
+ 	struct backlight_properties props;
+ 	struct backlight_device *bl;
+ 	struct pwm_bl_data *pb;
+-	struct pwm_state state;
++	struct pwm_state state, boot;
+ 	unsigned int i;
+ 	int ret;
+ 
+@@ -506,6 +557,11 @@
+ 
+ 	dev_dbg(&pdev->dev, "got pwm for backlight\n");
+ 
++	/* a PWM that runs now: kept as it is (keep_running) */
++	pwm_get_state(pb->pwm, &boot);
++	pb->keep_boot = keep_running && boot.enabled && boot.period &&
++			boot.duty_cycle && !pb->enable_gpio && !pb->power_supply;
++
+ 	/* Sync up PWM state. */
+ 	pwm_init_state(pb->pwm, &state);
+ 
+@@ -518,7 +574,7 @@
+ 	if (!state.period && (data->pwm_period_ns > 0))
+ 		state.period = data->pwm_period_ns;
+ 
+-	ret = pwm_apply_might_sleep(pb->pwm, &state);
++	ret = pb->keep_boot ? 0 : pwm_apply_might_sleep(pb->pwm, &state);
+ 	if (ret) {
+ 		dev_err_probe(&pdev->dev, ret,
+ 			      "failed to apply initial PWM state");
+@@ -601,6 +657,14 @@
+ 
+ 	bl->props.brightness = data->dft_brightness;
+ 	bl->props.power = pwm_backlight_initial_power_state(pb);
++	if (pb->keep_boot) {
++		pb->boot_brightness = pwm_backlight_nearest(pb, &boot,
++							    data->max_brightness);
++		bl->props.brightness = pb->boot_brightness;
++		bl->props.power = BACKLIGHT_POWER_ON;
++		dev_info(&pdev->dev, "keeping the running PWM (duty %llu of %llu ns), level %d\n",
++			 boot.duty_cycle, boot.period, pb->boot_brightness);
++	}
+ 	backlight_update_status(bl);
+ 
+ 	platform_set_drvdata(pdev, bl);

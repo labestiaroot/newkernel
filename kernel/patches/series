@@ -72,6 +72,7 @@
 0090-gpu-ipu-v3-keep-boot-display-until-released.patch
 0091-clk-imx6q-keep-boot-display-clocks.patch
 0092-drm-imx-ldb-keep-boot-display.patch
+0093-backlight-pwm-bl-keep-running-pwm.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
