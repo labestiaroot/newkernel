@@ -330,14 +330,14 @@ else
   make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" olddefconfig
 fi
 
-# One zImage for both boards, each with its own tree appended.
+# One zImage for both boards, each with its own tree appended. The DJS has two:
+# a diagnostic tree for the first boots and one with the peripherals for apps.
 DTB_REL="nxp/imx/${SP16_DTS%.dts}.dtb"
 DJS_DTB_REL="nxp/imx/${DJS_DTS%.dts}.dtb"
-# Compiled as a check only. No image takes the peripherals tree yet.
 DJS_PERIPHERALS_DTB_REL="nxp/imx/${DJS_PERIPHERALS_DTS%.dts}.dtb"
 make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL" "$DJS_DTB_REL" "$DJS_PERIPHERALS_DTB_REL"
 
-for board_dtb in "$DTB_REL:imx6q-toraiz-sp16.dtb" "$DJS_DTB_REL:imx6q-djs1000.dtb"; do
+for board_dtb in "$DTB_REL:imx6q-toraiz-sp16.dtb" "$DJS_DTB_REL:imx6q-djs1000.dtb" "$DJS_PERIPHERALS_DTB_REL:imx6q-djs1000-peripherals.dtb"; do
   BUILT_DTB="$BUILD_DIR/arch/arm/boot/dts/${board_dtb%:*}"
   if [ ! -f "$BUILT_DTB" ]; then
     echo "error: DTB was not produced: $BUILT_DTB" >&2
@@ -358,7 +358,8 @@ if [ ! -f "$BUILT_ZIMAGE" ]; then
   exit 1
 fi
 
-# The DJS image takes the diagnostic tree. Its launch stays disabled.
+# The launch of both DJS images stays disabled.
 cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" > "$OUT_DIR/zImage-sp16-dtb"
 cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-djs1000.dtb" > "$OUT_DIR/zImage-djs1000-dtb"
-python3 "$REPO_ROOT/tools/check-board-image.py" "$OUT_DIR/zImage-sp16-dtb" "$OUT_DIR/zImage-djs1000-dtb"
+cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-djs1000-peripherals.dtb" > "$OUT_DIR/zImage-djs1000-peripherals-dtb"
+python3 "$REPO_ROOT/tools/check-board-image.py" "$OUT_DIR/zImage-sp16-dtb" "$OUT_DIR/zImage-djs1000-dtb" "$OUT_DIR/zImage-djs1000-peripherals-dtb"

@@ -9,6 +9,7 @@ from pathlib import Path
 BOARDS = {
     "zImage-sp16-dtb": "pioneer,toraiz-sp16",
     "zImage-djs1000-dtb": "pioneer,djs1000",
+    "zImage-djs1000-peripherals-dtb": "pioneer,djs1000",
 }
 ZIMAGE_MAGIC = 0x016F2818
 FDT_MAGIC = 0xD00DFEED

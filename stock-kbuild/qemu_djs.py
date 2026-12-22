@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from check_djs_layout import build_dimensions, build_paths, loader_limits
+from check_djs_layout import add_tree_argument, build_dimensions, build_paths, loader_limits
 
 MILESTONES = (
     "Linux version 6.12.",
@@ -90,11 +90,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--build-dir", type=Path, required=True, help="ARM kernel output directory")
     parser.add_argument("--timeout", type=int, default=120, help="seconds before QEMU is stopped")
+    add_tree_argument(parser)
     args = parser.parse_args()
     try:
         limit, _, ram_start = loader_limits()
-        build_dimensions(args.build_dir, ram_start, limit)
-        paths = build_paths(args.build_dir)
+        build_dimensions(args.build_dir, ram_start, limit, args.tree)
+        paths = build_paths(args.build_dir, args.tree)
         with tempfile.TemporaryDirectory(prefix="djs-qemu-") as tmp:
             copy = Path(tmp) / paths.dtb.name
             console_tree(paths.dtb, copy)

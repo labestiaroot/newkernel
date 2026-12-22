@@ -544,7 +544,8 @@ jobs:
           fi
           [ -s out/imx6q-toraiz-sp16.dtb ]
           [ -s out/imx6q-djs1000.dtb ]
-          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb
+          [ -s out/imx6q-djs1000-peripherals.dtb ]
+          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb out/zImage-djs1000-peripherals-dtb
           ls -lh out/
           ccache -s
           {
@@ -554,9 +555,13 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Measure DJS kernel footprint
-        run: python3 stock-kbuild/check_djs_layout.py --measure-build "$CCACHE_BASEDIR/build-kernel-6.12"
-      - name: Smoke test the DJS device tree in QEMU
-        run: python3 stock-kbuild/qemu_djs.py --build-dir "$CCACHE_BASEDIR/build-kernel-6.12"
+        run: |
+          python3 stock-kbuild/check_djs_layout.py --measure-build "$CCACHE_BASEDIR/build-kernel-6.12"
+          python3 stock-kbuild/check_djs_layout.py --measure-build "$CCACHE_BASEDIR/build-kernel-6.12" --tree peripherals
+      - name: Smoke test the DJS device trees in QEMU
+        run: |
+          python3 stock-kbuild/qemu_djs.py --build-dir "$CCACHE_BASEDIR/build-kernel-6.12"
+          python3 stock-kbuild/qemu_djs.py --build-dir "$CCACHE_BASEDIR/build-kernel-6.12" --tree peripherals
       - name: Upload Stage 3 Mainline 6.12 LTS kernel and DTB artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -566,6 +571,8 @@ jobs:
             out/imx6q-toraiz-sp16.dtb
             out/zImage-djs1000-dtb
             out/imx6q-djs1000.dtb
+            out/zImage-djs1000-peripherals-dtb
+            out/imx6q-djs1000-peripherals.dtb
           retention-days: 14
           if-no-files-found: error
 
@@ -604,10 +611,10 @@ jobs:
           make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- clean all
       - name: Run full test suite with staged out/ artifacts and INV-FW-03 check
         run: |
-          for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb; do
+          for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb out/zImage-djs1000-peripherals-dtb out/imx6q-djs1000-peripherals.dtb; do
             [ -s "$art" ] || { echo "::error::Missing staged artifact: $art"; exit 1; }
           done
-          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb
+          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb out/zImage-djs1000-peripherals-dtb
           sh tests/run-all.sh
           python3 tools/check-cleanroom.py --root .
           {
@@ -617,7 +624,7 @@ jobs:
             echo ""
             echo "| Artifact | Size (bytes) | SHA-256 |"
             echo "| :--- | ---: | :--- |"
-            for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb; do
+            for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb out/zImage-djs1000-peripherals-dtb out/imx6q-djs1000-peripherals.dtb; do
               sz=$(wc -c < "$art")
               sum=$(sha256sum "$art" | awk '{print $1}')
               echo "| \`$art\` | $sz | \`$sum\` |"

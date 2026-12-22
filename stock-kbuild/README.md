@@ -51,6 +51,8 @@ A report with a `==== runtime text offsets` section must include exactly the
 `offset` lines from `loader.abi`, in any order. Values are decimal byte offsets
 from the running kernel's `_stext`. Older reports without the section produce
 a warning. The launcher still checks the running kernel independently.
+Add `--tree peripherals` for an image that starts apps. The layout check and the
+QEMU smoke test take the same option.
 The output contains the image, module, mute helper, stock release and symbol offsets in
 `loader.abi`, and their SHA-256 manifest. Keep the input files from one stable
 build. Digests detect accidental changes, but do not authenticate the source.
