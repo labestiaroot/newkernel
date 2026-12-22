@@ -81,3 +81,6 @@
 0061-alsa-pcm-skip-disabled-timestamp-calls.patch
 0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
 0057-usb-gadget-u_audio-factor-iso-interval.patch
+
+# Ethernet clock maintenance
+0069-net-fec-use-sp16-housekeeping-for-ptp.patch
