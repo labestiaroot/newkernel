@@ -2,6 +2,8 @@
 
 Describe the change, target wave (`Wave 0..4`), and affected subsystem(s).
 
+> **External Contributors Notice:** Pull requests from external forks are reviewed internally by the core devteam before CI execution (`Approve and run`) and never auto-merge. Maintainers will respond once the team has evaluated the contribution.
+
 ## Mandatory Safety & Governance Checklist
 
 - [ ] **Zero-Flash Invariant:** Zero writes to `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/dev/subucom_spi0.0`, or `/dev/ttymxc1`; `/dev/watchdog` is never opened by userland code or diagnostic scripts.

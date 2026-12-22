@@ -1,0 +1,39 @@
+Subject: ASoC: fsl_ssi: skip zero-mask FIFO setup in the trigger lock
+
+Online playback only enables transmit FIFO bits and online capture
+only enables receive FIFO bits. A zero mask still takes the regmap
+lock and reads the cached register. Skip that call, as the stop path
+already does. Test the masks themselves so offline configuration
+still sets up both directions.
+
+Keep the order and return checks for all nonempty updates. The FIFO
+clear, DMA request, prefill limit and rollback path stay intact.
+
+---
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -481,13 +481,17 @@
+ 		sier = vals[dir].sier;
+ 	}
+ 
+-	/* Configure SRCR, STCR and SIER at once */
+-	ret = regmap_update_bits(ssi->regs, REG_SSI_SRCR, srcr, srcr);
+-	if (ret)
+-		return ret;
+-	ret = regmap_update_bits(ssi->regs, REG_SSI_STCR, stcr, stcr);
+-	if (ret)
+-		return ret;
++	/* Online configuration has no bits for the opposite FIFO. */
++	if (srcr) {
++		ret = regmap_update_bits(ssi->regs, REG_SSI_SRCR, srcr, srcr);
++		if (ret)
++			return ret;
++	}
++	if (stcr) {
++		ret = regmap_update_bits(ssi->regs, REG_SSI_STCR, stcr, stcr);
++		if (ret)
++			return ret;
++	}
+ 	ret = regmap_update_bits(ssi->regs, REG_SSI_SIER, sier, sier);
+ 	if (ret)
+ 		return ret;
