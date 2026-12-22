@@ -1,5 +1,5 @@
 #!/bin/sh
-# bootmenu-app/launch-kernel.sh -- TORAIZ SP-16 Zero-Flash RAM Kexec Launcher
+# bootmenu-app/launch-kernel.sh -- TORAIZ SP-16 and DJS-1000 Zero-Flash RAM Kexec Launcher
 # BusyBox 1.20.2 ash-compatible POSIX shell (LOADER-ABI-CONTRACT.md section 1)
 set -u
 
@@ -8,6 +8,10 @@ EXIT_UNIT_GUARD=1
 EXIT_MISSING_PAYLOAD=2
 EXIT_RO_REMOUNT_FAIL=3
 EXIT_INSMOD_OR_STAGE_FAIL=4
+
+# Physical DJS launch is disabled. Only the owner's approval changes this line.
+# The environment cannot override it.
+DJS_LAUNCH_APPROVED=0
 
 PREFLIGHT_ONLY=0
 
@@ -57,8 +61,6 @@ SUBUCOM_DEV=${SP16_SUBUCOM_DEV:-/dev/subucom_spi0.1}
 MUTE_TOOL=${SP16_MUTE_TOOL:-}
 IMAGE_NAME=${SP16_IMAGE_NAME:-zImage-sp16-dtb}
 CMDLINE=${SP16_CMDLINE:-}
-# Match /chosen when adding runtime arguments to an otherwise empty command line.
-DEFAULT_BOOTARGS="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2"
 SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
 
 [ "$APP_DIR" != "/" ] && APP_DIR=${APP_DIR%/}
@@ -72,7 +74,6 @@ SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
 
 WDT_TIMEOUT_SEC=${SP16_WDT_TIMEOUT_SEC-0}
 RAMOOPS_PROBE=${SP16_RAMOOPS_PROBE-0}
-FB_TOOL=${SP16_FB_TOOL:-$APP_DIR/sp16-fb-postcode}
 
 emit_tx102_mute_frame() {
     # 128-byte TX[0]=0x02, TX[102]=0x01 (HardMute), TX[110]=0x04, TX[119]=0xAA,
@@ -82,6 +83,15 @@ emit_tx102_mute_frame() {
     z100="${z50}${z50}"
     # shellcheck disable=SC2059
     printf "\\002${z100}\\000\\001\\000\\000\\000\\000\\000\\000\\000\\004\\000\\000\\000\\000\\000\\000\\000\\000\\252\\000\\000\\000\\000\\036\\242\\000\\000"
+}
+
+# The same request for the DJS panel: TX[0]=0x02, TX[108]=0x01 (mute),
+# TX[109]=0x04, CRC-16/X-25(0..123) LE = 0xF83F.
+emit_djs_mute_frame() {
+    z10='\000\000\000\000\000\000\000\000\000\000'
+    z50="${z10}${z10}${z10}${z10}${z10}"
+    # shellcheck disable=SC2059
+    printf "\\002${z50}${z50}\\000\\000\\000\\000\\000\\000\\000\\001\\004${z10}\\000\\000\\000\\000\\077\\370\\000\\000"
 }
 
 verify_sha256() {
@@ -164,7 +174,7 @@ verify_sha256() {
 # staging and descriptor cleanup separate the two checks.
 check_mute_helper() {
     if [ -L "$MUTE_TOOL" ] || [ ! -f "$MUTE_TOOL" ] || [ ! -x "$MUTE_TOOL" ]; then
-        echo "launch-kernel: invalid SP16_MUTE_TOOL: $MUTE_TOOL" >&2
+        echo "launch-kernel: invalid mute helper: $MUTE_TOOL" >&2
         return 1
     fi
     if [ -L "$SUBUCOM_DEV" ] || { [ ! -c "$SUBUCOM_DEV" ] && [ ! -f "$SUBUCOM_DEV" ]; }; then
@@ -309,22 +319,36 @@ check_djs_symbols() {
 # 1. Unit & kernel guard (zero disk mutations prior to this check)
 case "${BOOTMENU_UNIT:-}" in
     sp16)
+        # Match /chosen when adding runtime arguments to an otherwise empty command line.
+        DEFAULT_BOOTARGS="nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2"
+        MUTE_FRAME=emit_tx102_mute_frame
         ;;
     djs1000)
-        if [ "$PREFLIGHT_ONLY" != 1 ] || [ "$SKIP_UNAME_CHECK" != 0 ] ||
-           [ -n "${SP16_UNAME_R:-}${SP16_IMAGE_NAME:-}$MUTE_TOOL" ] ||
+        if [ "$PREFLIGHT_ONLY" != 1 ] && [ "$DJS_LAUNCH_APPROVED" != 1 ]; then
+            echo "launch-kernel: Linux 6.12 cannot be started on a DJS-1000 yet. Nothing was changed." >&2
+            exit "$EXIT_UNIT_GUARD"
+        fi
+        if [ "$SKIP_UNAME_CHECK" != 0 ] ||
+           [ -n "${SP16_UNAME_R:-}${SP16_IMAGE_NAME:-}${SP16_FB_TOOL:-}$CMDLINE$MUTE_TOOL" ] ||
            [ "$WDT_TIMEOUT_SEC" != 0 ] || [ "$RAMOOPS_PROBE" != 0 ] || [ -L "$APP_DIR" ]; then
-            echo "launch-kernel: DJS supports read-only preflight without overrides only" >&2
+            echo "launch-kernel: DJS accepts no overrides" >&2
             exit "$EXIT_UNIT_GUARD"
         fi
         APP_DIR="$APP_DIR/djs1000"
         IMAGE_NAME=zImage-djs1000-dtb
+        # The DJS tree has no bootargs.
+        DEFAULT_BOOTARGS=""
+        # Without a helper the launcher skips the request on a real panel device.
+        MUTE_TOOL="$APP_DIR/panel-mute"
+        MUTE_FRAME=emit_djs_mute_frame
         ;;
     *)
-        echo "launch-kernel: unsupported BOOTMENU_UNIT='${BOOTMENU_UNIT:-}' (expected sp16 or DJS preflight)" >&2
+        echo "launch-kernel: unsupported BOOTMENU_UNIT='${BOOTMENU_UNIT:-}' (expected sp16 or djs1000)" >&2
         exit "$EXIT_UNIT_GUARD"
         ;;
 esac
+# From here on APP_DIR is the unit's own bundle.
+FB_TOOL=${SP16_FB_TOOL:-$APP_DIR/sp16-fb-postcode}
 
 if [ "$SKIP_UNAME_CHECK" != "1" ]; then
     KERNEL_REL=${SP16_UNAME_R:-}
@@ -421,19 +445,17 @@ fi
 verify_sha256 "$SUMS_FILE" "kexec_ram.ko" "$KO_FILE" || exit "$EXIT_MISSING_PAYLOAD"
 verify_sha256 "$SUMS_FILE" "$IMAGE_NAME" "$IMG_FILE" || exit "$EXIT_MISSING_PAYLOAD"
 if [ "$BOOTMENU_UNIT" = djs1000 ]; then
-    profile="$APP_DIR/loader.abi"
-    if [ -L "$profile" ] || [ ! -f "$profile" ]; then
-        echo "launch-kernel: missing DJS loader profile" >&2
-        exit "$EXIT_MISSING_PAYLOAD"
-    fi
-    verify_sha256 "$SUMS_FILE" loader.abi "$profile" || exit "$EXIT_MISSING_PAYLOAD"
-    if ! check_djs_symbols "$KERNEL_REL" "$profile"; then
+    for item in loader.abi panel-mute; do
+        if [ -L "$APP_DIR/$item" ] || [ ! -f "$APP_DIR/$item" ]; then
+            echo "launch-kernel: missing DJS payload: $item" >&2
+            exit "$EXIT_MISSING_PAYLOAD"
+        fi
+        verify_sha256 "$SUMS_FILE" "$item" "$APP_DIR/$item" || exit "$EXIT_MISSING_PAYLOAD"
+    done
+    if ! check_djs_symbols "$KERNEL_REL" "$APP_DIR/loader.abi"; then
         echo "launch-kernel: DJS release or live kernel symbols disagree with the build" >&2
         exit "$EXIT_UNIT_GUARD"
     fi
-    check_watchdog_passive || exit "$EXIT_UNIT_GUARD"
-    echo "launch-kernel: DJS preflight OK. Hardware handoff remains disabled."
-    exit "$EXIT_OK"
 fi
 
 case "$FB_TOOL" in
@@ -506,7 +528,7 @@ if [ ! -L "$FB_TOOL" ] && [ -x "$FB_TOOL" ]; then
                             else
                                 # Preserve DTB /chosen/bootargs Core 3 RT isolation when
                                 # kexec_ram.ko overrides bootargs to pass sp16_fb_paddr=.
-                                CMDLINE="$DEFAULT_BOOTARGS $fb_out"
+                                CMDLINE="${DEFAULT_BOOTARGS:+$DEFAULT_BOOTARGS }$fb_out"
                             fi
                             ;;
                     esac
@@ -542,7 +564,7 @@ if [ -n "$SYS_NET_ROOT" ]; then
                     if [ -n "$CMDLINE" ]; then
                         CMDLINE="$CMDLINE $fec_mac_arg"
                     else
-                        CMDLINE="$DEFAULT_BOOTARGS $fec_mac_arg"
+                        CMDLINE="${DEFAULT_BOOTARGS:+$DEFAULT_BOOTARGS }$fec_mac_arg"
                     fi
                     ;;
             esac
@@ -578,7 +600,7 @@ exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- || true
 # consumers. Helper success alone cannot verify physical isolation.
 if [ -n "$MUTE_TOOL" ]; then
     check_mute_helper || exit "$EXIT_INSMOD_OR_STAGE_FAIL"
-    if ! emit_tx102_mute_frame | "$MUTE_TOOL" "$SUBUCOM_DEV" >/dev/null 2>&1; then
+    if ! "$MUTE_FRAME" | "$MUTE_TOOL" "$SUBUCOM_DEV" >/dev/null 2>&1; then
         echo "launch-kernel: mute helper failed, refusing handoff" >&2
         exit "$EXIT_INSMOD_OR_STAGE_FAIL"
     fi
@@ -592,7 +614,7 @@ elif [ -e "$SUBUCOM_DEV" ]; then
         exit "$EXIT_UNIT_GUARD"
     fi
     if [ -f "$SUBUCOM_DEV" ] && [ -w "$SUBUCOM_DEV" ]; then
-        emit_tx102_mute_frame > "$SUBUCOM_DEV" 2>/dev/null || true
+        "$MUTE_FRAME" > "$SUBUCOM_DEV" 2>/dev/null || true
         usleep 15000 2>/dev/null || sleep 1
     elif [ -c "$SUBUCOM_DEV" ]; then
         echo "launch-kernel: skipping raw subucom write on char device $SUBUCOM_DEV (SPI timer off)"
@@ -607,9 +629,9 @@ if [ -d "$BOOTMENU_TMP_DIR" ] && [ ! -L "$BOOTMENU_TMP_DIR" ]; then
     touch "$BOOTMENU_TMP_DIR/flush.stop" "$BOOTMENU_TMP_DIR/runner.done" 2>/dev/null || true
 fi
 
-# 7b. Graceful daemon shutdown (SIGTERM only for EP085_Main_R to prevent mtd12 dump;
+# 7b. Graceful daemon shutdown (SIGTERM only for the stock application to prevent mtd12 dump;
 #     also stop bootmenu 1.3.0 background daemons so bootmenu.log on USB is closed)
-for proc in EP085_Main_R bootmenu run.sh launcher.sh httpd nc udhcpc dropbear Xfbdev udevd syslogd klogd; do
+for proc in EP085_Main_R EP113_Main_R bootmenu run.sh launcher.sh httpd nc udhcpc dropbear Xfbdev udevd syslogd klogd; do
     killall -TERM "$proc" 2>/dev/null || true
 done
 sleep 1
