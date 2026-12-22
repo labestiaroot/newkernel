@@ -52,6 +52,7 @@
 0072-alsa-pcm-split-software-timestamp-at-seconds.patch
 0075-alsa-pcm-skip-stride-for-channel-zero.patch
 0042-alsa-reuse-cyclic-pointer-geometry.patch
+0078-alsa-dmaengine-opt-in-to-reporting-cyclic-faults.patch
 0050-usb-gadget-u_audio-larger-pcm-buffer.patch
 0051-usb-gadget-f_uac2-more-than-27-playback-channels.patch
 0052-usb-gadget-s1r72v27-iso-in-rearm-stats.patch
