@@ -2,7 +2,7 @@
 
 Describe the change, target wave (`Wave 0..4`), and affected subsystem(s).
 
-> **External Contributors Notice:** Pull requests from external forks are reviewed internally by the core devteam before CI execution (`Approve and run`) and never auto-merge. Maintainers will respond once the team has evaluated the contribution.
+> **External Contributors Notice:** Fork PRs cannot enable auto-merge and require manual core devteam approval before CI runs; external contributions are reviewed privately by the core devteam before any manual merge.
 
 ## Mandatory Safety & Governance Checklist
 

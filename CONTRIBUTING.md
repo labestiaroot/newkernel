@@ -33,13 +33,13 @@ See [`docs/DEV-GROUP-ROADMAP.md`](docs/DEV-GROUP-ROADMAP.md) for active workstre
 
 ---
 
-## 3. Pull Requests, Drafts & CD Auto-Merge
+## 3. Pull Requests, Drafts & GitHub Native Auto-Merge
 
-Pull Request automation is governed by [`.github/workflows/cd-automerge.yml`](.github/workflows/cd-automerge.yml) (`workflow_run` triggered after `CI` completes):
+`labestiaroot/newkernel` is a public repository using **GitHub Native Auto-Merge** (`allow_auto_merge: true`, `allow_update_branch: true`, `delete_branch_on_merge: true`), governed by the active **`main-protection`** Repository Ruleset (blocks direct pushes, force-pushes, and deletion of `main`, and requires a Pull Request plus the mandatory **`CI Gate`** status check):
 
-- **Qualifying Auto-Merge (Core Devteam Only):** Non-draft PRs targeting `main` opened from an upstream repository branch (`head_repository.full_name == github.repository`) by an allowlisted core devteam member (`ALLOWED_AUTHORS`: `labestiaroot`, `hdslave`, `Tristantinus`, `jpanneton` with `OWNER`/`COLLABORATOR`/`MEMBER` association) automatically **squash-merge** (and delete the branch) once all **`CI Gate`** checks complete cleanly (`success` or `skipped`).
-- **How to Hold a PR:** Open the PR as a **Draft PR**, or apply any blocking label (`do-not-merge`, `hold`, or `wip`) until you are ready for auto-merge.
-- **External / Fork PR Policy:** Pull requests from external forks require manual maintainer approval before CI runs (*Require approval for all outside collaborators*), **never** auto-merge (`head_repository.full_name`, `authorAssociation`, and `ALLOWED_AUTHORS` guards skip fail-closed), and are reviewed internally by the core devteam before any manual squash-merge.
+- **Core Devteam Workflow (`write` / `admin` Only):** Only the core devteam (`labestiaroot`, `hdslave`, `Tristantinus`, `jpanneton`) holds `write`/`admin` permissions. Core maintainers open PRs from branches in the main repository and click **Enable auto-merge** (or run `gh pr merge --auto --squash`) so GitHub automatically squash-merges and deletes the branch once **`CI Gate`** passes.
+- **Draft PRs & Immediate Merge:** Open work-in-progress PRs as **Draft PRs** to hold them. Transitioning a Draft PR to **Ready for review** while **`CI Gate`** is already green triggers an immediate native merge without re-running CI, and the native merge automatically dispatches `on: push` on `main`, keeping `ccache` warm.
+- **External / Fork Contribution Policy:** External contributors cannot push to the main repository and cannot enable auto-merge. Workflows on fork PRs require manual maintainer approval (*Require approval for all outside collaborators*) before CI runs, and external submissions are reviewed privately by the core devteam before any CI execution or manual merge.
 - **PR Checklist:** Complete all items in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md), ensure `git status` leaves zero untracked build artifacts (`work/`/`out/`), and link relevant runbooks or HIL reports.
 
 ---
