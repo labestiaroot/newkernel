@@ -1,0 +1,49 @@
+Subject: dmaengine: imx-sdma: include late peers at the SSI lap boundary
+
+An SSI channel can be the last bit left in the IRQ snapshot while
+another channel completes inside its callback. A ring that continuously
+refills can then keep draining past a full lap ahead of that new peer.
+
+Check the live IRQ register once when the first descriptor is ready
+again. Include late requests except channel zero in the peer test.
+Leave all live bits for the next IRQ. Preserve the stopped-channel
+restart path and keep draining if the SSI has no new interrupt.
+
+---
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -935,19 +935,22 @@
+ 			sdmac->status = old_status;
+ 
+ 		/*
+-		 * After a full lap the first BD can already be ready again.
+-		 * Give the other channels their turn only if this running
+-		 * SSI has raised another interrupt since the entry ack. Leave
+-		 * that bit pending for the next level-triggered IRQ. A stopped
+-		 * channel still needs the normal drain and restart below.
++		 * A peer can become ready while the callback drops the lock.
++		 * At a full SSI lap, include those live requests without
++		 * acknowledging them. Only yield if this channel is still
++		 * running and has its own level interrupt pending again.
+ 		 */
+-		if (unlikely(desc->buf_tail == first) && (pending & (pending - 1)) &&
++		if (unlikely(desc->buf_tail == first) &&
+ 		    sdmac->peripheral_type == IMX_DMATYPE_SSI_SP &&
+-		    !(desc->bd[first].mode.status & BD_DONE) &&
+-		    (readl_relaxed(sdmac->sdma->regs + SDMA_H_INTR) &
+-		     BIT(sdmac->channel)) &&
+-		    is_sdma_channel_enabled(sdmac->sdma, sdmac->channel))
+-			return;
++		    !(desc->bd[first].mode.status & BD_DONE)) {
++			u32 active = BIT(sdmac->channel);
++			u32 asserted = readl_relaxed(sdmac->sdma->regs + SDMA_H_INTR);
++
++			if ((asserted & active) &&
++			    ((pending | asserted) & ~(active | BIT(0))) &&
++			    is_sdma_channel_enabled(sdmac->sdma, sdmac->channel))
++				return;
++		}
+ 	}
+ 
+ 	/*

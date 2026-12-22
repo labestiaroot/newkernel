@@ -2,6 +2,8 @@
 
 Describe the change, target wave (`Wave 0..4`), and affected subsystem(s).
 
+> **External Contributors Notice:** Fork PRs cannot enable auto-merge and require manual core devteam approval before CI runs; external contributions are reviewed privately by the core devteam before any manual merge.
+
 ## Mandatory Safety & Governance Checklist
 
 - [ ] **Zero-Flash Invariant:** Zero writes to `/dev/mtd*`, `/dev/ubi*`, `/dev/mmcblk0*`, `/dev/subucom_spi0.0`, or `/dev/ttymxc1`; `/dev/watchdog` is never opened by userland code or diagnostic scripts.

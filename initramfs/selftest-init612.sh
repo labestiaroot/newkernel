@@ -151,7 +151,8 @@ check "happy: data folder made" yes "$([ -d "$S/data/demo" ] && echo yes)"
 check "happy: k612.boots reset" 0 "$(cat "$S/k612.boots")"
 check "happy: next = the app's request" other_app "$(cat "$S/bootmenu.next")"
 check "happy: restart called" reboot "$(grep -x reboot "$C/calls.log")"
-check "happy: splash tool called" yes "$(grep -q -- "--fb $C/fb0 $S/apps/demo/splash.bmp" "$C/calls.log" && echo yes)"
+check "happy: splash tool called (it releases a held display itself)" yes "$(grep -q -- "--fb $C/fb0 --release $C/sys/module/imx_ipu_v3/parameters/boot_display_hold_ms $S/apps/demo/splash.bmp" "$C/calls.log" && echo yes)"
+check "happy: no hold parameter: nothing released" no "$(grep -q 'SP16_K612_DISPLAY' "$C/out.log" && echo yes || echo no)"
 check "happy: dropbear started (test device)" yes "$(grep -q -- '-R -s -g -j -k' "$C/calls.log" && echo yes)"
 check "happy: no band over the shown splash" no "$(grep -q -- '--band [0-9]' "$C/calls.log" && echo yes || echo no)"
 check "happy: rc 3 after GOOD_SEC is no failure: no red band" no "$(grep -q -- '--band err' "$C/calls.log" && echo yes || echo no)"
@@ -192,6 +193,31 @@ check "devband: exit" 0 "$rc"
 check "devband: bands on a test device" yes "$(grep -q -- '--band 4' "$C/calls.log" && echo yes)"
 check "devband: bands cleared before the app" yes "$(grep -q 'SP16_K612_SCREEN: fb0 black (progress bands' "$C/out.log" && echo yes)"
 check "devband: an early crash shows the red band" yes "$(grep -q -- '--band err' "$C/calls.log" && echo yes)"
+
+# 2b2. the kernel holds the boot display (kernel/patches/0090), no splash: the
+# init releases it at once (before any band); with a splash that the tool
+# could not show, it is released after the splash step
+mk_case hold "$BASE sp16_dev=http"
+S=$C/vol/sp16boot
+HP=$C/sys/module/imx_ipu_v3/parameters/boot_display_hold_ms
+mkdir -p "$(dirname "$HP")"; echo 4000 > "$HP"
+printf 'name=Demo\nexe=crash\nkernel=6.12\n' > "$S/apps/demo/app.ini"
+printf '#!/bin/sh\nexit 1\n' > "$S/apps/demo/crash"; chmod 755 "$S/apps/demo/crash"
+rc=$(run_case)
+check "hold: exit" 0 "$rc"
+check "hold: released (0 written)" 0 "$(cat "$HP")"
+check "hold: released before the first band" "SP16_K612_DISPLAY" "$(grep -o 'SP16_K612_DISPLAY\|SP16_K612_MOUNT' "$C/out.log" | head -1)"
+check "hold: reason logged" yes "$(grep -q 'boot display released (no splash)' "$C/out.log" && echo yes)"
+mk_case holdsplash "$BASE sp16_splash=apps/demo/missing.bmp"
+S=$C/vol/sp16boot
+HP=$C/sys/module/imx_ipu_v3/parameters/boot_display_hold_ms
+mkdir -p "$(dirname "$HP")"; echo 4000 > "$HP"
+printf 'name=Demo\nexe=crash\nkernel=6.12\n' > "$S/apps/demo/app.ini"
+printf '#!/bin/sh\nexit 1\n' > "$S/apps/demo/crash"; chmod 755 "$S/apps/demo/crash"
+rc=$(run_case)
+check "holdsplash: exit" 0 "$rc"
+check "holdsplash: released after the splash step" yes "$(grep -q 'boot display released (after the splash step)' "$C/out.log" && echo yes)"
+check "holdsplash: released only once" 1 "$(grep -c 'SP16_K612_DISPLAY' "$C/out.log")"
 
 # 2c. test device, no splash, a normal quit (SHIFT + BACK): bands cleared before
 # the app, no band after it, fb0 black at the restart
@@ -442,6 +468,15 @@ PY
         check "splash: xrgb8888 top-down" "0000ff0000ff0000" "$(od -An -tx1 -N 8 "$T/fb32" | tr -d ' \n')"
         printf 'BMxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' > "$T/junk.bmp"
         "$T/splash" --fb "$T/fb32" --geometry 4x2x32 "$T/junk.bmp" > /dev/null 2>&1; check "splash: junk refused" 1 $?
+        echo 4000 > "$T/hold"
+        "$T/splash" --fb "$T/fb16" --geometry 8x4x16 --release "$T/hold" "$T/t24.bmp" > /dev/null || bad "splash: run with --release"
+        check "splash: --release writes 0" 0 "$(cat "$T/hold")"
+        echo 4000 > "$T/hold"
+        "$T/splash" --fb "$T/fb32" --geometry 4x2x32 --release "$T/hold" "$T/junk.bmp" > /dev/null 2>&1
+        check "splash: a bad BMP still releases the display" 0 "$(cat "$T/hold")"
+        rm -f "$T/nofb"
+        "$T/splash" --fb "$T/nofb" --release "$T/hold" --wait-ms 50 "$T/t24.bmp" > /dev/null 2>&1
+        check "splash: no fb after the wait: fb error" 3 $?
     fi
     if [ -x "$T/wdog" ]; then
         : > "$T/wd"

@@ -1,0 +1,123 @@
+Subject: pmdomain: imx: require the stock-gated PU supply and reset clocks
+
+A failed lookup in the middle of the reset clock list currently
+looks like the end of that list. The PU provider can also register as
+powered after its initial regulator enable failed.
+
+For stock gating, count the declared clocks, propagate acquisition
+errors including probe deferral, require the supply and check the
+initial power-on result. Release acquired clock handles on failure.
+Publish statistics only after provider registration succeeds. Keep
+the optional resources on other domains and put the excess handle
+if their clock list is too long.
+
+This changes probe error handling only. The runtime gating sequence,
+power rail programming and hardware timeouts stay unchanged.
+
+---
+diff --git a/drivers/pmdomain/imx/gpc.c b/drivers/pmdomain/imx/gpc.c
+--- a/drivers/pmdomain/imx/gpc.c
++++ b/drivers/pmdomain/imx/gpc.c
+@@ -219,13 +219,29 @@
+ 
+ static int imx_pgc_get_clocks(struct device *dev, struct imx_pm_domain *domain)
+ {
++	int count = GPC_CLK_MAX + 1;
+ 	int i, ret;
+ 
+-	for (i = 0; ; i++) {
++	/* A deferred clock provider must not truncate the reset sequence. */
++	if (domain->stock_gating) {
++		count = of_count_phandle_with_args(dev->of_node, "clocks", "#clock-cells");
++		if (count < 0)
++			return count;
++		if (!count || count > GPC_CLK_MAX)
++			return -EINVAL;
++	}
++
++	for (i = 0; i < count; i++) {
+ 		struct clk *clk = of_clk_get(dev->of_node, i);
+-		if (IS_ERR(clk))
+-			break;
++
++		if (IS_ERR(clk)) {
++			if (!domain->stock_gating)
++				break;
++			ret = PTR_ERR(clk);
++			goto clk_err;
++		}
+ 		if (i >= GPC_CLK_MAX) {
++			clk_put(clk);
+ 			dev_err(dev, "more than %d clocks\n", GPC_CLK_MAX);
+ 			ret = -EINVAL;
+ 			goto clk_err;
+@@ -256,7 +272,7 @@
+ 	/* try to get the domain supply regulator */
+ 	domain->supply = devm_regulator_get_optional(dev, "power");
+ 	if (IS_ERR(domain->supply)) {
+-		if (PTR_ERR(domain->supply) == -ENODEV)
++		if (!domain->stock_gating && PTR_ERR(domain->supply) == -ENODEV)
+ 			domain->supply = NULL;
+ 		else
+ 			return PTR_ERR(domain->supply);
+@@ -274,6 +290,7 @@
+ 
+ 	/* if this PD is associated with a DT node try to parse it */
+ 	if (dev->of_node) {
++		domain->stock_gating = of_property_read_bool(dev->of_node, "pioneer,stock-gating");
+ 		ret = imx_pgc_parse_dt(dev, domain);
+ 		if (ret)
+ 			return ret;
+@@ -283,24 +300,17 @@
+ 	 * pioneer,stock-gating: count the domain's power cycles and time the
+ 	 * power-up (rail ramp + clocks + PGC request) in debugfs, and wait for
+ 	 * the PGC to finish a power-down before the supply is cut.
++	 * Check isolation even when statistics are unavailable.
+ 	 */
+-	if (dev->of_node && of_property_read_bool(dev->of_node, "pioneer,stock-gating")) {
+-		/* Check isolation even when statistics are unavailable. */
+-		domain->stock_gating = true;
++	if (domain->stock_gating)
+ 		domain->stats = devm_kzalloc(dev, sizeof(*domain->stats), GFP_KERNEL);
+-		if (domain->stats) {
+-			char name[40];
+-
+-			snprintf(name, sizeof(name), "pioneer_%s_stats",
+-				 domain->base.name);
+-			debugfs_create_file(name, 0444, NULL, domain,
+-					    &imx_pgc_stats_fops);
+-		}
+-	}
+ 
+ 	/* initially power on the domain */
+-	if (domain->base.power_on)
+-		domain->base.power_on(&domain->base);
++	if (domain->base.power_on) {
++		ret = domain->base.power_on(&domain->base);
++		if (ret && domain->stock_gating)
++			goto put_clocks;
++	}
+ 
+ 	if (IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
+ 		pm_genpd_init(&domain->base, NULL, false);
+@@ -309,12 +319,20 @@
+ 			goto genpd_err;
+ 	}
+ 
++	if (domain->stats) {
++		char name[40];
++
++		snprintf(name, sizeof(name), "pioneer_%s_stats", domain->base.name);
++		debugfs_create_file(name, 0444, NULL, domain, &imx_pgc_stats_fops);
++	}
++
+ 	device_link_add(dev, dev->parent, DL_FLAG_AUTOREMOVE_CONSUMER);
+ 
+ 	return 0;
+ 
+ genpd_err:
+ 	pm_genpd_remove(&domain->base);
++put_clocks:
+ 	imx_pgc_put_clocks(domain);
+ 
+ 	return ret;

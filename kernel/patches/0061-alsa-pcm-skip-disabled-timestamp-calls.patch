@@ -1,0 +1,81 @@
+Subject: ALSA: pcm: keep disabled timestamps off the clock conversion path
+
+Keep the mode check in a small wrapper so both pointer update sites
+can skip the call frame and clock work when timestamps are disabled.
+Reuse the stream status area for the stores while the lock is held.
+
+Keep the signed delay clamp, whole-second split and exact fractional
+conversion. Preserve the hardware fallback, clock ordering and check
+for an unchanged audio timestamp.
+
+---
+diff --git a/sound/core/pcm_lib.c b/sound/core/pcm_lib.c
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -261,16 +261,14 @@
+ 	ts->tv_sec = frames;
+ }
+ 
+-static void update_audio_tstamp(struct snd_pcm_substream *substream,
+-				struct timespec64 *curr_tstamp,
+-				struct timespec64 *audio_tstamp)
++static void pcm_store_audio_tstamp(struct snd_pcm_substream *substream,
++				   struct timespec64 *curr_tstamp,
++				   struct timespec64 *audio_tstamp)
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct snd_pcm_mmap_status *status = runtime->status;
+ 	u64 audio_frames;
+ 	struct timespec64 driver_tstamp;
+-
+-	if (runtime->tstamp_mode != SNDRV_PCM_TSTAMP_ENABLE)
+-		return;
+ 
+ 	if (!(substream->ops->get_time_info) ||
+ 		(runtime->audio_tstamp_report.actual_type ==
+@@ -281,7 +279,7 @@
+ 		 * add delay only if requested
+ 		 */
+ 
+-		audio_frames = runtime->hw_ptr_wrap + runtime->status->hw_ptr;
++		audio_frames = runtime->hw_ptr_wrap + status->hw_ptr;
+ 
+ 		if (runtime->audio_tstamp_config.report_delay) {
+ 			bool subtract = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
+@@ -300,12 +298,12 @@
+ 		pcm_frames_to_tstamp(audio_tstamp, audio_frames, runtime->rate);
+ 	}
+ 
+-	if (runtime->status->audio_tstamp.tv_sec != audio_tstamp->tv_sec ||
+-	    runtime->status->audio_tstamp.tv_nsec != audio_tstamp->tv_nsec) {
+-		runtime->status->audio_tstamp.tv_sec = audio_tstamp->tv_sec;
+-		runtime->status->audio_tstamp.tv_nsec = audio_tstamp->tv_nsec;
+-		runtime->status->tstamp.tv_sec = curr_tstamp->tv_sec;
+-		runtime->status->tstamp.tv_nsec = curr_tstamp->tv_nsec;
++	if (status->audio_tstamp.tv_sec != audio_tstamp->tv_sec ||
++	    status->audio_tstamp.tv_nsec != audio_tstamp->tv_nsec) {
++		status->audio_tstamp.tv_sec = audio_tstamp->tv_sec;
++		status->audio_tstamp.tv_nsec = audio_tstamp->tv_nsec;
++		status->tstamp.tv_sec = curr_tstamp->tv_sec;
++		status->tstamp.tv_nsec = curr_tstamp->tv_nsec;
+ 	}
+ 
+ 
+@@ -313,8 +311,16 @@
+ 	 * re-take a driver timestamp to let apps detect if the reference tstamp
+ 	 * read by low-level hardware was provided with a delay
+ 	 */
+-	snd_pcm_gettime(substream->runtime, &driver_tstamp);
++	snd_pcm_gettime(runtime, &driver_tstamp);
+ 	runtime->driver_tstamp = driver_tstamp;
++}
++
++static void update_audio_tstamp(struct snd_pcm_substream *substream,
++				struct timespec64 *curr_tstamp,
++				struct timespec64 *audio_tstamp)
++{
++	if (substream->runtime->tstamp_mode == SNDRV_PCM_TSTAMP_ENABLE)
++		pcm_store_audio_tstamp(substream, curr_tstamp, audio_tstamp);
+ }
+ 
+ /* Round advances to whole periods after partial or delayed interrupts. */

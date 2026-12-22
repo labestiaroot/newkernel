@@ -148,6 +148,28 @@ band() {
         "$FB_TOOL" --band "$1" --fb "$FB_DEV" >/dev/null 2>&1 || true
     fi
 }
+# The kernel may keep the boot display (the picture the menu left on screen)
+# until this init releases it (imx_ipu_v3.boot_display_hold_ms on the command
+# line, kernel/patches/0090): no fb0 before that. The splash tool releases it
+# itself right before it draws; every other path releases it here and waits
+# (at most 2 s) for fb0, so the bands, the app and a restart find the display.
+HOLD_PARAM=$SYS_ROOT/module/imx_ipu_v3/parameters/boot_display_hold_ms
+display_release() {
+    dr_v=$(cat "$HOLD_PARAM" 2>/dev/null) || return 0
+    case "$dr_v" in ''|0|*[!0-9]*) return 0 ;; esac
+    if echo 0 > "$HOLD_PARAM" 2>/dev/null; then
+        log "SP16_K612_DISPLAY: boot display released ($1)"
+    else
+        log "cannot release the boot display ($1)"
+        return 0
+    fi
+    dr_i=0
+    while [ ! -e "$FB_DEV" ] && [ $dr_i -lt 20 ]; do
+        [ "$SANDBOX" = 1 ] && break
+        sleep 0.1 2>/dev/null || sleep 1
+        dr_i=$((dr_i + 1))
+    done
+}
 # fb0 all black (800x480 RGB565). A KMS app hides fb0 while it is DRM master;
 # when it exits, the fbdev emulation shows fb0 again, so whatever this init
 # painted there (progress bands, the splash) would come back just before the
@@ -405,6 +427,7 @@ finish() {
     f_next=$1; f_reason=$2; f_hold=${3:-0}
     log "SP16_K612_FINISH: $f_reason (next: $f_next)"
     status finishing
+    display_release "finish"
     stop_app
     # the screen before the restart: the red band only for a failure (no start:
     # mount, app.ini, ...; or a crash in the first GOOD_SEC s); a normal finish
@@ -622,6 +645,8 @@ IS_DEV=0; [ -n "$DEV" ] && IS_DEV=1
 
 log "SP16_K612_INIT: init $BUILD_ID, contract ${CONTRACT:-?}, app '$APP_ID', source '$SRC', folder '$FOLDER'${DEV:+, test device ($DEV)}"
 status start
+# no splash to draw: nothing to wait for, the display can start now
+[ -n "$SPLASH" ] || display_release "no splash"
 
 # ---- 1. watchdog keeper -------------------------------------------------------
 if [ "$SANDBOX" = 1 ]; then
@@ -659,7 +684,7 @@ log "session folder $SESSION"
 
 if [ -n "$SPLASH" ]; then
     if sp16_valid_relpath "$SPLASH" && [ -f "$SESSION/$SPLASH" ]; then
-        if [ -x "$SPLASH_TOOL" ] && "$SPLASH_TOOL" --fb "$FB_DEV" "$SESSION/$SPLASH" >> "$INIT_LOG" 2>&1; then
+        if [ -x "$SPLASH_TOOL" ] && "$SPLASH_TOOL" --fb "$FB_DEV" --release "$HOLD_PARAM" "$SESSION/$SPLASH" >> "$INIT_LOG" 2>&1; then
             log "SP16_K612_SPLASH: $SPLASH"
             SPLASH_SHOWN=1
         else
@@ -669,6 +694,7 @@ if [ -n "$SPLASH" ]; then
         log "splash '$SPLASH' is not a file in the session folder"
     fi
 fi
+display_release "after the splash step"
 band 4
 
 # ---- 3. network and the test-device services --------------------------------
