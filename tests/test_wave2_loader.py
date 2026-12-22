@@ -16,6 +16,7 @@ import os
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1883,6 +1884,45 @@ class TestWave2MemBaseC(unittest.TestCase):
             self.assertIn("MEM_BASE_PASSED", run_proc.stdout)
 
 
+def device_tree(root_props: list[tuple[str, bytes]], child_props: list[tuple[str, bytes]] | None = None,
+                nops: int = 0) -> bytes:
+    """A flattened device tree: the root node, and one child when asked for."""
+    strings = bytearray()
+
+    def padded(data: bytes) -> bytes:
+        return data + bytes(-len(data) % 4)
+
+    def props(entries: list[tuple[str, bytes]]) -> bytes:
+        out = b""
+        for name, value in entries:
+            out += struct.pack(">III", 3, len(value), len(strings)) + padded(value)
+            strings.extend(name.encode() + b"\0")
+        return out
+
+    body = struct.pack(">I", 1) + bytes(4) + struct.pack(">I", 4) * nops + props(root_props)
+    if child_props is not None:
+        body += struct.pack(">I", 1) + padded(b"child\0") + props(child_props) + struct.pack(">I", 2)
+    body += struct.pack(">II", 2, 9)
+    start = 40 + 16  # header and an empty memory reservation map
+    header = struct.pack(">10I", 0xD00DFEED, start + len(body) + len(strings), start, start + len(body),
+                         40, 17, 16, 0, len(strings), len(body))
+    return header + bytes(16) + body + bytes(strings)
+
+
+def board_tree(board: str) -> bytes:
+    return device_tree([("compatible", f"{board}\0fsl,imx6q\0".encode())])
+
+
+def zimage(body: bytes = bytes(64), start: int = 0) -> bytes:
+    """An ARM zImage header whose size words cover exactly this file."""
+    return bytes(36) + struct.pack("<III", 0x016F2818, start, start + 48 + len(body)) + body
+
+
+def board_image(board: str) -> bytes:
+    """A kernel image as packaged: the zImage with its board's tree appended."""
+    return zimage() + board_tree(board)
+
+
 # The DJS start refuses every path override.
 PATH_OVERRIDES = (
     "SP16_STAGE_DIR", "SP16_PROC_ROOT", "SP16_SYS_CPU_ROOT", "SP16_BOOTMENU_TMP_DIR",
@@ -1949,7 +1989,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
         (proc_dir / "mounts").write_text(mounts_text, encoding="utf-8", newline="\n")
 
         ko_bytes = b"\x7fELF" + b"\x00" * 124
-        img_bytes = b"\x00" * 0x24 + b"\x18\x28\x6f\x01" + b"\x00" * 64
+        img_bytes = board_image("pioneer,toraiz-sp16")
         sums_lines: list[str] = []
 
         if create_ko:
@@ -2225,7 +2265,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
         payload = paths["app"] / "djs1000"
         payload.mkdir()
         (payload / "kexec_ram.ko").write_bytes((paths["app"] / "kexec_ram.ko").read_bytes())
-        (payload / "zImage-djs1000-dtb").write_bytes((paths["app"] / "zImage-sp16-dtb").read_bytes())
+        (payload / "zImage-djs1000-dtb").write_bytes(board_image("pioneer,djs1000"))
         (payload / "loader.abi").write_bytes(
             f"release {release}\noffset printk 16\noffset kallsyms_lookup_name 32\noffset __kmalloc 48\n".encode()
         )
@@ -2398,6 +2438,106 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                 ).strip()
                 self.assertEqual(online_val, "1")
             self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    # What insmod loads is the copy in RAM, so the launcher checks that copy.
+
+    def _shim(self, paths: dict[str, Path], name: str, body: str) -> None:
+        shim = paths["bin"] / name
+        shim.write_text("#!/bin/sh\n" + body, encoding="utf-8", newline="\n")
+        os.chmod(shim, 0o755)
+
+    def _assert_staged_payloads_refused(self, paths: dict[str, Path], **kwargs) -> None:
+        proc, calls = self._run_launch(paths, **kwargs)
+        self.assertEqual(proc.returncode, 4, msg=proc.stdout + proc.stderr)
+        self.assertIn("the staged payloads do not match", proc.stderr)
+        self.assertFalse(
+            any(c.startswith(("killall ", "mount -o ", "umount ", "insmod ")) for c in calls), calls
+        )
+
+    def test_payload_damaged_on_the_way_to_ram_never_reaches_insmod(self) -> None:
+        # The first byte of either payload is outside everything but its digest.
+        damage = {
+            "one byte changed": 'printf \'\\377\' | dd of="$2" bs=1 conv=notrunc 2>/dev/null',
+            "cut short": 'dd if="$1" of="$2" bs=1 count=20 2>/dev/null',
+        }
+        for name in ("kexec_ram.ko", "zImage-sp16-dtb"):
+            for label, command in damage.items():
+                with self.subTest(payload=name, damage=label), robust_tempdir() as tmpdir:
+                    paths = self._create_sandbox(Path(tmpdir))
+                    self._shim(paths, "cp", f'/bin/cp "$@" || exit 1\ncase "$2" in */{name}) {command} ;; esac\n')
+                    before_app = snapshot_tree(paths["app"])
+
+                    self._assert_staged_payloads_refused(paths)
+
+                    self.assertNotEqual((paths["stage"] / name).read_bytes(), (paths["app"] / name).read_bytes())
+                    self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    def test_undamaged_copies_reach_insmod_from_ram(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            self._shim(paths, "cp", 'exec /bin/cp "$@"\n')
+
+            proc, calls = self._run_launch(paths)
+
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            stage = POSIX.to_posix(paths["stage"])
+            insmod = [c for c in calls if c.startswith("insmod ")]
+            self.assertEqual(len(insmod), 1, calls)
+            self.assertIn(f"{stage}/kexec_ram.ko image_path={stage}/zImage-sp16-dtb ", insmod[0])
+
+    def test_stick_replaced_with_its_manifest_after_the_checks_is_refused(self) -> None:
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            other = Path(tmpdir) / "other"
+            other.mkdir()
+            payloads = {
+                "kexec_ram.ko": b"\x7fELF" + b"\x01" * 124,
+                "zImage-sp16-dtb": b"\x01" + board_image("pioneer,toraiz-sp16")[1:],
+            }
+            for name, data in payloads.items():
+                (other / name).write_bytes(data)
+            (other / "SHA256SUMS.txt").write_bytes("".join(
+                f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in payloads.items()
+            ).encode())
+            # Swapped before the first copy, so the copies agree with the new manifest.
+            self._shim(paths, "cp", (
+                f'case "$2" in */kexec_ram.ko) /bin/cp "{POSIX.to_posix(other)}"/* '
+                f'"{POSIX.to_posix(paths["app"])}"/ ;; esac\nexec /bin/cp "$@"\n'
+            ))
+
+            self._assert_staged_payloads_refused(paths)
+
+            for name, data in payloads.items():
+                self.assertEqual((paths["stage"] / name).read_bytes(), data)
+
+    def test_tree_of_the_staged_image_is_checked_too(self) -> None:
+        # A stick that reads differently once: the manifest and the digest agree on
+        # the DJS image, and only the first look at the tree sees an SP-16 one.
+        with robust_tempdir() as tmpdir:
+            paths = self._create_sandbox(Path(tmpdir))
+            image = paths["app"] / "zImage-sp16-dtb"
+            good, djs = Path(tmpdir) / "good", Path(tmpdir) / "djs"
+            good.write_bytes(image.read_bytes())
+            djs.write_bytes(board_image("pioneer,djs1000"))
+            image.write_bytes(djs.read_bytes())
+            sums = paths["app"] / "SHA256SUMS.txt"
+            sums.write_bytes(sums.read_bytes().replace(
+                hashlib.sha256(good.read_bytes()).hexdigest().encode(),
+                hashlib.sha256(djs.read_bytes()).hexdigest().encode(),
+            ))
+            target = POSIX.to_posix(image)
+            self._shim(paths, "dd", (
+                f'[ "$1" != "if={target}" ] || /bin/cp "{POSIX.to_posix(good)}" "{target}"\n'
+                'exec /bin/dd "$@"\n'
+            ))
+            self._shim(paths, "cp", (
+                f'[ "$1" != "{target}" ] || /bin/cp "{POSIX.to_posix(djs)}" "{target}"\n'
+                'exec /bin/cp "$@"\n'
+            ))
+
+            self._assert_staged_payloads_refused(paths)
+
+            self.assertEqual((paths["stage"] / image.name).read_bytes(), djs.read_bytes())
 
     def test_insmod_failure_exits_4_and_preserves_app_payloads(self) -> None:
         with robust_tempdir() as tmpdir:

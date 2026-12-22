@@ -23,6 +23,8 @@ import unittest
 from pathlib import Path
 from typing import Iterator
 
+from test_wave2_loader import board_image
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOADER_DIR = REPO_ROOT / "loader"
 FB_POSTCODE_DIR = REPO_ROOT / "initramfs" / "fb_postcode"
@@ -1066,7 +1068,7 @@ class TestWave3LaunchKernelStage2Flags(unittest.TestCase):
         (proc_dir / "mounts").write_text(mounts_text, encoding="utf-8", newline="\n")
 
         ko_bytes = b"\x7fELF" + b"\x00" * 124
-        img_bytes = b"\x00" * 0x24 + b"\x18\x28\x6f\x01" + b"\x00" * 64
+        img_bytes = board_image("pioneer,toraiz-sp16")
         (app_dir / "kexec_ram.ko").write_bytes(ko_bytes)
         (app_dir / "zImage-sp16-dtb").write_bytes(img_bytes)
         ko_sha = hashlib.sha256(ko_bytes).hexdigest()

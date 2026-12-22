@@ -86,27 +86,25 @@ class Unit:
             shim = self.paths["bin"] / name
             shim.write_bytes(shim.read_bytes().replace(b"#!/bin/sh\n", ("#!/bin/sh\n" + cores).encode(), 1))
 
-        self.shell = None
-        if shell == "busybox":
-            # BusyBox ash prefers its own applets over PATH, so name the fakes.
-            self.name_fakes()
+        self.busybox = shell == "busybox"
 
         text = wave2.LAUNCH_SCRIPT.read_bytes().decode().replace("\r\n", "\n")
         assert text.count(APPROVAL) == 1
         self.approved = root / "launch-approved.sh"
         self.approved.write_bytes(text.replace(APPROVAL, "DJS_LAUNCH_APPROVED=1\n").encode())
 
-    def name_fakes(self) -> None:
+    def shell(self) -> list[str] | None:
+        if not self.busybox:
+            return None
+        # BusyBox ash prefers its own applets over PATH, so name the fakes.
         names = sorted(shim.name for shim in self.paths["bin"].iterdir())
         prelude = "".join(
             f'{name}() {{ "{POSIX.to_posix(self.paths["bin"] / name)}" "$@"; }}\n' for name in names
         )
-        self.shell = ["busybox", "sh", "-c", prelude + '. "$0"']
+        return ["busybox", "sh", "-c", prelude + '. "$0"']
 
     def shim(self, name: str, body: str) -> None:
         script(self.paths["bin"] / name, body)
-        if self.shell:
-            self.name_fakes()
 
     def on_last_kill(self, command: str) -> None:
         """Run command once the stock software was told to stop."""
@@ -146,7 +144,7 @@ class Unit:
             image_name="" if unit == "djs1000" else "zImage-sp16-dtb", mute_tool=mute_tool,
             args=list(args), overrides=env, app_dir_override=app_dir,
             net_root=POSIX.to_posix(self.disk / "net"),
-            script=self.approved if approved else None, shell=self.shell,
+            script=self.approved if approved else None, shell=self.shell(),
         )
 
     def manifest(self, names: tuple[str, ...] = BUNDLE) -> None:
@@ -353,6 +351,94 @@ class TestDjsLaunch(unittest.TestCase):
         self.assertEqual([c for c in calls if c.startswith(STOPPED)], [])
         self.assertEqual(state(unit.disk), before)
         self.assertIn("mute helper failed", unit.console())
+
+    def test_sp16_image_in_a_valid_bundle_is_refused(self) -> None:
+        unit = self.unit
+        (unit.payload / "zImage-djs1000-dtb").write_bytes(wave2.board_image("pioneer,toraiz-sp16"))
+        unit.manifest()
+        proc = self.refused(unit, (2,))
+        self.assertIn("zImage-djs1000-dtb was not built for this unit (pioneer,djs1000)", proc.stderr)
+
+    # What insmod loads is the copy in RAM, so a bad copy stops the launch
+    # before anything on the unit changes.
+    def assert_staged_refused(self, unit: Unit) -> None:
+        before = state(unit.disk)
+        proc, calls = unit.run()
+        self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+        self.assertIn("the staged payloads do not match", proc.stderr)
+        self.assertTrue(any(c.startswith("mount -t tmpfs ") for c in calls), calls)
+        self.assertEqual([c for c in calls if c.startswith((*STOPPED, MUTE))], [])
+        self.assertEqual(unit.panel.read_bytes(), b"")
+        self.assertEqual(unit.cores(), "111")
+        self.assertEqual(state(unit.disk), before)
+
+    def test_payload_damaged_on_the_way_to_ram_is_refused(self) -> None:
+        # The first byte of either payload is outside everything but its digest.
+        damage = {
+            "one byte changed": 'printf \'\\377\' | dd of="$2" bs=1 conv=notrunc 2>/dev/null',
+            "cut short": 'dd if="$1" of="$2" bs=1 count=20 2>/dev/null',
+        }
+        for name in ("kexec_ram.ko", "zImage-djs1000-dtb"):
+            for label, command in damage.items():
+                with self.subTest(payload=name, damage=label):
+                    unit = self.fresh()
+                    script(unit.paths["bin"] / "cp",
+                           f'/bin/cp "$@" || exit 1\ncase "$2" in */{name}) {command} ;; esac\n')
+                    self.assert_staged_refused(unit)
+                    self.assertNotEqual((unit.paths["stage"] / name).read_bytes(),
+                                        (unit.payload / name).read_bytes())
+
+    def test_manifest_replaced_during_the_copy_is_refused(self) -> None:
+        unit = self.unit
+        other = unit.root / "other"
+        other.mkdir()
+        for name in BUNDLE:
+            shutil.copy(unit.payload / name, other / name)
+        # A different build for the same unit, with a manifest that agrees with it.
+        payloads = {
+            "kexec_ram.ko": b"\x7fELF" + b"\x01" * 124,
+            "zImage-djs1000-dtb": b"\x01" + wave2.board_image("pioneer,djs1000")[1:],
+        }
+        for name, data in payloads.items():
+            (other / name).write_bytes(data)
+        (other / "SHA256SUMS.txt").write_bytes("".join(
+            f"{hashlib.sha256((other / n).read_bytes()).hexdigest()}  {n}\n" for n in BUNDLE
+        ).encode())
+        # The stick is rewritten before the first copy, so the copies match it.
+        script(unit.paths["bin"] / "cp", (
+            f'case "$2" in */kexec_ram.ko) /bin/cp "{POSIX.to_posix(other)}"/* '
+            f'"{POSIX.to_posix(unit.payload)}"/ ;; esac\nexec /bin/cp "$@"\n'
+        ))
+        proc, calls = unit.run()
+        self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+        self.assertIn("the staged payloads do not match", proc.stderr)
+        self.assertEqual([c for c in calls if c.startswith((*STOPPED, MUTE))], [])
+        self.assertEqual(unit.panel.read_bytes(), b"")
+        self.assertEqual(unit.cores(), "111")
+        for name, data in payloads.items():
+            self.assertEqual((unit.paths["stage"] / name).read_bytes(), data)
+
+    def test_tree_of_the_staged_image_is_checked_too(self) -> None:
+        # A stick that reads differently once: the manifest and the digest agree on
+        # an SP-16 image, and only the first look at the tree sees the DJS one.
+        unit = self.unit
+        image = unit.payload / "zImage-djs1000-dtb"
+        good, sp16 = unit.root / "good", unit.root / "sp16"
+        good.write_bytes(image.read_bytes())
+        sp16.write_bytes(wave2.board_image("pioneer,toraiz-sp16"))
+        image.write_bytes(sp16.read_bytes())
+        unit.manifest()
+        target = POSIX.to_posix(image)
+        script(unit.paths["bin"] / "dd", (
+            f'[ "$1" != "if={target}" ] || /bin/cp "{POSIX.to_posix(good)}" "{target}"\n'
+            'exec /bin/dd "$@"\n'
+        ))
+        script(unit.paths["bin"] / "cp", (
+            f'[ "$1" != "{target}" ] || /bin/cp "{POSIX.to_posix(sp16)}" "{target}"\n'
+            'exec /bin/cp "$@"\n'
+        ))
+        self.assert_staged_refused(unit)
+        self.assertEqual((unit.paths["stage"] / image.name).read_bytes(), sp16.read_bytes())
 
     def test_storage_that_stays_writable_never_reaches_the_module(self) -> None:
         for env in ({"SHIM_FAIL_REMOUNT": "1"}, {"SHIM_KEEP_RW": "1"}):
