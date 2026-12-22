@@ -31,17 +31,17 @@ In GitHub Actions (see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 - [`test_wave5_peripherals.py`](test_wave5_peripherals.py) (4) — Wave 5 RT/audio/peripheral guard and DTB artifact tests.
 - [`test_wave6_release_and_security.py`](test_wave6_release_and_security.py) (37) — Wave 6 release workflow, version/changelog, and pinned-actions/container digest certification.
 - [`test_wave8_silicon_audio.py`](test_wave8_silicon_audio.py) (14) — Wave 8 silicon audio/DTS/patch/config/DSF-probe tests (including integrated Wave 7B regressions).
-- [`test_wave9_boot_contract_init.py`](test_wave9_boot_contract_init.py) (13) — Wave 9 boot contract and init script tests.
-- [`test_djs_launch.py`](test_djs_launch.py) (100) — The launcher run for a DJS-1000 with fake commands, under `sh` and BusyBox ash: the launch guard, the order of the shared steps, the storage, swap, raw flash and process checks, the backing files of the system images, the UBI device count handed to the loader, and every refusal. Linux or WSL.
+- [`test_wave9_boot_contract_init.py`](test_wave9_boot_contract_init.py) (14) — Wave 9 boot contract and init script tests.
+- [`test_djs_launch.py`](test_djs_launch.py) (136) — The launcher run for a DJS-1000 with fake commands, under `sh` and BusyBox ash: the launch guard, the order of the shared steps, the storage, swap, raw flash and process checks, the backing files of the system images, the UBI device count handed to the loader, and every refusal. Linux or WSL.
 - [`test_panel_mute.py`](test_panel_mute.py) (8) — The panel mute helper compiled for the host against a scripted panel driver. Linux or WSL.
 - [`test_loader_handoff.py`](test_loader_handoff.py) (72) — The shutdown in the RAM loader that both units share, built for the SP-16 and for the DJS-1000 and run against stand-ins for the stock kernel: the order of the steps, every refusal, what it gives back and the step its log line names, the hold on the flash and the controllers that are stopped. Both builds make the same register writes, and the DJS module refuses to load. Linux or WSL.
-- [`test_djs_layout.py`](test_djs_layout.py) (15) — The DJS-1000 memory, shutdown and bundle checks run on synthetic captures.
-- [`test_djs_qemu.py`](test_djs_qemu.py) (5) — The DJS QEMU launcher with a simulated console.
+- [`test_djs_layout.py`](test_djs_layout.py) (17) — The DJS-1000 memory, shutdown and bundle checks run on synthetic captures.
+- [`test_djs_qemu.py`](test_djs_qemu.py) (7) — The DJS QEMU launcher with a simulated console.
 - [`test_djs_peripherals.py`](test_djs_peripherals.py) (69) — The DJS-1000 screen and touch strip as compiled, with the diagnostic tree and the wiring the SP-16 tree shares. Skipped unless the kernel headers (`SP16_WORK_DIR`) and `dtc` are available.
-- [`test_board_image.py`](test_board_image.py) (23) — The board images: what `tools/check-board-image.py` accepts and refuses, and the launcher refusing the other unit's image, on built and compiled device trees.
+- [`test_board_image.py`](test_board_image.py) (24) — The board images: what `tools/check-board-image.py` accepts and refuses, and the launcher refusing the other unit's image, on built and compiled device trees.
 - The remaining `test_*.py` files hold audio route, board, kernel config, thermal and timer checks (43).
 
-**Total:** 502 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
+**Total:** 544 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
 
 ## Sandbox Isolation & Clean-Room Rules
 

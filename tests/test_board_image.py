@@ -23,6 +23,7 @@ from test_wave2_loader import board_image, board_tree, device_tree, robust_tempd
 CHECK = Path(__file__).resolve().parents[1] / "tools" / "check-board-image.py"
 SP16, DJS = "pioneer,toraiz-sp16", "pioneer,djs1000"
 SP16_IMAGE, DJS_IMAGE = "zImage-sp16-dtb", "zImage-djs1000-dtb"
+DJS_PERIPHERALS_IMAGE = "zImage-djs1000-peripherals-dtb"
 MAX_BYTES = 16 * 1024 * 1024
 DJS_TREES = [DTS_PATH.with_name(n) for n in ("imx6q-djs1000.dts", "imx6q-djs1000-peripherals.dts")]
 
@@ -97,6 +98,17 @@ class TestCheckBoardImage(unittest.TestCase):
         self.check(self.pair(), True, order=[DJS_IMAGE, SP16_IMAGE])
         self.check({DJS_IMAGE: board_image(DJS)}, True)
 
+    def test_accepts_the_three_images_of_a_build(self) -> None:
+        images = {**self.pair(), DJS_PERIPHERALS_IMAGE: board_image(DJS)}
+        output = self.check(images, True)
+        self.assertIn(f"{DJS_PERIPHERALS_IMAGE} OK: {DJS}", output)
+        self.check(images, True, order=list(reversed(images)))
+        for case, bad in (("the SP-16's tree", board_image(SP16)),
+                          ("another kernel", zimage(b"\x01" * 64) + board_tree(DJS)),
+                          ("cut short", board_image(DJS)[:-1])):
+            with self.subTest(case):
+                self.check({**images, DJS_PERIPHERALS_IMAGE: bad})
+
     def test_accepts_a_tree_with_no_op_tokens(self) -> None:
         tree = device_tree([("model", b"unit\0"), ("compatible", SP16.encode() + b"\0")], nops=3)
         self.check({SP16_IMAGE: zimage() + tree}, True)
@@ -161,6 +173,8 @@ class TestCheckBoardImage(unittest.TestCase):
 
     def test_accepts_the_compiled_board_trees(self) -> None:
         sp16 = zimage() + compiled(DTS_PATH)
+        self.check({SP16_IMAGE: sp16, **{name: zimage() + compiled(source)
+                    for name, source in zip((DJS_IMAGE, DJS_PERIPHERALS_IMAGE), DJS_TREES)}}, True)
         for source in DJS_TREES:
             with self.subTest(source.name):
                 djs = zimage() + compiled(source)

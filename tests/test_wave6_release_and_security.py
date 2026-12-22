@@ -1073,7 +1073,7 @@ exit 0
         self.assertTrue(log_file.is_file(), "kernel/build.sh never invoked make")
         return self._parse_fake_make_log(log_file.read_text(encoding="utf-8"))
 
-    def test_kernel_build_compiles_every_tree_and_exports_one_per_board(self) -> None:
+    def test_kernel_build_compiles_and_exports_every_tree(self) -> None:
         with self._kernel_build_fixture() as sandbox:
             calls = self._run_kernel_build_fixture(sandbox, with_ccache=False)
             targets = {arg for call in calls for arg in call["args"] if arg.endswith(".dtb")}
@@ -1083,7 +1083,8 @@ exit 0
             for source in (sandbox / "kernel/dts").glob("*.dts*"):
                 self.assertEqual((staged / source.name).read_bytes(), source.read_bytes())
             exported = {file.name for file in (sandbox / "out").glob("*.dtb")}
-            self.assertEqual(exported, {"imx6q-toraiz-sp16.dtb", "imx6q-djs1000.dtb"})
+            self.assertEqual(exported, {"imx6q-toraiz-sp16.dtb", "imx6q-djs1000.dtb",
+                                        "imx6q-djs1000-peripherals.dtb"})
             self.assertEqual(list((sandbox / "out").glob("zImage*")), [])
 
     def test_kernel_build_appends_each_boards_tree_to_one_zimage(self) -> None:
@@ -1094,13 +1095,16 @@ exit 0
             out = sandbox / "out"
             kernel = (sandbox / "work/build-kernel-6.12/arch/arm/boot/zImage").read_bytes()
             for image, dtb in (("zImage-sp16-dtb", "imx6q-toraiz-sp16.dtb"),
-                               ("zImage-djs1000-dtb", "imx6q-djs1000.dtb")):
+                               ("zImage-djs1000-dtb", "imx6q-djs1000.dtb"),
+                               ("zImage-djs1000-peripherals-dtb", "imx6q-djs1000-peripherals.dtb")):
                 self.assertEqual((out / image).read_bytes(), kernel + (out / dtb).read_bytes(), image)
             built = sandbox / "work/build-kernel-6.12/arch/arm/boot/dts/nxp/imx"
-            # The DJS image takes the diagnostic tree, not the peripherals one.
+            # Each DJS image takes its own tree.
             diagnostic = (built / "imx6q-djs1000.dtb").read_bytes()
-            self.assertNotEqual(diagnostic, (built / "imx6q-djs1000-peripherals.dtb").read_bytes())
+            peripherals = (built / "imx6q-djs1000-peripherals.dtb").read_bytes()
+            self.assertNotEqual(diagnostic, peripherals)
             self.assertEqual((out / "imx6q-djs1000.dtb").read_bytes(), diagnostic)
+            self.assertEqual((out / "imx6q-djs1000-peripherals.dtb").read_bytes(), peripherals)
 
     def test_kernel_build_fails_when_the_image_check_refuses(self) -> None:
         with self._kernel_build_fixture() as sandbox:
