@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- DJS-1000 exit codes, supported firmware and the checks that need a unit (`docs/01-bringup/DJS1000-DIAGNOSTIC.md`).
 - A second DJS-1000 device tree enables the screen, the touch strip, audio, Ethernet, USB and DIN MIDI. It is compiled and has never booted.
 - The build makes a DJS-1000 kernel image beside the SP-16 one from the same kernel. The release bundle still holds only the SP-16 image.
 - The SP-16 and DJS-1000 kernels have IP multicast, as the stock kernels do.
