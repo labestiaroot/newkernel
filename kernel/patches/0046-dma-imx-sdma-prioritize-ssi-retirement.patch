@@ -1,0 +1,130 @@
+Subject: dmaengine: imx-sdma: allow high-priority unbound SSI retirement
+
+PREPARE may wait on the STOP worker behind normal-priority work.
+Offer a boot-only SP-16 option to use the high-priority unbound pool
+for SSI SP channels. Keep one queue per channel lifetime, including
+final retained-ring release. Preserve independent channel drains,
+the full buffer delay and synchronization with IRQ callbacks.
+
+Leave the option off by default. Fall back to the original pool if
+the optional queue cannot be set up.
+
+---
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -53,6 +53,10 @@
+ static bool ssi_local_timer;
+ module_param(ssi_local_timer, bool, 0444);
+ MODULE_PARM_DESC(ssi_local_timer, "Keep SP-16 cached SSI drain timers on the calling CPU");
++
++static bool ssi_highpri;
++module_param(ssi_highpri, bool, 0444);
++MODULE_PARM_DESC(ssi_highpri, "Use high-priority unbound SSI retirement on SP-16");
+ 
+ /* SDMA registers */
+ #define SDMA_H_C0PTR		0x000
+@@ -565,6 +569,7 @@
+ 	bool                            fw_loaded;
+ 	struct gen_pool			*iram_pool;
+ 	struct workqueue_struct		*terminate_wq;
++	struct workqueue_struct		*ssi_terminate_wq;
+ };
+ 
+ static int sdma_config_write(struct dma_chan *chan,
+@@ -1293,6 +1298,17 @@
+ 	       list_empty(&vc->desc_terminated);
+ }
+ 
++static void sdma_queue_termination(struct sdma_channel *sdmac)
++{
++	struct sdma_engine *sdma = sdmac->sdma;
++	struct workqueue_struct *wq = sdma->terminate_wq;
++
++	/* The peripheral type is stable until channel release drains work. */
++	if (sdmac->peripheral_type == IMX_DMATYPE_SSI_SP)
++		wq = sdma->ssi_terminate_wq;
++	queue_work(wq, &sdmac->terminate_worker);
++}
++
+ static int sdma_terminate_all(struct dma_chan *chan)
+ {
+ 	struct sdma_channel *sdmac = to_sdma_chan(chan);
+@@ -1332,7 +1348,7 @@
+ 		 */
+ 		vchan_get_all_descriptors(&sdmac->vc, &sdmac->terminated);
+ 		sdmac->desc = NULL;
+-		queue_work(sdmac->sdma->terminate_wq, &sdmac->terminate_worker);
++		sdma_queue_termination(sdmac);
+ 	}
+ 
+ 	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+@@ -1673,7 +1689,7 @@
+ 		list_add_tail(&sdmac->ssi_ring->vd.node, &sdmac->terminated);
+ 		sdmac->ssi_ring = NULL;
+ 		spin_unlock_irqrestore(&sdmac->vc.lock, flags);
+-		queue_work(system_unbound_wq, &sdmac->terminate_worker);
++		sdma_queue_termination(sdmac);
+ 		flush_work(&sdmac->terminate_worker);
+ 	}
+ 
+@@ -2446,6 +2462,36 @@
+ 				     ofdma->of_node);
+ }
+ 
++static void sdma_destroy_ssi_wq(void *data)
++{
++	destroy_workqueue(data);
++}
++
++static void sdma_init_terminate_wq(struct sdma_engine *sdma)
++{
++	struct workqueue_struct *wq;
++	bool sp16 = of_machine_is_compatible("pioneer,toraiz-sp16");
++
++	/* The SP-16 boot mask keeps unbound work off the DSP CPU. */
++	sdma->terminate_wq = sp16 ? system_unbound_wq : system_percpu_wq;
++	sdma->ssi_terminate_wq = sdma->terminate_wq;
++	if (!sp16 || !ssi_highpri)
++		return;
++
++	/*
++	 * PREPARE waits for termination. Keep SSI off the normal-priority
++	 * pool without pinning work to the CPU that issued STOP. Preserve
++	 * concurrency across channels so their drain intervals can overlap.
++	 */
++	wq = alloc_workqueue("sdma-ssi", WQ_UNBOUND | WQ_HIGHPRI, 0);
++	if (!wq || devm_add_action_or_reset(sdma->dev, sdma_destroy_ssi_wq, wq)) {
++		dev_warn(sdma->dev, "SSI retirement using default unbound workers\n");
++		return;
++	}
++	sdma->ssi_terminate_wq = wq;
++	dev_info(sdma->dev, "high-priority unbound SSI retirement enabled\n");
++}
++
+ static int sdma_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *np = pdev->dev.of_node;
+@@ -2472,15 +2518,6 @@
+ 	sdma->dev = &pdev->dev;
+ 	sdma->drvdata = of_device_get_match_data(sdma->dev);
+ 
+-	/*
+-	 * The SP-16 reserves a CPU for DSP with nohz_full. Use the
+-	 * housekeeping pool even when that CPU stops a stream. Keep one
+-	 * queue per controller so a requeued worker cannot run in parallel
+-	 * with its previous invocation.
+-	 */
+-	sdma->terminate_wq = of_machine_is_compatible("pioneer,toraiz-sp16") ?
+-		system_unbound_wq : system_percpu_wq;
+-
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
+@@ -2511,6 +2548,7 @@
+ 		goto err_irq;
+ 
+ 	sdma->irq = irq;
++	sdma_init_terminate_wq(sdma);
+ 
+ 	sdma->script_addrs = kzalloc(sizeof(*sdma->script_addrs), GFP_KERNEL);
+ 	if (!sdma->script_addrs) {

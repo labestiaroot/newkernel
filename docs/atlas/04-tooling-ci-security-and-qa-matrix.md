@@ -33,7 +33,7 @@ code_anchors:
 
 > **Parent Atlas:** [`INDEX.md`](./INDEX.md) (`NEWKERNEL-ATLAS-INDEX`) · **Wave 7 HIL Report:** [`HIL-WAVE7-REPORT.md`](../HIL-WAVE7-REPORT.md)  
 > **QA Baseline:** [`WAVE6-CERTIFICATION-REPORT.md`](../02-qa/WAVE6-CERTIFICATION-REPORT.md) · [`SPEC-TO-TEST-MATRIX.md`](../00-inception/SPEC-TO-TEST-MATRIX.md) · [`THREAT-MODEL.md`](../00-inception/THREAT-MODEL.md)  
-> **Go-Public Verdict:** **`HF-04` + Wave 7B/Stage 5B QA (`109/109 OK`, `3e53c7c`) RESOLVED.** PR #11 merged to `main` at `181317d` and PR #13 merged at `3e53c7c` with **`10/10` CI checks green** (including Wave 4 QEMU auto-split smoke test and Full `out/` artifact certification) + **live physical SP-16 HIL pass** (SSH `4.47 s`, 4-core SMP, WDOG1 `73.15 s`, clean `imx-drm`/`pwm-backlight 5/5`, PFUZE100/I2C0 codecs, ZERO-FLASH intact). CD Auto-Merge workflow (`cd-automerge.yml`) added in this PR. **NO-GO (`PRIVATE` retained)** on existing `origin` until `P0-01` (`refs/pull/1/head`) clean mirror lands.
+> **Go-Public Verdict:** **`HF-04` + Wave 7B/Stage 5B QA (`109/109 OK`, `3e53c7c`) RESOLVED.** PR #11 merged to `main` at `181317d` and PR #13 merged at `3e53c7c` with **`10/10` CI checks green** (including Wave 4 QEMU auto-split smoke test and Full `out/` artifact certification) + **live physical SP-16 HIL pass** (SSH `4.47 s`, 4-core SMP, WDOG1 `73.15 s`, clean `imx-drm`/`pwm-backlight 5/5`, PFUZE100/I2C0 codecs, ZERO-FLASH intact). PR automation uses GitHub Native Auto-Merge and active Repository Rulesets (no custom automerge workflow). **NO-GO (`PRIVATE` retained)** on existing `origin` until `P0-01` (`refs/pull/1/head`) clean mirror lands.
 
 ---
 
@@ -71,7 +71,7 @@ code_anchors:
 - **Container Pinning (`2/2`):** `toolchain/stock-3.0.101/Dockerfile` and `toolchain/mainline-6.12/Dockerfile` pin `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`.
 - **Actions Pinning (`20/20`):** `.github/workflows/ci.yml` (`15`), `hil.yml` (`1`), and `release.yml` (`4`) pin all `uses:` targets to 40-char commit SHAs.
 - **CI Jobs (`ci.yml`):** `lint`, `cleanroom`, `tests`, `stock-kbuild`, `loader`, `kernel-6-12`, and `qemu-smoke` (`tests/qemu-smoke.sh` boots `sabrelite -m 1024 -smp 4` with `console=ttymxc0,115200 earlycon drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1`, verified in `2.09 s` at `e229c32`).
-- **CD Auto-Merge (`cd-automerge.yml`):** fail-closed workflow that squash-merges and deletes the branch of any non-draft co-maintainer PR (labestiaroot, Tristantinus, hdslave) once all `10/10` CI checks pass; open as Draft or apply `do-not-merge`/`hold`/`wip` to hold. `delete_branch_on_merge` enabled on the repository.
+- **Native Auto-Merge & Repository Rulesets:** `main-protection` (PR + required `CI Gate`, no direct pushes/force-push/deletion, admin-only bypass) and `release-tags-protection` (`refs/tags/v*`, admin-only bypass) are active. GitHub Native Auto-Merge (`allow_auto_merge: true`, `allow_update_branch: true`, `delete_branch_on_merge: true`) is restricted to the write/admin core devteam (`labestiaroot`, `hdslave`, `Tristantinus`, `jpanneton`); fork PR workflows require `fork-pr-contributor-approval = all_external_contributors` before CI runs, and no custom write-privileged `workflow_run` automerge workflow exists.
 
 ### 3.2 Critical Release, Toolchain & Go-Public Findings `[ADJUDICATED-GAP]`
 

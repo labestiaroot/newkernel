@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Opt-in host check of a trusted Linux 6.12.120 sound/core/pcm_dmaengine.c.
 
-Run python3 tests/dmaengine-pcm.py PATH/TO/pcm_dmaengine.c with a native C compiler.
+Run python3 tests/dmaengine-pcm.py [--arm] [--baseline] PATH/TO/pcm_dmaengine.c.
+Use --baseline for the version before the optional DMA error policy.
 The host simulates cyclic DMA, not hardware timing or concurrent interrupts.
 """
 import argparse
@@ -12,7 +13,12 @@ import tempfile
 from pathlib import Path
 
 
-def definitions(source):
+def definitions(source, baseline):
+    if not baseline:
+        # Compile the actual module setting so its initial value is exercised.
+        start = source.index("static bool xrun_on_dma_error")
+        end = source.index(";", start) + 1
+        yield source[start:end] + "\n"
     # Copy complete definitions without rewriting their bodies. Kernel style
     # keeps the closing brace at column zero, including for a multiline prototype.
     for declaration in (
@@ -38,19 +44,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("driver", type=Path)
     parser.add_argument("--arm", action="store_true", help="use arm-linux-gnueabihf-gcc and qemu-arm")
+    parser.add_argument("--baseline", action="store_true", help="expect zero on every DMA error")
     args = parser.parse_args()
     compiler = ["arm-linux-gnueabihf-gcc", "-static"] if args.arm else ["cc"]
     runner = ["qemu-arm"] if args.arm else []
     with tempfile.TemporaryDirectory(prefix="dmaengine-pcm-") as scratch:
         root = Path(scratch)
-        (root / "pcm-under-test.h").write_text("".join(definitions(args.driver.read_text())))
-        subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-I", root,
+        (root / "pcm-under-test.h").write_text("".join(definitions(args.driver.read_text(), args.baseline)))
+        subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        f"-DBASELINE={int(args.baseline)}", "-I", root,
                         Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
         before = snapshot(root)
-        result = subprocess.run([*runner, "./check"], cwd=root, timeout=5)
-        if snapshot(root) != before:
-            raise SystemExit("DMA test modified the sandbox")
-        raise SystemExit(result.returncode)
+        try:
+            subprocess.run([*runner, "./check"], cwd=root, timeout=5, check=True)
+        finally:
+            if snapshot(root) != before:
+                raise SystemExit("DMA test modified the sandbox")
 
 
 if __name__ == "__main__":

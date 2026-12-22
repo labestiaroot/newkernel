@@ -1,5 +1,6 @@
 # Quilt patch series for Pioneer DJ TORAIZ SP-16 Mainline Linux 6.12.120 LTS
 # Stage 3+ board/postcode patches are appended here in apply order.
+0044-hrtimer-trace-recovery-after-retry-exhaustion.patch
 0001-asoc-ak4458-add-ak4452-compatible.patch
 0034-arm-smp-hint-while-waiting-for-stoppers.patch
 0002-watchdog-imx2-wdt-ping-when-running.patch
@@ -12,6 +13,7 @@
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
 0030-dma-imx-sdma-check-active-cookie-first.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
+0080-asoc-ak4452-combine-sp16-clock-and-format.patch
 0032-asoc-fsl-ssi-guard-duplex-prefill.patch
 0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
 0036-dma-imx-sdma-use-housekeeping-workers-on-sp16.patch
@@ -22,6 +24,7 @@
 0011-asoc-fsl-ssi-configurable-fifo-watermark.patch
 0022-asoc-imx-sp16-enforce-wire-geometry.patch
 0023-arm-init-static-keys-before-early-irq-options.patch
+0045-arm-jump-label-use-early-patch-before-irqs.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
 0013-regulator-anatop-pioneer-force-ldo-bypass.patch
 0014-pmdomain-imx-gpc-pioneer-always-on.patch
@@ -29,6 +32,8 @@
 0016-gpiolib-of-hog-release-after-init.patch
 0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch
 0019-pmdomain-imx-gpc-pioneer-stock-pu-gating.patch
+0073-pmdomain-imx-require-pu-probe-resources.patch
+0087-pmdomain-imx-handle-late-pu-failures-and-retries.patch
 0021-dma-imx-sdma-count-cyclic-faults.patch
 0026-alsa-pcm-report-stream-progress.patch
 0027-asoc-fsl-ssi-read-fifo-faults.patch
@@ -39,24 +44,38 @@
 0037-dma-imx-sdma-reuse-synchronized-ssi-rings.patch
 0041-dma-imx-sdma-allow-local-ssi-drain-timer.patch
 
+0081-dma-imx-sdma-keep-sp16-provider-bound.patch
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
+0046-dma-imx-sdma-prioritize-ssi-retirement.patch
 # ALSA cyclic callbacks and pointer reporting
+0070-dma-imx-sdma-yield-to-late-ssi-peers.patch
+0086-dma-imx-sdma-service-late-peers-before-a-second-lap.patch
 0040-alsa-pcm-trim-period-callback-work.patch
 0067-dma-imx-sdma-retain-four-period-ssi-rings.patch
 0084-dma-imx-sdma-reserve-ssi-rings-during-configuration.patch
 0072-alsa-pcm-split-software-timestamp-at-seconds.patch
 0075-alsa-pcm-skip-stride-for-channel-zero.patch
 0042-alsa-reuse-cyclic-pointer-geometry.patch
+0078-alsa-dmaengine-opt-in-to-reporting-cyclic-faults.patch
 0050-usb-gadget-u_audio-larger-pcm-buffer.patch
 0051-usb-gadget-f_uac2-more-than-27-playback-channels.patch
 0052-usb-gadget-s1r72v27-iso-in-rearm-stats.patch
 0063-alsa-pcm-avoid-repeated-status-clear.patch
 0064-alsa-pcm-reuse-status-availability.patch
 0053-usb-gadget-u_audio-compare-scaled-residue.patch
+0079-alsa-pcm-use-word-sized-common-clock-dividends.patch
 0054-alsa-pcm-prepare-transfer-divisor.patch
 0076-alsa-pcm-report-post-refresh-status.patch
 0071-alsa-pcm-propagate-drain-start-failures.patch
+0077-dma-imx-sdma-balance-channel-release.patch
+0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
+0090-gpu-ipu-v3-keep-boot-display-until-released.patch
+0091-clk-imx6q-keep-boot-display-clocks.patch
+0092-drm-imx-ldb-keep-boot-display.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
+0059-alsa-pcm-prepare-late-period-rounding.patch
+0060-alsa-pcm-inline-transfer-iterator-setup.patch
+0061-alsa-pcm-skip-disabled-timestamp-calls.patch
 0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
 0057-usb-gadget-u_audio-factor-iso-interval.patch
