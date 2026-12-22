@@ -30,8 +30,13 @@
 #include <linux/fb.h>
 #include <linux/string.h>
 #ifndef SP16_HOST_TEST
+#include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/err.h>
 #include <linux/magic.h>
 #include <linux/mount.h>
+#include <linux/mtd/mtd.h>
+#include <linux/sched.h>
 #endif
 #include <asm/page.h>
 #include <asm/io.h>
@@ -57,6 +62,13 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 #define SP16_FEC_EIMR               0x008U
 #define SP16_FEC_ECR                0x024U
 #define SP16_FEC_ECR_RESET          1U
+
+#define SP16_APBH_PHYS              0x00110000UL
+#define SP16_APBH_CHANNELS          16U
+#define SP16_APBH_SEMA(n)           (0x140U + (n) * 0x70U)
+#define SP16_APBH_PENDING           0x00FF0000U
+#define SP16_FLASH_IDLE_TRIES       50U
+#define SP16_MTD_SCAN               32
 
 #define SP16_USB_PHYS               0x02184000UL
 #define SP16_USB_OTG_OFF            0x000U
@@ -261,9 +273,13 @@ struct sp16_quiesce_mmio {
 	void __iomem *src;
 	void __iomem *ccm;
 	void __iomem *anatop;
+	void __iomem *wdog;
+	void __iomem *apbh;
 };
 
 static struct sp16_quiesce_mmio g_mmio;
+static struct mtd_info *g_nand;
+static struct clk *g_apbh_clk;
 #endif
 
 static uint32_t sp16_le32(const uint8_t *p)
@@ -831,37 +847,6 @@ static int sp16_write_ramoops_marker(uint32_t fb_paddr, uint32_t wdt_armed_sec)
 	return 0;
 }
 
-static int sp16_arm_imx2_wdt(uint32_t timeout_sec)
-{
-	void __iomem *wdt_base;
-	uint16_t cur_wcr;
-	uint16_t new_wcr;
-
-	if (timeout_sec < 10U || timeout_sec > 128U) {
-		return -EINVAL;
-	}
-	wdt_base = ioremap(SP16_IMX2_WDT_PHYS, PAGE_SIZE);
-	if (wdt_base == NULL) {
-		printk(KERN_ERR "kexec_ram: ioremap WDOG1 MMIO failed\n");
-		return -ENOMEM;
-	}
-
-	cur_wcr = readw((const volatile void __iomem *)((const u8 __iomem *)wdt_base + SP16_IMX2_WDT_WCR));
-	new_wcr = sp16_kexec_wdt_wcr_value(cur_wcr, timeout_sec);
-
-	writew((u16)(new_wcr & (uint16_t)(~SP16_IMX2_WDT_WDE)),
-	       (volatile void __iomem *)((u8 __iomem *)wdt_base + SP16_IMX2_WDT_WCR));
-	writew(new_wcr,
-	       (volatile void __iomem *)((u8 __iomem *)wdt_base + SP16_IMX2_WDT_WCR));
-	writew((u16)SP16_IMX2_WDT_SEQ1,
-	       (volatile void __iomem *)((u8 __iomem *)wdt_base + SP16_IMX2_WDT_WSR));
-	writew((u16)SP16_IMX2_WDT_SEQ2,
-	       (volatile void __iomem *)((u8 __iomem *)wdt_base + SP16_IMX2_WDT_WSR));
-	wmb();
-	iounmap(wdt_base);
-	return 0;
-}
-
 static uint32_t sp16_query_fb0_smem_start(void)
 {
 	struct fb_info *info;
@@ -963,6 +948,37 @@ static void sp16_map_quiesce_mmio(void)
 	sp16_map_one_mmio(&g_mmio.pl310,  SP16_PL310_PHYS,    "PL310");
 	sp16_map_one_mmio(&g_mmio.src,    SP16_SRC_PHYS,      "SRC");
 	sp16_map_one_mmio(&g_mmio.anatop, SP16_ANATOP_PHYS,   "ANATOP");
+	sp16_map_one_mmio(&g_mmio.wdog,   SP16_IMX2_WDT_PHYS, "WDOG1");
+	sp16_map_one_mmio(&g_mmio.apbh,   SP16_APBH_PHYS,     "APBH");
+}
+
+/*
+ * Reset a stalled handoff back to stock. WDE cannot be cleared again, so call
+ * this after the last step that can still fail. The new kernel feeds WDOG1.
+ */
+static int sp16_arm_imx2_wdt(uint32_t timeout_sec)
+{
+	uint16_t wcr;
+
+	if (timeout_sec == 0U) {
+		return 0;
+	}
+	if (timeout_sec < 10U || timeout_sec > 128U) {
+		return -EINVAL;
+	}
+	if (g_mmio.wdog == NULL) {
+		printk(KERN_ERR "kexec_ram: refused, no watchdog registers\n");
+		return -ENOMEM;
+	}
+	wcr = sp16_kexec_wdt_wcr_value(readw(g_mmio.wdog + SP16_IMX2_WDT_WCR),
+				       timeout_sec);
+	writew((u16)(wcr & (uint16_t)(~SP16_IMX2_WDT_WDE)),
+	       g_mmio.wdog + SP16_IMX2_WDT_WCR);
+	writew(wcr, g_mmio.wdog + SP16_IMX2_WDT_WCR);
+	writew((u16)SP16_IMX2_WDT_SEQ1, g_mmio.wdog + SP16_IMX2_WDT_WSR);
+	writew((u16)SP16_IMX2_WDT_SEQ2, g_mmio.wdog + SP16_IMX2_WDT_WSR);
+	wmb();
+	return 0;
 }
 
 static void sp16_unmap_one_mmio(void __iomem **slot)
@@ -975,6 +991,8 @@ static void sp16_unmap_one_mmio(void __iomem **slot)
 
 static void sp16_unmap_quiesce_mmio(void)
 {
+	sp16_unmap_one_mmio(&g_mmio.apbh);
+	sp16_unmap_one_mmio(&g_mmio.wdog);
 	sp16_unmap_one_mmio(&g_mmio.anatop);
 	sp16_unmap_one_mmio(&g_mmio.src);
 	sp16_unmap_one_mmio(&g_mmio.pl310);
@@ -994,6 +1012,130 @@ static int sp16_ccm_clk_active(uint32_t ccgr_off, uint32_t mask)
 		return 1;
 	}
 	return (sp16_mmio_rd32(g_mmio.ccm, ccgr_off) & mask) != 0U;
+}
+
+static void sp16_nand_release(void)
+{
+	if (g_apbh_clk != NULL) {
+		clk_disable(g_apbh_clk);
+		clk_put(g_apbh_clk);
+		g_apbh_clk = NULL;
+	}
+	if (g_nand != NULL) {
+		g_nand->resume(g_nand);
+		put_mtd_device(g_nand);
+		g_nand = NULL;
+	}
+}
+
+/* The UBI and UBIFS threads sleep interruptibly only when they have no work. */
+static int sp16_flash_threads_idle(void)
+{
+	struct task_struct *task;
+	int busy = 0;
+
+	rcu_read_lock();
+	for_each_process(task) {
+		if (!strncmp(task->comm, "ubi", 3) &&
+		    task->state != TASK_INTERRUPTIBLE) {
+			busy = 1;
+		}
+	}
+	rcu_read_unlock();
+	return busy ? -EBUSY : 0;
+}
+
+/*
+ * Stock marks a bad block without taking the chip, so the hold alone does not
+ * stop a thread that was already handling a failed erase. An idle thread has
+ * finished that work, and any new work must take the held chip first.
+ */
+static int sp16_nand_quiet(void)
+{
+	unsigned int i;
+	int rc;
+
+	if (g_nand == NULL || g_apbh_clk == NULL || g_mmio.apbh == NULL) {
+		printk(KERN_ERR "kexec_ram: refused, internal flash not held\n");
+		return -EBUSY;
+	}
+	rc = sp16_flash_threads_idle();
+	if (rc) {
+		printk(KERN_ERR "kexec_ram: refused, flash threads not idle (%d)\n",
+		       rc);
+		return rc;
+	}
+	for (i = 0U; i < SP16_APBH_CHANNELS; i++) {
+		uint32_t sema = sp16_mmio_rd32(g_mmio.apbh, SP16_APBH_SEMA(i));
+
+		if (sema & SP16_APBH_PENDING) {
+			printk(KERN_ERR
+			       "kexec_ram: refused, flash DMA channel %u pending (0x%08x)\n",
+			       i, sema);
+			return -EBUSY;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Stop the internal flash before the jump. A UBI volume writes from its own
+ * kernel thread even when its filesystem is read-only. The stock NAND driver's
+ * suspend waits for the running operation and holds back every later one.
+ * All partitions share the one chip, so one suspend covers them. Nothing may
+ * read or write the flash until sp16_nand_release(). The DMA clock stays on
+ * for sp16_nand_quiet(), which runs again right before the jump.
+ */
+static int sp16_nand_hold(void)
+{
+	struct clk *clk;
+	unsigned int i;
+	int rc;
+
+	for (i = 0U; (rc = sp16_flash_threads_idle()) != 0; i++) {
+		if (rc != -EBUSY || i == SP16_FLASH_IDLE_TRIES) {
+			printk(KERN_ERR
+			       "kexec_ram: refused, flash threads not idle (%d)\n",
+			       rc);
+			return rc;
+		}
+		msleep(100);
+	}
+	for (i = 0U; i < SP16_MTD_SCAN && g_nand == NULL; i++) {
+		struct mtd_info *mtd = get_mtd_device(NULL, (int)i);
+
+		if (IS_ERR(mtd)) {
+			continue;
+		}
+		if (mtd->type != MTD_NANDFLASH || !mtd->suspend || !mtd->resume) {
+			put_mtd_device(mtd);
+			continue;
+		}
+		if (mtd->suspend(mtd)) {
+			put_mtd_device(mtd);
+			printk(KERN_ERR "kexec_ram: refused, internal flash did not suspend\n");
+			return -EBUSY;
+		}
+		g_nand = mtd;
+	}
+	if (g_nand == NULL) {
+		printk(KERN_ERR "kexec_ram: refused, no internal flash found\n");
+		return -ENODEV;
+	}
+
+	/* The driver gates this clock between operations. */
+	clk = clk_get(NULL, "mxs-dma-apbh");
+	if (IS_ERR(clk)) {
+		printk(KERN_ERR "kexec_ram: refused, no flash DMA clock\n");
+		return -EBUSY;
+	}
+	if (clk_enable(clk)) {
+		clk_put(clk);
+		printk(KERN_ERR "kexec_ram: refused, flash DMA clock did not start\n");
+		return -EBUSY;
+	}
+	g_apbh_clk = clk;
+	return sp16_nand_quiet();
 }
 
 static void sp16_quiesce_usb_ctrl(void __iomem *usb_base, uint32_t ctrl_off)
@@ -1256,6 +1398,9 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	struct sp16_zimage_sizes zsizes;
 	struct sp16_kexec_layout layout;
 	struct fb_info *fb;
+#ifndef SP16_HOST_TEST
+	unsigned long irq_flags;
+#endif
 	int rc;
 
 	if (g_state.image.bytes < SP16_ZIMAGE_MIN_SIZE) {
@@ -1266,6 +1411,8 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return -EINVAL;
 	}
 	if (num_online_cpus() != 1U) {
+		printk(KERN_ERR "kexec_ram: refused, %u CPUs online\n",
+		       num_online_cpus());
 		return -EBUSY;
 	}
 
@@ -1417,6 +1564,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	layout.text_offset = zsizes.text_offset;
 	rc = sp16_fb0_lock(&fb);
 	if (rc) {
+		printk(KERN_ERR "kexec_ram: refused, framebuffer unavailable (%d)\n", rc);
 		return rc;
 	}
 	fb_smem_start = 0U;
@@ -1584,10 +1732,12 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 
 	rc = sp16_fb0_lock(&fb);
 	if (rc) {
+		printk(KERN_ERR "kexec_ram: refused, framebuffer unavailable (%d)\n", rc);
 		goto release_pages;
 	}
 	rc = sp16_fb0_prepare_and_band0(fb, &layout, fb_smem_start);
 	if (rc) {
+		printk(KERN_ERR "kexec_ram: refused, framebuffer changed (%d)\n", rc);
 		goto release_pages;
 	}
 
@@ -1611,34 +1761,46 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	flush_icache_range((unsigned long)tramp_virt,
 			   (unsigned long)tramp_virt + PAGE_SIZE);
 
+#ifndef SP16_HOST_TEST
+	sp16_map_quiesce_mmio();
+	rc = sp16_nand_hold();
+	if (rc) {
+		goto release_pages;
+	}
+#endif
 	if (ramoops_probe == 1U) {
 		rc = sp16_write_ramoops_marker(fb_smem_start, (uint32_t)wdt_timeout_sec);
 		if (rc) {
 			goto release_pages;
 		}
 	}
-	if (wdt_timeout_sec >= 10U && wdt_timeout_sec <= 128U) {
-		rc = sp16_arm_imx2_wdt((uint32_t)wdt_timeout_sec);
-		if (rc) {
-			goto release_pages;
-		}
-	}
-
-#ifndef SP16_HOST_TEST
-	sp16_map_quiesce_mmio();
-#endif
-
-	g_state.booting = 1;
 	printk(KERN_INFO
 	       "kexec_ram: handoff entry=0x%08x r1=0x%08x r2=0x%08x chunks=%u fb=0x%08x\n",
 	       args->entry_phys, args->r1_val, args->r2_val,
 	       args->chunk_count, args->fb_smem_start);
+#ifndef SP16_HOST_TEST
+	/* No stock thread may run between this check and the jump. */
+	local_irq_save(irq_flags);
+	rc = sp16_nand_quiet();
+	if (!rc) {
+		rc = sp16_arm_imx2_wdt((uint32_t)wdt_timeout_sec);
+	}
+	if (rc) {
+		local_irq_restore(irq_flags);
+		goto release_pages;
+	}
+#endif
 
+	g_state.booting = 1;
 	tramp_fn = (sp16_trampoline_fn_t)(unsigned long)tramp_phys;
 	sp16_kexec_ring0_quiesce_and_jump(flush_fn, setup_mm_fn,
 					  tramp_fn, args_phys);
 	rc = 0;
 release_pages:
+#ifndef SP16_HOST_TEST
+	sp16_nand_release();
+	sp16_unmap_quiesce_mmio();
+#endif
 	if (fb) {
 		unlock_fb_info(fb);
 	}
