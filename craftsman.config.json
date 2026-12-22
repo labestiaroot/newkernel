@@ -109,7 +109,7 @@
   "customGates": [],
   "github": {
     "repo": "labestiaroot/newkernel",
-    "visibility": "private",
+    "visibility": "public",
     "license": "GPL-2.0-only",
     "keepAChangelog": true
   }
