@@ -90,6 +90,8 @@ int sp16_kexec_validate_boot_trigger(const char *buf, size_t len,
 int sp16_kexec_validate_wdt_timeout(uint32_t timeout_sec);
 uint16_t sp16_kexec_wdt_wcr_value(uint16_t cur_wcr, uint32_t timeout_sec);
 int sp16_kexec_append_fb_paddr(char *cmdline, size_t cap, uint32_t fb_paddr);
+int sp16_fdt_check_mem_base(const uint8_t *fdt, size_t len,
+			    uint32_t load_addr);
 int sp16_fdt_patch_chosen(uint8_t *fdt, size_t fdt_cap, size_t *fdt_len_io,
 			  const char *bootargs, uint32_t initrd_start,
 			  uint32_t initrd_end);

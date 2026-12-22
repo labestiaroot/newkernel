@@ -609,6 +609,13 @@ struct sp16_fdt_hdr {
 	uint32_t size_dt_struct;
 };
 
+/* The properties of the node being scanned that make it a memory node. */
+struct sp16_fdt_mem_node {
+	int is_memory;
+	size_t reg_off;
+	size_t reg_len;
+};
+
 struct sp16_fdt_chosen_scan {
 	size_t root_end;
 	int found_chosen;
@@ -622,6 +629,11 @@ struct sp16_fdt_chosen_scan {
 	int initrd_end_found;
 	size_t initrd_end_off;
 	size_t initrd_end_old_pad;
+	uint32_t addr_cells;
+	uint32_t size_cells;
+	uint32_t mem_base;
+	int mem_found;
+	int mem_covers_base;
 };
 
 static size_t sp16_fdt_align4(size_t n)
@@ -686,9 +698,37 @@ static int sp16_fdt_str_eq(const uint8_t *fdt, const struct sp16_fdt_hdr *h,
 	return memcmp(fdt + h->off_dt_strings + nameoff, target, tlen) == 0;
 }
 
-static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h,
-				struct sp16_fdt_chosen_scan *out)
+/* Finish one node: see whether its regions hold the base being looked for. */
+static void sp16_fdt_end_mem_node(const uint8_t *fdt,
+				  struct sp16_fdt_mem_node *node,
+				  struct sp16_fdt_chosen_scan *out)
 {
+	size_t off;
+
+	if (node->is_memory) {
+		for (off = 0U; node->reg_len - off >= 8U; off += 8U) {
+			uint32_t base;
+			uint32_t size;
+
+			base = sp16_read_be32(fdt + node->reg_off + off);
+			size = sp16_read_be32(fdt + node->reg_off + off + 4U);
+			if (size == 0U) {
+				continue;
+			}
+			out->mem_found = 1;
+			if (out->mem_base >= base &&
+			    out->mem_base - base < size) {
+				out->mem_covers_base = 1;
+			}
+		}
+	}
+	memset(node, 0, sizeof(*node));
+}
+
+static int sp16_fdt_scan(const uint8_t *fdt, const struct sp16_fdt_hdr *h,
+			 uint32_t mem_base, struct sp16_fdt_chosen_scan *out)
+{
+	struct sp16_fdt_mem_node mem_node;
 	size_t cur;
 	size_t end;
 	unsigned int depth;
@@ -697,6 +737,10 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 	int found_end;
 
 	memset(out, 0, sizeof(*out));
+	memset(&mem_node, 0, sizeof(mem_node));
+	out->addr_cells = 1U;
+	out->size_cells = 1U;
+	out->mem_base = mem_base;
 	if (h->size_dt_struct < 4U) {
 		return -EINVAL;
 	}
@@ -741,6 +785,7 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 				out->found_chosen = 1;
 				in_chosen = 1;
 			}
+			sp16_fdt_end_mem_node(fdt, &mem_node, out);
 			depth++;
 			cur = name_pos + pad_name;
 		} else if (tok == SP16_FDT_END_NODE) {
@@ -753,6 +798,7 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 			} else if (depth == 1U) {
 				out->root_end = cur;
 			}
+			sp16_fdt_end_mem_node(fdt, &mem_node, out);
 			depth--;
 			cur += 4U;
 		} else if (tok == SP16_FDT_PROP) {
@@ -782,6 +828,21 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 			if (sp16_fdt_str_eq(fdt, h, nameoff, "linux,usable-memory") ||
 			    sp16_fdt_str_eq(fdt, h, nameoff, "linux,usable-memory-range")) {
 				return -EINVAL;
+			}
+			if (sp16_fdt_str_eq(fdt, h, nameoff, "device_type")) {
+				mem_node.is_memory = prop_len == 7U &&
+					memcmp(fdt + cur + 12U, "memory", 7U) == 0;
+			} else if (sp16_fdt_str_eq(fdt, h, nameoff, "reg")) {
+				mem_node.reg_off = cur + 12U;
+				mem_node.reg_len = (size_t)prop_len;
+			} else if (depth == 1U && prop_len == 4U &&
+				   sp16_fdt_str_eq(fdt, h, nameoff,
+						   "#address-cells")) {
+				out->addr_cells = sp16_read_be32(fdt + cur + 12U);
+			} else if (depth == 1U && prop_len == 4U &&
+				   sp16_fdt_str_eq(fdt, h, nameoff,
+						   "#size-cells")) {
+				out->size_cells = sp16_read_be32(fdt + cur + 12U);
 			}
 			if (in_chosen && depth == 2U) {
 				if (!out->bootargs_found &&
@@ -821,6 +882,38 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 		return -EINVAL;
 	}
 	return 0;
+}
+
+static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h,
+				struct sp16_fdt_chosen_scan *out)
+{
+	return sp16_fdt_scan(fdt, h, 0U, out);
+}
+
+/*
+ * The decompressor keeps the RAM base it takes from its own address only if a
+ * memory node covers it. Otherwise it unpacks at the lowest declared region,
+ * which the layout checks know nothing about. With no region it keeps the base.
+ */
+int sp16_fdt_check_mem_base(const uint8_t *fdt, size_t len, uint32_t load_addr)
+{
+	struct sp16_fdt_hdr h;
+	struct sp16_fdt_chosen_scan scan;
+	int rc;
+
+	rc = sp16_kexec_validate_dtb(fdt, len);
+	if (rc != 0) {
+		return rc;
+	}
+	sp16_fdt_load_hdr(fdt, &h);
+	rc = sp16_fdt_scan(fdt, &h, load_addr & SP16_ZRELADDR_MASK, &scan);
+	if (rc != 0) {
+		return rc;
+	}
+	if (scan.addr_cells != 1U || scan.size_cells != 1U) {
+		return -EINVAL;
+	}
+	return (!scan.mem_found || scan.mem_covers_base) ? 0 : -EINVAL;
 }
 
 static void sp16_fdt_shift_right(uint8_t *fdt, struct sp16_fdt_hdr *h,

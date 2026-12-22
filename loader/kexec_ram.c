@@ -1277,6 +1277,10 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	z_start = sp16_le32(zimage_hdr + 0x28);
 	z_end = sp16_le32(zimage_hdr + 0x2C);
 	header_size = z_end - z_start;
+	/* The trampoline stores whole words with the MMU off. */
+	if ((header_size & 3U) != 0U) {
+		return -EINVAL;
+	}
 	image_copy_bytes = g_state.image.bytes;
 
 	have_dtb = 0;
@@ -1465,6 +1469,12 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			vfree(dtb_work);
 			return rc;
 		}
+		rc = sp16_fdt_check_mem_base(dtb_work, dtb_src_len, image_dst);
+		if (rc != 0) {
+			printk(KERN_ERR "kexec_ram: the DTB memory does not cover the load address\n");
+			vfree(dtb_work);
+			return rc;
+		}
 		patched_len = dtb_src_len;
 		rc = sp16_fdt_patch_chosen(
 			dtb_work, dtb_cap, &patched_len, g_state.bootargs,
@@ -1505,13 +1515,10 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return rc;
 	}
 
-	max_chunks = g_state.image.num_pages +
+	/* One more chunk clears the word after the zImage. */
+	max_chunks = 1U + g_state.image.num_pages +
 		     (have_dtb ? patched_dtb.num_pages : 0U) +
 		     g_state.initrd.num_pages;
-	if (max_chunks == 0U) {
-		sp16_payload_free(&patched_dtb);
-		return -ENOENT;
-	}
 	chunks_order = get_order(max_chunks * sizeof(struct sp16_kexec_chunk));
 	if (chunks_order >= MAX_ORDER) {
 		sp16_payload_free(&patched_dtb);
@@ -1549,6 +1556,16 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	chunk_count = sp16_append_chunks_bounded(chunks, chunk_count,
 						 &g_state.image, image_dst,
 						 image_copy_bytes);
+	/*
+	 * The decompressor boots with whatever tree starts right after the
+	 * zImage, ahead of the one in r2. Clear that word so that neither old
+	 * RAM nor the image's own tail can pass for one. The space belongs to
+	 * the decompressor's scratch area.
+	 */
+	chunks[chunk_count].phys_src = args_phys + (uint32_t)sizeof(*args);
+	chunks[chunk_count].phys_dst = image_dst + header_size;
+	chunks[chunk_count].word_count = 1U;
+	chunk_count++;
 	if (have_dtb) {
 		chunk_count = sp16_append_chunks_bounded(chunks, chunk_count,
 							 &patched_dtb, dtb_dst,
@@ -1571,7 +1588,8 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	}
 
 	memcpy(tramp_virt, (const void *)sp16_kexec_trampoline_start, tramp_size);
-	memset(args, 0, sizeof(*args));
+	/* The zero word after the arguments is a chunk source. */
+	memset(args_page, 0, PAGE_SIZE);
 	args->magic = SP16_KEXEC_TRAMPOLINE_MAGIC;
 	args->entry_phys = image_dst;
 	args->r0_val = 0U;
