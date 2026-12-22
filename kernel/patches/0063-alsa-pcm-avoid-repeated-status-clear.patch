@@ -1,0 +1,60 @@
+Subject: ALSA: pcm: avoid clearing reserved bytes twice in 32-bit status
+
+The 32-bit status ioctl clears the complete output structure before
+converting the 64-bit snapshot. On ARM the subsequent compound literal
+also clears the reserved tail, spilling converted fields around an
+extra memset on each status request.
+
+Assign the converted fields individually. Keep both complete buffer
+initializations, extended timestamp input, timestamp truncation and
+the single copy to userspace. No change to locking or pointer updates.
+
+---
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -1162,26 +1162,25 @@
+ 	if (res < 0)
+ 		return res;
+ 
+-	status32 = (struct snd_pcm_status32) {
+-		.state = status64.state,
+-		.trigger_tstamp_sec = status64.trigger_tstamp_sec,
+-		.trigger_tstamp_nsec = status64.trigger_tstamp_nsec,
+-		.tstamp_sec = status64.tstamp_sec,
+-		.tstamp_nsec = status64.tstamp_nsec,
+-		.appl_ptr = status64.appl_ptr,
+-		.hw_ptr = status64.hw_ptr,
+-		.delay = status64.delay,
+-		.avail = status64.avail,
+-		.avail_max = status64.avail_max,
+-		.overrange = status64.overrange,
+-		.suspended_state = status64.suspended_state,
+-		.audio_tstamp_data = status64.audio_tstamp_data,
+-		.audio_tstamp_sec = status64.audio_tstamp_sec,
+-		.audio_tstamp_nsec = status64.audio_tstamp_nsec,
+-		.driver_tstamp_sec = status64.driver_tstamp_sec,
+-		.driver_tstamp_nsec = status64.driver_tstamp_nsec,
+-		.audio_tstamp_accuracy = status64.audio_tstamp_accuracy,
+-	};
++	/* The whole reply was cleared above, including reserved bytes. */
++	status32.state = status64.state;
++	status32.trigger_tstamp_sec = status64.trigger_tstamp_sec;
++	status32.trigger_tstamp_nsec = status64.trigger_tstamp_nsec;
++	status32.tstamp_sec = status64.tstamp_sec;
++	status32.tstamp_nsec = status64.tstamp_nsec;
++	status32.appl_ptr = status64.appl_ptr;
++	status32.hw_ptr = status64.hw_ptr;
++	status32.delay = status64.delay;
++	status32.avail = status64.avail;
++	status32.avail_max = status64.avail_max;
++	status32.overrange = status64.overrange;
++	status32.suspended_state = status64.suspended_state;
++	status32.audio_tstamp_data = status64.audio_tstamp_data;
++	status32.audio_tstamp_sec = status64.audio_tstamp_sec;
++	status32.audio_tstamp_nsec = status64.audio_tstamp_nsec;
++	status32.driver_tstamp_sec = status64.driver_tstamp_sec;
++	status32.driver_tstamp_nsec = status64.driver_tstamp_nsec;
++	status32.audio_tstamp_accuracy = status64.audio_tstamp_accuracy;
+ 
+ 	if (copy_to_user(_status, &status32, sizeof(status32)))
+ 		return -EFAULT;

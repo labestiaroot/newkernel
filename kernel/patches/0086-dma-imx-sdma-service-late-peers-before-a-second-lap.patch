@@ -1,0 +1,60 @@
+Subject: dmaengine: imx-sdma: let late peers run before another SSI lap
+
+After yielding at a lap boundary, a higher channel number wins the
+next IRQ snapshot as well. Give peers that appeared during the lap
+one turn ahead of that channel. Only choose among newly acknowledged
+bits. Never carry a descriptor or an unacknowledged event forward.
+
+Preserve channel zero handling, single-bit service and the normal
+descending order within each group. Only the serialized IRQ handler
+accesses the hint. No extra MMIO access or interrupt acknowledgment.
+
+---
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -539,6 +539,7 @@
+ };
+ 
+ struct sdma_engine {
++	u32				late_peers;
+ 	atomic_t			cyclic_errors;
+ 	atomic_t			cyclic_restarts;
+ 	struct device			*dev;
+@@ -948,8 +949,11 @@
+ 
+ 			if ((asserted & active) &&
+ 			    ((pending | asserted) & ~(active | BIT(0))) &&
+-			    is_sdma_channel_enabled(sdmac->sdma, sdmac->channel))
++			    is_sdma_channel_enabled(sdmac->sdma, sdmac->channel)) {
++				/* Don't let a high channel take a second lap first. */
++				sdmac->sdma->late_peers |= asserted & ~(pending | BIT(0));
+ 				return;
++			}
+ 		}
+ 	}
+ 
+@@ -993,15 +997,22 @@
+ static irqreturn_t sdma_int_handler(int irq, void *dev_id)
+ {
+ 	struct sdma_engine *sdma = dev_id;
+-	unsigned long stat;
++	unsigned long stat, preferred;
+ 
+ 	stat = readl_relaxed(sdma->regs + SDMA_H_INTR);
+ 	writel_relaxed(stat, sdma->regs + SDMA_H_INTR);
+ 	/* channel 0 is special and not handled here, see run_channel0() */
+ 	stat &= ~1;
+ 
++	/*
++	 * Only this IRQ handler accesses late_peers. Use it once to
++	 * order the new snapshot. Never add a bit to the acknowledged
++	 * set, even if a channel went away between interrupts.
++	 */
++	preferred = sdma->late_peers;
++	sdma->late_peers = 0;
+ 	while (stat) {
+-		int channel = fls(stat) - 1;
++		int channel = fls((stat & preferred) ?: stat) - 1;
+ 		struct sdma_channel *sdmac = &sdma->channel[channel];
+ 		struct sdma_desc *desc;
+ 

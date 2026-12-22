@@ -1,0 +1,253 @@
+Subject: pmdomain: imx: propagate stock PU failures and retain unisolated votes
+
+Reject incomplete power-up before publishing stats or a provider.
+Unwind the acquired clock prefix and never remove an uninitialized
+domain. If registration fails after power-up, try normal isolated
+power-down unless the domain is always on.
+
+The built-in board's platform data persists across failed probes.
+Keep the regulator handle there if isolation remains unconfirmed
+and reuse the existing enable on retry. A disable error can arise
+before or after the regulator core drops the local vote. Latch
+that error and block subsequent activation rather than guessing
+whether the consumer still owns a vote.
+
+---
+--- a/drivers/pmdomain/imx/gpc.c
++++ b/drivers/pmdomain/imx/gpc.c
+@@ -62,7 +62,10 @@
+ 	signed char cntr_pdn_bit;
+ 	unsigned int ipg_rate_mhz;
+ 	bool stock_gating;
++	bool supply_held;
++	int supply_error;
+ 	struct imx_pm_domain_stats *stats;
++	struct dentry *stats_file;
+ };
+ 
+ static inline struct imx_pm_domain *
+@@ -119,8 +122,24 @@
+ 		}
+ 	}
+ 
+-	if (pd->supply)
+-		regulator_disable(pd->supply);
++	if (pd->supply && !pd->supply_error &&
++	    (!pd->stock_gating || pd->supply_held)) {
++		ret = regulator_disable(pd->supply);
++		if (pd->stock_gating) {
++			/*
++			 * The PGC is isolated. An upstream disable can fail
++			 * after our vote was dropped. Retain the handle but
++			 * never assume that a failed disable kept the vote.
++			 */
++			if (ret) {
++				pd->supply_error = ret;
++				pr_err_ratelimited("%s: supply state unknown: %d\n",
++						   genpd->name, ret);
++			} else {
++				pd->supply_held = false;
++			}
++		}
++	}
+ 
+ 	if (pd->stats) {
+ 		struct imx_pm_domain_stats *st = pd->stats;
+@@ -141,42 +160,62 @@
+ {
+ 	struct imx_pm_domain *pd = to_imx_pm_domain(genpd);
+ 	u64 t0 = ktime_get_ns();
+-	int i, ret;
++	int enabled, i, ret;
+ 	u32 val, req;
+ 
+-	if (pd->supply) {
++	if (pd->supply_error)
++		return pd->supply_error;
++
++	req = BIT(pd->cntr_pdn_bit + 1);
++	if (pd->stock_gating && pd->supply_held) {
++		/* A previous power-up or rollback may still be in flight. */
++		u32 busy = req | BIT(pd->cntr_pdn_bit);
++
++		ret = regmap_read_poll_timeout(pd->regmap, GPC_CNTR, val,
++					       !(val & busy), 1, 50);
++		if (ret)
++			return ret;
++	} else if (pd->supply) {
+ 		ret = regulator_enable(pd->supply);
+ 		if (ret) {
+ 			pr_err("%s: failed to enable regulator: %d\n",
+ 			       __func__, ret);
+ 			return ret;
+ 		}
+-	}
+-
+-	/* Enable reset clocks for all devices in the domain */
+-	for (i = 0; i < pd->num_clks; i++)
+-		clk_prepare_enable(pd->clk[i]);
+-
+-	/* Gate off domain when powered down */
+-	regmap_update_bits(pd->regmap, pd->reg_offs + GPC_PGC_CTRL_OFFS,
+-			   0x1, 0x1);
+-
+-	/* Request GPC to power up domain */
+-	req = BIT(pd->cntr_pdn_bit + 1);
+-	regmap_update_bits(pd->regmap, GPC_CNTR, req, req);
+-
+-	/* Wait for the PGC to handle the request */
++		if (pd->stock_gating)
++			pd->supply_held = true;
++	}
++
++	/* Enable reset clocks for all devices in the domain. */
++	for (i = 0; i < pd->num_clks; i++) {
++		ret = clk_prepare_enable(pd->clk[i]);
++		if (ret && pd->stock_gating)
++			goto disable_clocks;
++	}
++
++	ret = regmap_update_bits(pd->regmap, pd->reg_offs + GPC_PGC_CTRL_OFFS,
++				 0x1, 0x1);
++	if (ret && pd->stock_gating)
++		goto disable_clocks;
++
++	ret = regmap_update_bits(pd->regmap, GPC_CNTR, req, req);
++	if (ret && pd->stock_gating)
++		goto disable_clocks;
++
+ 	ret = regmap_read_poll_timeout(pd->regmap, GPC_CNTR, val, !(val & req),
+ 				       1, 50);
+ 	if (ret)
+-		pr_err("powerup request on domain %s timed out\n", genpd->name);
+-
+-	/* Wait for reset to propagate through peripherals */
++		pr_err("%s: powerup unconfirmed: %d\n", genpd->name, ret);
++
++	/* Wait for reset to propagate through peripherals. */
+ 	usleep_range(5, 10);
+ 
+-	/* Disable reset clocks for all devices in the domain */
+-	for (i = 0; i < pd->num_clks; i++)
++disable_clocks:
++	enabled = i;
++	for (i = 0; i < enabled; i++)
+ 		clk_disable_unprepare(pd->clk[i]);
++	if (ret && pd->stock_gating)
++		return ret;
+ 
+ 	if (pd->stats) {
+ 		struct imx_pm_domain_stats *st = pd->stats;
+@@ -267,19 +306,40 @@
+ 		clk_put(domain->clk[i]);
+ }
+ 
++static void imx_pgc_put_supply(struct imx_pm_domain *domain)
++{
++	if (domain->stock_gating && domain->supply && !domain->supply_held) {
++		regulator_put(domain->supply);
++		domain->supply = NULL;
++	}
++}
++
+ static int imx_pgc_parse_dt(struct device *dev, struct imx_pm_domain *domain)
+ {
+-	/* try to get the domain supply regulator */
+-	domain->supply = devm_regulator_get_optional(dev, "power");
+-	if (IS_ERR(domain->supply)) {
+-		if (!domain->stock_gating && PTR_ERR(domain->supply) == -ENODEV)
++	int ret;
++
++	/*
++	 * A failed probe releases devres even when isolation is unknown.
++	 * The fixed platform device outlives a probe. Keep a voted supply
++	 * there so that retry cannot drop it or acquire a second vote.
++	 */
++	if (!domain->supply_held) {
++		if (domain->stock_gating)
++			domain->supply = regulator_get_optional(dev, "power");
++		else
++			domain->supply = devm_regulator_get_optional(dev, "power");
++		if (IS_ERR(domain->supply)) {
++			ret = PTR_ERR(domain->supply);
+ 			domain->supply = NULL;
+-		else
+-			return PTR_ERR(domain->supply);
+-	}
+-
+-	/* try to get all clocks needed for reset propagation */
+-	return imx_pgc_get_clocks(dev, domain);
++			if (domain->stock_gating || ret != -ENODEV)
++				return ret;
++		}
++	}
++
++	ret = imx_pgc_get_clocks(dev, domain);
++	if (ret)
++		imx_pgc_put_supply(domain);
++	return ret;
+ }
+ 
+ static int imx_pgc_power_domain_probe(struct platform_device *pdev)
+@@ -287,6 +347,9 @@
+ 	struct imx_pm_domain *domain = pdev->dev.platform_data;
+ 	struct device *dev = &pdev->dev;
+ 	int ret;
++
++	if (domain->supply_error)
++		return domain->supply_error;
+ 
+ 	/* if this PD is associated with a DT node try to parse it */
+ 	if (dev->of_node) {
+@@ -313,7 +376,9 @@
+ 	}
+ 
+ 	if (IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
+-		pm_genpd_init(&domain->base, NULL, false);
++		ret = pm_genpd_init(&domain->base, NULL, false);
++		if (ret && domain->stock_gating)
++			goto power_down;
+ 		ret = of_genpd_add_provider_simple(dev->of_node, &domain->base);
+ 		if (ret)
+ 			goto genpd_err;
+@@ -323,7 +388,8 @@
+ 		char name[40];
+ 
+ 		snprintf(name, sizeof(name), "pioneer_%s_stats", domain->base.name);
+-		debugfs_create_file(name, 0444, NULL, domain, &imx_pgc_stats_fops);
++		domain->stats_file = debugfs_create_file(name, 0444, NULL, domain,
++							&imx_pgc_stats_fops);
+ 	}
+ 
+ 	device_link_add(dev, dev->parent, DL_FLAG_AUTOREMOVE_CONSUMER);
+@@ -332,8 +398,15 @@
+ 
+ genpd_err:
+ 	pm_genpd_remove(&domain->base);
++power_down:
++	/* Only undo a completed power-up, using the isolation checks. */
++	if (domain->stock_gating && domain->base.power_off &&
++	    !(domain->base.flags & GENPD_FLAG_ALWAYS_ON))
++		domain->base.power_off(&domain->base);
+ put_clocks:
+ 	imx_pgc_put_clocks(domain);
++	domain->stats = NULL;
++	imx_pgc_put_supply(domain);
+ 
+ 	return ret;
+ }
+@@ -342,11 +415,14 @@
+ {
+ 	struct imx_pm_domain *domain = pdev->dev.platform_data;
+ 
++	debugfs_remove(domain->stats_file);
++	domain->stats_file = NULL;
+ 	if (IS_ENABLED(CONFIG_PM_GENERIC_DOMAINS)) {
+ 		of_genpd_del_provider(pdev->dev.of_node);
+ 		pm_genpd_remove(&domain->base);
+ 		imx_pgc_put_clocks(domain);
+ 	}
++	imx_pgc_put_supply(domain);
+ }
+ 
+ static const struct platform_device_id imx_pgc_power_domain_id[] = {
