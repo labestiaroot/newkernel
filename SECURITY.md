@@ -65,6 +65,6 @@ Every build, pull request, and release of `newkernel` enforces strict CI isolati
 
 If you discover a hardware-damaging trap, flash-write regression, privilege/staging bypass, or `INV-FW-03` clean-room leak:
 1. **Do NOT post** exploit payloads, proprietary firmware extracts, private LAN IPs, real MACs, OCOTP serials, or `dm-crypt` material in public issues.
-2. Open a confidential **Security Advisory** (if enabled on the repository host) or report privately to the maintainers listed in [`.github/CODEOWNERS`](.github/CODEOWNERS) using the sanitized template structure from [`.github/ISSUE_TEMPLATE/bug_report.md`](.github/ISSUE_TEMPLATE/bug_report.md).
+2. Open a confidential **Security Advisory** (if enabled on the repository host) or report privately to the core devteam maintainers (`@labestiaroot`, `@hdslave`, `@Tristantinus`, `@jpanneton`) using the sanitized template structure from [`.github/ISSUE_TEMPLATE/bug_report.md`](.github/ISSUE_TEMPLATE/bug_report.md).
 3. Include affected component/commit SHA, reproduction steps under QEMU or sandboxed tests, observed vs. expected invariant (`INV-NK-*` / `H-05` / `INV-FW-03`), and proposed mitigation.
 4. Maintainers will acknowledge receipt, reproduce in isolated sandboxes (`0` hardware mutations), and coordinate a fix + regression test under strict `SoD` before any public disclosure.
