@@ -630,6 +630,16 @@ class TestWave6NativeAutoMergeAndWorkflowHygiene(unittest.TestCase):
         self.assertEqual(github.get("visibility"), "public")
         self.assertEqual(github.get("repo"), "labestiaroot/newkernel")
 
+    def test_codeowners_is_absent_to_avoid_review_noise(self) -> None:
+        codeowners = REPO_ROOT / ".github" / "CODEOWNERS"
+        self.assertFalse(
+            codeowners.exists(),
+            f"{codeowners} must stay retired: .github/CODEOWNERS is "
+            "intentionally removed so internal core-devteam Draft-to-Ready "
+            "PRs do not receive automatic review-request noise, while "
+            "main-protection and write permissions govern access",
+        )
+
 
 def _remove_tree(path: Path) -> None:
     """Remove a sandbox tree, retrying while Windows holds transient locks."""
