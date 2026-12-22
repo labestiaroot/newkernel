@@ -9,10 +9,18 @@
  * Output: /dev/fb0 in whatever 16/24/32 bpp format the driver reports.
  *
  * Usage:
- *   sp16-splash [--fb /dev/fb0] FILE.bmp
+ *   sp16-splash [--fb /dev/fb0] [--release FILE [--wait-ms N]] FILE.bmp
  *   sp16-splash --fb FILE --geometry WxHxBPP FILE.bmp   (tests: a plain file as
  *                                                          RGB565 or XRGB8888)
  * Exit: 0 shown, 1 bad or unreadable BMP (nothing drawn), 2 usage, 3 fb error.
+ *
+ * --release FILE: the kernel keeps the boot display (imx_ipu_v3.
+ * boot_display_hold_ms, kernel/patches/0090): once the picture is read and
+ * checked, "0" is written to FILE (only when it holds a number other than 0),
+ * which lets the display driver start; the picture is drawn as soon as the
+ * framebuffer is there (--wait-ms, default 3000), so the old picture is
+ * replaced by this one with as little black in between as possible. A bad BMP
+ * still releases the display (exit 1).
  */
 
 #define _XOPEN_SOURCE 700
@@ -28,6 +36,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #define SP16_SPLASH_MAX_FILE (16U * 1024U * 1024U)
@@ -47,6 +56,52 @@ static uint32_t le32(const uint8_t *p)
 static uint16_t le16(const uint8_t *p)
 {
 	return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+/* "0" into the hold parameter, if it holds a number other than 0 */
+static void release_hold(const char *path)
+{
+	char buf[32];
+	ssize_t n;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0) {
+		return;
+	}
+	n = read(fd, buf, sizeof(buf) - 1U);
+	close(fd);
+	if (n <= 0) {
+		return;
+	}
+	buf[n] = '\0';
+	if (strtoul(buf, NULL, 10) == 0UL) {
+		return;
+	}
+	fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+	if (fd < 0 || write(fd, "0\n", 2) != 2) {
+		fprintf(stderr, "sp16-splash: cannot release the display hold (%s)\n", path);
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+
+/* the framebuffer device, waiting for it up to wait_ms (it appears once the
+ * display driver has started) */
+static int open_fb(const char *fbdev, long wait_ms)
+{
+	struct timespec ts = { 0, 10L * 1000L * 1000L };
+	long waited = 0L;
+	int fd;
+
+	for (;;) {
+		fd = open(fbdev, O_RDWR | O_CLOEXEC);
+		if (fd >= 0 || errno != ENOENT || waited >= wait_ms) {
+			return fd;
+		}
+		(void)nanosleep(&ts, NULL);
+		waited += 10L;
+	}
 }
 
 static int read_file(const char *path, uint8_t **out, size_t *out_len)
@@ -227,6 +282,8 @@ int main(int argc, char **argv)
 	const char *fbdev = "/dev/fb0";
 	const char *geometry = NULL;
 	const char *file = NULL;
+	const char *release = NULL;
+	long wait_ms = 3000L;
 	struct fbfmt f;
 	struct bmp b;
 	uint8_t *data = NULL;
@@ -241,6 +298,13 @@ int main(int argc, char **argv)
 			fbdev = argv[++i];
 		} else if (strcmp(argv[i], "--geometry") == 0 && i + 1 < argc) {
 			geometry = argv[++i];
+		} else if (strcmp(argv[i], "--release") == 0 && i + 1 < argc) {
+			release = argv[++i];
+		} else if (strcmp(argv[i], "--wait-ms") == 0 && i + 1 < argc) {
+			wait_ms = strtol(argv[++i], NULL, 10);
+			if (wait_ms < 0L || wait_ms > 60000L) {
+				wait_ms = 3000L;
+			}
 		} else if (argv[i][0] != '-' && file == NULL) {
 			file = argv[i];
 		} else {
@@ -249,18 +313,28 @@ int main(int argc, char **argv)
 		}
 	}
 	if (file == NULL) {
-		fprintf(stderr, "Usage: %s [--fb DEV] [--geometry WxHxBPP] FILE.bmp\n", argv[0]);
+		fprintf(stderr, "Usage: %s [--fb DEV] [--geometry WxHxBPP] [--release FILE [--wait-ms N]] FILE.bmp\n",
+			argv[0]);
+		if (release != NULL) {
+			release_hold(release);
+		}
 		return 2;
 	}
 
 	if (read_file(file, &data, &len) != 0 || parse_bmp(data, len, &b) != 0) {
 		fprintf(stderr, "sp16-splash: %s: not a 24/32-bit uncompressed BMP\n", file);
 		free(data);
+		if (release != NULL) {
+			release_hold(release);
+		}
 		return 1;
 	}
 
 	memset(&f, 0, sizeof(f));
-	fd = open(fbdev, O_RDWR | O_CLOEXEC);
+	if (release != NULL) {
+		release_hold(release);
+	}
+	fd = open_fb(fbdev, release != NULL ? wait_ms : 0L);
 	if (fd < 0) {
 		fprintf(stderr, "sp16-splash: open %s: %s\n", fbdev, strerror(errno));
 		free(data);
