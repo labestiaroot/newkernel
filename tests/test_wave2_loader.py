@@ -1174,6 +1174,372 @@ LAYOUT_HARNESS_C = textwrap.dedent(
 )
 
 
+# A small flattened device tree writer for the C harnesses. The strings block
+# sits before the structure block, so the last property ends near the end of
+# the buffer and a sanitizer sees a read that runs past it.
+FDT_BUILDER_C = textwrap.dedent(
+    """\
+    struct fb_tree {
+        uint8_t s[1024];
+        size_t n;
+        char str[256];
+        size_t sn;
+    };
+
+    static void fb_be32(uint8_t *p, uint32_t v)
+    {
+        p[0] = (uint8_t)(v >> 24);
+        p[1] = (uint8_t)(v >> 16);
+        p[2] = (uint8_t)(v >> 8);
+        p[3] = (uint8_t)v;
+    }
+
+    static void fb_word(struct fb_tree *t, uint32_t v)
+    {
+        fb_be32(t->s + t->n, v);
+        t->n += 4U;
+    }
+
+    static void fb_bytes(struct fb_tree *t, const void *data, size_t len)
+    {
+        memcpy(t->s + t->n, data, len);
+        t->n += (len + 3U) & ~(size_t)3U;
+    }
+
+    static void fb_begin(struct fb_tree *t, const char *name)
+    {
+        fb_word(t, 1U);
+        fb_bytes(t, name, strlen(name) + 1U);
+    }
+
+    static void fb_end(struct fb_tree *t)
+    {
+        fb_word(t, 2U);
+    }
+
+    static void fb_prop(struct fb_tree *t, const char *name, const void *data, size_t len)
+    {
+        fb_word(t, 3U);
+        fb_word(t, (uint32_t)len);
+        fb_word(t, (uint32_t)t->sn);
+        memcpy(t->str + t->sn, name, strlen(name) + 1U);
+        t->sn += strlen(name) + 1U;
+        fb_bytes(t, data, len);
+    }
+
+    static void fb_cells(struct fb_tree *t, const char *name, const uint32_t *v, size_t count)
+    {
+        uint8_t data[64];
+        size_t i;
+
+        for (i = 0U; i < count; i++) {
+            fb_be32(data + i * 4U, v[i]);
+        }
+        fb_prop(t, name, data, count * 4U);
+    }
+
+    static void fb_root(struct fb_tree *t)
+    {
+        memset(t, 0, sizeof(*t));
+        fb_begin(t, "");
+    }
+
+    /* A memory node holding `count` cells of reg. */
+    static void fb_memory(struct fb_tree *t, const uint32_t *reg, size_t count)
+    {
+        fb_begin(t, "memory");
+        fb_prop(t, "device_type", "memory", 7U);
+        fb_cells(t, "reg", reg, count);
+        fb_end(t);
+    }
+
+    /* Close the root node and lay the blob out. Returns its size. */
+    static size_t fb_finish(struct fb_tree *t, uint8_t *out)
+    {
+        size_t off_str = 56U;
+        size_t off_struct = off_str + ((t->sn + 3U) & ~(size_t)3U);
+        size_t total;
+
+        fb_end(t);
+        fb_word(t, 9U);
+        total = off_struct + t->n;
+        memset(out, 0, total);
+        fb_be32(out, 0xD00DFEEDU);
+        fb_be32(out + 4, (uint32_t)total);
+        fb_be32(out + 8, (uint32_t)off_struct);
+        fb_be32(out + 12, (uint32_t)off_str);
+        fb_be32(out + 16, 40U);
+        fb_be32(out + 20, 17U);
+        fb_be32(out + 24, 16U);
+        fb_be32(out + 32, (uint32_t)t->sn);
+        fb_be32(out + 36, (uint32_t)t->n);
+        memcpy(out + off_str, t->str, t->sn);
+        memcpy(out + off_struct, t->s, t->n);
+        return total;
+    }
+    """
+)
+
+
+MEM_BASE_HARNESS_C = """\
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "kexec_validate.h"
+
+""" + FDT_BUILDER_C + textwrap.dedent(
+    """\
+
+    /* The handoff's load address. Its 128 MiB base is what memory must cover. */
+    #define LOAD 0x12000000U
+    #define BASE 0x10000000U
+    #define OK 0
+    #define BAD (-22)
+
+    static int g_failures;
+
+    /* An exact-size heap copy, so that the sanitizer guards both ends. */
+    static int check_blob(const uint8_t *blob, size_t len)
+    {
+        uint8_t *copy = (uint8_t *)malloc(len ? len : 1U);
+        int rc;
+
+        memcpy(copy, blob, len);
+        rc = sp16_fdt_check_mem_base(copy, len, LOAD);
+        free(copy);
+        return rc;
+    }
+
+    static void expect(const char *name, struct fb_tree *t, int want)
+    {
+        uint8_t blob[2048];
+        size_t len = fb_finish(t, blob);
+        int got = check_blob(blob, len);
+
+        if (got != want) {
+            fprintf(stderr, "%s: rc=%d (want %d)\\n", name, got, want);
+            g_failures++;
+        }
+    }
+
+    static void one_node(const char *name, const uint32_t *reg, size_t count, int want)
+    {
+        struct fb_tree t;
+
+        fb_root(&t);
+        fb_memory(&t, reg, count);
+        expect(name, &t, want);
+    }
+
+    #define REG(...) (const uint32_t[]){__VA_ARGS__}, \\
+        sizeof((const uint32_t[]){__VA_ARGS__}) / 4U
+
+    static void test_regions(void)
+    {
+        one_node("covers", REG(BASE, 0x20000000U), OK);
+        one_node("elsewhere", REG(0x40000000U, 0x10000000U), BAD);
+        one_node("below", REG(0U, 0x08000000U), BAD);
+        one_node("ends at the base", REG(0x0F000000U, 0x01000000U), BAD);
+        one_node("ends one byte past the base", REG(0x0F000000U, 0x01000001U), OK);
+        one_node("starts at the base", REG(BASE, 4U), OK);
+        one_node("starts above the base", REG(BASE + 1U, 0x01000000U), BAD);
+        one_node("covers the base but not the load address", REG(BASE, 0x01000000U), OK);
+        one_node("covers the load address but not the base", REG(LOAD, 0x01000000U), BAD);
+        one_node("high region does not wrap round", REG(0xF0000000U, 0x30000000U), BAD);
+        one_node("only an empty region", REG(BASE, 0U), OK);
+        one_node("empty region does not cover", REG(BASE, 0U, 0x40000000U, 0x1000U), BAD);
+        one_node("third entry covers", REG(0x40000000U, 0x1000U, 0x60000000U, 0x1000U, BASE, 0x1000U), OK);
+        one_node("no entry covers", REG(0x40000000U, 0x1000U, 0x60000000U, 0x1000U), BAD);
+    }
+
+    static void test_nodes(void)
+    {
+        struct fb_tree t;
+        const uint32_t hit[2] = {BASE, 0x20000000U};
+        const uint32_t miss[2] = {0x40000000U, 0x10000000U};
+
+        fb_root(&t);
+        expect("no memory node", &t, OK);
+
+        fb_root(&t);
+        fb_memory(&t, miss, 2U);
+        fb_memory(&t, hit, 2U);
+        expect("second node covers", &t, OK);
+
+        fb_root(&t);
+        fb_memory(&t, hit, 2U);
+        fb_memory(&t, miss, 2U);
+        expect("first node covers", &t, OK);
+
+        fb_root(&t);
+        fb_begin(&t, "memory");
+        fb_cells(&t, "reg", miss, 2U);
+        fb_prop(&t, "device_type", "memory", 7U);
+        fb_end(&t);
+        expect("reg before device_type", &t, BAD);
+
+        fb_root(&t);
+        fb_begin(&t, "uart");
+        fb_cells(&t, "reg", miss, 2U);
+        fb_end(&t);
+        fb_begin(&t, "cpu");
+        fb_prop(&t, "device_type", "cpu", 4U);
+        fb_cells(&t, "reg", miss, 2U);
+        fb_end(&t);
+        expect("other nodes are not memory", &t, OK);
+
+        fb_root(&t);
+        fb_begin(&t, "memory");
+        fb_prop(&t, "device_type", "memory", 7U);
+        fb_end(&t);
+        fb_begin(&t, "uart");
+        fb_cells(&t, "reg", hit, 2U);
+        fb_end(&t);
+        fb_memory(&t, miss, 2U);
+        expect("a later node's reg is not the memory node's", &t, BAD);
+
+        fb_root(&t);
+        fb_begin(&t, "memory");
+        fb_prop(&t, "device_type", "memory", 7U);
+        fb_cells(&t, "reg", miss, 2U);
+        fb_begin(&t, "child");
+        fb_cells(&t, "reg", hit, 2U);
+        fb_end(&t);
+        fb_end(&t);
+        expect("a child's reg is not the memory node's", &t, BAD);
+
+        fb_root(&t);
+        fb_begin(&t, "memory");
+        fb_prop(&t, "device_type", "memory", 6U);
+        fb_cells(&t, "reg", miss, 2U);
+        fb_end(&t);
+        expect("unterminated device_type", &t, OK);
+
+        fb_root(&t);
+        fb_begin(&t, "memory");
+        fb_prop(&t, "device_type", "memory", 7U);
+        fb_cells(&t, "linux,usable-memory", hit, 2U);
+        fb_cells(&t, "reg", hit, 2U);
+        fb_end(&t);
+        expect("linux,usable-memory", &t, BAD);
+    }
+
+    static void cells(const char *name, uint32_t address, uint32_t size,
+                      const uint32_t *reg, size_t count, int want)
+    {
+        struct fb_tree t;
+
+        fb_root(&t);
+        fb_cells(&t, "#address-cells", &address, 1U);
+        fb_cells(&t, "#size-cells", &size, 1U);
+        fb_memory(&t, reg, count);
+        expect(name, &t, want);
+    }
+
+    static void test_cells(void)
+    {
+        cells("1/1 cells, covers", 1U, 1U, REG(BASE, 0x20000000U), OK);
+        cells("1/1 cells, elsewhere", 1U, 1U, REG(0x40000000U, 0x1000U), BAD);
+        cells("2 address cells", 2U, 1U, REG(0U, BASE, 0x20000000U), BAD);
+        cells("2 size cells", 1U, 2U, REG(BASE, 0U, 0x20000000U), BAD);
+        cells("2/2 cells", 2U, 2U, REG(0U, BASE, 0U, 0x20000000U), BAD);
+    }
+
+    static void reg_bytes(const char *name, const uint8_t *reg, size_t len, int want)
+    {
+        struct fb_tree t;
+
+        fb_root(&t);
+        fb_begin(&t, "memory");
+        fb_prop(&t, "device_type", "memory", 7U);
+        fb_prop(&t, "reg", reg, len);
+        fb_end(&t);
+        expect(name, &t, want);
+    }
+
+    static void test_malformed(void)
+    {
+        uint8_t reg[16];
+        uint8_t blob[2048];
+        struct fb_tree t;
+        size_t len;
+        size_t i;
+        size_t at;
+
+        /* A partial entry is no region, so the decompressor keeps its base. */
+        fb_be32(reg, 0x40000000U);
+        fb_be32(reg + 4, 0x1000U);
+        fb_be32(reg + 8, BASE);
+        fb_be32(reg + 12, 0x20000000U);
+        reg_bytes("empty reg", reg, 0U, OK);
+        reg_bytes("half an entry", reg, 4U, OK);
+        reg_bytes("one byte short of an entry", reg, 7U, OK);
+        reg_bytes("entry plus a partial one", reg, 12U, BAD);
+        reg_bytes("covering entry cut off", reg, 15U, BAD);
+        reg_bytes("both entries", reg, 16U, OK);
+
+        fb_root(&t);
+        fb_memory(&t, (const uint32_t[]){BASE, 0x20000000U}, 2U);
+        len = fb_finish(&t, blob);
+        for (i = 0U; i < len; i++) {
+            if (check_blob(blob, i) != BAD) {
+                fprintf(stderr, "cut to %lu bytes was accepted\\n", (unsigned long)i);
+                g_failures++;
+            }
+        }
+        /* The reg property's length word, grown past the end of the blob. */
+        at = len - 4U - 4U - 4U - 8U - 8U;
+        if (blob[at + 3U] != 8U) {
+            fprintf(stderr, "reg length word not where expected\\n");
+            g_failures++;
+        }
+        for (i = 9U; i < 64U; i++) {
+            blob[at + 3U] = (uint8_t)i;
+            if (i > 20U && check_blob(blob, len) != BAD) {
+                fprintf(stderr, "reg length %lu past the blob was accepted\\n", (unsigned long)i);
+                g_failures++;
+            } else {
+                (void)check_blob(blob, len);
+            }
+        }
+        blob[at] = 0xFFU;
+        if (check_blob(blob, len) != BAD) {
+            fprintf(stderr, "huge reg length was accepted\\n");
+            g_failures++;
+        }
+        /* Any one damaged byte gets an answer without a stray read. */
+        len = fb_finish((fb_root(&t), fb_memory(&t, (const uint32_t[]){BASE, 1U}, 2U), &t), blob);
+        for (i = 0U; i < len; i++) {
+            static const uint8_t values[4] = {0x00U, 0x01U, 0x7FU, 0xFFU};
+            const uint8_t keep = blob[i];
+            size_t v;
+
+            for (v = 0U; v < 4U; v++) {
+                blob[i] = values[v];
+                (void)check_blob(blob, len);
+            }
+            blob[i] = keep;
+        }
+    }
+
+    int main(void)
+    {
+        test_regions();
+        test_nodes();
+        test_cells();
+        test_malformed();
+        if (g_failures > 0) {
+            fprintf(stderr, "MEM_BASE_FAILED failures=%d\\n", g_failures);
+            return 1;
+        }
+        printf("MEM_BASE_PASSED\\n");
+        return 0;
+    }
+    """
+)
+
+
 class TestWave2ZimageTableAndLayoutC(unittest.TestCase):
     """Compiled C99 checks of the zImage size table parser and the copy layout rules."""
 
@@ -1215,6 +1581,31 @@ class TestWave2ZimageTableAndLayoutC(unittest.TestCase):
             )
             self.assertIn("LAYOUT_PASSED", run_proc.stdout)
             self.assertEqual(before_loader, snapshot_tree(LOADER_DIR))
+
+
+class TestWave2MemBaseC(unittest.TestCase):
+    """The DTB memory check against loader/kexec_validate.c, under sanitizers."""
+
+    def test_dtb_memory_must_cover_the_load_address(self) -> None:
+        with robust_tempdir() as sandbox:
+            harness_c = sandbox / "mem_base_harness.c"
+            harness_c.write_text(MEM_BASE_HARNESS_C, encoding="utf-8", newline="\n")
+            binary = sandbox / "mem_base_harness"
+            compile_proc = POSIX.run(
+                [
+                    "gcc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    f"-I{POSIX.to_posix(LOADER_DIR)}",
+                    POSIX.to_posix(LOADER_DIR / "kexec_validate.c"),
+                    POSIX.to_posix(harness_c),
+                    "-o", POSIX.to_posix(binary),
+                ],
+                cwd=REPO_ROOT,
+            )
+            self.assertEqual(compile_proc.returncode, 0, msg=compile_proc.stdout + compile_proc.stderr)
+            run_proc = POSIX.run([POSIX.to_posix(binary)], cwd=sandbox)
+            self.assertEqual(run_proc.returncode, 0, msg=run_proc.stdout + run_proc.stderr)
+            self.assertIn("MEM_BASE_PASSED", run_proc.stdout)
 
 
 class TestWave2LaunchKernelSandbox(unittest.TestCase):
@@ -2798,6 +3189,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     struct mock_alloc_slot {
                         void *raw;
                         void *aligned;
+                        size_t size;
                     };
                     static struct mock_alloc_slot g_allocs[MOCK_ALLOC_CAP];
 
@@ -2812,6 +3204,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     static uint32_t g_mmio_src[1024];
                     static uint32_t g_mmio_ccm[1024];
                     static int g_sdma_reset_seen = 0;
+                    static int g_poison_pages = 0;
                     static unsigned int g_page_alloc_calls = 0U;
 
                     void sp16_test_record(const char *ev)
@@ -2865,18 +3258,22 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         uint8_t *raw;
                         uintptr_t addr;
 
-                        (void)g;
                         g_page_alloc_calls++;
                         sz = (size_t)PAGE_SIZE << o;
                         raw =(uint8_t *)calloc(1U, sz + PAGE_SIZE);
                         if (raw == NULL) {
                             return 0UL;
                         }
+                        /* A real allocator hands out old contents unless asked to clear. */
+                        if (g_poison_pages && (g & __GFP_ZERO) == 0U) {
+                            memset(raw, 0xD0, sz + PAGE_SIZE);
+                        }
                         addr = ((uintptr_t)raw + (PAGE_SIZE - 1U)) & ~((uintptr_t)(PAGE_SIZE - 1U));
                         for (i = 0U; i < MOCK_ALLOC_CAP; i++) {
                             if (g_allocs[i].raw == NULL) {
                                 g_allocs[i].raw = raw;
                                 g_allocs[i].aligned = (void *)addr;
+                                g_allocs[i].size = sz;
                                 return (unsigned long)addr;
                             }
                         }
@@ -2992,6 +3389,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         g_mmio_src[SP16_SRC_GPR3 / 4U] = 0xDEADBEEFU;
                     }
 
+                    /*FDT_BUILDER*/
                     static void put_le32(uint8_t *p, uint32_t v)
                     {
                         p[0] = (uint8_t)(v & 0xFFU);
@@ -3111,6 +3509,275 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                             return 1;
                         }
                         return 0;
+                    }
+
+                    /* The host address behind a chunk's physical source, or NULL. */
+                    static const uint8_t *chunk_va(uint32_t phys, size_t len)
+                    {
+                        size_t i;
+
+                        for (i = 0U; i < MOCK_ALLOC_CAP; i++) {
+                            if (g_allocs[i].aligned != NULL) {
+                                uint32_t off = phys - sp16_va_to_phys(g_allocs[i].aligned);
+
+                                if (off < g_allocs[i].size && len <= g_allocs[i].size - off) {
+                                    return (const uint8_t *)g_allocs[i].aligned + off;
+                                }
+                            }
+                        }
+                        return NULL;
+                    }
+
+                    #define SIM_LOAD 0x12000000U
+                    #define SIM_BYTES 0x00500000U
+                    #define SIM_SCRATCH 0x00400000U
+                    #define SIM_INITRD_BYTES 6000U
+
+                    /*
+                     * Stage the payloads, run the handoff and replay its chunk list onto RAM
+                     * that is full of old device tree magic. `header` is the zImage's own size.
+                     */
+                    static int check_replay(const char *name, const uint8_t *img, size_t img_len,
+                                            uint32_t header, const uint8_t *dtb, size_t dtb_bytes,
+                                            const uint8_t *tree, size_t tree_len, int with_initrd)
+                    {
+                        const uint32_t clear = SIM_LOAD + header;
+                        const struct sp16_kexec_trampoline_args *args;
+                        const struct sp16_kexec_chunk *chunks;
+                        static uint8_t initrd[SIM_INITRD_BYTES];
+                        uint8_t *ram = NULL;
+                        uint8_t expect[4096];
+                        size_t expect_len = 0U;
+                        uint32_t image_len = (dtb_bytes || tree_len) && img_len - header >= 40U
+                                                 ? header : (uint32_t)img_len;
+                        uint32_t dtb_at = ((image_len + 4095U) & ~4095U) + SIM_SCRATCH;
+                        uint32_t initrd_at = dtb_at + (tree_len ? 8192U : 0U);
+                        size_t i;
+                        unsigned int clears = 0U;
+                        int last_cover = -1;
+                        int clear_at = -1;
+                        int failed = 1;
+                        int rc;
+
+                        for (i = 0U; i < sizeof(initrd); i++) {
+                            initrd[i] = (uint8_t)(i * 7U + 1U);
+                        }
+                        load_addr = SIM_LOAD;
+                        atags_addr = 0UL;
+                        if (sp16_kexec_ram_init() != 0 ||
+                            sp16_pack_buffer_pages(&g_state.image, img, img_len) != 0 ||
+                            (dtb_bytes && sp16_pack_buffer_pages(&g_state.dtb, dtb, dtb_bytes) != 0) ||
+                            (with_initrd && sp16_pack_buffer_pages(&g_state.initrd, initrd, sizeof(initrd)) != 0)) {
+                            fprintf(stderr, "%s: staging failed\\n", name);
+                            return 1;
+                        }
+                        reset_mmio_banks();
+                        g_poison_pages = 1;
+                        g_abort_at_isb = 1;
+                        if (setjmp(g_jmp_env) == 0) {
+                            rc = sp16_kexec_execute_handoff();
+                            fprintf(stderr, "%s: handoff returned %d\\n", name, rc);
+                            goto out;
+                        }
+                        args = find_tramp_args();
+                        if (args == NULL) {
+                            fprintf(stderr, "%s: no trampoline arguments\\n", name);
+                            goto out;
+                        }
+                        chunks = (const struct sp16_kexec_chunk *)chunk_va(
+                            args->chunks_phys, args->chunk_count * sizeof(*chunks));
+                        ram = (uint8_t *)malloc(SIM_BYTES);
+                        if (chunks == NULL || ram == NULL) {
+                            fprintf(stderr, "%s: no chunk list\\n", name);
+                            goto out;
+                        }
+                        for (i = 0U; i < SIM_BYTES; i += 4U) {
+                            put_be32(ram + i, SP16_FDT_MAGIC);
+                        }
+                        for (i = 0U; i < args->chunk_count; i++) {
+                            size_t bytes = (size_t)chunks[i].word_count * 4U;
+                            uint32_t off = chunks[i].phys_dst - SIM_LOAD;
+                            const uint8_t *src = chunk_va(chunks[i].phys_src, bytes);
+
+                            if (src == NULL || off >= SIM_BYTES || bytes > SIM_BYTES - off) {
+                                fprintf(stderr, "%s: chunk %lu is out of range\\n", name, (unsigned long)i);
+                                goto out;
+                            }
+                            if (chunks[i].phys_dst <= clear && clear - chunks[i].phys_dst < bytes) {
+                                last_cover = (int)i;
+                            }
+                            if (chunks[i].phys_dst == clear && chunks[i].word_count == 1U &&
+                                sp16_be32(src) == 0U) {
+                                clears++;
+                                clear_at = (int)i;
+                                /* The source must survive the copies that come before it. */
+                                if (chunks[i].phys_src - SIM_LOAD < SIM_BYTES) {
+                                    fprintf(stderr, "%s: the clearing source is inside the copy\\n", name);
+                                    goto out;
+                                }
+                            }
+                            memcpy(ram + off, src, bytes);
+                        }
+                        if (clears != 1U || last_cover != clear_at) {
+                            fprintf(stderr, "%s: clearing chunks=%u at %d, last write there by %d\\n",
+                                    name, clears, clear_at, last_cover);
+                            goto out;
+                        }
+                        if (sp16_be32(ram + header) != 0U) {
+                            fprintf(stderr, "%s: the word after the zImage is not zero\\n", name);
+                            goto out;
+                        }
+                        /* The zImage is whole. So is any tail kept with it, apart from the word. */
+                        if (memcmp(ram, img, header) != 0 ||
+                            (image_len > header + 4U &&
+                             memcmp(ram + header + 4U, img + header + 4U, image_len - header - 4U) != 0)) {
+                            fprintf(stderr, "%s: image bytes differ\\n", name);
+                            goto out;
+                        }
+                        if (tree_len) {
+                            memcpy(expect, tree, tree_len);
+                            expect_len = tree_len;
+                            if (sp16_fdt_patch_chosen(expect, sizeof(expect), &expect_len, g_state.bootargs,
+                                                      with_initrd ? SIM_LOAD + initrd_at : 0U,
+                                                      with_initrd ? SIM_LOAD + initrd_at + SIM_INITRD_BYTES : 0U) != 0 ||
+                                args->r2_val != SIM_LOAD + dtb_at ||
+                                memcmp(ram + dtb_at, expect, expect_len) != 0) {
+                                fprintf(stderr, "%s: device tree differs\\n", name);
+                                goto out;
+                            }
+                        } else if (args->r2_val != 0U) {
+                            fprintf(stderr, "%s: r2 set with no tree\\n", name);
+                            goto out;
+                        }
+                        if (with_initrd && memcmp(ram + initrd_at, initrd, sizeof(initrd)) != 0) {
+                            fprintf(stderr, "%s: initrd differs\\n", name);
+                            goto out;
+                        }
+                        failed = 0;
+                    out:
+                        g_abort_at_isb = 0;
+                        g_poison_pages = 0;
+                        free(ram);
+                        sp16_kexec_ram_exit();
+                        free_all_mock_allocs();
+                        return failed;
+                    }
+
+                    static void make_sized_zimage(uint8_t *buf, size_t len, uint32_t header)
+                    {
+                        size_t i;
+
+                        for (i = 4096U; i < len; i++) {
+                            buf[i] = (uint8_t)(i * 5U + 3U);
+                        }
+                        make_zimage_header(buf, 0x00800000U, 0x00100000U, 0x8000U);
+                        put_le32(buf + 0x2CU, header);
+                    }
+
+                    static int test_tail_word(void)
+                    {
+                        static uint8_t img[12288];
+                        uint8_t tree[512];
+                        size_t tree_len;
+                        struct fb_tree t;
+                        int with_initrd;
+                        int failed = 0;
+
+                        fb_root(&t);
+                        fb_memory(&t, (const uint32_t[]){0x10000000U, 0x40000000U}, 2U);
+                        tree_len = fb_finish(&t, tree);
+
+                        for (with_initrd = 0; with_initrd <= 1; with_initrd++) {
+                            make_sized_zimage(img, 4096U, 4096U);
+                            failed |= check_replay("separate tree", img, 4096U, 4096U,
+                                                   tree, tree_len, tree, tree_len, with_initrd);
+                            failed |= check_replay("no tree", img, 4096U, 4096U,
+                                                   NULL, 0U, NULL, 0U, with_initrd);
+                            memcpy(img + 4096U, tree, tree_len);
+                            failed |= check_replay("appended tree", img, 4096U + tree_len, 4096U,
+                                                   NULL, 0U, tree, tree_len, with_initrd);
+                            failed |= check_replay("separate tree over an appended one", img, 4096U + tree_len, 4096U,
+                                                   tree, tree_len, tree, tree_len, with_initrd);
+                            /* Under a word of tail is copied with the image, then cleared. */
+                            make_sized_zimage(img, sizeof(img), 4096U);
+                            failed |= check_replay("tail under a word", img, 4099U, 4096U,
+                                                   NULL, 0U, NULL, 0U, with_initrd);
+                            failed |= check_replay("tail under a word, separate tree", img, 4099U, 4096U,
+                                                   tree, tree_len, tree, tree_len, with_initrd);
+                            make_sized_zimage(img, sizeof(img), 4092U);
+                            failed |= check_replay("end inside a page", img, 4092U, 4092U,
+                                                   NULL, 0U, NULL, 0U, with_initrd);
+                            make_sized_zimage(img, 8192U, 8192U);
+                            failed |= check_replay("two pages", img, 8192U, 8192U,
+                                                   tree, tree_len, tree, tree_len, with_initrd);
+                        }
+                        return failed;
+                    }
+
+                    /* A separate tree through the whole handoff, run like run_handoff(). */
+                    static int check_tree_case(const char *name, const uint8_t *img, size_t img_len,
+                                               const uint8_t *dtb, size_t dtb_bytes, int want)
+                    {
+                        int rc;
+                        int failed;
+
+                        load_addr = SIM_LOAD;
+                        atags_addr = 0UL;
+                        if (sp16_kexec_ram_init() != 0 ||
+                            sp16_pack_buffer_pages(&g_state.image, img, img_len) != 0 ||
+                            (dtb_bytes && sp16_pack_buffer_pages(&g_state.dtb, dtb, dtb_bytes) != 0)) {
+                            return 1;
+                        }
+                        reset_mmio_banks();
+                        g_page_alloc_calls = 0U;
+                        g_abort_at_isb = 1;
+                        if (setjmp(g_jmp_env) == 0) {
+                            rc = sp16_kexec_execute_handoff();
+                        } else {
+                            rc = HANDOFF_REACHED_ISB;
+                        }
+                        g_abort_at_isb = 0;
+                        failed = rc != want || (want != HANDOFF_REACHED_ISB && g_page_alloc_calls != 0U);
+                        if (failed) {
+                            fprintf(stderr, "%s: rc=%d (want %d) page allocs=%u\\n", name, rc, want,
+                                    g_page_alloc_calls);
+                        }
+                        sp16_kexec_ram_exit();
+                        free_all_mock_allocs();
+                        return failed;
+                    }
+
+                    static int test_refusals(void)
+                    {
+                        static uint8_t img[8192];
+                        uint8_t tree[512];
+                        size_t tree_len;
+                        struct fb_tree t;
+                        uint32_t end;
+                        int covers;
+                        int failed = 0;
+
+                        for (end = 4093U; end <= 4095U; end++) {
+                            make_sized_zimage(img, 4096U, end);
+                            failed |= check_case("unaligned zImage", img, 4096U, SIM_LOAD, -EINVAL, 1);
+                            build_minimal_dtb(img + end, &tree_len);
+                            failed |= check_case("unaligned zImage with a tree", img, end + tree_len,
+                                                 SIM_LOAD, -EINVAL, 1);
+                        }
+
+                        for (covers = 0; covers <= 1; covers++) {
+                            const uint32_t base = covers ? 0x10000000U : 0x40000000U;
+                            const int want = covers ? HANDOFF_REACHED_ISB : -EINVAL;
+
+                            fb_root(&t);
+                            fb_memory(&t, (const uint32_t[]){base, 0x10000000U}, 2U);
+                            tree_len = fb_finish(&t, tree);
+                            make_sized_zimage(img, 4096U, 4096U);
+                            failed |= check_tree_case("separate tree memory", img, 4096U, tree, tree_len, want);
+                            memcpy(img + 4096U, tree, tree_len);
+                            failed |= check_tree_case("appended tree memory", img, 4096U + tree_len, NULL, 0U, want);
+                        }
+                        return failed;
                     }
 
                     int main(void)
@@ -3391,7 +4058,11 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                             }
                         }
 
-                        if (g_queried_proc_fin != 0) {
+                        if (test_tail_word() || test_refusals()) {
+                        return 1;
+                    }
+
+                    if (g_queried_proc_fin != 0) {
                             fprintf(stderr, "cpu_v7_proc_fin unexpectedly queried\\n");
                             return 1;
                         }
@@ -3399,7 +4070,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         return 0;
                     }
                     """
-                ),
+                ).replace("/*FDT_BUILDER*/", FDT_BUILDER_C),
                 encoding="utf-8",
                 newline="\n",
             )
