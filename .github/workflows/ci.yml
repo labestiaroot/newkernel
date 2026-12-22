@@ -328,6 +328,7 @@ jobs:
           make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
           make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- clean all
+          make -C bootmenu-app/hw-check CROSS_COMPILE=arm-linux-gnueabihf- clean all
           [ -x work/build-diag/sp16-fb-postcode ]
           [ -x work/build-diag/sp16-ramoops-probe ]
           [ -x work/build-diag/sp16-rt-tune ]
@@ -377,6 +378,8 @@ jobs:
             -o "$SAN_DIR/stage3_init"
           "${{ matrix.compiler }}" $SAN_CFLAGS bootmenu-app/panel-mute/panel-mute.c \
             -o "$SAN_DIR/panel-mute"
+          "${{ matrix.compiler }}" $SAN_CFLAGS bootmenu-app/hw-check/hw-check.c \
+            -o "$SAN_DIR/hw-check" -lm -lpthread
 
           "$SAN_DIR/sp16-fb-postcode" --help >/dev/null 2>&1
           "$SAN_DIR/sp16-ramoops-probe" --help >/dev/null 2>&1
@@ -609,6 +612,7 @@ jobs:
           make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
           make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- clean all
+          make -C bootmenu-app/hw-check CROSS_COMPILE=arm-linux-gnueabihf- clean all
       - name: Run full test suite with staged out/ artifacts and INV-FW-03 check
         run: |
           for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb out/zImage-djs1000-peripherals-dtb out/imx6q-djs1000-peripherals.dtb; do
