@@ -1,0 +1,96 @@
+Subject: usb: gadget: u_audio: avoid software remainders on each packet
+
+Use the distance to the end already computed for the copy. Each USB
+request fits in the PCM ring. Compute the exact period quotient with
+a reciprocal prepared for this direction, including non-power-of-two
+periods. The maximum byte offset is bounded by BUFF_SIZE_MAX.
+
+Decide whether a period elapsed before dropping the PCM lock. Do not
+dereference runtime after unlocking. Keep the notification outside
+the lock, once at most, including across wraps and short periods.
+
+---
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -14,6 +14,7 @@
+ 
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/reciprocal_div.h>
+ #include <sound/core.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -44,6 +45,8 @@
+ 
+ 	/* Ring buffer */
+ 	ssize_t hw_ptr;
++	u32 period_bytes;
++	struct reciprocal_value period_recip;
+ 
+ 	void *rbuf;
+ 
+@@ -150,6 +153,8 @@
+ {
+ 	unsigned int pending;
+ 	unsigned int hw_ptr;
++	unsigned int period;
++	bool elapsed;
+ 	int status = req->status;
+ 	struct snd_pcm_substream *substream;
+ 	struct snd_pcm_runtime *runtime;
+@@ -261,12 +266,19 @@
+ 		}
+ 	}
+ 
+-	/* update hw_ptr after data is copied to memory */
+-	prm->hw_ptr = (hw_ptr + req->actual) % runtime->dma_bytes;
+-	hw_ptr = prm->hw_ptr;
++	/* A request fits in the ring, so it can wrap at most once. */
++	if (req->actual >= pending)
++		hw_ptr = req->actual - pending;
++	else
++		hw_ptr += req->actual;
++	prm->hw_ptr = hw_ptr;
++
++	/* Exact remainder, including packed samples and multi-period packets. */
++	period = reciprocal_divide(hw_ptr, prm->period_recip);
++	elapsed = hw_ptr - period * prm->period_bytes < req->actual;
+ 	snd_pcm_stream_unlock(substream);
+ 
+-	if ((hw_ptr % snd_pcm_lib_period_bytes(substream)) < req->actual)
++	if (elapsed)
+ 		snd_pcm_period_elapsed(substream);
+ 
+ exit:
+@@ -420,6 +432,22 @@
+ 	return 0;
+ }
+ 
++static int uac_pcm_prepare(struct snd_pcm_substream *substream)
++{
++	struct snd_uac_chip *uac = snd_pcm_substream_chip(substream);
++	struct uac_rtd_params *prm;
++
++	prm = substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
++		&uac->p_prm : &uac->c_prm;
++
++	/* Period geometry is fixed until the next hardware configuration. */
++	prm->period_bytes = snd_pcm_lib_period_bytes(substream);
++	if (!prm->period_bytes)
++		return -EINVAL;
++	prm->period_recip = reciprocal_value(prm->period_bytes);
++	return 0;
++}
++
+ /* ALSA cries without these function pointers */
+ static int uac_pcm_null(struct snd_pcm_substream *substream)
+ {
+@@ -431,7 +459,7 @@
+ 	.close = uac_pcm_null,
+ 	.trigger = uac_pcm_trigger,
+ 	.pointer = uac_pcm_pointer,
+-	.prepare = uac_pcm_null,
++	.prepare = uac_pcm_prepare,
+ };
+ 
+ static inline void free_ep(struct uac_rtd_params *prm, struct usb_ep *ep)

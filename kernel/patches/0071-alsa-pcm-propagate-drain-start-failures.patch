@@ -1,0 +1,33 @@
+Subject: ALSA: pcm: propagate playback start failures from drain
+
+A drain on a prepared stream with queued samples can itself start
+playback. If the trigger fails, posting the start overwrites XRUN,
+advertises a running timer and lets the caller wait for a completion
+that cannot arrive.
+
+Use the single-stream START undo path for the failed substream. This
+also marks STOP for synchronization on the next prepare or teardown.
+Return the trigger error before publishing DRAINING or issuing DRAIN.
+Leave the normal running and capture paths unchanged.
+
+---
+diff --git a/sound/core/pcm_native.c b/sound/core/pcm_native.c
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -2064,8 +2064,14 @@
+ 		switch (runtime->state) {
+ 		case SNDRV_PCM_STATE_PREPARED:
+ 			/* start playback stream if possible */
+-			if (! snd_pcm_playback_empty(substream)) {
+-				snd_pcm_do_start(substream, SNDRV_PCM_STATE_DRAINING);
++			if (!snd_pcm_playback_empty(substream)) {
++				int err;
++
++				err = snd_pcm_do_start(substream, SNDRV_PCM_STATE_DRAINING);
++				if (err < 0) {
++					snd_pcm_undo_start(substream, SNDRV_PCM_STATE_DRAINING);
++					return err;
++				}
+ 				snd_pcm_post_start(substream, SNDRV_PCM_STATE_DRAINING);
+ 			} else {
+ 				__snd_pcm_set_state(runtime, SNDRV_PCM_STATE_SETUP);

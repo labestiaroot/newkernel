@@ -19,11 +19,14 @@
 | `docs/HIL-WAVE7-REPORT.md` | Wave 7A/7B real-hardware SP-16 HIL chronicle, 11 silicon fixes (`41a3187`), & collaborator handoff | Tier B `docs-architect` | [`HIL-WAVE7-REPORT.md`](./HIL-WAVE7-REPORT.md) |
 | `docs/DEV-GROUP-ROADMAP.md` | Shareable English dev-group roadmap (done/proven, claimed Stage 5B scope, parallel zero-overlap workstreams, safety guardrails) | Tier B `docs-architect` | [`DEV-GROUP-ROADMAP.md`](./DEV-GROUP-ROADMAP.md) |
 | `docs/AUDIO_CPU_EVIDENCE.md`, `docs/evidence/audio-cpu-2026-12-18/` | Audio-thread CPU evidence, stock 3.0.101 vs 6.12: builds, images, project, method, raw data | Contributor evidence (Tristantinus) | [`AUDIO_CPU_EVIDENCE.md`](./AUDIO_CPU_EVIDENCE.md) |
+| `docs/AUDIO-PERIOD-BUDGET.md` | Audio accounting, placement experiments and ARM status ABI | Driver review | [Period budget](AUDIO-PERIOD-BUDGET.md) |
+| `docs/AUDIO-RECOVERY-REVIEW.md` | Timer delivery, early IRQ threading, SSI restart timing and integration checks | Driver review | [Recovery review](AUDIO-RECOVERY-REVIEW.md) |
 | `docs/AUDIO-TIMER-REVIEW.md` | Combined PR checks, CPU 2 timer traces, SDMA handoffs and remaining gates | Driver review | [Timer review](AUDIO-TIMER-REVIEW.md) |
 | `docs/AUDIO-SUSTAIN-REVIEW.md` | PCM work, timer placement, thermal protection and updated kernel map | Driver review | [Sustained audio review](AUDIO-SUSTAIN-REVIEW.md) |
 | `docs/AUDIO-RESTART-REVIEW.md` | Audio restart experiments, DMA ordering, linked map and remaining hardware checks | Driver review | [Audio restart review](AUDIO-RESTART-REVIEW.md) |
 | `docs/KERNEL-PROCESSES.md` | BOOT-CONTRACT v0.2 processes P0–P4 expanded against the merged tree (keeper-first init, mute-before-stop, devaccess, crash/fallback matrix); kernel-only companion to the driver review | Tier B `docs-architect` | [`KERNEL-PROCESSES.md`](./KERNEL-PROCESSES.md) |
 | `docs/sp16-field-notes/` | SP-16 on 6.12 field notes: hardware facts, gotchas, measurements and lessons per subsystem, mistakes log, corrections to repo docs | Docs / Bring-Up (Tristantinus) | [`README.md`](./sp16-field-notes/README.md) |
+| `docs/DJS-1000.md` | Pioneer DJS-1000 against the SP-16 (CONFIRMED / ASSUMED per fact), the stock boot route, what a 6.12 DJS bring-up would need, the read-only capture kit; the 6.12 path still refuses the DJS | Docs / Bring-Up | [`DJS-1000.md`](./DJS-1000.md) |
 | `docs/atlas/` | Code-First Architecture Atlas (`INDEX.md`, `01..04.md`, `newkernel-atlas-index.json`) & adjudicated gap ledger | Tier B `docs-architect` | [`docs/atlas/INDEX.md`](./atlas/INDEX.md) |
 | `.github/` | SHA-pinned CI, HIL stub, Release SBOM/provenance, and CD Auto-Merge workflows (`ci.yml`, `cd-automerge.yml`, `hil.yml`, `release.yml`) | Governance / CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) · [`.github/workflows/cd-automerge.yml`](../.github/workflows/cd-automerge.yml) |
 | `docs/ROADMAP.md` | Wave 0–6 execution plan and exit gates | Tier 1 Architect | [`ROADMAP.md`](./ROADMAP.md) |
@@ -53,6 +56,10 @@
 | `kernel/patches/0003-asoc-ak4458-sp16-stock-codec-setup.patch` | `pioneer,stock-codec-setup` for AK4458/AK4452 (SYNCE=0, DACs always powered, no soft-mute ramp, 16-ch TDM256 DAI, AK4452 24-bit I2S DIF + DAC1-only controls, Digital Filter Setting starts at Short delay Sharp) | `coreDirs` (Production) |
 | `kernel/patches/0004-asoc-fsl-ssi-fixed-baudclk.patch` | `pioneer,fixed-baudclk` for `fsl_ssi`: divide the 45.1584 MHz SSI clock with PM only, never re-rate it (stock SSI1 PM=1, SSI2 PM=7) | `coreDirs` (Production) |
 | `kernel/patches/0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch` | `imx-sp16` machine driver (`CONFIG_SND_SOC_IMX_SP16`): cards `ak4458audio` and `ak4452audio`, SSI3 as clock consumer of SSI2 | `coreDirs` (Production) |
+| `kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch` | Epson S1R72V27 USB-B device controller (`CONFIG_USB_S1R72V27=y`), adopted from PR #20 with F40 hardening (bounded IRQ budget, locked err_quiet); `&weim` enabled after the EIM HIL checks | `coreDirs` (Production) |
+| `kernel/patches/0050-usb-gadget-u_audio-larger-pcm-buffer.patch` | u_audio PCM buffer 256 KiB / 16 KiB periods (many-channel UAC2 streams) | `coreDirs` (Production) |
+| `kernel/patches/0051-usb-gadget-f_uac2-more-than-27-playback-channels.patch` | f_uac2 configfs `p_nchannels`: playback streams of more than 27 channels (`bmChannelConfig` 0) | `coreDirs` (Production) |
+| `kernel/patches/0052-usb-gadget-s1r72v27-iso-in-rearm-stats.patch` | S1R72V27 sysfs `iso_stats` (isochronous IN timing) and IN endpoint re-arm | `coreDirs` (Production) |
 | `kernel/patches/0016-gpiolib-of-hog-release-after-init.patch` | gpiolib-of: `pioneer,release-after-init` hogs set the level at probe and then free the line for a gpio-cdev consumer | `coreDirs` (Production) |
 | `kernel/patches/0013-regulator-anatop-pioneer-force-ldo-bypass.patch` | anatop `pioneer,force-ldo-bypass`: hold the PU LDO in bypass (FET full on) whenever enabled | `coreDirs` (Production) |
 | `kernel/patches/0014-pmdomain-imx-gpc-pioneer-always-on.patch` | gpc `pioneer,always-on`: the PU domain is powered once at probe and never gated (GENPD_FLAG_ALWAYS_ON) | `coreDirs` (Production) |
@@ -63,7 +70,11 @@
 | `initramfs/sp16_wdog/sp16-wdog.c` | The single WDOG1 keeper for `sp16_app=` starts (restart by 1 s time-out, deadline, per-CPU heartbeats) | `coreDirs` (Production) |
 | `initramfs/selftest-init612.sh` | Host self-test of the app-start scripts (dash / BusyBox ash) | `coreDirs` (Production) |
 | `tools/qemu-init612.sh` | QEMU sabrelite check of the app start and restart path | `coreDirs` (Production) |
-| `kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch` | Epson S1R72V27 USB-B device controller (`CONFIG_USB_S1R72V27=y`), adopted from PR #20 with F40 hardening (bounded IRQ budget, locked err_quiet), DTS dormant until EIM HIL | `coreDirs` (Production) |
+| `kernel/configs/sp16-min.config` | Opt-in trimmed config (`SP16_KCONFIG=min`): SP-16 platform, drivers and userspace ABI on `allnoconfig`; `sp16.config` is applied after it | `coreDirs` (Production) |
+| `tools/sp16-min-kconfig.py` | `SP16_KCONFIG=min` fragment merge and must-keep check (fails the build when an asked symbol is dropped) | `coreDirs` (Production) |
+| `tools/sp16-dt-driver-check.py` | Static DT driver coverage: maps enabled DT nodes to the Kconfig symbols that build their drivers and compares configs | `coreDirs` (Production) |
+| `docs/MIN-CONFIG.md` | What the trimmed config keeps and drops, how to build and check it, results and known issues | Docs |
+| `tests/test_config_min.py` | Executable checks of the min merge/check tool, the DT coverage tool, the `SP16_KCONFIG` switch, and (with kernel source) the `allnoconfig` resolve | `testDirs` (QA Only — SoD) |
 | `initramfs/rt_audio/sp16-dsf-probe.c` | Prophet-6 `DAC7811` safe bring-up & Triple-SSI CLI (`--encode-code`, `--write-sim`, `--check-relay`, `--check-teardown`), installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` | `coreDirs` (Production) |
 | `tests/test_wave8_silicon_audio.py` | Wave 8 & Wave 7B patch/DTS forensic suite (`97/97` total tests across `tests/run-all.sh`) | `testDirs` (QA Only — SoD) |
 | `knowledge-vault/01-playbooks/pb-imx6q-mainline-kexec-zero-uart.md` | Wave 7B Zero-UART silicon handoff & `0x18000000` Virtual-UART debugging playbook | Institutional Memory |

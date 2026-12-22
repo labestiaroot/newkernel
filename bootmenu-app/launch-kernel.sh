@@ -160,6 +160,20 @@ verify_sha256() {
     return 0
 }
 
+# A configured helper is mandatory. Check again just before use because
+# staging and descriptor cleanup separate the two checks.
+check_mute_helper() {
+    if [ -L "$MUTE_TOOL" ] || [ ! -f "$MUTE_TOOL" ] || [ ! -x "$MUTE_TOOL" ]; then
+        echo "launch-kernel: invalid SP16_MUTE_TOOL: $MUTE_TOOL" >&2
+        return 1
+    fi
+    if [ -L "$SUBUCOM_DEV" ] || { [ ! -c "$SUBUCOM_DEV" ] && [ ! -f "$SUBUCOM_DEV" ]; }; then
+        echo "launch-kernel: missing or invalid mute target: $SUBUCOM_DEV" >&2
+        return 1
+    fi
+    return 0
+}
+
 check_watchdog_passive() {
     for cwp_fd_dir in "$PROC_ROOT"/[0-9]*/fd; do
         [ -d "$cwp_fd_dir" ] || continue
@@ -311,10 +325,16 @@ for guard_path in "$APP_DIR" "$STAGE_DIR" "$FB_TOOL" "$CONSOLE_DEV" "$EMMC_DIR" 
     fi
 done
 if [ -n "$MUTE_TOOL" ]; then
-    if has_traversal "$MUTE_TOOL" || is_forbidden_device_path "$MUTE_TOOL" || [ -L "$MUTE_TOOL" ]; then
+    if has_traversal "$MUTE_TOOL" || is_forbidden_device_path "$MUTE_TOOL"; then
         echo "launch-kernel: invalid SP16_MUTE_TOOL path rejected: $MUTE_TOOL" >&2
         exit "$EXIT_UNIT_GUARD"
     fi
+    # Invoke the checked file, even if the name contains no slash.
+    case "$MUTE_TOOL" in
+        */*) ;;
+        *) MUTE_TOOL="./$MUTE_TOOL" ;;
+    esac
+    check_mute_helper || exit "$EXIT_UNIT_GUARD"
 fi
 if [ -L "$SUBUCOM_DEV" ] || [ -L "$CONSOLE_DEV" ]; then
     echo "launch-kernel: symlink rejected at device path" >&2
@@ -490,20 +510,24 @@ if [ -d /proc/self/fd ]; then
 fi
 exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- || true
 
-# 7a. Assert TX[102]=1 HardMute (Trap C: hold >= 12 ms before stopping SPI consumers)
-if [ -e "$SUBUCOM_DEV" ]; then
+# 7a. Request HardMute and wait at least 12 ms before stopping SPI
+# consumers. Helper success alone cannot verify physical isolation.
+if [ -n "$MUTE_TOOL" ]; then
+    check_mute_helper || exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+    if ! emit_tx102_mute_frame | "$MUTE_TOOL" "$SUBUCOM_DEV" >/dev/null 2>&1; then
+        echo "launch-kernel: mute helper failed, refusing handoff" >&2
+        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+    fi
+    if ! usleep 15000 2>/dev/null && ! sleep 1; then
+        echo "launch-kernel: mute settling delay failed, refusing handoff" >&2
+        exit "$EXIT_INSMOD_OR_STAGE_FAIL"
+    fi
+elif [ -e "$SUBUCOM_DEV" ]; then
     if [ -L "$SUBUCOM_DEV" ]; then
         echo "launch-kernel: symlink rejected at subucom device: $SUBUCOM_DEV" >&2
         exit "$EXIT_UNIT_GUARD"
     fi
-    if [ -n "$MUTE_TOOL" ]; then
-        if [ -L "$MUTE_TOOL" ] || [ ! -x "$MUTE_TOOL" ]; then
-            echo "launch-kernel: invalid SP16_MUTE_TOOL: $MUTE_TOOL" >&2
-            exit "$EXIT_UNIT_GUARD"
-        fi
-        emit_tx102_mute_frame | "$MUTE_TOOL" "$SUBUCOM_DEV" >/dev/null 2>&1 || true
-        usleep 15000 2>/dev/null || sleep 1
-    elif [ -f "$SUBUCOM_DEV" ] && [ -w "$SUBUCOM_DEV" ]; then
+    if [ -f "$SUBUCOM_DEV" ] && [ -w "$SUBUCOM_DEV" ]; then
         emit_tx102_mute_frame > "$SUBUCOM_DEV" 2>/dev/null || true
         usleep 15000 2>/dev/null || sleep 1
     elif [ -c "$SUBUCOM_DEV" ]; then

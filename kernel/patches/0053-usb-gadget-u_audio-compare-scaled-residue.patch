@@ -1,0 +1,42 @@
+Subject: usb: gadget: u_audio: compare the IN residue in scaled units
+
+Playback adds at most one frame of fractional bytes per packet.
+Compare the accumulator with the scaled cost of that frame. This
+avoids converting it back to bytes with two divisions on every
+completion. Reuse the same threshold for subtraction.
+
+Keep the quotient for the base packet, endpoint cap, live rate and
+pitch updates, reset, copy and period notification paths intact.
+
+---
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -198,6 +198,7 @@
+ 		 * residue accumulator.
+ 		 */
+ 		unsigned long long p_interval_mil = uac->p_interval * 1000000ULL;
++		unsigned long long frame_mil = uac->p_framesize * p_interval_mil;
+ 
+ 		pitched_rate_mil = (unsigned long long) prm->srate * prm->pitch;
+ 		div_result = pitched_rate_mil;
+@@ -222,16 +223,12 @@
+ 		uac->p_residue_mil += p_pktsize_residue_mil;
+ 
+ 		/*
+-		 * Whenever there are more bytes in the accumulator p_residue_mil than we
+-		 * need to add one more sample frame, increase this packet's
+-		 * size and decrease the accumulator.
++		 * The accumulator and one full frame share the same scale.
++		 * Compare directly to avoid two divisions per IN packet.
+ 		 */
+-		div_result = uac->p_residue_mil;
+-		do_div(div_result, uac->p_interval);
+-		do_div(div_result, 1000000);
+-		if ((unsigned int) div_result >= uac->p_framesize) {
++		if (uac->p_residue_mil >= frame_mil) {
+ 			req->length += uac->p_framesize;
+-			uac->p_residue_mil -= uac->p_framesize * p_interval_mil;
++			uac->p_residue_mil -= frame_mil;
+ 			pr_debug("increased req length to %d\n", req->length);
+ 		}
+ 		pr_debug("remains uac->p_residue_mil %llu\n", uac->p_residue_mil);
