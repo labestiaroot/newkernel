@@ -129,4 +129,4 @@ A related QEMU note, with no link established: under `-icount shift=0` with 4 vC
 2. `KUSER_HELPERS` off, once every binary is known to be built for ARMv7.
 3. `STRICT_KERNEL_RWX`: a hardening trade-off.
 4. `IRQ_TIME_ACCOUNTING` on, for exact irq/softirq columns in `/proc/stat`.
-5. `ARM_GLOBAL_TIMER` as `sched_clock` / clocksource instead of the 3 MHz GPT.
+5. `ARM_GLOBAL_TIMER` as `sched_clock` / clocksource instead of the 3 MHz GPT: see [CLOCK-SOURCE.md](CLOCK-SOURCE.md). Not yet measured on a unit.

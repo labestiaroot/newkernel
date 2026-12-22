@@ -84,3 +84,7 @@
 
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
+
+# Time source
+0094-arm-imx-offer-a9-global-timer-on-imx6q.patch
+0095-clocksource-arm-global-timer-read-one-word-on-imx6q.patch
