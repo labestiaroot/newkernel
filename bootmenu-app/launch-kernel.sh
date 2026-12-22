@@ -48,6 +48,7 @@ STAGE_DIR=${SP16_STAGE_DIR:-/dev/kexec-stage}
 PROC_ROOT=${SP16_PROC_ROOT:-/proc}
 SYS_CPU_ROOT=${SP16_SYS_CPU_ROOT:-/sys/devices/system/cpu}
 SYS_BLOCK_ROOT=${SP16_SYS_BLOCK_ROOT:-/sys/block}
+SYS_UBI_ROOT=${SP16_SYS_UBI_ROOT:-/sys/class/ubi}
 BOOTMENU_TMP_DIR=${SP16_BOOTMENU_TMP_DIR:-/tmp/bootmenu}
 SYS_NET_ROOT=${SP16_SYS_NET_ROOT:-}
 if [ -z "$SYS_NET_ROOT" ]; then
@@ -67,6 +68,7 @@ SKIP_UNAME_CHECK=${SP16_SKIP_UNAME_CHECK:-0}
 [ "$PROC_ROOT" != "/" ] && PROC_ROOT=${PROC_ROOT%/}
 [ "$SYS_CPU_ROOT" != "/" ] && SYS_CPU_ROOT=${SYS_CPU_ROOT%/}
 [ "$SYS_BLOCK_ROOT" != "/" ] && SYS_BLOCK_ROOT=${SYS_BLOCK_ROOT%/}
+[ "$SYS_UBI_ROOT" != "/" ] && SYS_UBI_ROOT=${SYS_UBI_ROOT%/}
 [ "$BOOTMENU_TMP_DIR" != "/" ] && BOOTMENU_TMP_DIR=${BOOTMENU_TMP_DIR%/}
 [ -n "$SYS_NET_ROOT" ] && [ "$SYS_NET_ROOT" != "/" ] && SYS_NET_ROOT=${SYS_NET_ROOT%/}
 
@@ -326,13 +328,19 @@ list_writable_storage() {
 # Both stock systems run from squashfs images in the ubi11:misc volume and open
 # those files for writing, so the volume can never be remounted or unmounted.
 # Squashfs never writes. This succeeds only for that volume, when every loop
-# device in use is mounted as squashfs and no process has a file open there.
+# device in use has its file there and is mounted as squashfs, and no process
+# has a file open there.
 only_system_images() {
     osi_loops=
     for osi_dir in "$SYS_BLOCK_ROOT"/loop[0-9]*; do
         [ -d "$osi_dir" ] || continue
         osi_size=$(cat "$osi_dir/size" 2>/dev/null) || return 1
         [ "$osi_size" != 0 ] || continue
+        osi_file=$(cat "$osi_dir/loop/backing_file" 2>/dev/null) || return 1
+        case "$osi_file" in
+            "${1%/}"/*) ;;
+            *) return 1 ;;
+        esac
         osi_loops="$osi_loops ${osi_dir##*/loop}"
     done
     [ -n "$osi_loops" ] || return 1
@@ -355,6 +363,30 @@ only_system_images() {
     osi_rc=0
     find_open_fd " -> ${1%/}/" >/dev/null || osi_rc=$?
     [ "$osi_rc" -eq 1 ]
+}
+
+# A program with one of these devices open can write below the filesystems, or
+# make UBI do flash work outside its own threads.
+raw_storage_closed() {
+    for rsc_dev in /dev/mtd /dev/ubi /dev/loop; do
+        rsc_rc=0
+        rsc_dir=$(find_open_fd " -> $rsc_dev") || rsc_rc=$?
+        [ "$rsc_rc" -ne 1 ] || continue
+        echo "launch-kernel: $rsc_dev* is open or cannot be checked: $rsc_dir" >&2
+        return 1
+    done
+}
+
+# Counts the attached UBI devices, not their volumes (ubi7, not ubi7_0).
+count_ubi_devices() {
+    cud_count=0
+    for cud_dir in "$SYS_UBI_ROOT"/ubi[0-9]*; do
+        case "${cud_dir##*/}" in
+            *_*) continue ;;
+        esac
+        [ ! -d "$cud_dir" ] || cud_count=$((cud_count + 1))
+    done
+    [ "$cud_count" -gt 0 ] && echo "$cud_count"
 }
 
 has_traversal() {
@@ -441,7 +473,7 @@ case "${BOOTMENU_UNIT:-}" in
         if [ "$SKIP_UNAME_CHECK" != 0 ] ||
            [ -n "${SP16_UNAME_R:-}${SP16_IMAGE_NAME:-}${SP16_FB_TOOL:-}$CMDLINE$MUTE_TOOL" ] ||
            [ -n "${SP16_STAGE_DIR:-}${SP16_PROC_ROOT:-}${SP16_SYS_CPU_ROOT:-}" ] ||
-           [ -n "${SP16_SYS_BLOCK_ROOT:-}${SP16_BOOTMENU_TMP_DIR:-}${SP16_SYS_NET_ROOT:-}${SP16_CONSOLE_DEV:-}${SP16_SUBUCOM_DEV:-}" ] ||
+           [ -n "${SP16_SYS_BLOCK_ROOT:-}${SP16_SYS_UBI_ROOT:-}${SP16_BOOTMENU_TMP_DIR:-}${SP16_SYS_NET_ROOT:-}${SP16_CONSOLE_DEV:-}${SP16_SUBUCOM_DEV:-}" ] ||
            [ -n "${SP16_WDT_TIMEOUT_SEC:-}" ] || [ "$RAMOOPS_PROBE" != 0 ] || [ -L "$APP_DIR" ]; then
             echo "launch-kernel: DJS accepts no overrides" >&2
             exit "$EXIT_UNIT_GUARD"
@@ -504,7 +536,7 @@ case "$RAMOOPS_PROBE" in
         ;;
 esac
 
-for guard_path in "$APP_DIR" "$STAGE_DIR" "$FB_TOOL" "$CONSOLE_DEV" "$SUBUCOM_DEV" "$PROC_ROOT" "$SYS_CPU_ROOT" "$SYS_BLOCK_ROOT" "$BOOTMENU_TMP_DIR" "$SYS_NET_ROOT"; do
+for guard_path in "$APP_DIR" "$STAGE_DIR" "$FB_TOOL" "$CONSOLE_DEV" "$SUBUCOM_DEV" "$PROC_ROOT" "$SYS_CPU_ROOT" "$SYS_BLOCK_ROOT" "$SYS_UBI_ROOT" "$BOOTMENU_TMP_DIR" "$SYS_NET_ROOT"; do
     [ -n "$guard_path" ] || continue
     if has_traversal "$guard_path" || is_forbidden_device_path "$guard_path"; then
         echo "launch-kernel: forbidden or traversal path rejected: $guard_path" >&2
@@ -767,7 +799,8 @@ sync
 # Both stock kernels have swap support, so the table is always there. Its first
 # line is a header.
 if ! awk '
-    NR == 1 && $1 == "Filename" { header = 1; next }
+    NR == 1 && NF == 5 && $1 == "Filename" && $2 == "Type" && $3 == "Size" &&
+        $4 == "Used" && $5 == "Priority" { header = 1; next }
     { bad = 1 }
     END { exit(header && !bad ? 0 : 1) }
 ' "$PROC_ROOT/swaps" 2>/dev/null; then
@@ -805,6 +838,12 @@ done <<EOF
 $writable
 EOF
 
+raw_storage_closed || exit "$EXIT_RO_REMOUNT_FAIL"
+if ! ubi_devices=$(count_ubi_devices); then
+    echo "launch-kernel: no UBI device in $SYS_UBI_ROOT" >&2
+    exit "$EXIT_RO_REMOUNT_FAIL"
+fi
+
 # 9. Offline secondary CPUs (cpu1..cpu3) & load kexec_ram.ko
 for cpu_num in 1 2 3; do
     cpu_online="$SYS_CPU_ROOT/cpu${cpu_num}/online"
@@ -813,7 +852,7 @@ for cpu_num in 1 2 3; do
     fi
 done
 
-set -- "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME" "atags_addr=0"
+set -- "$STAGE_DIR/kexec_ram.ko" "image_path=$STAGE_DIR/$IMAGE_NAME" "atags_addr=0" "ubi_devices=$ubi_devices"
 if [ -n "$CMDLINE" ]; then
     case "$CMDLINE" in
         *" "*|*"	"*)

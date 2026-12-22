@@ -214,6 +214,12 @@ module_param(ramoops_probe, uint, 0444);
 MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FFFF000 (0|1)");
 #endif
 
+#ifndef SP16_HOST_TEST
+static unsigned int ubi_devices = 0U;
+module_param(ubi_devices, uint, 0444);
+MODULE_PARM_DESC(ubi_devices, "Number of attached UBI devices, each with its own idle thread");
+#endif
+
 typedef void (*sp16_setup_mm_fn_t)(char mode);
 typedef void (*sp16_flush_cache_fn_t)(void);
 typedef void (*sp16_trampoline_fn_t)(uint32_t args_phys);
@@ -1028,10 +1034,15 @@ static void sp16_nand_release(void)
 	}
 }
 
-/* The UBI and UBIFS threads sleep interruptibly only when they have no work. */
+/*
+ * The UBI and UBIFS threads sleep interruptibly only when they have no work.
+ * Every attached UBI device must show its thread, so that a stock kernel that
+ * names them differently is refused. UBIFS ends its own on a read-only remount.
+ */
 static int sp16_flash_threads_idle(void)
 {
 	struct task_struct *task;
+	unsigned int workers = 0U;
 	int busy = 0;
 
 	rcu_read_lock();
@@ -1040,23 +1051,38 @@ static int sp16_flash_threads_idle(void)
 		    task->state != TASK_INTERRUPTIBLE) {
 			busy = 1;
 		}
+		if (!strncmp(task->comm, "ubi_bgt", 7)) {
+			workers++;
+		}
 	}
 	rcu_read_unlock();
+	if (workers == 0U || workers != ubi_devices) {
+		printk(KERN_ERR "kexec_ram: %u UBI threads, expected %u\n",
+		       workers, ubi_devices);
+		return -ESRCH;
+	}
 	return busy ? -EBUSY : 0;
 }
 
 /*
  * Stock marks a bad block without taking the chip, so the hold alone does not
  * stop a thread that was already handling a failed erase. An idle thread has
- * finished that work, and any new work must take the held chip first.
+ * finished that work, and any new work must take the held chip first. Other
+ * tasks reach that code only through a writable filesystem or an open MTD or UBI
+ * device, and the launcher refuses both. The driver waits for the chip itself
+ * before it returns, so nothing is left running in the chip either.
  */
 static int sp16_nand_quiet(void)
 {
 	unsigned int i;
 	int rc;
 
-	if (g_nand == NULL || g_apbh_clk == NULL || g_mmio.apbh == NULL) {
+	if (g_nand == NULL || g_apbh_clk == NULL) {
 		printk(KERN_ERR "kexec_ram: refused, internal flash not held\n");
+		return -EBUSY;
+	}
+	if (g_mmio.apbh == NULL) {
+		printk(KERN_ERR "kexec_ram: refused, flash DMA registers unavailable\n");
 		return -EBUSY;
 	}
 	rc = sp16_flash_threads_idle();
