@@ -1,0 +1,57 @@
+Subject: dmaengine: imx-sdma: avoid slack during SSI stop drains
+
+The ALSA stop and prepare path reaches sdma_channel_synchronize, which
+flush_work()es the terminate worker, and a retained two-period ring
+then waits in the caller. Both waits cover the same confirmed 1 ms
+drain, so do not offer the timer core an additional 100 us for
+coalescing on either. Keep the full absolute 1 ms drain, early wakeup
+retry, optional local timer and synchronization with the IRQ.
+
+Leave ring retention off by default, other peripherals and unconfirmed
+stops unchanged.
+
+---
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -1232,14 +1232,15 @@
+ 	return 0;
+ }
+ 
+-static void sdma_wait_ssi_stop(ktime_t stopped, enum hrtimer_mode mode)
++static void sdma_wait_ssi_stop(ktime_t stopped, unsigned long slack_ns,
++			       enum hrtimer_mode mode)
+ {
+ 	ktime_t deadline = ktime_add_us(stopped, 1000);
+ 
+ 	/* Keep the full one BD drain, including across early wakeups. */
+ 	while (ktime_before(ktime_get(), deadline)) {
+ 		__set_current_state(TASK_UNINTERRUPTIBLE);
+-		if (!schedule_hrtimeout_range(&deadline, 100 * NSEC_PER_USEC, mode))
++		if (!schedule_hrtimeout_range(&deadline, slack_ns, mode))
+ 			break;
+ 	}
+ }
+@@ -1267,7 +1268,7 @@
+ 		return;
+ 
+ 	if (stopped)
+-		sdma_wait_ssi_stop(stopped, HRTIMER_MODE_ABS);
++		sdma_wait_ssi_stop(stopped, 0, HRTIMER_MODE_ABS);
+ 	else
+ 		usleep_range(1000, 2000);
+ 
+@@ -1360,10 +1361,11 @@
+ 	/*
+ 	 * Only a confirmed, retained SP-16 ring can reach this wait.
+ 	 * A local one-shot can avoid a remote timer and cross-CPU wakeup.
+-	 * Keep the worker, interrupt routing and drain interval unchanged.
++	 * The caller waits here. Request the full 1 ms deadline without
++	 * an added coalescing window; the terminate worker does the same.
+ 	 */
+-	sdma_wait_ssi_stop(stopped, ssi_local_timer ? HRTIMER_MODE_ABS_PINNED :
+-						     HRTIMER_MODE_ABS);
++	sdma_wait_ssi_stop(stopped, 0, ssi_local_timer ? HRTIMER_MODE_ABS_PINNED :
++							HRTIMER_MODE_ABS);
+ 
+ 	/* A detached descriptor can still be referenced by a cyclic IRQ. */
+ 	synchronize_irq(sdmac->sdma->irq);
