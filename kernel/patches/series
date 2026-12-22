@@ -8,6 +8,7 @@
 0004-asoc-fsl-ssi-fixed-baudclk.patch
 0043-dma-imx-sdma-serialize-channel-routing.patch
 0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch
+0068-asoc-skip-empty-sp16-delay-walks.patch
 0006-asoc-fsl-ssi-clear-stale-dual-fifo-bits.patch
 0030-dma-imx-sdma-check-active-cookie-first.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
