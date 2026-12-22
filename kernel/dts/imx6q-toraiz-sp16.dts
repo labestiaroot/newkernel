@@ -39,6 +39,18 @@
 		#size-cells = <1>;
 		ranges;
 
+		/*
+		 * Page 0 of the stock kernel's fb0 (800x480 RGB565). With the
+		 * boot display kept (imx_ipu_v3.boot_display_hold_ms, loader
+		 * fb_handover=1) the IPU still scans it out from here until
+		 * the init releases the display, so nothing else may use it.
+		 * 768 KiB; stock reserves fb0 at this address (sp16_fb_paddr).
+		 */
+		boot-framebuffer@18000000 {
+			reg = <0x18000000 0x000c0000>;
+			no-map;
+		};
+
 		ramoops@4ff00000 {
 			compatible = "ramoops";
 			reg = <0x4ff00000 0x00100000>;

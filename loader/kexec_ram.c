@@ -24,6 +24,9 @@
 #include <linux/kallsyms.h>
 #include <linux/uaccess.h>
 #include <linux/fb.h>
+#ifdef FBINFO_MISC_USEREVENT
+#include <linux/console.h>
+#endif
 #include <linux/string.h>
 #ifndef SP16_HOST_TEST
 #include <linux/magic.h>
@@ -197,6 +200,13 @@ static unsigned int ramoops_probe = 0U;
 #ifndef SP16_HOST_TEST
 module_param(ramoops_probe, uint, 0444);
 MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FFFF000 (0|1)");
+#endif
+
+static unsigned int fb_handover = 0U;
+static int g_fb_handed_over;
+#ifndef SP16_HOST_TEST
+module_param(fb_handover, uint, 0444);
+MODULE_PARM_DESC(fb_handover, "1: copy the visible overlay plane (fb1) into fb0 and switch the overlay off instead of painting the Band 0/1 postcodes, so the picture on screen is kept in fb0 (0|1)");
 #endif
 
 typedef void (*sp16_setup_mm_fn_t)(char mode);
@@ -756,6 +766,69 @@ static void sp16_fb0_query_cmdline_paddr(char *cmdline_buf, size_t cap,
 	unlock_fb_info(info);
 }
 
+/*
+ * fb_handover=1: the picture on screen (e.g. a splash on the overlay plane
+ * fb1) is copied into fb0 page 0, then the overlay is switched off, so the
+ * display shows the same picture from fb0 alone (fb0's address is the one
+ * handed to the next kernel as sp16_fb_paddr=). Only for a caller that knows
+ * the overlay is showing the picture (a 3.0 fb_info does not say). Returns 1
+ * when done; 0 leaves everything as it was (no or an unexpected fb1).
+ * Called with fb0 locked.
+ */
+/* the real one needs the stock fb.h (FBINFO_MISC_USEREVENT, fb_blank); host and mock builds get the no-op */
+#if !defined(SP16_HOST_TEST) && defined(FBINFO_MISC_USEREVENT)
+static int sp16_fb1_handover(struct fb_info *fb0)
+{
+	struct fb_info *fb1;
+	const u32 __iomem *src;
+	u32 __iomem *dst;
+	size_t off;
+	size_t i;
+	int rc;
+
+	if (num_registered_fb < 2) {
+		return 0;
+	}
+	fb1 = registered_fb[1];
+	if (fb1 == NULL || fb1 == fb0 || !sp16_fb0_geometry_valid(fb1)) {
+		return 0;
+	}
+	if (!lock_fb_info(fb1)) {
+		return 0;
+	}
+	off = (size_t)fb1->var.yoffset * fb1->fix.line_length +
+	      (size_t)fb1->var.xoffset * 2U;
+	if (off > fb1->fix.smem_len ||
+	    fb1->fix.smem_len - off < (size_t)SP16_FB0_STRIDE * SP16_FB0_HEIGHT) {
+		unlock_fb_info(fb1);
+		return 0;
+	}
+	src = (const u32 __iomem *)(fb1->screen_base + off);
+	dst = (u32 __iomem *)fb0->screen_base;
+	for (i = 0U; i < ((size_t)SP16_FB0_STRIDE * SP16_FB0_HEIGHT) / 4U; i++) {
+		__raw_writel(__raw_readl(src + i), dst + i);
+	}
+	wmb();
+	/* as FBIOBLANK does: fb locked, then the console lock */
+	console_lock();
+	fb1->flags |= FBINFO_MISC_USEREVENT;
+	rc = fb_blank(fb1, FB_BLANK_POWERDOWN);
+	fb1->flags &= ~FBINFO_MISC_USEREVENT;
+	console_unlock();
+	unlock_fb_info(fb1);
+	if (rc != 0) {
+		printk(KERN_WARNING "kexec_ram: fb1 blank failed (%d): overlay left on\n", rc);
+	}
+	return 1;
+}
+#else
+static int sp16_fb1_handover(struct fb_info *fb0)
+{
+	(void)fb0;
+	return 0;
+}
+#endif
+
 static void sp16_fb0_prepare_and_band0(char *cmdline_buf, size_t cap,
 				       uint32_t *out_fb_paddr)
 {
@@ -797,6 +870,12 @@ static void sp16_fb0_prepare_and_band0(char *cmdline_buf, size_t cap,
 			       "kexec_ram: skipped sp16_fb_paddr cmdline append (fb=0x%08x)\n",
 			       fb_paddr);
 		}
+	}
+
+	if (fb_handover == 1U && sp16_fb1_handover(info) == 1) {
+		g_fb_handed_over = 1;
+		unlock_fb_info(info);
+		return;
 	}
 
 	fb_px = (u16 __iomem *)info->screen_base;
@@ -1529,7 +1608,8 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	}
 	args->chunk_count = (uint32_t)chunk_count;
 	args->chunks_phys = chunks_phys;
-	args->fb_smem_start = fb_smem_start;
+	/* no Band 1 from the trampoline over a handed-over picture */
+	args->fb_smem_start = g_fb_handed_over ? 0U : fb_smem_start;
 
 	flush_icache_range((unsigned long)tramp_virt,
 			   (unsigned long)tramp_virt + PAGE_SIZE);
