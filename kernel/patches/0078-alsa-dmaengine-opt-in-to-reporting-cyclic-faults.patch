@@ -1,0 +1,41 @@
+Subject: ALSA: dmaengine: optionally report live DMA faults as XRUN
+
+An i.MX SDMA cyclic descriptor can report DMA_ERROR only while its
+completion callback runs. Returning zero for that query can look like
+a successful wrap. A later query can already see DMA_IN_PROGRESS.
+
+Allow snd_pcm_dmaengine.xrun_on_dma_error=1 to report the PCM XRUN
+sentinel from the original status sample on running streams. Let PCM
+core stop the stream under its existing lock. Keep normal residue
+conversion, pause, completed and inactive queries unchanged.
+
+Leave the option off by default. It applies to all DMAengine PCM
+users of this residue helper and needs validation with live faults.
+
+---
+diff --git a/sound/core/pcm_dmaengine.c b/sound/core/pcm_dmaengine.c
+--- a/sound/core/pcm_dmaengine.c
++++ b/sound/core/pcm_dmaengine.c
+@@ -18,6 +18,11 @@
+ #include <sound/soc.h>
+ 
+ #include <sound/dmaengine_pcm.h>
++
++static bool xrun_on_dma_error;
++module_param(xrun_on_dma_error, bool, 0444);
++MODULE_PARM_DESC(xrun_on_dma_error,
++		 "Report DMA_ERROR as XRUN on running residue-based PCM streams");
+ 
+ struct dmaengine_pcm_runtime_data {
+ 	struct dma_chan *dma_chan;
+@@ -286,6 +291,10 @@
+ 		return bytes_to_frames(runtime, pos);
+ 	}
+ 
++	/* A failed active transfer is not a successful wrap to frame zero. */
++	if (status == DMA_ERROR && xrun_on_dma_error && snd_pcm_running(substream))
++		return SNDRV_PCM_POS_XRUN;
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(snd_dmaengine_pcm_pointer);

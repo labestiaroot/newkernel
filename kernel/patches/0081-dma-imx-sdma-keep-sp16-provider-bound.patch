@@ -1,0 +1,37 @@
+Subject: dmaengine: imx-sdma: keep the fixed SP-16 DMA provider bound
+
+All three SSI controllers hold transmit and receive channels across
+PCM close. Removing their SDMA provider through sysfs leaves live DMA
+clients. In an ARM guest the removal path faults while synchronizing
+channels. Fixing the channel-zero cleanup alone still leaves the
+controller referenced during subsequent registration.
+
+On the SP-16 suppress manual driver bind and unbind before registration.
+Keep automatic probe, driver removal callbacks and other machines
+unchanged. This does not make removal with live clients safe.
+
+---
+diff --git a/drivers/dma/imx-sdma.c b/drivers/dma/imx-sdma.c
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -2695,7 +2695,19 @@
+ 	.probe		= sdma_probe,
+ };
+ 
+-module_platform_driver(sdma_driver);
++static int __init sdma_register_driver(struct platform_driver *drv)
++{
++	/*
++	 * The fixed SP-16 SSI clients own DMA channels even when the PCM
++	 * files are closed. Do not expose a manual sysfs detach while the
++	 * controller still backs those clients.
++	 */
++	if (of_machine_is_compatible("pioneer,toraiz-sp16"))
++		drv->driver.suppress_bind_attrs = true;
++
++	return platform_driver_register(drv);
++}
++module_driver(sdma_driver, sdma_register_driver, platform_driver_unregister);
+ 
+ MODULE_AUTHOR("Sascha Hauer, Pengutronix <s.hauer@pengutronix.de>");
+ MODULE_DESCRIPTION("i.MX SDMA driver");
