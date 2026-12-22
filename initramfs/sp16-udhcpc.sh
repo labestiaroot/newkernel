@@ -7,7 +7,15 @@
 IP_CMD=${SP16_IP_CMD:-ip}
 case "$1" in
     deconfig)
-        "$IP_CMD" addr flush dev "$interface" 2>/dev/null
+        # udhcpc runs deconfig when it starts: the init's early address
+        # (sp16_ip= put on eth0 before the app, SP16_EARLY_CIDR) stays until a
+        # lease replaces it (bound flushes); any other address is flushed
+        if [ -n "${SP16_EARLY_CIDR:-}" ] &&
+            "$IP_CMD" -4 addr show dev "$interface" 2>/dev/null | grep -q "inet ${SP16_EARLY_CIDR} "; then
+            echo "udhcpc: deconfig: early address kept until a lease"
+        else
+            "$IP_CMD" addr flush dev "$interface" 2>/dev/null
+        fi
         "$IP_CMD" link set "$interface" up 2>/dev/null
         ;;
     bound|renew)

@@ -43,6 +43,7 @@
 0028-alsa-avoid-common-period-divisions.patch
 0037-dma-imx-sdma-reuse-synchronized-ssi-rings.patch
 0041-dma-imx-sdma-allow-local-ssi-drain-timer.patch
+0047-dma-imx-sdma-avoid-slack-on-synchronous-ssi-drains.patch
 
 0081-dma-imx-sdma-keep-sp16-provider-bound.patch
 0038-dma-imx-sdma-order-cyclic-bd-ownership.patch
