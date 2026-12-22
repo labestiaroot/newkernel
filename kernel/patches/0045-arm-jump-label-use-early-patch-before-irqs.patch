@@ -1,0 +1,22 @@
+Subject: ARM: jump_label: use the early text writer before enabling IRQs
+
+With STRICT_KERNEL_RWX, changing the threadirqs key from setup_arch()
+uses a writable fixmap. ARM has only device mappings at that point.
+__set_fixmap() warns and returns without installing the mapping.
+
+Use the existing early text writer while start_kernel() still has
+interrupts disabled on the sole boot CPU. The kernel text is writable
+and the writer still performs instruction cache maintenance. Keep the
+usual stop-machine and fixmap path after that early window.
+
+---
+--- a/arch/arm/kernel/jump_label.c
++++ b/arch/arm/kernel/jump_label.c
+@@ -25,5 +25,6 @@
+ void arch_jump_label_transform(struct jump_entry *entry,
+ 			       enum jump_label_type type)
+ {
+-	__arch_jump_label_transform(entry, type, false);
++	/* Early parameters can change keys before normal fixmaps exist. */
++	__arch_jump_label_transform(entry, type, early_boot_irqs_disabled);
+ }
