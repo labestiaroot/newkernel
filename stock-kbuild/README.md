@@ -38,19 +38,24 @@ output directory outside the checkout.
 
 ~~~sh
 DJS_KSRC_DIR="$DJS_TREE" OUT_DIR="$MODULE_OUT" sh loader/build-loader.sh --board djs1000
+make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- BUILD_DIR="$WORK_DIR"
 python3 stock-kbuild/prepare_djs_loader.py \
   --module "$MODULE_OUT/djs1000/kexec_ram.ko" --symvers "$DJS_TREE/Module.symvers" \
-  --manifest "$WORK_DIR/manifest.json" --build-dir "$WORK_DIR/build-kernel-6.12" \
-  --report "$REPORT" --output "$PRIVATE_DIR/djs1000"
+  --mute-tool "$WORK_DIR/panel-mute" --manifest "$WORK_DIR/manifest.json" \
+  --build-dir "$WORK_DIR/build-kernel-6.12" --report "$REPORT" --output "$PRIVATE_DIR/djs1000"
 ~~~
 
 The tool checks the module ABI and board tag, the exported CRCs, the stock
 report and the DJS build layout. It appends the DJS DTB to the shared zImage.
-The output contains the image, module, stock release and symbol offsets in
+A report with a `==== runtime text offsets` section must include exactly the
+`offset` lines from `loader.abi`, in any order. Values are decimal byte offsets
+from the running kernel's `_stext`. Older reports without the section produce
+a warning. The launcher still checks the running kernel independently.
+The output contains the image, module, mute helper, stock release and symbol offsets in
 `loader.abi`, and their SHA-256 manifest. Keep the input files from one stable
 build. Digests detect accidental changes, but do not authenticate the source.
 The bundle contains no launch script and is excluded from SP-16 packaging.
-See [read-only preflight](../bootmenu-app/README.md#djs-read-only-preflight).
+See [read-only preflight](../bootmenu-app/README.md#djs-1000).
 
 ### Check a proposed DJS memory layout
 
@@ -141,6 +146,10 @@ the original single-CPU GIC rows under `==== relevant interrupts` in each.
 python3 stock-kbuild/check_djs_shutdown.py "$AFTER" --baseline "$BEFORE"
 ~~~
 
+When present, the storage and Ethernet sections must show no writable
+storage and no IFF_UP flag on eth0. Older reports without these sections
+cannot establish those conditions.
+
 Both samples must pass the snapshot checks. USB devices and the MIDI gadget may
 stay bound, since the loader stops both controllers itself. A changed module,
 binding, IRQ owner or counter blocks the comparison. Shared IRQ activity cannot
@@ -160,10 +169,11 @@ python3 stock-kbuild/qemu_djs.py --build-dir "$WORK_DIR/build-kernel-6.12"
 
 The runner first applies the build checks above. It then copies the DJS tree
 to a temporary directory and, in the copy only, enables the `serial0` UART
-without DMA and points `/chosen` at it. QEMU's SabreLite machine boots the
-zImage with that copy on four cores and 1 GiB, with no network and no
-storage. The Stage 3 init must print its milestones in order: the 6.12
-kernel, the DJS model, the CPU list, the zero-flash check and the smoke pass.
+without DMA and points `/chosen` at it. It also enables watchdog reset in
+the copy so QEMU can exit. SabreLite boots the zImage on four cores and
+1 GiB with no network or storage. The [diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md)
+checks the kernel, model, online CPUs, mounts, RAM and timer interrupts
+before accepting the smoke pass.
 A panic, an RCU stall, a timeout or a nonzero QEMU exit fails the run.
 
 A pass shows only that the kernel, the DJS tree and the initramfs start on

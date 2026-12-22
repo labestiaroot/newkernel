@@ -50,10 +50,14 @@ def section(lines, name):
 
 def read_report(path: Path) -> list[str]:
     lines = path.read_text(encoding="utf-8").strip().splitlines()
-    if not lines or lines[0] != "DJS-1000 stock Linux under bootmenu, Pioneer app stopped":
+    header = "DJS-1000 stock Linux under bootmenu"
+    if not lines or lines[0] not in (header, header + ", Pioneer app stopped"):
         raise ValueError("expected a DJS-1000 bootmenu report")
     if lines[-1] != "==== end" or lines.count("==== end") != 1:
         raise ValueError("incomplete report")
+    if lines[0] == header or "==== Pioneer app check" in lines:
+        if section(lines, "Pioneer app check") != ["EP113 absent"]:
+            raise ValueError("Pioneer app shutdown was not confirmed")
     release = one(section(lines, "/proc/sys/kernel/osrelease"), "release")
     if release != stock_abi("djs1000").release:
         raise ValueError("unsupported DJS stock release")

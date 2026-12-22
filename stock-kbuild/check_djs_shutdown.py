@@ -14,6 +14,23 @@ def blockers(lines):
     if cpus != "0":
         yield f"the loader requires CPU 0 alone (online: {cpus})"
 
+    flags = "/sys/class/net/eth0/flags"
+    if "==== " + flags in lines:
+        value = one(section(lines, flags), "eth0 flags")
+        if not re.fullmatch(r"0x[0-9a-fA-F]{1,8}", value):
+            raise ValueError("missing or malformed eth0 flags")
+        if int(value, 16) & 1:  # IFF_UP, independent of cable state
+            yield "eth0 is administratively up"
+
+    if "==== storage mounts" in lines:
+        for row in section(lines, "storage mounts"):
+            match = re.fullmatch(r"(\S+)\s+(\S+)\s+(ro|rw)", row)
+            if not match:
+                raise ValueError("unavailable or malformed storage mount")
+            source, filesystem, mode = match.groups()
+            if mode == "rw":
+                yield f"writable storage {source} ({filesystem}) remains mounted"
+
     modules = section(lines, "loaded module names")
     if not modules or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", name) for name in modules):
         raise ValueError("missing or malformed module list")
