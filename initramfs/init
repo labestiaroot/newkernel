@@ -119,6 +119,14 @@ case " $EARLY_CMDLINE " in
         ;;
 esac
 
+# Plain bring-up: no splash to draw, so a boot display the kernel keeps
+# (imx_ipu_v3.boot_display_hold_ms, kernel/patches/0090) is released now.
+HOLD_PARAM=$SYS_ROOT/module/imx_ipu_v3/parameters/boot_display_hold_ms
+case "$(cat "$HOLD_PARAM" 2>/dev/null)" in
+    ''|0|*[!0-9]*) ;;
+    *) echo 0 > "$HOLD_PARAM" 2>/dev/null || true ;;
+esac
+
 if [ ! -r "$PROC_ROOT/mounts" ]; then
     fail_zero_flash "mounts unreadable"
 fi

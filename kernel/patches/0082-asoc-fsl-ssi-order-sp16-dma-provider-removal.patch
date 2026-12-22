@@ -1,0 +1,72 @@
+Subject: ASoC: fsl_ssi: release SP-16 PCM consumers before SDMA removal
+
+The three SSI devices keep six DMA channels after the last PCM closes.
+Freeing the provider first leaves references to its device-managed state
+in dmaengine. Re-registering the controller then faults in channel
+rebalancing. Unbinding the three consumers first permits a clean rebind.
+
+Link each DMA supplier before requesting channels. Managed links order
+consumer cleanup ahead of supplier removal and arrange for reprobe once
+the provider returns. Restrict this to SP-16 DMA ports. Leave runtime PM
+references, IRQ affinity and the period path unchanged.
+
+---
+diff --git a/sound/soc/fsl/fsl_ssi.c b/sound/soc/fsl/fsl_ssi.c
+--- a/sound/soc/fsl/fsl_ssi.c
++++ b/sound/soc/fsl/fsl_ssi.c
+@@ -1465,11 +1465,55 @@
+ 		*s = tolower(*s);
+ }
+ 
++/*
++ * The SP-16 SSI ports hold TX and RX channels for the lifetime of the
++ * PCM component, even with every stream closed. Keep the provider alive
++ * through devres cleanup and reprobe the ports when it returns.
++ */
++static int fsl_ssi_link_sp16_dma(struct device *dev)
++{
++	struct of_phandle_args args;
++	struct platform_device *supplier;
++	struct device_link *link;
++	int count, i, ret;
++
++	count = of_count_phandle_with_args(dev->of_node, "dmas", "#dma-cells");
++	if (count <= 0)
++		return count ?: -EINVAL;
++
++	for (i = 0; i < count; i++) {
++		ret = of_parse_phandle_with_args(dev->of_node, "dmas",
++						 "#dma-cells", i, &args);
++		if (ret)
++			return ret;
++
++		supplier = of_find_device_by_node(args.np);
++		of_node_put(args.np);
++		if (!supplier)
++			return -EPROBE_DEFER;
++
++		/* TX and RX may resolve to the same managed link. */
++		link = device_link_add(dev, &supplier->dev,
++				       DL_FLAG_AUTOPROBE_CONSUMER);
++		put_device(&supplier->dev);
++		if (!link)
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static int fsl_ssi_imx_probe(struct platform_device *pdev,
+ 			     struct fsl_ssi *ssi, void __iomem *iomem)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	int ret;
++
++	if (ssi->use_dma && of_machine_is_compatible("pioneer,toraiz-sp16")) {
++		ret = fsl_ssi_link_sp16_dma(dev);
++		if (ret)
++			return dev_err_probe(dev, ret, "Cannot link SSI DMA provider\n");
++	}
+ 
+ 	/* Backward compatible for a DT without ipg clock name assigned */
+ 	if (ssi->has_ipg_clk_name)

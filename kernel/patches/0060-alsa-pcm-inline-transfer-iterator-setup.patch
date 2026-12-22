@@ -1,0 +1,23 @@
+Subject: ALSA: pcm: inline iterator setup at the two copy sites
+
+On ARM the transfer helper builds a second stack frame and shuffles
+the arguments on every chunk or plane. Inline it into the interleaved
+and planar copy routines to construct the iterator there. Preserve
+import checks, driver callbacks and short transfer handling.
+
+---
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -2116,9 +2116,9 @@
+ }
+ 
+ /* call transfer with the filled iov_iter */
+-static int do_transfer(struct snd_pcm_substream *substream, int c,
+-		       unsigned long hwoff, void *data, unsigned long bytes,
+-		       pcm_transfer_f transfer, bool in_kernel)
++static __always_inline int
++do_transfer(struct snd_pcm_substream *substream, int c, unsigned long hwoff,
++	    void *data, unsigned long bytes, pcm_transfer_f transfer, bool in_kernel)
+ {
+ 	struct iov_iter iter;
+ 	int err, type;
