@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * DJS-1000 with the screen, touch strip, audio and Ethernet enabled. Compile only,
- * never booted. The diagnostic tree keeps them off, so boot that one first.
+ * DJS-1000 with the screen, touch strip, audio, Ethernet, USB and MIDI enabled.
+ * Compile only, never booted. The diagnostic tree keeps them off, so boot that
+ * one first.
  *
  * Wiring from Pioneer's GPL 3.0.101 board file and drivers.
  */
@@ -9,6 +10,7 @@
 #include "imx6q-djs1000.dts"
 #include "imx6q-pioneer-cwx4352.dtsi"
 #include "imx6q-pioneer-audio.dtsi"
+#include "imx6q-pioneer-midi.dtsi"
 
 /*
  * FEC faces a switch, not a PHY. Its side of the link is fixed, so the carrier
@@ -32,6 +34,66 @@
 		gpios = <14 GPIO_ACTIVE_HIGH>;
 		output-high;
 		line-name = "ENET_xRST";
+	};
+};
+
+/* USB-A is H1 behind its own power switch, not the SP-16's. */
+/ {
+	reg_usb_a_vbus: regulator-usb-a-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-a-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio1 0 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+/* The switch's fault line stays a plain input, as on the SP-16. */
+&usbh1 {
+	vbus-supply = <&reg_usb_a_vbus>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_djs_usb_a>;
+	disable-over-current;
+	status = "okay";
+};
+
+/*
+ * USB-B faces the computer through a USB2512B hub, with the OTG controller on
+ * port 1 and the LAN bridge on port 2. The hub stays hidden until it has been
+ * configured over I2C. Its port 1 power output feeds the OTG VBUS sense.
+ */
+&i2c2 {
+	status = "okay";
+
+	usb-hub@2c {
+		compatible = "microchip,usb2512b";
+		reg = <0x2c>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_djs_usb_hub>;
+		reset-gpios = <&gpio4 16 GPIO_ACTIVE_LOW>;
+		self-powered;
+		individual-port-switching;
+		non-removable-ports = <1 2>;
+	};
+};
+
+&usbotg {
+	status = "okay";
+};
+
+&iomuxc {
+	pinctrl_djs_usb_a: djsusbagrp {
+		fsl,pins = <
+			MX6QDL_PAD_GPIO_0__GPIO1_IO00		0x1b0b0
+			MX6QDL_PAD_GPIO_3__GPIO1_IO03		0x1b0b0
+		>;
+	};
+
+	pinctrl_djs_usb_hub: djsusbhubgrp {
+		fsl,pins = <
+			MX6QDL_PAD_DI0_DISP_CLK__GPIO4_IO16	0x1b0b0
+		>;
 	};
 };
 

@@ -8,7 +8,7 @@ Houses all target kernel configuration, Device Tree sources, pinned upstream ref
 ## Device trees
 
 The build compiles both boards. Only the SP-16 tree is packaged with the kernel.
-A second [DJS-1000 tree](dts/imx6q-djs1000-peripherals.dts) enables the screen, touch strip, audio and Ethernet.
+A second [DJS-1000 tree](dts/imx6q-djs1000-peripherals.dts) enables the screen, touch strip, audio, Ethernet, USB and DIN MIDI.
 It has never booted.
 The [DJS-1000 diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md) runs in QEMU.
 The DJS launcher allows preflight only.
@@ -21,7 +21,8 @@ routing and memory reservations in the board files.
 |---|---|---|
 | Panel and touch strip | ECSPI1 CS1 for the panel, ECSPI3 CS0 through a GPIO for the strip | Same buses. Stock uses native SS0 for the strip. Neither tree exposes the panel updater. |
 | Ethernet | FEC over RMII to a LAN8720A PHY | FEC over RMII to an RTL8304E switch. The USB Ethernet bridge is a separate path to the switch. |
-| USB | OTG hosts USB-A. USB-B uses an external controller. | H1 hosts USB-A. OTG serves USB-B through a hub. Both controllers stay disabled. |
+| USB | OTG hosts USB-A. USB-B uses an external controller. | H1 hosts USB-A. OTG serves USB-B through a hub that is configured over I2C. |
+| DIN MIDI | [Shared wiring](dts/imx6q-pioneer-midi.dtsi) on UART2 with a THRU gate | The same wiring. |
 | Display | [Shared panel](dts/imx6q-pioneer-cwx4352.dtsi) on LVDS0, PWM2 backlight | The same panel and PWM. A constant-current driver adds an enable line and four select lines. |
 | Audio | [Shared wiring](dts/imx6q-pioneer-audio.dtsi) on SSI2 and SSI3 from 45.1584 MHz. AUD4 drives the multichannel DAC. | The same wiring from 22.5792 MHz. SSI3 feeds the master output. The backlight uses an AUD4 pad, so AUD4 stays off. |
 | Power | The board sets its own regulator and clock sequence. | Matching PMIC hardware does not establish safe voltages or startup timing. |

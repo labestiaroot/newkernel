@@ -1,8 +1,8 @@
-"""The DJS-1000 screen, touch strip, audio and Ethernet, and the SP-16 wiring they share.
+"""The DJS-1000 screen, touch strip, audio, Ethernet, USB and DIN MIDI, and the SP-16 wiring they share.
 
 The diagnostic DJS-1000 tree keeps them off. The peripherals tree turns on
-IPU1, LDB, PWM2, the backlight, ECSPI3, I2C1, the AUDMUX, SSI2, SSI3 and FEC
-and nothing else. Every check reads
+IPU1, LDB, PWM2, the backlight, ECSPI3, I2C1, the AUDMUX, SSI2, SSI3, FEC,
+UART2, I2C2, USB H1 and USB OTG and nothing else. Every check reads
 the DTB that cpp and dtc produce, so it needs the kernel headers
 (SP16_WORK_DIR).
 """
@@ -38,6 +38,17 @@ RMII_PADS = [f"MX6QDL_PAD_ENET_{name}" for name in (
     "CRS_DV__ENET_RX_EN", "RX_ER__ENET_RX_ER", "TXD0__ENET_TX_DATA0", "TXD1__ENET_TX_DATA1",
     "TX_EN__ENET_TX_EN")]
 FEC = "ethernet@2188000"
+UART2 = "serial@21e8000"
+UART2_PADS = {
+    "MX6QDL_PAD_GPIO_7__UART2_TX_DATA": 0x1B0B1,
+    "MX6QDL_PAD_GPIO_8__UART2_RX_DATA": 0x1B0B1,
+}
+MIDI_HOG = (1, 5, "output-low")
+MIDI_PASS_PAD = "MX6QDL_PAD_GPIO_5__GPIO1_IO05"
+USB_OTG, USB_H1 = "usb@2184000", "usb@2184200"
+I2C2 = "i2c@21a4000"
+USB_A_PADS = ("MX6QDL_PAD_GPIO_0__GPIO1_IO00", "MX6QDL_PAD_GPIO_3__GPIO1_IO03")
+USB_HUB_RESET_PAD = "MX6QDL_PAD_DI0_DISP_CLK__GPIO4_IO16"
 BACKLIGHT_HOGS = {
     (2, 11, "output-high"),
     (2, 9, "output-low"),
@@ -327,13 +338,13 @@ def pad_cells(name: str) -> tuple[int, ...]:
 
 
 class TestPeripheralsTree(CompiledTrees):
-    def test_enables_only_screen_strip_audio_and_ethernet(self) -> None:
+    def test_enables_only_the_listed_controllers(self) -> None:
         base, shown = self.diagnostic, self.peripherals
         self.assertEqual(set(base.nodes) - set(shown.nodes), set())
         changed = {path.rsplit("/", 1)[-1] for path, node in base.nodes.items()
                    if node.props.get("status") != shown.nodes[path].props.get("status")}
         enabled = {"ipu@2400000", "ldb", "lvds-channel@0", "pwm@2084000", "spi@2010000",
-                   I2C1, AUDMUX, SSI2, SSI3, FEC}
+                   I2C1, AUDMUX, SSI2, SSI3, FEC, UART2, I2C2, USB_H1, USB_OTG}
         self.assertEqual(changed, enabled)
         for name in sorted(enabled):
             with self.subTest(node=name):
@@ -355,10 +366,10 @@ class TestPeripheralsTree(CompiledTrees):
         self.assertEqual(levels, [0, 19, 44, 91, 158, 248])
         self.assertEqual(light.cells("default-brightness-level"), [len(levels) - 1])
 
-    def test_gpio_hogs_are_backlight_audio_updater_and_switch_reset(self) -> None:
+    def test_gpio_hogs_are_backlight_audio_updater_switch_reset_and_midi_gate(self) -> None:
         out2 = {line[:3] for line in OUT2_LINES.values()}
         self.assertEqual(self.peripherals.hogs(),
-                         sorted(BACKLIGHT_HOGS | AUDIO_HOGS | out2 | {UCOM_HOG, ENET_HOG}))
+                         sorted(BACKLIGHT_HOGS | AUDIO_HOGS | out2 | {UCOM_HOG, ENET_HOG, MIDI_HOG}))
 
     def test_backlight_pads_are_muxed_as_gpio_by_their_users(self) -> None:
         tree = self.peripherals
@@ -414,7 +425,7 @@ class TestPeripheralsTree(CompiledTrees):
                 for prop in ("pu-supply", "operating-points", "fsl,soc-operating-points"):
                     self.assertNotIn(prop, props)
 
-    def test_storage_and_usb_stay_disabled(self) -> None:
+    def test_storage_stays_disabled_and_only_two_usb_ports_are_on(self) -> None:
         tree = self.peripherals
         storage_and_usb = [n for n in tree.nodes.values()
                            if re.search(r"/(mmc|usb|nand-controller|sata|dma-controller)@[0-9a-f]+$", n.path)]
@@ -425,7 +436,7 @@ class TestPeripheralsTree(CompiledTrees):
             if node.path.endswith("dma-controller@20ec000"):
                 continue  # SDMA is a peripheral engine, not storage
             with self.subTest(node=node.path):
-                self.assertFalse(tree.available(node))
+                self.assertEqual(tree.available(node), node.path.rsplit("/", 1)[-1] in (USB_OTG, USB_H1))
         self.assertEqual(self.status(tree, "watchdog@20c0000"), "disabled")
 
     def test_only_wdog1_runs_with_a_60_second_timeout_on_every_board(self) -> None:
@@ -448,7 +459,7 @@ class TestPeripheralsTree(CompiledTrees):
     def test_no_sp16_only_audio_or_front_panel_line_nodes(self) -> None:
         sp16_only = ("sound-ak4458", "codec-ak5386-dsf", "dac@10",
                      "regulator-audio-dvdd", "regulator-audio-avdd",
-                     "dsf-thru-init", "midi-pass-init", "ramoops@4ff00000", "midi")
+                     "dsf-thru-init", "ramoops@4ff00000")
         for name in sp16_only:
             with self.subTest(node=name):
                 self.assertTrue(self.sp16.has(name), "the name no longer matches the SP-16 tree")
@@ -774,14 +785,169 @@ class TestEthernet(AudioWiring):
         self.assertNotIn(ENET_HOG[:2], [hog[:2] for hog in tree.hogs()])
 
 
+class TestDinMidi(AudioWiring):
+    """The wiring both boards include from imx6q-pioneer-midi.dtsi."""
+
+    def boards(self) -> list[tuple[str, Tree]]:
+        return [("sp16", self.sp16), ("djs1000-peripherals", self.peripherals)]
+
+    def test_uart2_runs_din_midi_without_dma(self) -> None:
+        for board, tree in self.boards():
+            with self.subTest(board=board):
+                uart = tree.named(UART2)
+                self.assertTrue(tree.available(uart))
+                for prop in ("dmas", "dma-names"):
+                    self.assertNotIn(prop, uart.props)
+                self.assertEqual(uart.cells("fsl,rx-trigger-level"), [1])
+                self.assertEqual(sorted(uart.children), ["midi"])
+                midi = uart.children["midi"]
+                self.assertTrue(tree.available(midi))
+                self.assertEqual(midi.strings("compatible"), ["serial-midi"])
+                self.assertEqual(midi.cells("current-speed"), [31_250])
+                self.assertEqual(self.muxed(tree, UART2), self.pads(UART2_PADS))
+
+    def test_thru_gate_boots_off_and_is_released_to_userspace(self) -> None:
+        for board, tree in self.boards():
+            with self.subTest(board=board):
+                self.assertIn(MIDI_HOG, tree.hogs())
+                hog = tree.named("midi-pass-init")
+                self.assertIn("pioneer,release-after-init", hog.props)
+                self.assertEqual(hog.string("line-name"), "MIDI_PASS")
+                names = tree.gpio(1).strings("gpio-line-names")
+                self.assertEqual((len(names), names.index("MIDI_PASS")), (32, MIDI_HOG[1]))
+                # The pull-down keeps the gate off if the line becomes an input.
+                self.assertIn((pad_cells(MIDI_PASS_PAD), 0x130B0), self.muxed(tree, tree.gpio(1).path.rsplit("/", 1)[-1]))
+
+    def test_diagnostic_tree_keeps_midi_off(self) -> None:
+        tree = self.diagnostic
+        self.assertFalse(tree.available(tree.named(UART2)))
+        self.assertFalse(tree.has("midi"))
+        self.assertNotIn(MIDI_HOG[:2], [hog[:2] for hog in tree.hogs()])
+
+
+class TestDjsUsb(AudioWiring):
+    def test_diagnostic_tree_keeps_usb_and_the_hub_off(self) -> None:
+        tree = self.diagnostic
+        for name in (USB_OTG, USB_H1, I2C2):
+            with self.subTest(node=name):
+                self.assertFalse(tree.available(tree.named(name)))
+        self.assertFalse(tree.has("usb-hub@2c"))
+        self.assertFalse(tree.has("regulator-usb-a-vbus"))
+
+    def test_usb_a_is_a_host_behind_its_own_5v_switch(self) -> None:
+        tree = self.peripherals
+        port = tree.named(USB_H1)
+        self.assertTrue(tree.available(port))
+        self.assertEqual(port.string("dr_mode"), "host")
+        supply = tree.phandles[port.cells("vbus-supply")[0]]
+        self.assertIs(supply, tree.named("regulator-usb-a-vbus"))
+        self.assertTrue(tree.available(supply))
+        self.assertEqual(supply.strings("compatible"), ["regulator-fixed"])
+        for prop in ("regulator-min-microvolt", "regulator-max-microvolt"):
+            self.assertEqual(supply.cells(prop), [5_000_000])
+        controller, line, flags = supply.cells("gpio")
+        self.assertEqual((tree.bank_of(controller), line, flags), (1, 0, 0))
+        self.assertIn("enable-active-high", supply.props)
+
+    def test_usb_a_fault_line_is_a_plain_input(self) -> None:
+        tree = self.peripherals
+        port = tree.named(USB_H1)
+        self.assertIn("disable-over-current", port.props)
+        self.assertNotIn("over-current-active-low", port.props)
+        muxed = [pin for pin, _value in self.muxed(tree, USB_H1)]
+        self.assertEqual(muxed, sorted(pad_cells(pad) for pad in USB_A_PADS))
+        for pad in USB_A_PADS:
+            self.assertEqual(pad_cells(pad)[3], GPIO_MUX_MODE)
+        self.assertNotIn((1, 3), [hog[:2] for hog in tree.hogs()])
+        for node in tree.nodes.values():
+            for name in node.props:
+                if name == "gpio" or name.endswith("-gpios"):
+                    controller, line = node.cells(name)[:2]
+                    with self.subTest(node=node.path, prop=name):
+                        self.assertFalse(tree.phandles.get(controller) is tree.gpio(1) and line == 3)
+
+    def test_usb_b_is_the_otg_controller_as_a_device(self) -> None:
+        tree = self.peripherals
+        port = tree.named(USB_OTG)
+        self.assertTrue(tree.available(port))
+        self.assertEqual(port.string("dr_mode"), "peripheral")
+        # The computer powers this side, through the hub.
+        self.assertNotIn("vbus-supply", port.props)
+
+    def test_hub_is_configured_over_i2c2(self) -> None:
+        tree = self.peripherals
+        bus = tree.named(I2C2)
+        self.assertTrue(tree.available(bus))
+        self.assertEqual(sorted(bus.children), ["usb-hub@2c"])
+        hub = bus.children["usb-hub@2c"]
+        self.assertTrue(tree.available(hub))
+        self.assertEqual(hub.strings("compatible"), ["microchip,usb2512b"])
+        self.assertEqual(hub.cells("reg"), [0x2C])
+        for prop in ("self-powered", "individual-port-switching"):
+            self.assertIn(prop, hub.props)
+        for prop in ("bus-powered", "ganged-port-switching", "skip-config"):
+            self.assertNotIn(prop, hub.props)
+        self.assertEqual(hub.cells("non-removable-ports"), [1, 2])
+
+    def test_hub_reset_is_an_active_low_gpio_with_one_user(self) -> None:
+        tree = self.peripherals
+        hub = tree.named("usb-hub@2c")
+        controller, line, flags = hub.cells("reset-gpios")
+        self.assertEqual((tree.bank_of(controller), line, flags), (4, 16, 1))
+        self.assertEqual(self.muxed(tree, "usb-hub@2c"), self.pads({USB_HUB_RESET_PAD: 0x1B0B0}))
+        self.assertEqual(pad_cells(USB_HUB_RESET_PAD)[3], GPIO_MUX_MODE)
+        self.assertNotIn((4, 16), [hog[:2] for hog in tree.hogs()])
+        users = [node.path for node in tree.nodes.values() for name in node.props
+                 if (name == "gpio" or name.endswith("-gpios"))
+                 and tree.phandles.get(node.cells(name)[0]) is tree.gpio(4) and node.cells(name)[1] == 16]
+        self.assertEqual(users, [hub.path])
+
+
+class TestSp16StaysAUsbHost(CompiledTrees):
+    def test_no_chipidea_port_takes_the_device_role(self) -> None:
+        # The shared kernel now has the ChipIdea device controller.
+        tree = self.sp16
+        ports = [n for p, n in tree.nodes.items() if re.search(r"/usb@[0-9a-f]+$", p) and tree.available(n)
+                 and "fsl,imx27-usb" in n.strings("compatible")]
+        self.assertEqual(sorted(p.path.rsplit("@", 1)[1] for p in ports), ["2184000", "2184200"])
+        for port in ports:
+            with self.subTest(port=port.path):
+                self.assertEqual(port.string("dr_mode"), "host")
+        self.assertFalse(tree.has("usb-hub@2c"))
+
+
 class TestKernelConfig(unittest.TestCase):
-    def test_resolved_config_has_multicast_and_the_fixed_link_phy(self) -> None:
+    def config(self) -> dict[str, str | None]:
         config = resolve_kconfig()
         if config is None:
             self.skipTest("6.12.120 source (SP16_WORK_DIR) or ARM cross compiler not available")
+        return config
+
+    def test_resolved_config_has_multicast_and_the_fixed_link_phy(self) -> None:
+        config = self.config()
         for symbol in ("CONFIG_IP_MULTICAST", "CONFIG_FEC", "CONFIG_FIXED_PHY"):
             with self.subTest(symbol=symbol):
                 self.assertEqual(config.get(symbol), "y")
+
+    def test_resolved_config_has_the_usb_device_side_built_in(self) -> None:
+        config = self.config()
+        for symbol in ("CONFIG_USB_CHIPIDEA_UDC", "CONFIG_USB_HUB_USB251XB", "CONFIG_USB_GADGET",
+                       "CONFIG_USB_CONFIGFS", "CONFIG_USB_CONFIGFS_F_MIDI", "CONFIG_SERIAL_DEV_BUS",
+                       "CONFIG_REGULATOR_FIXED_VOLTAGE"):
+            with self.subTest(symbol=symbol):
+                self.assertEqual(config.get(symbol), "y")
+
+    def test_no_gadget_starts_without_userspace(self) -> None:
+        # A built-in legacy gadget binds to the first device controller at boot.
+        # A configfs gadget does nothing until userspace names its functions.
+        config = self.config()
+        for symbol in ("CONFIG_USB_ZERO", "CONFIG_USB_AUDIO", "CONFIG_USB_ETH", "CONFIG_USB_G_NCM",
+                       "CONFIG_USB_GADGETFS", "CONFIG_USB_FUNCTIONFS", "CONFIG_USB_MASS_STORAGE",
+                       "CONFIG_USB_G_SERIAL", "CONFIG_USB_MIDI_GADGET", "CONFIG_USB_G_PRINTER",
+                       "CONFIG_USB_CDC_COMPOSITE", "CONFIG_USB_G_ACM_MS", "CONFIG_USB_G_MULTI",
+                       "CONFIG_USB_G_HID", "CONFIG_USB_G_DBGP", "CONFIG_USB_G_WEBCAM"):
+            with self.subTest(symbol=symbol):
+                self.assertNotEqual(config.get(symbol), "y")
 
 
 class StripBus(CompiledTrees):

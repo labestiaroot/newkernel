@@ -238,7 +238,7 @@ class TestMinResolves(unittest.TestCase):
                         "CONFIG_SPI_IMX", "CONFIG_SPI_SPIDEV", "CONFIG_FEC", "CONFIG_DRM_ETNAVIV",
                         "CONFIG_DRM_IMX", "CONFIG_USB_CHIPIDEA", "CONFIG_USB_S1R72V27",
                         "CONFIG_IMX2_WDT", "CONFIG_KEXEC", "CONFIG_PSTORE_RAM", "CONFIG_IKCONFIG_PROC",
-                        "CONFIG_IP_MULTICAST", "CONFIG_FIXED_PHY"):
+                        "CONFIG_IP_MULTICAST", "CONFIG_FIXED_PHY", "CONFIG_USB_CHIPIDEA_UDC", "CONFIG_USB_HUB_USB251XB"):
                 self.assertEqual(cfg.get(sym), "y", sym)
             self.assertNotEqual(cfg.get("CONFIG_MODULES"), "y")
 

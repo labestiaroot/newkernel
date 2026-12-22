@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- A second DJS-1000 device tree enables the screen, the touch strip, audio and Ethernet. It is compiled and has never booted.
+- A second DJS-1000 device tree enables the screen, the touch strip, audio, Ethernet, USB and DIN MIDI. It is compiled and has never booted.
 - The SP-16 and DJS-1000 kernels have IP multicast, as the stock kernels do.
 - The DJS-1000 diagnostic tree leaves the GPU and VPU power domain unmanaged. The diagnostic checks usable RAM and timer interrupts on four cores. On a unit, it uses muted panel lamps to show the Stage 3 result.
 - DJS-1000 preflight checks the stock loader, kernel image and any captured symbol offsets. The DJS module refuses insertion.

@@ -2,7 +2,7 @@
 
 Covers W8-01 (kernel patches series + AK4452 compatible patch header),
 W8-02 (sp16.config audio/preempt/zero-flash assertions), W8-03 (DTS audio
-routing, AUDMUX, sound card, USBH1, UART2 MIDI, GPMI disabled, eMMC, PWM
+routing, AUDMUX, sound card, USBH1, GPMI disabled, eMMC, PWM
 backlight naming, DSF hog), W8-04 (compiled DTB decompile when present),
 and W8-05 (DAC7811/DSF guard C unit + sp16-dsf-probe CLI verification).
 
@@ -574,17 +574,13 @@ class TestWave8DtsAudio(unittest.TestCase):
     def setUp(self) -> None:
         self.dts_text = DTS_PATH.read_text(encoding="utf-8")
 
-    def test_usbh1_uart2_gpmi_usdhc3_backlight_dsf(self) -> None:
+    def test_usbh1_gpmi_usdhc3_backlight_dsf(self) -> None:
         usbh1_block = extract_dts_block(self.dts_text, "&usbh1 {")
         self.assertIn("disable-over-current;", usbh1_block)
         self.assertNotIn("over-current-active-low", usbh1_block)
 
         pinctrl_usbh1_block = extract_dts_block(self.dts_text, "pinctrl_usbh1:")
         self.assertIn("GPIO4_IO14", pinctrl_usbh1_block)
-
-        uart2_block = extract_dts_block(self.dts_text, "&uart2 {")
-        self.assertIn('compatible = "serial-midi";', uart2_block)
-        self.assertIn("current-speed = <31250>;", uart2_block)
 
         gpmi_block = extract_dts_block(self.dts_text, "&gpmi {")
         self.assertIn('status = "disabled";', gpmi_block)
