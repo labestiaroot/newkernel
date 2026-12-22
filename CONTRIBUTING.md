@@ -37,9 +37,9 @@ See [`docs/DEV-GROUP-ROADMAP.md`](docs/DEV-GROUP-ROADMAP.md) for active workstre
 
 Pull Request automation is governed by [`.github/workflows/cd-automerge.yml`](.github/workflows/cd-automerge.yml) (`workflow_run` triggered after `CI` completes):
 
-- **Qualifying Auto-Merge:** Non-draft PRs targeting `main` opened by `OWNER`, `COLLABORATOR`, or `MEMBER` with a matching `headRepositoryOwner` automatically **squash-merge** (and delete the branch) once all **`10/10` CI checks** complete cleanly (`success` or `skipped`).
+- **Qualifying Auto-Merge (Core Devteam Only):** Non-draft PRs targeting `main` opened from an upstream repository branch (`head_repository.full_name == github.repository`) by an allowlisted core devteam member (`ALLOWED_AUTHORS`: `labestiaroot`, `hdslave`, `Tristantinus`, `jpanneton` with `OWNER`/`COLLABORATOR`/`MEMBER` association) automatically **squash-merge** (and delete the branch) once all **`CI Gate`** checks complete cleanly (`success` or `skipped`).
 - **How to Hold a PR:** Open the PR as a **Draft PR**, or apply any blocking label (`do-not-merge`, `hold`, or `wip`) until you are ready for auto-merge.
-- **Fork PR Isolation:** Pull requests from external forks never auto-merge (`headRepositoryOwner` and `authorAssociation` guards skip fail-closed) and require explicit maintainer review and merge.
+- **External / Fork PR Policy:** Pull requests from external forks require manual maintainer approval before CI runs (*Require approval for all outside collaborators*), **never** auto-merge (`head_repository.full_name`, `authorAssociation`, and `ALLOWED_AUTHORS` guards skip fail-closed), and are reviewed internally by the core devteam before any manual squash-merge.
 - **PR Checklist:** Complete all items in [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md), ensure `git status` leaves zero untracked build artifacts (`work/`/`out/`), and link relevant runbooks or HIL reports.
 
 ---
