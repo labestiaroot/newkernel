@@ -68,9 +68,9 @@
 0077-dma-imx-sdma-balance-channel-release.patch
 0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
-0080-gpu-ipu-v3-keep-boot-display-until-released.patch
-0081-clk-imx6q-keep-boot-display-clocks.patch
-0082-drm-imx-ldb-keep-boot-display.patch
+0090-gpu-ipu-v3-keep-boot-display-until-released.patch
+0091-clk-imx6q-keep-boot-display-clocks.patch
+0092-drm-imx-ldb-keep-boot-display.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch

@@ -15,7 +15,7 @@
  * Exit: 0 shown, 1 bad or unreadable BMP (nothing drawn), 2 usage, 3 fb error.
  *
  * --release FILE: the kernel keeps the boot display (imx_ipu_v3.
- * boot_display_hold_ms, kernel/patches/0080): once the picture is read and
+ * boot_display_hold_ms, kernel/patches/0090): once the picture is read and
  * checked, "0" is written to FILE (only when it holds a number other than 0),
  * which lets the display driver start; the picture is drawn as soon as the
  * framebuffer is there (--wait-ms, default 3000), so the old picture is

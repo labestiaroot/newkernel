@@ -194,7 +194,7 @@ check "devband: bands on a test device" yes "$(grep -q -- '--band 4' "$C/calls.l
 check "devband: bands cleared before the app" yes "$(grep -q 'SP16_K612_SCREEN: fb0 black (progress bands' "$C/out.log" && echo yes)"
 check "devband: an early crash shows the red band" yes "$(grep -q -- '--band err' "$C/calls.log" && echo yes)"
 
-# 2b2. the kernel holds the boot display (kernel/patches/0080), no splash: the
+# 2b2. the kernel holds the boot display (kernel/patches/0090), no splash: the
 # init releases it at once (before any band); with a splash that the tool
 # could not show, it is released after the splash step
 mk_case hold "$BASE sp16_dev=http"

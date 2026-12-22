@@ -5,7 +5,7 @@ imx6q_clocks_init() switches PLL5 (video) off (disable_anatop_clocks(), together
 re-parents the IPU DI clock muxes to ipu*_di*_pre. On a kernel started by kexec, PLL5 still drives the LDB/LVDS pixel
 clock of the picture on the panel, so the screen goes dark right at clock init, before any display driver runs.
 
-With imx_ipu_v3.boot_display_hold_ms=N (N > 0; the parameter of kernel/patches/0080, read here as an early
+With imx_ipu_v3.boot_display_hold_ms=N (N > 0; the parameter of kernel/patches/0090, read here as an early
 parameter) both steps are skipped. Nothing is switched on: clocks nobody claims are still turned off by
 clk_disable_unused(), and the first modeset sets the DI parents and rates as usual (imx-ldb sets di*_sel to its
 ldb_di clock). Without the word nothing changes.

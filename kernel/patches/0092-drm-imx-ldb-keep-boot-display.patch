@@ -3,7 +3,7 @@ Subject: drm/imx: ldb: do not switch the LVDS channels off at probe while a boot
 
 imx_ldb_probe() writes IOMUXC_GPR2 = 0 ("disable LDB ... POR default"), which turns off the LVDS output of a picture
 the previous kernel left on the panel. The LDB is probed on its own (its graph cycle with the IPU is relaxed), so
-this happens while patch 0080 still holds the IPU.
+this happens while patch 0090 still holds the IPU.
 
 With imx_ipu_v3.boot_display_hold_ms=N (N > 0, read as an early parameter) the write is skipped; the encoder's
 mode_set/enable write GPR2 as before. Without the word nothing changes.

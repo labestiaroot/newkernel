@@ -134,7 +134,7 @@ band() {
 }
 # The kernel may keep the boot display (the picture the menu left on screen)
 # until this init releases it (imx_ipu_v3.boot_display_hold_ms on the command
-# line, kernel/patches/0080): no fb0 before that. The splash tool releases it
+# line, kernel/patches/0090): no fb0 before that. The splash tool releases it
 # itself right before it draws; every other path releases it here and waits
 # (at most 2 s) for fb0, so the bands, the app and a restart find the display.
 HOLD_PARAM=$SYS_ROOT/module/imx_ipu_v3/parameters/boot_display_hold_ms
