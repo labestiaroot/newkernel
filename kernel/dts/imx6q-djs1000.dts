@@ -16,6 +16,11 @@
 	status = "disabled";
 };
 
+/* Keep DDR automatic power saving off, as on the SP-16. */
+&mmdc0 {
+	pioneer,mmdc-no-power-saving;
+};
+
 /* USB-A uses H1. Leave power and overcurrent handling to DJS bring-up. */
 &usbh1 {
 	dr_mode = "host";
