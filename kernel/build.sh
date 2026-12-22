@@ -33,6 +33,24 @@ SKIP_INITRAMFS=${SKIP_INITRAMFS:-0}
 
 LOCK_FILE="$SCRIPT_DIR/upstream-ref.lock.json"
 CONFIG_FRAGMENT="$SCRIPT_DIR/configs/sp16.config"
+# SP16_KCONFIG=min: a trimmed image (docs/MIN-CONFIG.md):
+# allnoconfig + configs/sp16-min.config + configs/sp16.config instead of the
+# lock's defconfig + sp16.config. Default (full) is unchanged.
+SP16_KCONFIG=${SP16_KCONFIG:-full}
+MIN_FRAGMENT="$SCRIPT_DIR/configs/sp16-min.config"
+case "$SP16_KCONFIG" in
+  full) ;;
+  min)
+    if [ ! -f "$MIN_FRAGMENT" ]; then
+      echo "error: SP16_KCONFIG=min needs $MIN_FRAGMENT" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "error: SP16_KCONFIG must be full or min, not: $SP16_KCONFIG" >&2
+    exit 1
+    ;;
+esac
 DTS_FILE="$SCRIPT_DIR/dts/imx6q-toraiz-sp16.dts"
 PATCH_SERIES="$SCRIPT_DIR/patches/series"
 
@@ -225,7 +243,9 @@ if [ ! -f "$KSRC_DIR/arch/$KARCH/configs/$DEFCONFIG" ]; then
   fi
 fi
 
-make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DEFCONFIG"
+if [ "$SP16_KCONFIG" = "full" ]; then
+  make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DEFCONFIG"
+fi
 
 TMP_INITRAMFS_CFG=""
 cleanup_tmp_cfg() {
@@ -281,9 +301,22 @@ else
   echo "warning: $SDMA_FW_DIR/$SDMA_FW_REL missing; imx-sdma will use ROM scripts only" >&2
 fi
 
-"$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
+if [ "$SP16_KCONFIG" = "min" ]; then
+  # Everything not asked for is off. sp16.config comes last, so its policy
+  # choices win over the platform list.
+  MIN_ALLCONFIG="$BUILD_DIR/.sp16-min.allconfig"
+  # one line per symbol, the last file wins (no kconfig override warnings)
+  python3 "$REPO_ROOT/tools/sp16-min-kconfig.py" merge "$MIN_ALLCONFIG" "$MIN_FRAGMENT" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
+  rm -f "$BUILD_DIR/.config"
+  make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" KCONFIG_ALLCONFIG="$MIN_ALLCONFIG" allnoconfig
+  # allnoconfig drops a symbol whose dependencies are not met without a word:
+  # every value asked for must be in the resolved .config.
+  python3 "$REPO_ROOT/tools/sp16-min-kconfig.py" check "$MIN_ALLCONFIG" "$BUILD_DIR/.config"
+else
+  "$KSRC_DIR/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" "$BUILD_DIR/.config" "$CONFIG_FRAGMENT" "$TMP_INITRAMFS_CFG"
 
-make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" olddefconfig
+  make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" olddefconfig
+fi
 
 DTB_REL="nxp/imx/imx6q-toraiz-sp16.dtb"
 make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL"

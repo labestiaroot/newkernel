@@ -1,0 +1,43 @@
+Subject: ALSA: pcm: report a stop detected during the status query
+
+Updating the hardware pointer can detect an XRUN or finish a playback
+drain. Both paths stop the stream and can change the trigger timestamp.
+A status query currently returns the pre-stop state and trigger time
+together with the post-stop buffer position and delay. A client can
+therefore see RUNNING or DRAINING for an already stopped stream.
+
+Sample state and trigger time alongside the pointers under the same
+stream lock after the update. Keep the OPEN shortcut, timestamp source,
+status return value and counter reset behavior.
+
+---
+diff --git a/sound/core/pcm_native.c b/sound/core/pcm_native.c
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -1065,12 +1065,11 @@
+ 	} else
+ 		runtime->audio_tstamp_report.valid = 1;
+ 
+-	status->state = runtime->state;
+ 	status->suspended_state = runtime->suspended_state;
+-	if (status->state == SNDRV_PCM_STATE_OPEN)
++	if (runtime->state == SNDRV_PCM_STATE_OPEN) {
++		status->state = runtime->state;
+ 		return 0;
+-	status->trigger_tstamp_sec = runtime->trigger_tstamp.tv_sec;
+-	status->trigger_tstamp_nsec = runtime->trigger_tstamp.tv_nsec;
++	}
+ 	if (snd_pcm_running(substream)) {
+ 		snd_pcm_update_hw_ptr(substream);
+ 		if (runtime->tstamp_mode == SNDRV_PCM_TSTAMP_ENABLE) {
+@@ -1104,6 +1103,10 @@
+ 		}
+ 	}
+  _tstamp_end:
++	/* Updating the pointer can stop the stream on XRUN or end of drain. */
++	status->state = runtime->state;
++	status->trigger_tstamp_sec = runtime->trigger_tstamp.tv_sec;
++	status->trigger_tstamp_nsec = runtime->trigger_tstamp.tv_nsec;
+ 	status->appl_ptr = runtime->control->appl_ptr;
+ 	status->hw_ptr = runtime->status->hw_ptr;
+ 	status->avail = snd_pcm_avail(substream);
