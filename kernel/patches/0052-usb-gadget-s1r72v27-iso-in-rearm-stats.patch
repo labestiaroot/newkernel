@@ -1,0 +1,173 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0052] usb: gadget: s1r72v27: re-arm a stalled IN endpoint, iso_stats
+
+The S1R72V27 has no DMA: every isochronous IN packet is written into the
+endpoint FIFO by the CPU in the interrupt that completes the previous one,
+and must be there before the host's next IN token (one microframe, 125 us).
+A late write means a microframe without a packet: a hole in the computer's
+recording. iso_stats (read; write anything to reset) shows the packets
+completed, the completions that came more than 200 us after the previous
+one, the longest such gap, and the longest interrupt handler run.
+
+An IN request that found no room in the FIFO left the endpoint IDLE;
+the next IN_TranACK then called handle_ep_in() on it, which does nothing
+in IDLE, so the endpoint could stall until something queued again. Set
+the endpoint back to DIN there before writing. iso_stats counts these
+(full, rearm). On the unit this path was taken once in ~280 s of a
+34-channel stream; most holes are late interrupts instead (see late /
+max_gap_us / irq_max_us), which this patch only measures.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+--- a/drivers/usb/gadget/udc/s1r72v27_udc.c
++++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
+@@ -253,7 +253,66 @@
+ 	S1R72_EPD_END_ADRS,
+ 	S1R72_EPE_END_ADRS
+ };
++
++/*
++ * Isochronous IN statistics (sysfs iso_stats; write anything to reset):
++ * packets completed, completions more than 200 us after the previous one
++ * (at least one microframe without a packet: the host got nothing), the
++ * longest such gap, and the longest IRQ handler run (us).
++ */
++static atomic_t s1r72_iso_done = ATOMIC_INIT(0);
++static atomic_t s1r72_iso_late = ATOMIC_INIT(0);
++static atomic_t s1r72_iso_full = ATOMIC_INIT(0);
++static atomic_t s1r72_iso_rearm = ATOMIC_INIT(0);
++static u32 s1r72_iso_max_gap_us, s1r72_irq_max_us;
++static ktime_t s1r72_iso_last;
++
++static inline bool s1r72_ep_is_iso(S1R72XXX_USBC_EP *ep)
++{
++	return ep->ep_desc && usb_endpoint_xfer_isoc(ep->ep_desc);
++}
++
++static void s1r72_iso_completed(void)
++{
++	ktime_t now = ktime_get();
++
++	if (s1r72_iso_last) {
++		s64 gap = ktime_us_delta(now, s1r72_iso_last);
+ 
++		if (gap < 1000000) {	/* longer = the stream paused (alt 0) */
++			if (gap > 200)
++				atomic_inc(&s1r72_iso_late);
++			if (gap > s1r72_iso_max_gap_us)
++				s1r72_iso_max_gap_us = (u32)gap;
++		}
++	}
++	s1r72_iso_last = now;
++	atomic_inc(&s1r72_iso_done);
++}
++
++static ssize_t iso_stats_show(struct device *dev, struct device_attribute *attr,
++	char *buf)
++{
++	return sysfs_emit(buf, "done %d late %d max_gap_us %u irq_max_us %u full %d rearm %d\n",
++		atomic_read(&s1r72_iso_done), atomic_read(&s1r72_iso_late),
++		s1r72_iso_max_gap_us, s1r72_irq_max_us,
++		atomic_read(&s1r72_iso_full), atomic_read(&s1r72_iso_rearm));
++}
++
++static ssize_t iso_stats_store(struct device *dev, struct device_attribute *attr,
++	const char *buf, size_t count)
++{
++	atomic_set(&s1r72_iso_done, 0);
++	atomic_set(&s1r72_iso_late, 0);
++	atomic_set(&s1r72_iso_full, 0);
++	atomic_set(&s1r72_iso_rearm, 0);
++	s1r72_iso_max_gap_us = 0;
++	s1r72_irq_max_us = 0;
++	s1r72_iso_last = 0;
++	return count;
++}
++static DEVICE_ATTR_RW(iso_stats);
++
+ static const unsigned short epx_max_packet_tbl[S1R72_MAX_ENDPOINT] =
+ {
+ 	S1R72_EP0_MAX_PKT,	/* EP0 */
+@@ -1860,6 +1919,18 @@
+  *			in case of error, return error code.
+  */
+ /* ========================================================================= */
++/* the handler, timed for iso_stats (longest run) */
++static irqreturn_t s1r72xxx_usbc_irq_timed(int irq, void *_dev)
++{
++	ktime_t t0 = ktime_get();
++	irqreturn_t r = s1r72xxx_usbc_irq(irq, _dev);
++	s64 us = ktime_us_delta(ktime_get(), t0);
++
++	if (us > s1r72_irq_max_us)
++		s1r72_irq_max_us = (u32)us;
++	return r;
++}
++
+ static irqreturn_t s1r72xxx_usbc_irq(int irq, void *_dev)
+ {
+ 	S1R72XXX_USBC_DEV	*usbc_dev;	/* USB hardware informations */
+@@ -3168,6 +3239,8 @@
+ 							set_ep_enshortpkt(usbc_dev, epx);
+ 							queued_req->send_zero = S1R72_DONT_SEND_ZERO;
+ 						} else {
++							if (s1r72_ep_is_iso(epx))
++								s1r72_iso_completed();
+ 							request_done(epx, queued_req, 0);
+ 							change_epx_state(epx, S1R72_GD_EP_IDLE);
+ 							/* queue is exist, should handle it */
+@@ -3179,6 +3252,19 @@
+ 					/* FIFO is empty and data remain in queue to be send */
+ 					} else {
+ 						DEBUG_MSG("%s, write data remain\n", __FUNCTION__);
++						/*
++						 * the head request is not (fully) in the FIFO: an
++						 * earlier handle_ep_in found no room and left the
++						 * endpoint IDLE, where handle_ep_in does nothing,
++						 * so the endpoint stalled until a later queue
++						 * (an isochronous stream: tens of ms, until the
++						 * host re-synced). Arm it again.
++						 */
++						if (epx->ep_state == S1R72_GD_EP_IDLE) {
++							if (s1r72_ep_is_iso(epx))
++								atomic_inc(&s1r72_iso_rearm);
++							change_epx_state(epx, S1R72_GD_EP_DIN);
++						}
+ 						handle_ret = handle_ep_in(epx, queued_req);
+ 					}
+ 				}
+@@ -3557,6 +3643,8 @@
+ 			&& (queued_req->req.length > 0))
+ 		 || ((ep->fifo_addup == FIFO_ADDUP_ODD)  && (fifo_remain < max_fifo))) {
+ 			DEBUG_MSG("%s, fifo has data\n", __FUNCTION__);
++			if (s1r72_ep_is_iso(ep))
++				atomic_inc(&s1r72_iso_full);
+ 			/* clear Join */
+ 			if (ep->ep_subname == S1R72_GD_EP0) {
+ 				rcD_RegClear8(usbc_dev, ep->reg.ep0.EP0Control,
+@@ -5288,7 +5376,7 @@
+ 	 * Request the IRQ only now: XINT is level triggered and the chip may
+ 	 * already hold it asserted (stock requested it before chip init).
+ 	 */
+-	ret = devm_request_irq(dev, irq, s1r72xxx_usbc_irq, 0, DEVICE_NAME,
++	ret = devm_request_irq(dev, irq, s1r72xxx_usbc_irq_timed, 0, DEVICE_NAME,
+ 		usbc_dev);
+ 	if (ret) {
+ 		dev_err(dev, "request_irq %d failed: %d\n", irq, ret);
+@@ -5298,6 +5386,8 @@
+ 	ret = usb_add_gadget_udc(dev, &usbc_dev->gadget);
+ 	if (ret)
+ 		goto err_quiet;
++	if (device_create_file(dev, &dev_attr_iso_stats))
++		dev_warn(dev, "no iso_stats attribute\n");
+ 
+ 	dev_info(dev, "S1R72V27 rev 0x%02x, high-speed capable\n",
+ 		rcD_RegRead8(usbc_dev, rcRevisionNum));
+@@ -5338,6 +5428,7 @@
+ {
+ 	S1R72XXX_USBC_DEV *usbc_dev = platform_get_drvdata(pdev);
+ 
++	device_remove_file(&pdev->dev, &dev_attr_iso_stats);
+ 	usb_del_gadget_udc(&usbc_dev->gadget);
+ 	s1r72xxx_usbc_quiesce(usbc_dev, S1R72_GD_API_REMOVE);
+ }

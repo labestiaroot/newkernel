@@ -1,0 +1,27 @@
+Subject: usb: gadget: u_audio: keep playback phase across capture open
+
+Opening the capture PCM must not reset an active IN stream's
+fractional frame accumulator. At 44.1 kHz and 8000 packets per
+second, opening capture after the first packet turns the next
+six-frame packet into a five-frame one. It also writes playback
+state outside that stream's lock.
+
+Reset only when the playback PCM opens. Leave endpoint startup,
+live pitch, playback reopen and capture setup otherwise intact.
+
+---
+--- a/drivers/usb/gadget/function/u_audio.c
++++ b/drivers/usb/gadget/function/u_audio.c
+@@ -407,11 +407,11 @@
+ 	c_ssize = params->c_ssize;
+ 	p_chmask = params->p_chmask;
+ 	c_chmask = params->c_chmask;
+-	uac->p_residue_mil = 0;
+ 
+ 	runtime->hw = uac_pcm_hardware;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		uac->p_residue_mil = 0;
+ 		runtime->hw.formats = uac_ssize_to_fmt(p_ssize);
+ 		runtime->hw.channels_min = uac_p_channels(params);
+ 		prm = &uac->p_prm;

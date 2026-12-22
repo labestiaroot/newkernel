@@ -428,6 +428,7 @@ jobs:
         with:
           name: stage0-hello-probe-ko
           path: out/hello_probe.ko
+          retention-days: 14
           if-no-files-found: error
 
   loader:
@@ -477,6 +478,7 @@ jobs:
         with:
           name: stage1-kexec-ram-ko
           path: out/kexec_ram.ko
+          retention-days: 14
           if-no-files-found: error
 
   kernel-6-12:
@@ -542,6 +544,7 @@ jobs:
           path: |
             out/zImage-sp16-dtb
             out/imx6q-toraiz-sp16.dtb
+          retention-days: 14
           if-no-files-found: error
 
   artifact-verify:
