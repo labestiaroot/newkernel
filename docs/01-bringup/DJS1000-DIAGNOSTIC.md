@@ -13,8 +13,8 @@ python3 stock-kbuild/qemu_djs.py --build-dir "$SP16_WORK_DIR/build-kernel-6.12"
 ```
 
 The runner validates the layout and boots the raw kernel with a temporary
-DJS tree on SabreLite. Only that copy enables the console and watchdog
-reset for QEMU's exit. Never package that copy for a unit.
+DJS tree on SabreLite. Only that copy enables the console. Never package
+that copy for a unit.
 
 Look for Linux 6.12, the DJS model, Stage 3, CPUs 0-3 and the mount check.
 PID 1 then reports usable RAM and samples the Cortex-A9 private timer
@@ -26,7 +26,8 @@ cores combined. A missing counter, timeout or failed check blocks a pass.
 
 Without the smoke flag the DJS init reports its result on the panel
 and parks. It never starts the SP-16 shell, app, framebuffer paint or
-watchdog keeper.
+watchdog keeper. Nothing opens the watchdog, so the kernel keeps feeding it
+while the unit is parked.
 The mount check catches writable flash mounts. It cannot prove that stock
 DMA has stopped or that no write occurred before PID 1.
 
@@ -40,7 +41,8 @@ The panel toggles its ready line, GPIO5_IO31, once per exchange. PID 1
 reads it through the GPIO character device and skips an exchange until the
 level changes. The first exchange cannot wait for it.
 
-PID 1 sends muted startup frames until a CRC-valid panel reply arrives.
+PID 1 sends muted startup frames until the panel's ready line moves and its
+reply has a valid CRC.
 It then alternates the first two pads at low intensity. Green means the
 mount, RAM, CPU and timer checks passed. Red means Stage 3 reached a
 failed check. A failed SPI operation, or about a second without a valid
@@ -61,42 +63,58 @@ pinned kernel, the GPC driver enumerates every child of `pgc` and can
 power up an unused domain at probe. Disabling only its consumers leaves
 that path active.
 
-This avoids asking Linux to select a PU voltage. It does not stop stock
-DMA or establish the voltage or bypass state at handoff. Verify those
-before physical boot. Revisit the supplies, operating points and domain
+This avoids asking Linux to select a PU voltage. The loader sets the PU
+regulator target to bypass before the jump on both boards. Revisit the supplies, operating points and domain
 sequencing together before enabling graphics or video acceleration.
+
+## A start that fails early
+
+The loader paints an amber band across the top of the screen before the jump.
+It can stay there, since nothing stops the display. The loader arms WDOG1 after its last
+check, and the launcher sets 60 seconds on the DJS. The new kernel feeds the
+watchdog from its driver's probe onward. If the kernel never gets that far, or
+the unit hangs during the jump, it resets to stock by itself. A kernel panic
+also restarts the unit, after 10 seconds.
+
+A unit that returns to stock without showing green or red pads therefore
+failed before the Stage 3 result. Red pads mean Stage 3 ran and a check failed.
+No pads and no reset is ambiguous. The loader may have refused the jump, the
+kernel may be running without a panel reply, or the watchdog did not work. A
+refused jump leaves the watchdog off and logs its reason in the kernel log.
+
+Stock restarts through WDOG2 instead when it bypasses the internal regulators,
+to reset the power chip too. WDOG1 resets only the processor. The SP-16 returns
+to stock that way. It has not been tried on a DJS. If it fails, the unit needs a
+power cycle, as it would without a watchdog.
 
 ## Stock shutdown
 
 The DJS uses the same [launch path](../../bootmenu-app/README.md#launch-path) as
 the SP-16. The boot stick stays plugged in. The launcher copies the bundle to
-RAM, mutes the outputs, stops the boot menu and the display server, brings
-Ethernet down and remounts the internal storage and the stick read-only. It
-then takes CPUs 1 to 3 offline and loads the module.
+RAM, mutes the outputs and stops the stock software. Once the stock application
+has exited and nothing else holds the panel, it mutes again. It then brings
+Ethernet down, makes all storage read-only, takes CPUs 1 to 3 offline and loads
+the module.
 
-The module then stops the same controllers on both boards, in the same order.
+The module first stops the internal flash, on which it can still refuse. It then
+stops the same controllers on both boards, in the same order.
 
-A failure after the shutdown started needs a power cycle, as on the SP-16.
+A failure the launcher reports after the shutdown started needs a power cycle,
+as on the SP-16.
 
 Open items that only a unit can answer:
 
-- Whether the panel answers the mute helper while the boot menu runs.
-- Whether the USB host stops with the stick plugged in. If it does not, the unit
-  freezes before the new kernel starts and needs a power cycle.
-- Whether stock UBIFS volumes stay writable at the jump. The launcher syncs
-  them but remounts only the internal storage and the stick.
-- Whether the shared shutdown stops everything on a DJS. The loader resets what
-  it can and does not confirm each part.
-- An early failure of the new kernel shows nothing and has no way back except
-  a power cycle. An observable failure or a recovery path is needed first.
+- Whether the shared shutdown stops everything on a DJS. The loader resets the
+  controllers and does not confirm each one. If one keeps running, the new
+  kernel can fail at any point, and the watchdog is the way back.
+- Whether a WDOG1 reset returns the unit to stock.
 
 ## Before any physical test
 
 - Get independent review of the memory ranges, stock shutdown order and
   loader ABI. Confirm live symbol offsets on the exact stock release.
-- Review the muted panel indication and its wiring. Stock display scanout
-  stops at handoff and the board UART is disabled. A blank screen before
-  the Stage 3 result is still ambiguous.
+- Review the muted panel indication and its wiring. The stock
+  picture can stay on screen after handoff, and the board UART is disabled.
 - Review a launch from a bootmenu 1.3.0 session and the watchdog state before
   changing the launch guard. Obtain owner approval for the unit test.
 

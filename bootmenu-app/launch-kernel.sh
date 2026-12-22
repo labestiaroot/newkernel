@@ -453,7 +453,7 @@ case "${BOOTMENU_UNIT:-}" in
         # Without a helper the launcher skips the request on a real panel device.
         MUTE_TOOL="$APP_DIR/panel-mute"
         MUTE_FRAME=emit_djs_mute_frame
-        # The loader blanks the screen, so a stalled start shows nothing.
+        # The DJS has no reachable console, so a stalled start must reset itself.
         # The watchdog then resets the unit to stock.
         WDT_TIMEOUT_SEC=60
         ;;
