@@ -525,7 +525,18 @@ jobs:
           ccache -z
           export SP16_WORK_DIR="$CCACHE_BASEDIR"
           CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
-          PYTHONPATH=tests python3 -m unittest -v test_board_hw_pins.TestSwitchableLinesDts
+          # Only this job has the kernel source, so a skip here is a missing check.
+          PYTHONPATH=tests python3 -m unittest -v \
+            test_board_gpu_power \
+            test_board_hw_pins \
+            test_config_dynticks \
+            test_config_min \
+            > "$CCACHE_BASEDIR/source-tests.log" 2>&1 || { cat "$CCACHE_BASEDIR/source-tests.log"; exit 1; }
+          cat "$CCACHE_BASEDIR/source-tests.log"
+          if grep -q '^OK (.*skipped=' "$CCACHE_BASEDIR/source-tests.log"; then
+            echo "::error::a kernel source test was skipped"
+            exit 1
+          fi
           [ -s out/zImage-sp16-dtb ]
           [ -s out/imx6q-toraiz-sp16.dtb ]
           zimage_size=$(wc -c < out/zImage-sp16-dtb)
