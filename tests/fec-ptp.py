@@ -3,7 +3,7 @@
 """Check PTP clock maintenance in a trusted Linux 6.12.120 fec_ptp.c.
 
 Usage: python3 tests/fec-ptp.py [--arm] PATH/TO/fec_ptp.c
-The host models workqueue events, not CPU affinity or timing.
+The host models workqueue events and the selected timer CPU, not timing.
 """
 import argparse
 import hashlib

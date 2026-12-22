@@ -21,6 +21,7 @@ struct fec_enet_private {
 	struct platform_device *pdev;
 	struct delayed_work time_keep;
 	struct workqueue_struct *time_keep_wq;
+	int time_keep_cpu;
 	struct {
 		char name[16];
 		int owner, max_adj, n_alarm, n_ext_ts, n_per_out, n_pins, pps;
@@ -48,7 +49,7 @@ static unsigned int ticks, queued, reads, locks, unregisters;
 #define container_of(p, type, field) ((type *)((char *)(p) - offsetof(type, field)))
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 #define INIT_DELAYED_WORK(d, fn) ((d)->work.run = (fn))
-#define schedule_delayed_work(d, delay) queue_delayed_work(system_percpu_wq, d, delay)
+#define WORK_CPU_UNBOUND 4
 #define of_machine_is_compatible(id) (sp16 && !strcmp(id, "pioneer,toraiz-sp16"))
 #define platform_get_drvdata(p) ((void)(p), &net)
 #define netdev_priv(n) (&(n)->priv)
@@ -81,12 +82,13 @@ static void timecounter_read(unsigned int *counter)
 	reads++;
 }
 
-static void queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *work,
-			       unsigned long delay)
+static void queue_delayed_work_on(int cpu, struct workqueue_struct *wq,
+				  struct delayed_work *work, unsigned long delay)
 {
 	CHECK(work == &f->time_keep && work->work.run && !work->pending);
 	CHECK(!f->ptp_clk_mutex && !f->tmreg_lock && delay == ticks);
 	CHECK(wq == (sp16 ? &unbound : &bound));
+	CHECK(cpu == (sp16 ? 0 : WORK_CPU_UNBOUND));
 	work->pending = true;
 	queued++;
 }
