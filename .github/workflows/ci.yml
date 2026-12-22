@@ -207,7 +207,7 @@ jobs:
                       return
 
               stock_re = re.compile(r"^(stock-kbuild/|loader/|stub/|bootmenu-app/|\.github/workflows/ci\.yml|VERSION)")
-              kernel_re = re.compile(r"^(kernel/|stock-kbuild/(check_djs_layout|extract_symvers|qemu_djs)\.py$|stock-kbuild/upstream-ref\.lock\.json$|initramfs/|bootmenu-app/|tests/qemu-smoke\.sh|\.github/workflows/ci\.yml|VERSION)")
+              kernel_re = re.compile(r"^(kernel/|stock-kbuild/(check_djs_layout|extract_symvers|qemu_djs)\.py$|stock-kbuild/upstream-ref\.lock\.json$|tools/check-board-image\.py$|initramfs/|bootmenu-app/|tests/qemu-smoke\.sh|\.github/workflows/ci\.yml|VERSION)")
               san_re = re.compile(r"^(loader/|stub/|initramfs/|\.github/workflows/ci\.yml)")
               san_suffixes = (".c", ".h", "Makefile")
 
@@ -532,6 +532,7 @@ jobs:
           PYTHONPATH=tests python3 -m unittest -v \
             test_board_gpu_power \
             test_board_hw_pins \
+            test_board_image \
             test_config_dynticks \
             test_config_min \
             test_djs_peripherals \
@@ -541,11 +542,9 @@ jobs:
             echo "::error::a kernel source test was skipped"
             exit 1
           fi
-          [ -s out/zImage-sp16-dtb ]
           [ -s out/imx6q-toraiz-sp16.dtb ]
-          zimage_size=$(wc -c < out/zImage-sp16-dtb)
-          echo "out/zImage-sp16-dtb size: ${zimage_size} bytes (max: 16777216)"
-          [ "$zimage_size" -le 16777216 ]
+          [ -s out/imx6q-djs1000.dtb ]
+          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb
           ls -lh out/
           ccache -s
           {
@@ -565,6 +564,8 @@ jobs:
           path: |
             out/zImage-sp16-dtb
             out/imx6q-toraiz-sp16.dtb
+            out/zImage-djs1000-dtb
+            out/imx6q-djs1000.dtb
           retention-days: 14
           if-no-files-found: error
 
@@ -603,9 +604,10 @@ jobs:
           make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- clean all
       - name: Run full test suite with staged out/ artifacts and INV-FW-03 check
         run: |
-          for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb; do
+          for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb; do
             [ -s "$art" ] || { echo "::error::Missing staged artifact: $art"; exit 1; }
           done
+          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb
           sh tests/run-all.sh
           python3 tools/check-cleanroom.py --root .
           {
@@ -615,7 +617,7 @@ jobs:
             echo ""
             echo "| Artifact | Size (bytes) | SHA-256 |"
             echo "| :--- | ---: | :--- |"
-            for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb; do
+            for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb; do
               sz=$(wc -c < "$art")
               sum=$(sha256sum "$art" | awk '{print $1}')
               echo "| \`$art\` | $sz | \`$sum\` |"

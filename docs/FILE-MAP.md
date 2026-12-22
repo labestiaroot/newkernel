@@ -74,6 +74,7 @@
 | `kernel/configs/sp16-min.config` | Opt-in trimmed config (`SP16_KCONFIG=min`): SP-16 platform, drivers and userspace ABI on `allnoconfig`; `sp16.config` is applied after it | `coreDirs` (Production) |
 | `tools/sp16-min-kconfig.py` | `SP16_KCONFIG=min` fragment merge and must-keep check (fails the build when an asked symbol is dropped) | `coreDirs` (Production) |
 | `tools/sp16-dt-driver-check.py` | Static DT driver coverage: maps enabled DT nodes to the Kconfig symbols that build their drivers and compares configs | `coreDirs` (Production) |
+| `tools/check-board-image.py` | Checks the packaged board images: one shared zImage, each with its own board's tree appended | `coreDirs` (Production) |
 | `docs/MIN-CONFIG.md` | What the trimmed config keeps and drops, how to build and check it, results and known issues | Docs |
 | `tests/test_config_min.py` | Executable checks of the min merge/check tool, the DT coverage tool, the `SP16_KCONFIG` switch, and (with kernel source) the `allnoconfig` resolve | `testDirs` (QA Only — SoD) |
 | `initramfs/rt_audio/sp16-dsf-probe.c` | Prophet-6 `DAC7811` safe bring-up & Triple-SSI CLI (`--encode-code`, `--write-sim`, `--check-relay`, `--check-teardown`), installed at `/usr/bin/sp16-dsf-probe` via `initramfs/build-initramfs.sh` | `coreDirs` (Production) |

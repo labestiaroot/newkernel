@@ -77,10 +77,9 @@ jobs:
           python3 stock-kbuild/extract_symvers.py --check-abi out/kexec_ram.ko --symvers stock-kbuild/Module.symvers
 
           WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
-          [ -s out/zImage-sp16-dtb ]
           [ -s out/imx6q-toraiz-sp16.dtb ]
-          zimage_size=$(wc -c < out/zImage-sp16-dtb)
-          [ "$zimage_size" -le 16777216 ]
+          # The DJS image is certified here but left out of the bundle while its launch is disabled.
+          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb
 
       - name: Verify live ARMv7 QEMU smoke boot before packaging
         run: |
