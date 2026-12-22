@@ -1,0 +1,91 @@
+Subject: dmaengine: imx-sdma: reserve SP-16 SSI rings before START on request
+
+The first cyclic submission allocates a descriptor and a buffer descriptor
+array under the PCM stream lock. Let an SP-16 using cached SSI rings
+reserve those allocations during slave configuration instead.
+
+Keep the option off by default. A configuration can reserve a two-period
+ring and, with four-period caching enabled, one four-period ring. The
+channel owns the allocations until use or release. No channel context,
+cookie or callback is prepared early. Leave the original allocation path
+available when memory is tight or the stream needs another ring size.
+
+---
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -53,6 +53,10 @@
+ static bool ssi_four_period_cache;
+ module_param(ssi_four_period_cache, bool, 0444);
+ MODULE_PARM_DESC(ssi_four_period_cache, "Also retain drained four-period SP-16 SSI rings");
++
++static bool ssi_ring_prealloc;
++module_param(ssi_ring_prealloc, bool, 0444);
++MODULE_PARM_DESC(ssi_ring_prealloc, "Reserve enabled SP-16 SSI ring sizes at configuration");
+ 
+ static bool ssi_local_timer;
+ module_param(ssi_local_timer, bool, 0444);
+@@ -2048,6 +2052,52 @@
+ 	return sdma_config_channel(chan);
+ }
+ 
++/*
++ * The DMA configuration does not describe the cyclic period count. Reserve
++ * at most one empty allocation per enabled size. No descriptor is submitted
++ * here. START still validates the geometry and programs the channel.
++ */
++static void sdma_reserve_ssi_ring(struct sdma_channel *sdmac, u32 bds)
++{
++	struct sdma_desc **slot = sdma_ring_slot(sdmac, bds);
++	struct sdma_desc *desc;
++	unsigned long flags;
++	bool busy;
++
++	if (!slot)
++		return;
++
++	spin_lock_irqsave(&sdmac->vc.lock, flags);
++	busy = *slot || sdmac->desc || sdmac->ring_stopped;
++	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
++	if (busy)
++		return;
++
++	/* Allocation is best effort. Keep the ordinary START fallback. */
++	desc = kzalloc(sizeof(*desc), GFP_NOWAIT);
++	if (!desc)
++		return;
++	desc->sdmac = sdmac;
++	desc->num_bd = bds;
++	if (sdma_alloc_bd(desc)) {
++		kfree(desc);
++		return;
++	}
++
++	/* Never displace a retained ring or bypass its drain and IRQ barrier. */
++	spin_lock_irqsave(&sdmac->vc.lock, flags);
++	if (!*slot && !sdmac->desc && !sdmac->ring_stopped) {
++		*slot = desc;
++		desc = NULL;
++	}
++	spin_unlock_irqrestore(&sdmac->vc.lock, flags);
++
++	if (desc) {
++		sdma_free_bd(desc);
++		kfree(desc);
++	}
++}
++
+ static int sdma_config(struct dma_chan *chan,
+ 		       struct dma_slave_config *dmaengine_cfg)
+ {
+@@ -2081,6 +2131,11 @@
+ 		if (sdmac->event_id1 >= sdmac->sdma->drvdata->num_events)
+ 			return -EINVAL;
+ 		sdma_event_enable(sdmac, sdmac->event_id1);
++	}
++
++	if (sdmac->cache_ssi && ssi_ring_prealloc) {
++		sdma_reserve_ssi_ring(sdmac, 2);
++		sdma_reserve_ssi_ring(sdmac, 4);
+ 	}
+ 
+ 	return 0;
