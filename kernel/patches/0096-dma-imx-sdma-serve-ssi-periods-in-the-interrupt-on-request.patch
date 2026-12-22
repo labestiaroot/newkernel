@@ -1,0 +1,159 @@
+Subject: dmaengine: imx-sdma: serve SP-16 audio periods in the interrupt on request
+
+The SP-16 boots with threadirqs. Every SDMA interrupt then only wakes a
+FIFO 50 kernel thread, and that thread wakes the audio thread. The hop costs
+two context switches, two interrupt mask updates and a scheduling delay in
+each audio period. It buys no preemption: irq_forced_thread_fn() runs the
+handler with interrupts disabled.
+
+With imx_sdma.ssi_direct_irq=1, serve SSI channels in the hard interrupt, as
+a kernel without threadirqs does. SPI and UART completions finish in a
+tasklet, and threadirqs would send that to ksoftirqd at normal priority.
+Leave those channels to the interrupt thread, in the same context as before.
+
+A deferred completion is recorded and taken under the channel lock, and a
+stop withdraws it, so the thread cannot complete the descriptor that replaced
+the stopped one. The option is off by default and ignored without threadirqs.
+
+---
+--- a/drivers/dma/imx-sdma.c	2026-12-22 17:08:54
++++ b/drivers/dma/imx-sdma.c	2026-12-22 17:08:54
+@@ -58,6 +58,10 @@
+ module_param(ssi_ring_prealloc, bool, 0444);
+ MODULE_PARM_DESC(ssi_ring_prealloc, "Reserve enabled SP-16 SSI ring sizes at configuration");
+ 
++static bool ssi_direct_irq;
++module_param(ssi_direct_irq, bool, 0444);
++MODULE_PARM_DESC(ssi_direct_irq, "Serve SP-16 SSI periods in the interrupt, not in its forced thread");
++
+ static bool ssi_local_timer;
+ module_param(ssi_local_timer, bool, 0444);
+ MODULE_PARM_DESC(ssi_local_timer, "Keep SP-16 cached SSI drain timers on the calling CPU");
+@@ -575,6 +579,9 @@
+ 	u32				spba_start_addr;
+ 	u32				spba_end_addr;
+ 	unsigned int			irq;
++	bool				direct_ssi;
++	/* Completions left to the IRQ thread. Set and taken under vc.lock. */
++	atomic_t			deferred;
+ 	dma_addr_t			bd0_phys;
+ 	struct sdma_buffer_descriptor	*bd0;
+ 	/* clock ratio for AHB:SDMA core. 1:1 is 1, 2:1 is 0*/
+@@ -1011,9 +1018,31 @@
+ 		sdmac->status = DMA_COMPLETE;
+ }
+ 
++/* Called with vc.lock held and interrupts disabled. */
++static void sdma_service_channel(struct sdma_channel *sdmac,
++				 unsigned long pending)
++{
++	struct sdma_desc *desc = sdmac->desc;
++
++	if (!desc)
++		return;
++
++	if (sdmac->flags & IMX_DMA_SG_LOOP) {
++		if (sdmac->peripheral_type != IMX_DMATYPE_HDMI)
++			sdma_update_channel_loop(sdmac, pending);
++		else
++			vchan_cyclic_callback(&desc->vd);
++	} else {
++		mxc_sdma_handle_channel_normal(sdmac);
++		vchan_cookie_complete(&desc->vd);
++		sdma_start_desc(sdmac);
++	}
++}
++
+ static irqreturn_t sdma_int_handler(int irq, void *dev_id)
+ {
+ 	struct sdma_engine *sdma = dev_id;
++	irqreturn_t ret = IRQ_HANDLED;
+ 	unsigned long stat, preferred;
+ 
+ 	stat = readl_relaxed(sdma->regs + SDMA_H_INTR);
+@@ -1031,26 +1060,48 @@
+ 	while (stat) {
+ 		int channel = fls((stat & preferred) ?: stat) - 1;
+ 		struct sdma_channel *sdmac = &sdma->channel[channel];
+-		struct sdma_desc *desc;
+ 
+ 		spin_lock(&sdmac->vc.lock);
+-		desc = sdmac->desc;
+-		if (desc) {
+-			if (sdmac->flags & IMX_DMA_SG_LOOP) {
+-				if (sdmac->peripheral_type != IMX_DMATYPE_HDMI)
+-					sdma_update_channel_loop(sdmac, stat);
+-				else
+-					vchan_cyclic_callback(&desc->vd);
+-			} else {
+-				mxc_sdma_handle_channel_normal(sdmac);
+-				vchan_cookie_complete(&desc->vd);
+-				sdma_start_desc(sdmac);
+-			}
++		if (!sdma->direct_ssi ||
++		    sdmac->peripheral_type == IMX_DMATYPE_SSI_SP) {
++			sdma_service_channel(sdmac, stat);
++		} else if (sdmac->desc) {
++			atomic_or(BIT(channel), &sdma->deferred);
++			ret = IRQ_WAKE_THREAD;
+ 		}
++		spin_unlock(&sdmac->vc.lock);
++		__clear_bit(channel, &stat);
++	}
+ 
++	return ret;
++}
++
++/*
++ * SPI and UART completions finish in a tasklet. From a hard interrupt,
++ * threadirqs would hand that to ksoftirqd at normal priority. Run them here
++ * in the context irq_forced_thread_fn() gives the whole handler otherwise.
++ */
++static irqreturn_t sdma_deferred_handler(int irq, void *dev_id)
++{
++	struct sdma_engine *sdma = dev_id;
++	unsigned long stat = atomic_read(&sdma->deferred);
++
++	local_bh_disable();
++	local_irq_disable();
++	while (stat) {
++		int channel = fls(stat) - 1;
++		struct sdma_channel *sdmac = &sdma->channel[channel];
++
++		spin_lock(&sdmac->vc.lock);
++		/* A stop since the interrupt withdraws the completion. */
++		if (atomic_fetch_andnot(BIT(channel), &sdma->deferred) &
++		    BIT(channel))
++			sdma_service_channel(sdmac, stat);
+ 		spin_unlock(&sdmac->vc.lock);
+ 		__clear_bit(channel, &stat);
+ 	}
++	local_irq_enable();
++	local_bh_enable();
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1353,6 +1404,7 @@
+ 	spin_lock_irqsave(&sdmac->vc.lock, flags);
+ 
+ 	sdma_disable_channel(chan);
++	atomic_andnot(BIT(sdmac->channel), &sdmac->sdma->deferred);
+ 
+ 	if (sdmac->desc) {
+ 		/*
+@@ -2650,8 +2702,13 @@
+ 	if (ret)
+ 		goto err_clk;
+ 
+-	ret = devm_request_irq(&pdev->dev, irq, sdma_int_handler, 0,
+-				dev_name(&pdev->dev), sdma);
++	/* Without threadirqs the whole handler already runs in the interrupt. */
++	sdma->direct_ssi = ssi_direct_irq && force_irqthreads() &&
++			   of_machine_is_compatible("pioneer,toraiz-sp16");
++	ret = devm_request_threaded_irq(&pdev->dev, irq, sdma_int_handler,
++					sdma->direct_ssi ? sdma_deferred_handler : NULL,
++					sdma->direct_ssi ? IRQF_NO_THREAD : 0,
++					dev_name(&pdev->dev), sdma);
+ 	if (ret)
+ 		goto err_irq;
+ 
