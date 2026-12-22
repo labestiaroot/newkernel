@@ -1,0 +1,45 @@
+Subject: ALSA: pcm: use single-word frame counts for common clocks when possible
+
+The software audio clock divides the adjusted frame count on every
+timestamped pointer query. On ARM, dividing even a small count as a
+64-bit value takes several long multiplications and carry operations.
+
+At 44.1 and 48 kHz use a 32-bit constant quotient and remainder when
+the entire count fits. Test after applying the signed delay. Keep the
+full-width calculation for long sessions, the fractional scaling and
+both clock reads. Other rates and hardware timestamps are unchanged.
+
+---
+diff --git a/sound/core/pcm_lib.c b/sound/core/pcm_lib.c
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -244,14 +244,25 @@
+  */
+ static void pcm_frames_to_tstamp(struct timespec64 *ts, u64 frames, u32 rate)
+ {
+-	u32 rem;
+-
++	u32 rem, count = frames;
++
++	/* Use a single word until the adjusted frame count needs both. */
+ 	if (rate == 44100) {
+-		rem = do_div(frames, 44100);
++		if (frames == count) {
++			rem = count % 44100;
++			frames = count / 44100;
++		} else {
++			rem = do_div(frames, 44100);
++		}
+ 		ts->tv_nsec = rem * (NSEC_PER_SEC / 44100) +
+ 			      rem * (NSEC_PER_SEC % 44100) / 44100;
+ 	} else if (rate == 48000) {
+-		rem = do_div(frames, 48000);
++		if (frames == count) {
++			rem = count % 48000;
++			frames = count / 48000;
++		} else {
++			rem = do_div(frames, 48000);
++		}
+ 		ts->tv_nsec = rem * (NSEC_PER_SEC / 48000) +
+ 			      rem * (NSEC_PER_SEC % 48000) / 48000;
+ 	} else {

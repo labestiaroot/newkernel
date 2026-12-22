@@ -59,6 +59,7 @@
 0063-alsa-pcm-avoid-repeated-status-clear.patch
 0064-alsa-pcm-reuse-status-availability.patch
 0053-usb-gadget-u_audio-compare-scaled-residue.patch
+0079-alsa-pcm-use-word-sized-common-clock-dividends.patch
 0054-alsa-pcm-prepare-transfer-divisor.patch
 0076-alsa-pcm-report-post-refresh-status.patch
 0071-alsa-pcm-propagate-drain-start-failures.patch

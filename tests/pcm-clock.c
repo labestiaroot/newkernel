@@ -47,6 +47,7 @@ static struct snd_pcm_runtime rt = {
 static struct snd_pcm_ops ops;
 static struct snd_pcm_substream pcm = { .runtime = &rt, .ops = &ops };
 static long reads;
+static unsigned long divisions;
 
 #define CHECK(expr) do { \
 	if (!(expr)) { \
@@ -65,6 +66,7 @@ static void snd_pcm_gettime(struct snd_pcm_runtime *runtime, struct timespec64 *
 /* do_div updates the dividend in place and returns the remainder. */
 u32 divide(u64 *n, u32 divisor)
 {
+	divisions++;
 	u32 remainder = *n % divisor;
 	*n /= divisor;
 	return remainder;
@@ -138,6 +140,20 @@ static void boundaries(void)
 	rt.delay = 0;
 }
 
+/* Sweep all fractional remainders in each width, in playback order. */
+static void frame_width(void)
+{
+	const u64 first_wide = (u64)UINT32_MAX + 1;
+	unsigned long before = divisions;
+	for (u64 f = first_wide - rt.rate; f < first_wide; f++)
+		check_time(f, f);
+	unsigned long split = divisions;
+	for (u64 f = first_wide; f < first_wide + rt.rate; f++)
+		check_time(f, f);
+	printf("%u Hz, do_div calls in one second below 2^32 frames = %lu, above = %lu\n",
+	       rt.rate, split - before, divisions - split);
+}
+
 static void conversion(void)
 {
 	static const u32 rates[] = { 44100, 48000, 8000, 96000, 192000, 44117 };
@@ -149,7 +165,9 @@ static void conversion(void)
 			check_time(rem, rem);
 			check_time(late + rem, late + rem);
 		}
-		const u64 edges[] = { BOUNDARY, WRAP_FRAME, UINT64_C(1) << 63 };
+		if (rt.rate == 44100 || rt.rate == 48000)
+			frame_width();
+		const u64 edges[] = { rt.rate, BOUNDARY, UINT32_MAX, WRAP_FRAME, UINT64_C(1) << 63 };
 		for (size_t j = 0; j < COUNT(edges); j++) {
 			check_time(edges[j] - 1, edges[j] - 1);
 			check_time(edges[j], edges[j]);
@@ -159,9 +177,10 @@ static void conversion(void)
 	}
 }
 
-static void delays(void)
+static void delays(u32 rate)
 {
 	const u64 magnitude = (u64)LONG_MAX + 1;
+	const u64 last = UINT32_MAX;
 	const struct {
 		u64 pointer;
 		long delay;
@@ -170,12 +189,14 @@ static void delays(void)
 		{ 4, 5, 0, 9 }, { 4, -5, 9, 0 },
 		{ 5, 5, 0, 10 }, { 5, -5, 10, 0 }, { 6, 0, 6, 6 },
 		{ 44100, 1, 44099, 44101 }, { 44100, -1, 44101, 44099 },
+		{ last, 1, last - 1, last + 1 }, { last, -1, last + 1, last - 1 },
+		{ last + 1, 1, last, last + 2 }, { last + 1, -1, last + 2, last },
 		{ WRAP_FRAME, 2, WRAP_FRAME - 2, WRAP_FRAME + 2 },
 		{ BOUNDARY, -2, BOUNDARY + 2, BOUNDARY - 2 },
 		{ 1, LONG_MIN, magnitude + 1, 0 }, { 1, LONG_MAX, 0, magnitude },
 		{ UINT64_MAX, 0, UINT64_MAX, UINT64_MAX },
 	};
-	rt.rate = 44100;
+	rt.rate = rate;
 	for (size_t i = 0; i < COUNT(cases); i++) {
 		rt.delay = cases[i].delay;
 		for (int capture = 0; capture <= 1; capture++) {
@@ -225,7 +246,8 @@ int main(void)
 	sources();
 	if (!BASELINE) {
 		conversion();
-		delays();
+		delays(44100);
+		delays(48000);
 	}
 	printf("PCM timestamp checks passed (%ld clock reads)\n", reads);
 	return 0;
