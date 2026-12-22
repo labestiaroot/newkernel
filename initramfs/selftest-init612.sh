@@ -535,15 +535,26 @@ PY
         : > "$T/wx"
         "$T/wdog" --dev "$T/wx" --interval 1 --pidfile "$T/wx.pid" --ackfile "$T/wx.ack" --foreground > "$T/wx.out" 2>&1 &
         wp=$!
-        sleep 1
-        kill -USR2 "$wp"; sleep 1
-        kill -WINCH "$wp"; sleep 1
+        # the keeper acts on a signal within its 1 s interval, later on a busy
+        # host: wait for each answer (at most 10 s) instead of a fixed second
+        wx_wait() { # wx_wait COUNT PATTERN FILE
+            i=0
+            while [ $i -lt 100 ]; do
+                n=$(grep -cE "$2" "$3" 2>/dev/null)
+                [ "${n:-0}" -ge "$1" ] && break
+                sleep 0.1 2>/dev/null || sleep 1
+                i=$((i + 1))
+            done
+        }
+        i=0; while [ $i -lt 50 ] && [ ! -s "$T/wx.pid" ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        kill -USR2 "$wp"; wx_wait 1 SP16_WDOG_DEADLINE "$T/wx.out"
+        kill -WINCH "$wp"; wx_wait 1 '^disarmed$' "$T/wx.ack"
         check "wdog: deadline armed, then dropped" yes "$(grep -q SP16_WDOG_DEADLINE "$T/wx.out" && grep -q 'SP16_WDOG_DISARMED: deadline dropped' "$T/wx.out" && echo yes)"
         check "wdog: disarm acked" disarmed "$(cat "$T/wx.ack" 2>/dev/null)"
         check "wdog: still feeding after the disarm" yes "$(s1=$(wc -c < "$T/wx"); sleep 2; [ "$(wc -c < "$T/wx")" -gt "$s1" ] && echo yes)"
-        kill -USR2 "$wp"; sleep 1
+        kill -USR2 "$wp"; wx_wait 2 SP16_WDOG_DEADLINE "$T/wx.out"
         check "wdog: armed again after a disarm" 2 "$(grep -c SP16_WDOG_DEADLINE "$T/wx.out")"
-        kill -USR1 "$wp"; sleep 1
+        kill -USR1 "$wp"; wx_wait 1 '^(timeout|error) [0-9]+$' "$T/wx.ack"
         kill -WINCH "$wp"; sleep 1
         check "wdog: no disarm once the restart began" yes "$(grep -qE '^(timeout|error) [0-9]+$' "$T/wx.ack" && echo yes)"
         check "wdog: one disarm only" 1 "$(grep -c SP16_WDOG_DISARMED "$T/wx.out")"
