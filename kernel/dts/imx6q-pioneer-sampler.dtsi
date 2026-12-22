@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Shared wiring on the Pioneer DJ SP-16 and DJS-1000. */
 #include "imx6q.dtsi"
+#include <dt-bindings/gpio/gpio.h>
 
 / {
 	memory@10000000 {
@@ -93,7 +94,24 @@
 	status = "disabled";
 };
 
+/* Keep the updater MCU deselected on both boards. */
+&gpio5 {
+	ucom1-cs-hog {
+		gpio-hog;
+		gpios = <25 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "UCOM1_xCS";
+	};
+};
+
 &iomuxc {
+	pinctrl_ucom1_cs_hog: ucom1cshoggrp {
+		fsl,pins = <
+			/* ECSPI1 CS0 uCOM1 (updater MCU), held inactive (high) */
+			MX6QDL_PAD_CSI0_DAT7__GPIO5_IO25	0x1b0b0
+		>;
+	};
+
 	pinctrl_adda_rst_hog: addarsthoggrp {
 		fsl,pins = <
 			/* GPIO4_IO30 ADDA_xRST resets the audio converters */

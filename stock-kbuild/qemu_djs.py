@@ -25,10 +25,12 @@ MILESTONES = (
     "SP16_UNAME: Linux 6.12.",
     "SP16_CPUS_ONLINE: 0-3",
     "SP16_ZERO_FLASH_OK",
+    "DJS_BRINGUP_OK",
     "SP16_STAGE3_INIT_READY",
     "SP16_QEMU_SMOKE_PASS",
 )
 FAILURES = (
+    re.compile(r"DJS_BRINGUP_FAIL"),
     re.compile(r"Kernel panic"),
     re.compile(r"(^|\s)rcu_(preempt|sched) (self-)?detected (expedited )?stalls?( on CPU|, but suppressed)"),
     re.compile(r"rcu_(preempt|sched) kthread (starved|timer wakeup didn't happen) for \d+ jiffies"),
@@ -51,6 +53,11 @@ def console_tree(source, copy):
         raise ValueError("serial0 alias does not name a node")
     fdt("fdtput", "-t", "s", str(copy), uart, "status", "okay")
     fdt("fdtput", "-d", str(copy), uart, "dmas", "dma-names")
+    # Linux uses the i.MX watchdog to reset SabreLite on smoke completion.
+    reset = fdt("fdtget", "-t", "s", str(copy), "/aliases", "watchdog0")
+    if not reset.startswith("/") or fdt("fdtget", "-t", "s", str(copy), reset, "status") != "disabled":
+        raise ValueError("expected a disabled watchdog0 for QEMU reset")
+    fdt("fdtput", "-t", "s", str(copy), reset, "status", "okay")
     fdt("fdtput", "-p", "-t", "s", str(copy), "/chosen", "stdout-path", "serial0:115200n8")
 
 

@@ -15,7 +15,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/gpio.h>
 #include <linux/reboot.h>
+#include <linux/spi/spidev.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -23,6 +26,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -467,6 +471,239 @@ static int run_check_cmdline_cli(const char *path, const char *flag)
 	return 1;
 }
 
+/* The four per-CPU counters precede the interrupt controller and source. */
+static int djs_timer_count(unsigned long long *total)
+{
+	FILE *irqs = fopen("/proc/interrupts", "r");
+	char line[512];
+	unsigned int a, b, c, d;
+	int found = 0;
+
+	if (!irqs)
+		return -1;
+	while (fgets(line, sizeof(line), irqs)) {
+		if (strstr(line, "GIC") && strstr(line, "twd") &&
+		    sscanf(line, " %*u: %u %u %u %u", &a, &b, &c, &d) == 4) {
+			*total = (unsigned long long)a + b + c + d;
+			found = 1;
+			break;
+		}
+	}
+	fclose(irqs);
+	return found ? 0 : -1;
+}
+
+static int djs_core_check(const char *cpus)
+{
+	struct sysinfo info;
+	unsigned long long mib, before, after;
+	const struct timespec delay = { 0, 50000000L };
+
+	if (strcmp(cpus, "0-3") != 0 || sysinfo(&info) != 0)
+		return -1;
+
+	/* Linux excludes reserved pages from totalram. Allow 1/8 for them. */
+	mib = ((unsigned long long)info.totalram * info.mem_unit) >> 20;
+	printf("DJS_USABLE_MIB: %llu\n", mib);
+	if (mib < 896 || mib > 1024)
+		return -1;
+
+	if (djs_timer_count(&before) || nanosleep(&delay, NULL) ||
+	    djs_timer_count(&after))
+		return -1;
+	printf("DJS_GIC_TWD: %llu -> %llu\n", before, after);
+	return after > before ? 0 : -1;
+}
+
+/*
+ * The DJS panel uses 128-byte frames with a CRC-16/X-25 and 32-bit
+ * MSB-first SPI words. Only two low-intensity pad lamps are used here.
+ * Keep HardMute asserted and never request standby or updater access.
+ */
+static uint16_t djs_panel_crc(const uint8_t *bytes, size_t len)
+{
+	uint16_t crc = 0xffff;
+	size_t i;
+	unsigned int bit;
+
+	for (i = 0; i < len; i++) {
+		crc ^= bytes[i];
+		for (bit = 0; bit < 8; bit++)
+			crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
+	}
+	return crc ^ 0xffff;
+}
+
+static void djs_panel_frame(uint8_t frame[128], int failed, int startup,
+			    unsigned int phase)
+{
+	uint16_t crc;
+
+	memset(frame, 0, 128);
+	frame[0] = 0x02;
+	frame[0x6c] = 0x01 | (startup ? 0x04 : 0);
+	frame[0x6d] = 4;
+	if (!startup)
+		frame[1 + (phase & 1) * 3 + (failed ? 0 : 1)] = 0x20;
+	crc = djs_panel_crc(frame, 124);
+	frame[124] = crc & 0xff;
+	frame[125] = crc >> 8;
+}
+
+static void djs_panel_words(uint32_t words[32], const uint8_t frame[128])
+{
+	unsigned int i;
+
+	for (i = 0; i < 32; i++)
+		words[i] = ((uint32_t)frame[4 * i] << 24) |
+			   ((uint32_t)frame[4 * i + 1] << 16) |
+			   ((uint32_t)frame[4 * i + 2] << 8) |
+			   frame[4 * i + 3];
+}
+
+static void djs_panel_bytes(uint8_t frame[128], const uint32_t words[32])
+{
+	unsigned int i;
+
+	for (i = 0; i < 32; i++) {
+		frame[4 * i] = words[i] >> 24;
+		frame[4 * i + 1] = words[i] >> 16;
+		frame[4 * i + 2] = words[i] >> 8;
+		frame[4 * i + 3] = words[i];
+	}
+}
+
+/* Request the panel's ready line, GPIO5_IO31, as an input. */
+static int djs_panel_ready_open(void)
+{
+	struct gpiochip_info info;
+	struct gpio_v2_line_request request;
+	char path[32];
+	unsigned int i;
+	int chip;
+
+	for (i = 0; i < 16; i++) {
+		(void)snprintf(path, sizeof(path), "/dev/gpiochip%u", i);
+		chip = open(path, O_RDWR | O_CLOEXEC);
+		if (chip < 0)
+			continue;
+		memset(&info, 0, sizeof(info));
+		if (ioctl(chip, GPIO_GET_CHIPINFO_IOCTL, &info) == 0 &&
+		    strcmp(info.label, "20ac000.gpio") == 0) {
+			memset(&request, 0, sizeof(request));
+			request.offsets[0] = 31;
+			request.num_lines = 1;
+			request.config.flags = GPIO_V2_LINE_FLAG_INPUT;
+			(void)strcpy(request.consumer, "panel-ready");
+			if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &request) < 0)
+				request.fd = -1;
+			close(chip);
+			return request.fd;
+		}
+		close(chip);
+	}
+	return -1;
+}
+
+/*
+ * The panel toggles the line when it is ready for the next exchange. Return 1
+ * once the level differs from *last, 0 if it does not within about 1 ms and
+ * -1 on an error.
+ */
+static int djs_panel_ready(int line, unsigned int *last)
+{
+	const struct timespec delay = { 0, 100000L };
+	struct gpio_v2_line_values values;
+	unsigned int level, tries;
+
+	for (tries = 0; ; tries++) {
+		values.bits = 0;
+		values.mask = 1;
+		if (ioctl(line, GPIO_V2_LINE_GET_VALUES_IOCTL, &values) < 0)
+			return -1;
+		level = values.bits & 1;
+		if (level != *last) {
+			*last = level;
+			return 1;
+		}
+		if (tries == 11)
+			return 0;
+		if (nanosleep(&delay, NULL))
+			return -1;
+	}
+}
+
+/* Stop trying if the controller or panel fails. Never run this in QEMU. */
+static void djs_panel_report(int failed)
+{
+	const struct timespec delay = { 0, 2000000L };
+	uint8_t frame[128], reply[128];
+	uint32_t tx[32], rx[32];
+	uint32_t mode = SPI_MODE_1 | SPI_CS_WORD;
+	uint8_t bits = 32;
+	unsigned int missed = 0, tick = 0, last = 2, waited = 0;
+	int startup = 1, ready, line;
+	int fd = open("/dev/spidev0.1", O_RDWR | O_CLOEXEC);
+	struct spi_ioc_transfer transfer = { 0 };
+
+	if (fd < 0)
+		return;
+	line = djs_panel_ready_open();
+	if (line < 0) {
+		close(fd);
+		return;
+	}
+	if (ioctl(fd, SPI_IOC_WR_MODE32, &mode) < 0 ||
+	    ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0)
+		goto out;
+
+	/* No level equals 2, so this only takes the level to compare with. */
+	if (djs_panel_ready(line, &last) < 0)
+		goto out;
+
+	transfer.tx_buf = (uintptr_t)tx;
+	transfer.rx_buf = (uintptr_t)rx;
+	transfer.len = sizeof(tx);
+	transfer.speed_hz = 1500000;
+	transfer.bits_per_word = bits;
+
+	while (missed < 250) {
+		ready = djs_panel_ready(line, &last);
+		if (ready < 0)
+			break;
+		missed++;
+		/*
+		 * The line only answers an exchange, so the first one cannot
+		 * wait for it. One more every 50 periods gets a lost link going.
+		 * Its reply does not count, only the line shows a live panel.
+		 */
+		if (!ready && waited++ % 50) {
+			if (nanosleep(&delay, NULL))
+				break;
+			continue;
+		}
+		if (ready)
+			waited = 1;
+		djs_panel_frame(frame, failed, startup, tick / 125);
+		djs_panel_words(tx, frame);
+		if (ioctl(fd, SPI_IOC_MESSAGE(1), &transfer) != (int)sizeof(tx))
+			break;
+		djs_panel_bytes(reply, rx);
+		if (ready && reply[0] == 0x01 &&
+		    djs_panel_crc(reply, 124) ==
+		    (uint16_t)(reply[124] | (reply[125] << 8))) {
+			missed = 0;
+			startup = 0;
+			tick++;
+		}
+		if (nanosleep(&delay, NULL))
+			break;
+	}
+out:
+	close(line);
+	close(fd);
+}
+
 static int run_pid1_init(void)
 {
 	static char cpus_buf[256];
@@ -478,14 +715,27 @@ static int run_pid1_init(void)
 	int contract_app = 0;
 	int dev_device = 0;
 	int smoke = 0;
+	char compatible[256];
+	int djs;
 
 	mount_early_filesystems();
+
+	/* The first string in the DT compatible list identifies the board. */
+	if (read_text_file("/sys/firmware/devicetree/base/compatible",
+			   compatible, sizeof(compatible), NULL) != 0)
+		compatible[0] = '\0';
+	djs = strcmp(compatible, "pioneer,djs1000") == 0;
 
 	if (read_text_file("/proc/cmdline", cmdline_buf, sizeof(cmdline_buf), NULL) != 0) {
 		cmdline_buf[0] = '\0';
 	}
 	smoke = sp16_cmdline_has_flag(cmdline_buf, "sp16_qemu_smoke=1");
-	contract_app = !smoke && sp16_cmdline_has_prefix(cmdline_buf, "sp16_app=");
+	if (!djs && !smoke && strcmp(compatible, "pioneer,toraiz-sp16") != 0) {
+		fprintf(stderr, "stage3_init: unknown board, stopping\n");
+		for (;;)
+			pause();
+	}
+	contract_app = !djs && !smoke && sp16_cmdline_has_prefix(cmdline_buf, "sp16_app=");
 	dev_device = sp16_cmdline_has_prefix(cmdline_buf, "sp16_dev=");
 	if (contract_app) {
 		start_watchdog_keeper();
@@ -517,6 +767,12 @@ static int run_pid1_init(void)
 	if (zero_flash_bad != 0) {
 		printf("SP16_ZERO_FLASH_VIOLATION\n");
 		fflush(stdout);
+		if (djs) {
+			if (!smoke)
+				djs_panel_report(1);
+			for (;;)
+				pause();
+		}
 		paint_band_if_available(SP16_FB_BAND_ERR);
 		sync();
 		(void)reboot(LINUX_REBOOT_CMD_HALT);
@@ -527,8 +783,22 @@ static int run_pid1_init(void)
 	printf("SP16_ZERO_FLASH_OK\n");
 	fflush(stdout);
 
+	if (djs) {
+		int failed = djs_core_check(cpus_buf);
+
+		puts(failed ? "DJS_BRINGUP_FAIL" : "DJS_BRINGUP_OK");
+		fflush(stdout);
+		/* Never enter the SP-16 app, display or watchdog paths. */
+		if (!smoke)
+			djs_panel_report(failed);
+		if (failed || !smoke) {
+			for (;;)
+				pause();
+		}
+	}
+
 	/* contract 0.2 (2.1): an app start shows the app's splash, bands only on test devices */
-	if (!contract_app || dev_device) {
+	if (!djs && (!contract_app || dev_device)) {
 		paint_band4_if_available();
 	}
 
