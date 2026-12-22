@@ -1,4 +1,4 @@
-# initramfs/sp16-bootlib.sh -- helpers for the SP-16 boot contract 0.2 on 6.12
+# initramfs/sp16-bootlib.sh -- helpers for the SP-16 boot contract 0.3 on 6.12
 # (command line, app ids, app.ini, paths, bootmenu.next, status JSON).
 # POSIX sh (BusyBox ash and dash). Sourced by /etc/sp16-app-init.sh, the HTTP
 # status CGI and initramfs/selftest-init612.sh. Defines functions only; no side
@@ -82,6 +82,46 @@ sp16_read_next() {
     else
         printf 'menu\n'
     fi
+}
+
+# sp16_read_req FILE -> prints the valid bootmenu.next value in FILE ("menu"
+# or an app id; first line, CR and spaces removed, at most 64 bytes) and
+# returns 0; returns 1 with nothing printed for a missing file or anything
+# else. Contract 0.3: a deliberate quit (/run/sp16-next = menu), the 6.12
+# menu's choice and <session>/k612.menu are read with this, never sourced.
+sp16_read_req() {
+    [ -f "$1" ] || return 1
+    rq_v=$(sp16_read_next "$1")
+    rq_raw=""
+    if [ "$(wc -c < "$1" 2>/dev/null || echo 999)" -le 64 ]; then
+        rq_raw=$(LC_ALL=C sed -n '1{s/\r//g;s/^[[:space:]]*//;s/[[:space:]]*$//;p;}' "$1" 2>/dev/null)
+    fi
+    [ -n "$rq_raw" ] && [ "$rq_raw" = "$rq_v" ] || return 1
+    printf '%s\n' "$rq_v"
+}
+
+# sp16_kernel_sig SESSION APP_DIR NORMALIZED_INI -> prints "<sha256> <cmdline=>"
+# for the kernel image a boot menu would kexec for this app (contract 6.1 and
+# the menu's rule: image= relative to the app folder, else
+# <app>/zImage-sp16-dtb, else <session>/kernel/zImage-sp16-dtb), from the
+# image's .sha256 file (64 hex digits first). 1 when there is no usable digest.
+# Contract 0.3: an app picked in the 6.12 menu starts in place only when this
+# equals the booted app's.
+sp16_kernel_sig() {
+    ks_img=$(sp16_ini_get "$3" image) || ks_img=""
+    if [ -n "$ks_img" ]; then
+        sp16_valid_relpath "$ks_img" || return 1
+        ks_f=$2/$ks_img
+    elif [ -f "$2/zImage-sp16-dtb" ]; then
+        ks_f=$2/zImage-sp16-dtb
+    else
+        ks_f=$1/kernel/zImage-sp16-dtb
+    fi
+    [ -f "$ks_f" ] || return 1
+    ks_d=$(LC_ALL=C sed -n '1s/^[[:space:]]*\([0-9a-fA-F]\{64\}\).*/\1/p' "$ks_f.sha256" 2>/dev/null | tr 'A-F' 'a-f')
+    [ ${#ks_d} -eq 64 ] || return 1
+    ks_c=$(sp16_ini_get "$3" cmdline) || ks_c=""
+    printf '%s %s\n' "$ks_d" "$ks_c"
 }
 
 # sp16_ini_normalize INI OUT -> contract 4.1. Writes "key<TAB>value" lines to
@@ -222,7 +262,7 @@ sp16_write_status() {
     case "$ws_temp" in ""|*[!0-9-]*) ws_temp=null ;; esac
     case "$ws_pid" in ""|*[!0-9]*) ws_pid=null ;; esac
     {
-        printf '{"contract":"0.2","kernel":%s,' "$(uname -r 2>/dev/null | sp16_json_str)"
+        printf '{"contract":"0.3","kernel":%s,' "$(uname -r 2>/dev/null | sp16_json_str)"
         printf '"uptime_s":%s,"load":%s,' "$ws_up" "$(printf '%s' "$ws_load" | sp16_json_str)"
         printf '"temp_mc":%s,"phase":%s,' "$ws_temp" "$(printf '%s' "$ws_phase" | sp16_json_str)"
         printf '"app":%s,"app_pid":%s,' "$(printf '%s' "$ws_app" | sp16_json_str)" "$ws_pid"

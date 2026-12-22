@@ -300,6 +300,146 @@ rc=$(run_case)
 check "zero-flash: refused" yes "$(grep -q SP16_ZERO_FLASH_VIOLATION "$C/out.log" && echo yes)"
 check "zero-flash: nothing written" "" "$(find "$C/vol" -type f ! -name app.ini)"
 
+# ---- contract 0.3: the 6.12 menu after a deliberate quit -------------------------
+check "read_req menu" menu "$(printf 'menu\r\n' > "$T/q1"; sp16_read_req "$T/q1")"
+check "read_req id trimmed" other_app "$(printf ' other_app \n' > "$T/q2"; sp16_read_req "$T/q2")"
+printf 'Bad/App\n' > "$T/q3"; no_ sp16_read_req "$T/q3"
+printf '%070d\n' 1 > "$T/q4"; no_ sp16_read_req "$T/q4"
+: > "$T/q5"; no_ sp16_read_req "$T/q5"
+no_ sp16_read_req "$T/none"
+mkdir -p "$T/ks/apps/a" "$T/ks/apps/b" "$T/ks/apps/c" "$T/ks/kernel"
+: > "$T/ks/kernel/zImage-sp16-dtb"; : > "$T/ks/apps/b/own"; : > "$T/ks/apps/c/zImage-sp16-dtb"
+H1=1111111111111111111111111111111111111111111111111111111111111111
+H2=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+echo "$H1  zImage-sp16-dtb" > "$T/ks/kernel/zImage-sp16-dtb.sha256"
+echo "$H2" > "$T/ks/apps/b/own.sha256"
+printf 'name=A\nexe=x\nkernel=6.12\n' > "$T/ks/a.ini"; sp16_ini_normalize "$T/ks/a.ini" "$T/ks/a.norm"
+printf 'name=B\nexe=x\nkernel=6.12\nimage=own\ncmdline=maxcpus=1\n' > "$T/ks/b.ini"; sp16_ini_normalize "$T/ks/b.ini" "$T/ks/b.norm"
+check "kernel sig: the shared image" "$H1 " "$(sp16_kernel_sig "$T/ks" "$T/ks/apps/a" "$T/ks/a.norm")"
+check "kernel sig: image= + cmdline=, digest lower case" "$(echo "$H2" | tr 'A-F' 'a-f') maxcpus=1" "$(sp16_kernel_sig "$T/ks" "$T/ks/apps/b" "$T/ks/b.norm")"
+no_ sp16_kernel_sig "$T/ks" "$T/ks/apps/c" "$T/ks/a.norm"     # own zImage without .sha256
+printf 'name=B\nexe=x\nkernel=6.12\nimage=../a/x\n' > "$T/ks/d.ini"; sp16_ini_normalize "$T/ks/d.ini" "$T/ks/d.norm"
+no_ sp16_kernel_sig "$T/ks" "$T/ks/apps/b" "$T/ks/d.norm"
+
+# mk_menu NAME MENU_BODY: demo quits deliberately (menu -> /run/sp16-next, rc 0);
+# k612.menu names "m612", whose app.ini is valid and whose script is MENU_BODY;
+# "two" is a 6.12 app on the same kernel, "stock" a stock-kernel app, "own" a
+# 6.12 app with its own kernel image
+mk_menu() {
+    mk_case "$1" "$BASE"
+    S=$C/vol/sp16boot
+    mkdir -p "$S/kernel" "$S/apps/m612" "$S/apps/two" "$S/apps/stock" "$S/apps/own"
+    : > "$S/kernel/zImage-sp16-dtb"; echo "$H1  zImage-sp16-dtb" > "$S/kernel/zImage-sp16-dtb.sha256"
+    printf 'name=Demo\nexe=quit.sh\nkernel=6.12\n' > "$S/apps/demo/app.ini"
+    printf 'echo demo >> "$BOOTMENU_STICK/ran"\necho menu > "%s/run/sp16-next"\nexit 0\n' "$C" > "$S/apps/demo/quit.sh"
+    printf 'name=Menu\nexe=menu.sh\nkernel=6.12\nhidden=1\nenv=MENU_ENV=${APP_DIR}\n' > "$S/apps/m612/app.ini"
+    printf '%s\n' "$2" > "$S/apps/m612/menu.sh"
+    printf 'name=Two\nexe=two.sh\nkernel=6.12\n' > "$S/apps/two/app.ini"
+    printf 'echo "two $BOOTMENU_APP_ID ${BOOTMENU_ROLE:-norole}" >> "$BOOTMENU_STICK/ran"\necho stock > "%s/run/sp16-next"\nexit 0\n' "$C" > "$S/apps/two/two.sh"
+    printf 'name=Stock\nexe=stock\nkernel=stock\n' > "$S/apps/stock/app.ini"; : > "$S/apps/stock/stock"
+    printf 'name=Own\nexe=own.sh\nkernel=6.12\nimage=zImage-sp16-dtb\n' > "$S/apps/own/app.ini"
+    : > "$S/apps/own/own.sh"; : > "$S/apps/own/zImage-sp16-dtb"; echo "$H2" > "$S/apps/own/zImage-sp16-dtb.sha256"
+    echo m612 > "$S/k612.menu"
+}
+# a menu that beats, records its environment and picks $1
+menu_pick() {
+    printf 'echo 1 > "$BOOTMENU_BEAT_FILE"\n{ echo "role=$BOOTMENU_ROLE"; echo "quit=$BOOTMENU_QUIT_APP"; echo "env=$MENU_ENV"; echo "next=$BOOTMENU_NEXT_FILE"; } > "$BOOTMENU_STICK/menu.env"\necho menu >> "$BOOTMENU_STICK/ran"\necho %s > "$BOOTMENU_NEXT_FILE"\nexit 0' "$1"
+}
+
+# M1. quit -> the 6.12 menu -> "two" on the same kernel, in place -> two asks
+# for a stock app -> ONE restart, bootmenu.next = stock
+mk_menu menu-inplace "$(menu_pick two)"
+rc=$(run_case)
+check "menu-inplace: exit" 0 "$rc"
+check "menu-inplace: demo, menu, two ran in that order" "demo|menu|two two norole" "$(tr '\n' '|' < "$S/ran" | sed 's/|$//')"
+check "menu-inplace: menu env" "role=menu|quit=demo|env=$S/apps/m612|next=$C/run/sp16-next" "$(tr '\n' '|' < "$S/menu.env" | sed 's/|$//')"
+check "menu-inplace: next = two's request" stock "$(cat "$S/bootmenu.next")"
+check "menu-inplace: one restart" 1 "$(grep -c -x reboot "$C/calls.log")"
+check "menu-inplace: fb0 black at the end (menu picture)" yes "$(fb_black "$C/fb0" && echo yes)"
+for m in "SP16_K612_MENU: 'm612'" SP16_K612_TO_MENU SP16_K612_DISARMED SP16_K612_MENU_START "SP16_K612_MENU_PICK: 'two'" SP16_K612_IN_PLACE "SP16_K612_APP_START: two"; do
+    grep -q "$m" "$C/out.log" && ok || bad "menu-inplace: marker $m missing"
+done
+
+# M2. the menu picks a stock-kernel app: restart with bootmenu.next = it
+mk_menu menu-stock "$(menu_pick stock)"
+rc=$(run_case)
+check "menu-stock: next" stock "$(cat "$S/bootmenu.next")"
+check "menu-stock: reason logged" yes "$(grep -q 'SP16_K612_FINISH: needs a restart: app.ini says kernel=stock' "$C/out.log" && echo yes)"
+check "menu-stock: nothing else ran" "demo|menu" "$(tr '\n' '|' < "$S/ran" | sed 's/|$//')"
+check "menu-stock: the menu's Restarting picture is not blacked" no "$(grep -q 'SP16_K612_SCREEN: fb0 black' "$C/out.log" && echo yes || echo no)"
+check "menu-stock: logged as kept" yes "$(grep -q "the 6.12 menu's last picture stays" "$C/out.log" && echo yes)"
+# M3. a 6.12 app with its own kernel image: restart
+mk_menu menu-own "$(menu_pick own)"
+rc=$(run_case)
+check "menu-own: next" own "$(cat "$S/bootmenu.next")"
+check "menu-own: other kernel" yes "$(grep -q 'another kernel image or cmdline' "$C/out.log" && echo yes)"
+# M4. official (no such folder) and junk
+mk_menu menu-official "$(menu_pick official)"
+rc=$(run_case)
+check "menu-official: next" official "$(cat "$S/bootmenu.next")"
+mk_menu menu-junk "$(menu_pick 'Bad/App')"
+rc=$(run_case)
+check "menu-junk: next" menu "$(cat "$S/bootmenu.next")"
+check "menu-junk: one restart" 1 "$(grep -c -x reboot "$C/calls.log")"
+# M5. the menu crashes, or exits 0 with no answer
+mk_menu menu-crash 'echo 1 > "$BOOTMENU_BEAT_FILE"; echo two > "$BOOTMENU_NEXT_FILE"; exit 4'
+rc=$(run_case)
+check "menu-crash: next = menu" menu "$(cat "$S/bootmenu.next")"
+check "menu-crash: failure after the menu: fb0 black (no device bands)" yes "$(fb_black "$C/fb0" && echo yes)"
+check "menu-crash: two not run" no "$(grep -q two "$S/ran" && echo yes || echo no)"
+mk_menu menu-silent-exit 'exit 0'
+rc=$(run_case)
+check "menu-silent-exit: next = menu" menu "$(cat "$S/bootmenu.next")"
+# M6. no heartbeat: stopped after SP16_MENU_BEAT_SEC, restart
+mk_menu menu-stale 'echo two > "$BOOTMENU_NEXT_FILE"; sleep 30'
+rc=$(RUN_EXTRA=SP16_MENU_BEAT_SEC=2 run_case)
+check "menu-stale: stopped" yes "$(grep -q SP16_K612_MENU_STALE "$C/out.log" && echo yes)"
+check "menu-stale: next = menu (its answer is not used)" menu "$(cat "$S/bootmenu.next")"
+check "menu-stale: two not run" no "$(grep -q two "$S/ran" && echo yes || echo no)"
+# a beating menu that waits longer than the limit is NOT stopped
+mk_menu menu-wait 'i=0; while [ $i -lt 4 ]; do echo $i > "$BOOTMENU_BEAT_FILE"; i=$((i+1)); sleep 1; done; echo stock > "$BOOTMENU_NEXT_FILE"'
+rc=$(RUN_EXTRA=SP16_MENU_BEAT_SEC=2 run_case)
+check "menu-wait: not stopped while it beats" no "$(grep -q SP16_K612_MENU_STALE "$C/out.log" && echo yes || echo no)"
+check "menu-wait: its answer" stock "$(cat "$S/bootmenu.next")"
+check "menu-wait: the menu does not reset k612.boots" no "$(grep -q SP16_K612_BOOTS_RESET "$C/out.log" && echo yes || echo no)"
+# M7. a crash of the app (rc 1), or a quit without the request: no menu (0.2)
+mk_menu menu-appcrash "$(menu_pick two)"
+printf 'echo menu > "%s/run/sp16-next"\nexit 1\n' "$C" > "$S/apps/demo/quit.sh"
+rc=$(run_case)
+check "menu-appcrash: next = menu" menu "$(cat "$S/bootmenu.next")"
+check "menu-appcrash: menu not run" no "$([ -e "$S/menu.env" ] && echo yes || echo no)"
+check "menu-appcrash: reason" yes "$(grep -q 'no 6.12 menu: rc 1' "$C/out.log" && echo yes)"
+mk_menu menu-noreq "$(menu_pick two)"
+printf 'exit 0\n' > "$S/apps/demo/quit.sh"
+rc=$(run_case)
+check "menu-noreq: menu not run" no "$([ -e "$S/menu.env" ] && echo yes || echo no)"
+check "menu-noreq: next = menu" menu "$(cat "$S/bootmenu.next")"
+mk_menu menu-switch "$(menu_pick two)"
+printf 'echo two > "%s/run/sp16-next"\nexit 0\n' "$C" > "$S/apps/demo/quit.sh"
+rc=$(run_case)
+check "menu-switch: an app's own switch request still restarts" two "$(cat "$S/bootmenu.next")"
+check "menu-switch: menu not run" no "$([ -e "$S/menu.env" ] && echo yes || echo no)"
+# M8. a bad k612.menu or a menu app that fails its checks: exactly 0.2
+mk_menu menu-badfile "$(menu_pick two)"
+echo '../m612' > "$S/k612.menu"
+rc=$(run_case)
+check "menu-badfile: ignored" yes "$(grep -q 'k612.menu is not one valid app id' "$C/out.log" && echo yes)"
+check "menu-badfile: next = menu, menu not run" "menu|no" "$(cat "$S/bootmenu.next")|$([ -e "$S/menu.env" ] && echo yes || echo no)"
+mk_menu menu-stockmenu "$(menu_pick two)"
+printf 'name=Menu\nexe=menu.sh\nkernel=stock\n' > "$S/apps/m612/app.ini"
+rc=$(run_case)
+check "menu-stockmenu: refused, restart" "menu|no" "$(cat "$S/bootmenu.next")|$([ -e "$S/menu.env" ] && echo yes || echo no)"
+check "menu-stockmenu: no red band, no hold" no "$(grep -q 'holding 120 s\|--band err' "$C/out.log" "$C/calls.log" && echo yes || echo no)"
+# M9. an app started in place quits deliberately again: the menu again
+mk_menu menu-twice "$(printf 'echo 1 > "$BOOTMENU_BEAT_FILE"\necho menu >> "$BOOTMENU_STICK/ran"\nif grep -q two "$BOOTMENU_STICK/ran"; then echo stock; else echo two; fi > "$BOOTMENU_NEXT_FILE"')"
+printf 'echo "two" >> "$BOOTMENU_STICK/ran"\necho menu > "%s/run/sp16-next"\nexit 0\n' "$C" > "$S/apps/two/two.sh"
+rc=$(run_case)
+check "menu-twice: demo, menu, two, menu" "demo|menu|two|menu" "$(tr '\n' '|' < "$S/ran" | sed 's/|$//')"
+check "menu-twice: then the restart to the stock app" stock "$(cat "$S/bootmenu.next")"
+check "menu-twice: one restart" 1 "$(grep -c -x reboot "$C/calls.log")"
+# M10. no k612.menu: no 0.3 marker at all (the happy case above)
+check "no k612.menu: no 0.3 markers" no "$(grep -q 'SP16_K612_MENU\|SP16_K612_DISARM\|no 6.12 menu' "$T/case-happy/out.log" && echo yes || echo no)"
+
 # ---- C tools (host build) ----------------------------------------------------------------
 CC=${CC:-cc}
 if command -v "$CC" >/dev/null 2>&1; then
@@ -394,6 +534,65 @@ PY
         check "order: sysrq b written" b "$(cat "$C/proc/sysrq-trigger" 2>/dev/null)"
         check "order: flush, then reboot -f" "fsync $C/vol|reboot" "$(grep -E '^(fsync|reboot)' "$C/calls.log" | tr '\n' '|' | sed 's/|$//')"
         check "order: keeper stopped feeding" yes "$(s1=$(wc -c < "$C/wd"); sleep 2; [ "$(wc -c < "$C/wd")" = "$s1" ] && echo yes)"
+        kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+
+        # contract 0.3: SIGWINCH drops an armed deadline (ack "disarmed"); a
+        # restart that has begun (SIGUSR1) is never taken back
+        : > "$T/wx"
+        "$T/wdog" --dev "$T/wx" --interval 1 --pidfile "$T/wx.pid" --ackfile "$T/wx.ack" --foreground > "$T/wx.out" 2>&1 &
+        wp=$!
+        # the keeper acts on a signal within its 1 s interval, later on a busy
+        # host: wait for each answer (at most 10 s) instead of a fixed second
+        wx_wait() { # wx_wait COUNT PATTERN FILE
+            i=0
+            while [ $i -lt 100 ]; do
+                n=$(grep -cE "$2" "$3" 2>/dev/null)
+                [ "${n:-0}" -ge "$1" ] && break
+                sleep 0.1 2>/dev/null || sleep 1
+                i=$((i + 1))
+            done
+        }
+        i=0; while [ $i -lt 50 ] && [ ! -s "$T/wx.pid" ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        kill -USR2 "$wp"; wx_wait 1 SP16_WDOG_DEADLINE "$T/wx.out"
+        kill -WINCH "$wp"; wx_wait 1 '^disarmed$' "$T/wx.ack"
+        check "wdog: deadline armed, then dropped" yes "$(grep -q SP16_WDOG_DEADLINE "$T/wx.out" && grep -q 'SP16_WDOG_DISARMED: deadline dropped' "$T/wx.out" && echo yes)"
+        check "wdog: disarm acked" disarmed "$(cat "$T/wx.ack" 2>/dev/null)"
+        check "wdog: still feeding after the disarm" yes "$(s1=$(wc -c < "$T/wx"); sleep 2; [ "$(wc -c < "$T/wx")" -gt "$s1" ] && echo yes)"
+        kill -USR2 "$wp"; wx_wait 2 SP16_WDOG_DEADLINE "$T/wx.out"
+        check "wdog: armed again after a disarm" 2 "$(grep -c SP16_WDOG_DEADLINE "$T/wx.out")"
+        kill -USR1 "$wp"; wx_wait 1 '^(timeout|error) [0-9]+$' "$T/wx.ack"
+        kill -WINCH "$wp"; sleep 1
+        check "wdog: no disarm once the restart began" yes "$(grep -qE '^(timeout|error) [0-9]+$' "$T/wx.ack" && echo yes)"
+        check "wdog: one disarm only" 1 "$(grep -c SP16_WDOG_DISARMED "$T/wx.out")"
+        kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+
+        # the whole 0.3 flow with a real keeper: disarmed for the menu and for
+        # the app started in place, armed again each time something ends
+        mk_menu menu-keeper "$(menu_pick two)"
+        : > "$C/wd"
+        "$T/wdog" --dev "$C/wd" --interval 1 --pidfile "$C/run/sp16-wdog.pid" \
+            --ackfile "$C/run/sp16-wdog.ack" --foreground > "$C/wd.out" 2>&1 &
+        wp=$!
+        i=0; while [ $i -lt 50 ] && [ ! -s "$C/run/sp16-wdog.pid" ]; do sleep 0.1 2>/dev/null || sleep 1; i=$((i + 1)); done
+        rc=$(RUN_EXTRA=SP16_RESTART_STEP_SEC=1 run_case)
+        sleep 1
+        check "menu-keeper: exit" 0 "$rc"
+        check "menu-keeper: ran demo, menu, two" "demo|menu|two two norole" "$(tr '\n' '|' < "$S/ran" | sed 's/|$//')"
+        check "menu-keeper: keeper disarmed twice" 2 "$(grep -c "SP16_K612_DISARMED: keeper $wp" "$C/out.log")"
+        check "menu-keeper: keeper says so" 2 "$(grep -c 'SP16_WDOG_DISARMED: deadline dropped' "$C/wd.out")"
+        check "menu-keeper: deadline armed after each exit (3)" 3 "$(grep -c SP16_K612_DEADLINE "$C/out.log")"
+        check "menu-keeper: the restart by the keeper" yes "$(grep -q SP16_WDOG_RESTART "$C/wd.out" && echo yes)"
+        check "menu-keeper: next" stock "$(cat "$S/bootmenu.next")"
+        kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+
+        # a keeper that does not know SIGWINCH (older image): no menu, the restart
+        mk_menu menu-oldkeeper "$(menu_pick two)"
+        sleep 600 &
+        wp=$!
+        echo "$wp" > "$C/run/sp16-wdog.pid"
+        rc=$(RUN_EXTRA="SP16_RESTART_STEP_SEC=1 SP16_DISARM_TRIES=5" run_case)
+        check "menu-oldkeeper: no disarm logged" yes "$(grep -q SP16_K612_NO_DISARM "$C/out.log" && echo yes)"
+        check "menu-oldkeeper: menu not run, next = menu" "menu|no" "$(cat "$S/bootmenu.next")|$([ -e "$S/menu.env" ] && echo yes || echo no)"
         kill -KILL "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
 
         # CPU watch: every CPU's heartbeat keeps the feeding going ...

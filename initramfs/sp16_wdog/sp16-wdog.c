@@ -23,6 +23,13 @@
  *   SIGUSR2  deadline: the same, SP16_WDOG_DEADLINE_S from now (CLOCK_MONOTONIC)
  *            unless SIGUSR1 comes first. Sent when the app is gone and before
  *            sync / read-only, so a sync or remount that hangs still resets.
+ *   SIGWINCH disarm the deadline (contract 0.3: the init starts the 6.12 menu
+ *            or the next app in place instead of restarting). Ignored once a
+ *            restart has begun (SIGUSR1) or a CPU went silent; otherwise the
+ *            armed deadline is dropped and "disarmed" is written to the ack
+ *            file. A later SIGUSR2 arms a fresh 60 s deadline. Keepers older
+ *            than this ignore SIGWINCH (the default action) and write no ack,
+ *            so the init falls back to the restart.
  *   SIGTERM, SIGINT, SIGHUP, SIGQUIT  ignored (a stray kill must not stop it).
  *
  * CPU watch (on by default): one heartbeat thread pinned to each online CPU
@@ -67,6 +74,7 @@
 
 static volatile sig_atomic_t g_restart_now;
 static volatile sig_atomic_t g_restart_armed;
+static volatile sig_atomic_t g_disarm;
 
 static void on_signal(int sig)
 {
@@ -74,6 +82,8 @@ static void on_signal(int sig)
 		g_restart_now = 1;
 	} else if (sig == SIGUSR2) {
 		g_restart_armed = 1;
+	} else if (sig == SIGWINCH) {
+		g_disarm = 1;
 	}
 }
 
@@ -273,24 +283,17 @@ static void write_pidfile(const char *path)
 	(void)unlink(tmp);
 }
 
-/* write "timeout N" to PATH (tmp + rename): the init's proof that 1 s is loaded */
-static void write_ack(const char *path, int rc, int cur)
+/* write BUF (N bytes) to PATH (tmp + rename) */
+static void write_ack_text(const char *path, const char *buf, int n)
 {
-	char buf[64];
 	char tmp[256];
 	int fd;
-	int n;
 
 	if (path == NULL || path[0] == '\0') {
 		return;
 	}
 	if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp)) {
 		return;
-	}
-	if (rc == 0) {
-		n = snprintf(buf, sizeof(buf), "timeout %d\n", cur);
-	} else {
-		n = snprintf(buf, sizeof(buf), "error %d\n", rc);
 	}
 	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 	if (fd < 0) {
@@ -303,6 +306,20 @@ static void write_ack(const char *path, int rc, int cur)
 	}
 	close(fd);
 	(void)unlink(tmp);
+}
+
+/* write "timeout N" to PATH: the init's proof that 1 s is loaded */
+static void write_ack(const char *path, int rc, int cur)
+{
+	char buf[64];
+	int n;
+
+	if (rc == 0) {
+		n = snprintf(buf, sizeof(buf), "timeout %d\n", cur);
+	} else {
+		n = snprintf(buf, sizeof(buf), "error %d\n", rc);
+	}
+	write_ack_text(path, buf, n);
 }
 
 static void restart_by_watchdog(int fd, const char *ackfile)
@@ -418,6 +435,7 @@ int main(int argc, char **argv)
 	sigemptyset(&sa.sa_mask);
 	(void)sigaction(SIGUSR1, &sa, NULL);
 	(void)sigaction(SIGUSR2, &sa, NULL);
+	(void)sigaction(SIGWINCH, &sa, NULL);
 	sa.sa_handler = SIG_IGN;
 	(void)sigaction(SIGTERM, &sa, NULL);
 	(void)sigaction(SIGINT, &sa, NULL);
@@ -477,8 +495,23 @@ int main(int argc, char **argv)
 		}
 		if (starved) {
 			/* keep the fd open (no clean stop) and stop feeding: the time-out resets */
+			g_disarm = 0;
 			sleep_s(1U);
 			continue;
+		}
+		if (g_disarm) {
+			/* contract 0.3: the init goes on in place (the 6.12 menu or the
+			 * next app). g_restart_now was checked above and restart_by_watchdog
+			 * never returns: a restart that has begun is never taken back. */
+			g_disarm = 0;
+			g_restart_armed = 0;
+			if (armed_at >= 0) {
+				fprintf(stderr, "SP16_WDOG_DISARMED: deadline dropped after %ld s\n", mono_s() - armed_at);
+			} else {
+				fprintf(stderr, "SP16_WDOG_DISARMED: no deadline was armed\n");
+			}
+			armed_at = -1;
+			write_ack_text(ackfile, "disarmed\n", 9);
 		}
 		if (g_restart_armed && armed_at < 0) {
 			armed_at = mono_s();

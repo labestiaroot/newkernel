@@ -1,6 +1,6 @@
 #!/bin/sh
 # initramfs/sp16-app-init.sh -- start an SP-16 app on Linux 6.12 (boot contract
-# 0.2, section 6.4). /etc/sp16-init.sh execs this (as PID 1) when the command
+# 0.2, section 6.4; 0.3: the 6.12 menu after a quit). /etc/sp16-init.sh execs this (as PID 1) when the command
 # line carries sp16_app=. Order:
 #   1 watchdog keeper (started by /init before this; checked here)
 #   2 storage (eMMC FAT or stick, read-write) so the splash can be read; splash
@@ -18,6 +18,13 @@
 #     the volume's write cache, then the restart: the keeper's WDOG1 1 s
 #     time-out first (no device_shutdown(), no restart handler), sysrq b 3 s
 #     later, reboot -f only as the last resort (see restart_unit)
+#   contract 0.3 (opt-in, <session>/k612.menu names a kernel=6.12 app): after a
+#     DELIBERATE quit (rc 0, the app wrote "menu" to /run/sp16-next) the keeper's
+#     deadline is disarmed and that app runs as the 6.12 menu instead of step 7.
+#     Its choice: a 6.12 app on the same kernel image and cmdline= starts in
+#     place (back to step 5); anything else is step 7 with bootmenu.next = the
+#     choice. A menu that fails, crashes, answers nothing or stops its
+#     heartbeat: step 7 with bootmenu.next = menu.
 # Never writes raw eMMC or NAND: only files inside the FAT volume it mounts.
 # Every failure ends in finish(), never in an exit of PID 1.
 #
@@ -26,7 +33,7 @@
 # SP16_RUN_DIR, SP16_MNT, SP16_FB_DEV, SP16_FB_TOOL, SP16_SPLASH_TOOL,
 # SP16_IP_CMD, SP16_DROPBEAR_BIN, SP16_DROPBEAR_KEYS, SP16_APP_GOOD_SEC,
 # SP16_REBOOT_CMD, SP16_EMMC_DEV, SP16_FSYNC_CMD, SP16_RESTART_STEP_SEC,
-# SP16_APP_EXIT_SEC.
+# SP16_APP_EXIT_SEC, SP16_MENU_BEAT_SEC, SP16_DISARM_TRIES.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
@@ -45,7 +52,8 @@ if [ "$$" = 1 ]; then
     for v in SP16_SANDBOX_MODE SP16_PROC_ROOT SP16_SYS_ROOT SP16_RUN_DIR SP16_MNT SP16_FB_DEV \
         SP16_FB_TOOL SP16_SPLASH_TOOL SP16_WDOG_TOOL SP16_IP_CMD SP16_DROPBEAR_BIN \
         SP16_DROPBEAR_KEYS SP16_UDHCPC_SCRIPT SP16_CGI_SRC SP16_EMMC_DEV SP16_APP_GOOD_SEC \
-        SP16_BOOTLIB SP16_FSYNC_CMD SP16_RESTART_STEP_SEC SP16_APP_EXIT_SEC; do
+        SP16_BOOTLIB SP16_FSYNC_CMD SP16_RESTART_STEP_SEC SP16_APP_EXIT_SEC SP16_MENU_BEAT_SEC \
+        SP16_DISARM_TRIES; do
         unset "$v"
     done
     [ "${SP16_REBOOT_CMD:-}" = true ] || unset SP16_REBOOT_CMD
@@ -71,6 +79,8 @@ REBOOT_CMD=${SP16_REBOOT_CMD:-reboot -f}
 FSYNC_CMD=${SP16_FSYNC_CMD:-$WDOG_TOOL --flush}
 STEP_SEC=${SP16_RESTART_STEP_SEC:-3}
 EXIT_SEC=${SP16_APP_EXIT_SEC:-10}
+BEAT_SEC=${SP16_MENU_BEAT_SEC:-30}       # contract 0.3: the 6.12 menu's heartbeat limit
+DISARM_TRIES=${SP16_DISARM_TRIES:-30}    # x 0.1 s for the keeper's "disarmed"
 [ "$SANDBOX" = 1 ] && STEP_SEC=${SP16_RESTART_STEP_SEC:-0}
 LOG_CAP=262144
 
@@ -80,6 +90,7 @@ APP_LOG=$RUN/sp16-app.log
 NEXT_REQ=$RUN/sp16-next
 WDOG_PIDFILE=$RUN/sp16-wdog.pid
 WDOG_ACK=$RUN/sp16-wdog.ack
+MENU_BEAT=$RUN/sp16-menu.beat
 BUILD_ID=$(cat "$SELF_DIR/sp16-build-id" 2>/dev/null || echo source)
 
 mkdir -p "$RUN" 2>/dev/null
@@ -97,6 +108,11 @@ FINISHING=0
 DEADLINE_ARMED=0
 APP_STUCK=0
 APP_FAILED=0      # 1: the app crashed (rc not 0) before GOOD_SEC: the red band
+MENU_RAN=0        # 1: the 6.12 menu ran (contract 0.3): its picture is on fb0
+MENU_STALE=0
+MENU_ANSWERED=0   # 1: the 6.12 menu wrote a valid choice (its picture on fb0 is meant to stay)
+QUIT_APP=""
+ROLE=app
 
 # ---- logging: console + RAM always; the session log while writable --------
 _stamp() { cut -d' ' -f1 "$PROC_ROOT/uptime" 2>/dev/null || echo '?'; }
@@ -422,8 +438,14 @@ finish() {
     # mount, app.ini, ...; or a crash in the first GOOD_SEC s); a normal finish
     # leaves the app's last picture, or black (never our bands or splash again)
     if [ "$f_hold" = 1 ] || [ "$APP_FAILED" = 1 ]; then
+        # (the 6.12 menu's picture is on fb0: on a unit without bands it goes)
+        [ "$MENU_RAN" = 1 ] && [ "$IS_DEV" != 1 ] && fb_black "failure after the 6.12 menu"
         band err
-    elif [ "${SPLASH_SHOWN:-0}" = 1 ]; then
+    elif [ "$ROLE" = menu ] && [ "$MENU_ANSWERED" = 1 ]; then
+        # the 6.12 menu drew on fb0 itself ("Restarting for ...", or the
+        # picked app's splash): it stays up through the restart
+        log "SP16_K612_SCREEN: the 6.12 menu's last picture stays"
+    elif [ "${SPLASH_SHOWN:-0}" = 1 ] || [ "$MENU_RAN" = 1 ]; then
         fb_black "normal finish: no splash again"
     fi
     if [ "$f_hold" = 1 ] && [ "$IS_DEV" = 1 ]; then
@@ -719,114 +741,274 @@ NET_PID=$!
 log "SP16_K612_NET_BG: DHCP and the test-device services in the background"
 status network
 
-# ---- 4. app.ini --------------------------------------------------------------
-sp16_valid_id "$APP_ID" || finish menu "sp16_app is not a valid app id" 1
-APP_DIR=$SESSION/apps/$APP_ID
-INI=$RUN/app.ini.norm
-[ -d "$APP_DIR" ] || finish menu "no app folder apps/$APP_ID" 1
-sp16_ini_normalize "$APP_DIR/app.ini" "$INI" 2>> "$INIT_LOG"
-rc=$?
-[ $rc -eq 2 ] && finish menu "apps/$APP_ID/app.ini is missing" 1
-[ $rc -eq 3 ] && finish menu "apps/$APP_ID/app.ini has a value over 255 bytes: app skipped" 1
-[ $rc -eq 0 ] || finish menu "apps/$APP_ID/app.ini could not be read" 1
+# ---- 4. app.ini ----------------------------------------------------------------
+# check_app ID: every check on apps/ID/app.ini (contract 4); 0 = it may start.
+# Sets APP_DIR, INI (the normalized copy), NAME, EXE, ARGS, KERNEL, APP_HOME;
+# CA_WHY = the reason when it may not. The first app, the 6.12 menu and an app
+# started in place all pass through here.
+check_app() {
+    CA_WHY=""
+    sp16_valid_id "$1" || { CA_WHY="sp16_app is not a valid app id"; return 1; }
+    APP_DIR=$SESSION/apps/$1
+    INI=$RUN/app.ini.norm
+    [ -d "$APP_DIR" ] || { CA_WHY="no app folder apps/$1"; return 1; }
+    sp16_ini_normalize "$APP_DIR/app.ini" "$INI" 2>> "$INIT_LOG"
+    ca_rc=$?
+    [ $ca_rc -eq 2 ] && { CA_WHY="apps/$1/app.ini is missing"; return 1; }
+    [ $ca_rc -eq 3 ] && { CA_WHY="apps/$1/app.ini has a value over 255 bytes: app skipped"; return 1; }
+    [ $ca_rc -eq 0 ] || { CA_WHY="apps/$1/app.ini could not be read"; return 1; }
+    NAME=$(sp16_ini_get "$INI" name) || NAME=""
+    EXE=$(sp16_ini_get "$INI" exe) || EXE=""
+    ARGS=$(sp16_ini_get "$INI" args) || ARGS=""
+    KERNEL=$(sp16_ini_get "$INI" kernel) || KERNEL=stock
+    if DATA_V=$(sp16_ini_get "$INI" data); then HAS_DATA=1; else HAS_DATA=0; DATA_V=""; fi
+    log "SP16_K612_APPINI: name '$NAME', exe '$EXE', kernel '$KERNEL'${ARGS:+, args '$ARGS'}"
+    [ -n "$NAME" ] || { CA_WHY="app.ini has no name="; return 1; }
+    [ "$KERNEL" = 6.12 ] || { CA_WHY="app.ini says kernel=$KERNEL, not 6.12"; return 1; }
+    sp16_valid_exe "$EXE" || { CA_WHY="exe='$EXE' is not a path inside the app folder"; return 1; }
+    [ -f "$APP_DIR/$EXE" ] || { CA_WHY="exe $EXE not found in the app folder"; return 1; }
+    DATA_DIR=$(sp16_data_dir "$SESSION" "$1" "$DATA_V" "$HAS_DATA") || { CA_WHY="data='$DATA_V' is not a plain relative path"; return 1; }
+    if [ "$DATA_DIR" = none ]; then
+        APP_HOME=$RUN/home-$1
+    else
+        APP_HOME=$DATA_DIR
+    fi
+    mkdir -p "$APP_HOME" 2>/dev/null || { CA_WHY="cannot make the data folder"; return 1; }
+    return 0
+}
 
-NAME=$(sp16_ini_get "$INI" name) || NAME=""
-EXE=$(sp16_ini_get "$INI" exe) || EXE=""
-ARGS=$(sp16_ini_get "$INI" args) || ARGS=""
-KERNEL=$(sp16_ini_get "$INI" kernel) || KERNEL=stock
-if DATA_V=$(sp16_ini_get "$INI" data); then HAS_DATA=1; else HAS_DATA=0; DATA_V=""; fi
-log "SP16_K612_APPINI: name '$NAME', exe '$EXE', kernel '$KERNEL'${ARGS:+, args '$ARGS'}"
-[ -n "$NAME" ] || finish menu "app.ini has no name=" 1
-[ "$KERNEL" = 6.12 ] || finish menu "app.ini says kernel=$KERNEL, not 6.12" 1
-sp16_valid_exe "$EXE" || finish menu "exe='$EXE' is not a path inside the app folder" 1
-[ -f "$APP_DIR/$EXE" ] || finish menu "exe $EXE not found in the app folder" 1
-DATA_DIR=$(sp16_data_dir "$SESSION" "$APP_ID" "$DATA_V" "$HAS_DATA") || finish menu "data='$DATA_V' is not a plain relative path" 1
-if [ "$DATA_DIR" = none ]; then
-    APP_HOME=$RUN/home-$APP_ID
-else
-    APP_HOME=$DATA_DIR
+# ---- 5. start one program (an app, or the 6.12 menu: ROLE app | menu) ----------
+launch() {
+    ROLE=$1
+    rm -f "$NEXT_REQ" "$MENU_BEAT"
+    echo "---- $ROLE $APP_ID ----" >> "$APP_LOG"
+    (
+        cd "$APP_DIR" || exit 127
+        export BOOTMENU_UNIT=sp16 BOOTMENU_APP_ID="$APP_ID" BOOTMENU_APP_DIR="$APP_DIR" \
+            BOOTMENU_STICK="$SESSION" HOME="$APP_HOME" BOOTMENU_KERNEL=6.12
+        # contract 0.3: the 6.12 menu learns what it is, who quit, and where
+        # to put its choice and its heartbeat
+        if [ "$ROLE" = menu ]; then
+            export BOOTMENU_ROLE=menu BOOTMENU_QUIT_APP="$QUIT_APP" BOOTMENU_NEXT_FILE="$NEXT_REQ" \
+                BOOTMENU_BEAT_FILE="$MENU_BEAT"
+        fi
+        # env= lines (repeatable): NAME=value with ${STICK} and ${APP_DIR} replaced
+        sp16_ini_all "$INI" env > "$RUN/app.env" 2>/dev/null
+        while IFS= read -r ev; do
+            en=${ev%%=*}
+            [ "$en" != "$ev" ] && sp16_valid_env_name "$en" || { echo "sp16: env line ignored: $ev"; continue; }
+            case "$en" in BOOTMENU_*|HOME) echo "sp16: env $en cannot be overridden"; continue ;; esac
+            export "$en=$(sp16_subst "${ev#*=}" "$SESSION" "$APP_DIR")"
+        done < "$RUN/app.env"
+        set -f
+        # args: split on white space (no quoting), as the menu does
+        case "$EXE" in
+            *.sh) exec setsid /bin/sh "$APP_DIR/$EXE" $ARGS ;;
+            *) exec setsid "$APP_DIR/$EXE" $ARGS ;;
+        esac
+    ) < /dev/null >> "$APP_LOG" 2>&1 &
+    APP_PID=$!
+    if [ "$ROLE" = menu ]; then
+        log "SP16_K612_MENU_START: $APP_ID pid $APP_PID (after '$QUIT_APP' quit)"
+        status menu
+    else
+        log "SP16_K612_APP_START: $APP_ID pid $APP_PID (HOME $APP_HOME)"
+        status running
+    fi
+}
+
+# ---- 6. watch it: k612.boots = 0 after GOOD_SEC (apps), heartbeat (menu) -------
+# Returns once the program is gone (deadline armed, reaped or given up on):
+# APP_RC, RUN_S, APP_FAILED; MENU_STALE=1 when the menu was stopped for silence.
+watch_proc() {
+    T0=$(now_s)
+    RUN_S=0
+    CONFIRMED=0
+    DYING_AT=""
+    APP_FAILED=0
+    MENU_STALE=0
+    wp_beat=""
+    wp_beat_at=$T0
+    while alive "$APP_PID"; do
+        RUN_S=$(( $(now_s) - T0 ))
+        # killed but not gone (a thread stuck in the kernel, e.g. a DRM / GPU
+        # teardown): arm the deadline now, stop waiting after EXIT_SEC
+        if dying "$APP_PID"; then
+            if [ -z "$DYING_AT" ]; then
+                DYING_AT=$(now_s)
+                log "SP16_K612_APP_DYING: pid $APP_PID is exiting"
+                arm_deadline "the app is exiting"
+            elif [ $(( $(now_s) - DYING_AT )) -ge "$EXIT_SEC" ]; then
+                break
+            fi
+        fi
+        if [ "$ROLE" = app ] && [ "$CONFIRMED" = 0 ] && [ $RUN_S -ge "$GOOD_SEC" ]; then
+            CONFIRMED=1
+            if sp16_write_atomic "$SESSION/k612.boots" 0; then
+                sync
+                log "SP16_K612_BOOTS_RESET: k612.boots = 0 after ${GOOD_SEC} s"
+            else
+                log "cannot write k612.boots"
+            fi
+        fi
+        # the menu waits for input as long as the user likes, but it must stay
+        # alive: a heartbeat that stops for BEAT_SEC ends it (then the restart)
+        if [ "$ROLE" = menu ] && [ "$MENU_STALE" = 0 ] && [ -z "$DYING_AT" ]; then
+            wp_now=$(cat "$MENU_BEAT" 2>/dev/null)
+            if [ -n "$wp_now" ] && [ "$wp_now" != "$wp_beat" ]; then
+                wp_beat=$wp_now
+                wp_beat_at=$(now_s)
+            elif [ $(( $(now_s) - wp_beat_at )) -ge "$BEAT_SEC" ]; then
+                MENU_STALE=1
+                log "SP16_K612_MENU_STALE: no heartbeat from the 6.12 menu for $BEAT_SEC s: stopping it"
+                arm_deadline "the 6.12 menu went silent"
+                kill -TERM -- "-$APP_PID" 2>/dev/null || kill -TERM "$APP_PID" 2>/dev/null
+                wp_i=0
+                while [ $wp_i -lt 20 ] && kill -0 -- "-$APP_PID" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; wp_i=$((wp_i + 1)); done
+                kill -KILL -- "-$APP_PID" 2>/dev/null
+            fi
+        fi
+        # the output is in RAM: keep it under 1 MiB (contract 7: logs capped)
+        if [ "$(wc -c < "$APP_LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+            tail -n 2000 "$APP_LOG" > "$APP_LOG.tmp" 2>/dev/null && cat "$APP_LOG.tmp" > "$APP_LOG"
+            rm -f "$APP_LOG.tmp"
+        fi
+        sleep 1
+    done
+    RUN_S=$(( $(now_s) - T0 ))
+    arm_deadline "the app is gone"
+    reap_app; APP_RC=$?
+    [ "$APP_STUCK" = 1 ] && APP_RC=stuck
+    log "SP16_K612_APP_EXIT: rc $APP_RC after about ${RUN_S} s"
+    # a crash right after the start is a failure that should show; a non-zero
+    # exit after GOOD_SEC (the app ran) is only logged
+    if [ "$APP_RC" != 0 ] && [ "$CONFIRMED" = 0 ] && [ "$RUN_S" -lt "$GOOD_SEC" ]; then
+        APP_FAILED=1
+        log "SP16_K612_APP_FAILED: rc $APP_RC within ${GOOD_SEC} s of the start"
+    fi
+    [ -s "$APP_LOG" ] && tail -n 20 "$APP_LOG" | sed 's/^/  app: /'
+    return 0
+}
+
+# ---- contract 0.3: going on in place instead of restarting ----------------------
+# The keeper's deadline was armed when the program went away. Going on (the
+# 6.12 menu, or an app picked there) needs it disarmed: SIGWINCH, answered with
+# "disarmed" in the ack file. No keeper (the kernel still feeds) or the sandbox
+# without one: nothing to disarm. An old keeper never answers: 1 = do not go on.
+disarm_deadline() {
+    dd_wp=$(keeper_pid)
+    if [ -z "$dd_wp" ]; then
+        DEADLINE_ARMED=0
+        log "SP16_K612_DISARMED: no keeper ($1)"
+        return 0
+    fi
+    rm -f "$WDOG_ACK" 2>/dev/null
+    kill -WINCH "$dd_wp" 2>/dev/null || return 1
+    dd_i=0
+    while [ $dd_i -lt "$DISARM_TRIES" ]; do
+        if [ "$(cat "$WDOG_ACK" 2>/dev/null)" = disarmed ]; then
+            DEADLINE_ARMED=0
+            klog "SP16_K612_DISARMED: keeper $dd_wp dropped the deadline ($1)"
+            return 0
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+        dd_i=$((dd_i + 1))
+    done
+    klog "SP16_K612_NO_DISARM: keeper $dd_wp did not drop the deadline: restart instead ($1)"
+    return 1
+}
+# whatever is left of the program's process group (children it started) goes
+# before the next one opens the panel, the display or the sound card
+kill_group() {
+    kill -KILL -- "-$APP_PID" 2>/dev/null || true
+    kg_i=0
+    while [ $kg_i -lt 20 ] && kill -0 -- "-$APP_PID" 2>/dev/null; do sleep 0.1 2>/dev/null || sleep 1; kg_i=$((kg_i + 1)); done
+    kill -0 -- "-$APP_PID" 2>/dev/null && return 1
+    return 0
+}
+# after an app: 0 = start the 6.12 menu (APP_ID etc. set to the menu's); else the reason is in GO_WHY
+want_menu() {
+    GO_WHY=""
+    [ -n "$MENU_ID" ] || { GO_WHY="no k612.menu"; return 1; }
+    [ "$APP_RC" = 0 ] || { GO_WHY="rc $APP_RC"; return 1; }
+    [ "$APP_STUCK" = 0 ] || { GO_WHY="stuck"; return 1; }
+    wm_req=$(sp16_read_req "$NEXT_REQ") || { GO_WHY="no quit request in $NEXT_REQ"; return 1; }
+    [ "$wm_req" = menu ] || { GO_WHY="the app asked for '$wm_req'"; return 1; }
+    [ "$MENU_ID" != "$APP_ID" ] || { GO_WHY="the menu itself"; return 1; }
+    wm_quit=$APP_ID
+    check_app "$MENU_ID" || { GO_WHY="6.12 menu '$MENU_ID': $CA_WHY"; return 1; }
+    kill_group || { GO_WHY="the app's process group is still there"; return 1; }
+    disarm_deadline "the 6.12 menu" || { GO_WHY="deadline not disarmed"; return 1; }
+    QUIT_APP=$wm_quit
+    MENU_ANSWERED=0
+    APP_ID=$MENU_ID
+    MENU_RAN=1
+    return 0
+}
+# after the menu: 0 = start the picked app in place (APP_ID etc. set);
+# 1 = restart with bootmenu.next = PICK (GO_WHY = why)
+pick_in_place() {
+    GO_WHY=""
+    PICK=menu
+    [ "$APP_RC" = 0 ] && [ "$APP_STUCK" = 0 ] && [ "$MENU_STALE" = 0 ] || { GO_WHY="the 6.12 menu ended without a choice (rc $APP_RC)"; return 1; }
+    PICK=$(sp16_read_req "$NEXT_REQ") || { PICK=menu; GO_WHY="the 6.12 menu left no valid choice"; return 1; }
+    MENU_ANSWERED=1
+    log "SP16_K612_MENU_PICK: '$PICK'"
+    [ "$PICK" != menu ] || { GO_WHY="the 6.12 menu asked for the stock menu"; return 1; }
+    [ "$PICK" != "$MENU_ID" ] || { PICK=menu; GO_WHY="the 6.12 menu picked itself"; return 1; }
+    check_app "$PICK" || { GO_WHY="needs a restart: $CA_WHY"; return 1; }
+    pp_sig=$(sp16_kernel_sig "$SESSION" "$APP_DIR" "$INI") || { GO_WHY="needs a restart: no kernel image digest for $PICK"; return 1; }
+    [ -n "$BOOT_SIG" ] || { GO_WHY="needs a restart: the booted kernel's digest is unknown"; return 1; }
+    [ "$pp_sig" = "$BOOT_SIG" ] || { GO_WHY="needs a restart: another kernel image or cmdline="; return 1; }
+    kill_group || { GO_WHY="the menu's process group is still there"; return 1; }
+    disarm_deadline "start $PICK in place" || { GO_WHY="deadline not disarmed"; return 1; }
+    APP_ID=$PICK
+    return 0
+}
+
+# ============================================================================
+check_app "$APP_ID" || finish menu "$CA_WHY" 1
+# the kernel this boot runs (contract 0.3): what an app picked in the 6.12 menu
+# must share to start without a restart
+BOOT_SIG=$(sp16_kernel_sig "$SESSION" "$APP_DIR" "$INI") || BOOT_SIG=""
+# the 6.12 menu, when the session names one (contract 0.3; checked when used)
+MENU_ID=""
+if [ -f "$SESSION/k612.menu" ]; then
+    if MENU_ID=$(sp16_read_req "$SESSION/k612.menu") && [ "$MENU_ID" != menu ]; then
+        log "SP16_K612_MENU: '$MENU_ID' after a quit (kernel ${BOOT_SIG%% *})"
+    else
+        MENU_ID=""
+        log "k612.menu is not one valid app id: ignored"
+    fi
 fi
-mkdir -p "$APP_HOME" 2>/dev/null || finish menu "cannot make the data folder" 1
 
-# ---- 5. start the app ----------------------------------------------------------
 # test device without a splash: the progress bands are on fb0; clear them now so
 # a KMS app's exit does not bring them back (the app draws its own picture)
 if [ "$IS_DEV" = 1 ] && [ "${SPLASH_SHOWN:-0}" != 1 ]; then
     fb_black "progress bands cleared before the app"
 fi
-rm -f "$NEXT_REQ"
 : > "$APP_LOG"
-(
-    cd "$APP_DIR" || exit 127
-    export BOOTMENU_UNIT=sp16 BOOTMENU_APP_ID="$APP_ID" BOOTMENU_APP_DIR="$APP_DIR" \
-        BOOTMENU_STICK="$SESSION" HOME="$APP_HOME" BOOTMENU_KERNEL=6.12
-    # env= lines (repeatable): NAME=value with ${STICK} and ${APP_DIR} replaced
-    sp16_ini_all "$INI" env > "$RUN/app.env" 2>/dev/null
-    while IFS= read -r ev; do
-        en=${ev%%=*}
-        [ "$en" != "$ev" ] && sp16_valid_env_name "$en" || { echo "sp16: env line ignored: $ev"; continue; }
-        case "$en" in BOOTMENU_*|HOME) echo "sp16: env $en cannot be overridden"; continue ;; esac
-        export "$en=$(sp16_subst "${ev#*=}" "$SESSION" "$APP_DIR")"
-    done < "$RUN/app.env"
-    set -f
-    # args: split on white space (no quoting), as the menu does
-    case "$EXE" in
-        *.sh) exec setsid /bin/sh "$APP_DIR/$EXE" $ARGS ;;
-        *) exec setsid "$APP_DIR/$EXE" $ARGS ;;
-    esac
-) < /dev/null >> "$APP_LOG" 2>&1 &
-APP_PID=$!
-log "SP16_K612_APP_START: $APP_ID pid $APP_PID (HOME $APP_HOME)"
-status running
-
-# ---- 6. running well after GOOD_SEC: k612.boots = 0 ---------------------------
-T0=$(now_s)
-t=0
-CONFIRMED=0
-DYING_AT=""
-while alive "$APP_PID"; do
-    t=$(( $(now_s) - T0 ))
-    # killed but not gone (a thread stuck in the kernel, e.g. a DRM / GPU
-    # teardown): arm the deadline now, stop waiting after EXIT_SEC
-    if dying "$APP_PID"; then
-        if [ -z "$DYING_AT" ]; then
-            DYING_AT=$(now_s)
-            log "SP16_K612_APP_DYING: pid $APP_PID is exiting"
-            arm_deadline "the app is exiting"
-        elif [ $(( $(now_s) - DYING_AT )) -ge "$EXIT_SEC" ]; then
-            break
+ROLE=app
+while :; do
+    launch "$ROLE"
+    watch_proc
+    if [ "$ROLE" = app ]; then
+        # ---- 7. back to stock, or (contract 0.3) the 6.12 menu ----------------
+        if want_menu; then
+            log "SP16_K612_TO_MENU: '$QUIT_APP' quit: the 6.12 menu '$APP_ID', no restart"
+            ROLE=menu
+            continue
         fi
-    fi
-    if [ "$CONFIRMED" = 0 ] && [ $t -ge "$GOOD_SEC" ]; then
-        CONFIRMED=1
-        if sp16_write_atomic "$SESSION/k612.boots" 0; then
-            sync
-            log "SP16_K612_BOOTS_RESET: k612.boots = 0 after ${GOOD_SEC} s"
-        else
-            log "cannot write k612.boots"
+        [ -n "$MENU_ID" ] && log "no 6.12 menu: $GO_WHY"
+        NEXT=$(sp16_read_next "$NEXT_REQ")
+        [ -f "$NEXT_REQ" ] && log "the app asked for: $NEXT"
+        finish "$NEXT" "app exited (rc $APP_RC)"
+    else
+        if pick_in_place; then
+            log "SP16_K612_IN_PLACE: $APP_ID starts without a restart"
+            ROLE=app
+            continue
         fi
+        finish "$PICK" "$GO_WHY"
     fi
-    # the app's output is in RAM: keep it under 1 MiB (contract 7: logs capped)
-    if [ "$(wc -c < "$APP_LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
-        tail -n 2000 "$APP_LOG" > "$APP_LOG.tmp" 2>/dev/null && cat "$APP_LOG.tmp" > "$APP_LOG"
-        rm -f "$APP_LOG.tmp"
-    fi
-    sleep 1
 done
-t=$(( $(now_s) - T0 ))
-arm_deadline "the app is gone"
-reap_app; APP_RC=$?
-[ "$APP_STUCK" = 1 ] && APP_RC=stuck
-log "SP16_K612_APP_EXIT: rc $APP_RC after about ${t} s"
-# a crash right after the start is a failure that should show; a non-zero exit
-# after GOOD_SEC (the app ran) is only logged
-if [ "$APP_RC" != 0 ] && [ "$CONFIRMED" = 0 ] && [ "$t" -lt "$GOOD_SEC" ]; then
-    APP_FAILED=1
-    log "SP16_K612_APP_FAILED: rc $APP_RC within ${GOOD_SEC} s of the start"
-fi
-[ -s "$APP_LOG" ] && tail -n 20 "$APP_LOG" | sed 's/^/  app: /'
-
-# ---- 7. back to stock ------------------------------------------------------------
-NEXT=$(sp16_read_next "$NEXT_REQ")
-[ -f "$NEXT_REQ" ] && log "the app asked for: $NEXT"
-finish "$NEXT" "app exited (rc $APP_RC)"
