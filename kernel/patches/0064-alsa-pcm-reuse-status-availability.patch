@@ -1,0 +1,51 @@
+Subject: ALSA: pcm: derive status delay from the same availability sample
+
+STATUS and STATUS_EXT already compute availability under the stream
+lock after refreshing the hardware pointer. Use that value for delay
+instead of loading both cursors and doing wrap correction a second
+time. This also keeps delay consistent with the returned availability
+if a mapped control page is being updated.
+
+Leave the running check after the pointer refresh. The separate DELAY
+ioctl still samples availability after its own successful sync.
+
+---
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -1031,14 +1031,12 @@
+ }
+ 
+ static inline snd_pcm_uframes_t
+-snd_pcm_calc_delay(struct snd_pcm_substream *substream)
+-{
+-	snd_pcm_uframes_t delay;
++snd_pcm_calc_delay(struct snd_pcm_substream *substream, snd_pcm_uframes_t avail)
++{
++	snd_pcm_uframes_t delay = avail;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+-		delay = snd_pcm_playback_hw_avail(substream->runtime);
+-	else
+-		delay = snd_pcm_capture_avail(substream->runtime);
++		delay = substream->runtime->buffer_size - avail;
+ 	return delay + substream->runtime->delay;
+ }
+ 
+@@ -1108,7 +1106,7 @@
+ 	status->hw_ptr = runtime->status->hw_ptr;
+ 	status->avail = snd_pcm_avail(substream);
+ 	status->delay = snd_pcm_running(substream) ?
+-		snd_pcm_calc_delay(substream) : 0;
++		snd_pcm_calc_delay(substream, status->avail) : 0;
+ 	status->avail_max = runtime->avail_max;
+ 	status->overrange = runtime->overrange;
+ 	runtime->avail_max = 0;
+@@ -3080,7 +3078,7 @@
+ 	scoped_guard(pcm_stream_lock_irq, substream) {
+ 		err = do_pcm_hwsync(substream);
+ 		if (delay && !err)
+-			*delay = snd_pcm_calc_delay(substream);
++			*delay = snd_pcm_calc_delay(substream, snd_pcm_avail(substream));
+ 	}
+ 	snd_pcm_dma_buffer_sync(substream, SNDRV_DMA_SYNC_CPU);
+ 	atomic_dec(&runtime->buffer_accessing);
