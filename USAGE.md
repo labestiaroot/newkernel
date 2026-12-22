@@ -117,7 +117,7 @@ To keep zero proprietary blobs in git (`INV-FW-03`), [`kernel/build.sh`](kernel/
 - **Machine Driver (`imx-sp16`, `CONFIG_SND_SOC_IMX_SP16=y`):** Exposes two stock-compatible ALSA sound cards matching the stock codec register setup (`pioneer,stock-codec-setup`), with shared active-LOW `ADDA_xRST` (`GPIO4_IO30`) hogged `output-high` on `&gpio4`:
   - **`ak4458audio`** (`hw:ak4458audio,0`) — `SSI1 -> AK4458VN` (`DSP_B`, CPU `16x16` / codec `TDM256` `8x32`).
   - **`ak4452audio`** (`hw:ak4452audio,0`, `hw:ak4452audio,1`) — `SSI2 -> AK4452 #0 + AK5386VT` (clock provider) and `SSI3 -> AK4452 #1 + AK5386VT` (strictly clock consumer of `SSI2` via AUDMUX port 7 -> port 2).
-- **Open ALSA Devices by Card ID (Not Card Index):** Always open **`hw:ak4458audio,0`**, **`hw:ak4452audio,0`**, and **`hw:ak4452audio,1`** by card ID rather than hardcoded numeric card indices (`hw:0,0` / `hw:1,0`), since probe order can vary. Do not call `snd_pcm_link()`, and tear down Triple-SSI streams slave-first (`RED-09`: `pcmC1D1c -> pcmC1D1p -> pcmC1D0c -> pcmC1D0p -> pcmC0D0p`).
+- **Open ALSA Devices by Card ID (Not Card Index):** Always open **`hw:ak4458audio,0`**, **`hw:ak4452audio,0`**, and **`hw:ak4452audio,1`** by card ID rather than hardcoded numeric card indices (`hw:0,0` / `hw:1,0`), since probe order can vary. On `ak4452audio`, PCM 1 takes its clocks from PCM 0 and the kernel does not start them for it. Start PCM 0 first and keep it running while PCM 1 runs. Do not call `snd_pcm_link()`, and tear down Triple-SSI streams slave-first (`RED-09`: `pcmC1D1c -> pcmC1D1p -> pcmC1D0c -> pcmC1D0p -> pcmC0D0p`).
 
 ### 5.2 USB-A Host vs. USB-B Device Mapping
 
