@@ -10,7 +10,8 @@ TLB"). The main TLB has at most 512 entries, so beyond 512 pages the loop
 costs more flushes than there can be entries.
 
 Flush the whole address space above that size, and the whole TLB for kernel
-ranges. arm64 has the same limit since 2014, there against soft lockups.
+ranges. arm64 has had such a limit since 2014, against soft lockups. In 6.12
+it is 512 pages too.
 
 ---
 --- a/arch/arm/kernel/smp_tlb.c
