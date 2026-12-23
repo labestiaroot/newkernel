@@ -39,10 +39,10 @@ In GitHub Actions (see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 - [`test_djs_qemu.py`](test_djs_qemu.py) (7) — The DJS QEMU launcher with a simulated console.
 - [`test_djs_peripherals.py`](test_djs_peripherals.py) (69) — The DJS-1000 screen and touch strip as compiled, with the diagnostic tree and the wiring the SP-16 tree shares. Skipped unless the kernel headers (`SP16_WORK_DIR`) and `dtc` are available.
 - [`test_board_image.py`](test_board_image.py) (24) — The board images: what `tools/check-board-image.py` accepts and refuses, and the launcher refusing the other unit's image, on built and compiled device trees.
-- [`test_hw_check.py`](test_hw_check.py) (43) — The guided hardware check app: `run.sh` under `sh` and BusyBox ash on a fake `/sys` and `/proc` and with only the commands the image has, the refusals of `hw-check`, when its guided flow (compiled with fake sound calls) lets sound out, its `app.ini` and the panel frames of `initramfs/djs_panel.h`. Linux or WSL.
+- [`test_hw_check.py`](test_hw_check.py) (46) — The guided hardware check app: `run.sh` under `sh` and BusyBox ash on a fake `/sys` and `/proc` and with only the commands the image has, the refusals of `hw-check`, when its guided flow (compiled with fake sound calls) lets sound out, how it reads the pad words, its `app.ini` and the panel frames of `initramfs/djs_panel.h`. Linux or WSL.
 - The remaining `test_*.py` files hold audio route, board, kernel config, thermal and timer checks (43).
 
-**Total:** 587 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
+**Total:** 590 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
 
 ## Sandbox Isolation & Clean-Room Rules
 

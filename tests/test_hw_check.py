@@ -9,6 +9,7 @@ commands the image has, and run.sh runs with only those.
 """
 from __future__ import annotations
 
+import re
 import struct
 import tempfile
 import textwrap
@@ -438,6 +439,117 @@ FAKE_HW_CHECK = """
 # What a run leaves in its report folder.
 REPORT = ["dmesg-end.txt", "dmesg-start.txt", "interrupts-end.txt", "network.txt", "report.txt",
           "system.txt", "usb.txt"]
+
+
+# One panel reply per "offset value" argument pair: every word is zero but that one.
+# Each reply goes through the controls step and through a question.
+PADS_C = r"""
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static time_t virtual_time;
+
+static int fake_clock_gettime(clockid_t clock, struct timespec *ts)
+{
+    (void)clock;
+    ts->tv_sec = virtual_time;
+    ts->tv_nsec = 0;
+    return 0;
+}
+
+/* Every pause is a whole second, so the two minute step is soon over. */
+static int fake_nanosleep(const struct timespec *wait, struct timespec *left)
+{
+    (void)wait;
+    (void)left;
+    virtual_time++;
+    return 0;
+}
+
+#define clock_gettime(clock, ts) fake_clock_gettime(clock, ts)
+#define nanosleep(wait, left) fake_nanosleep(wait, left)
+#define main hw_check_main
+#include "hw-check.c"
+#undef main
+
+int main(int argc, char **argv)
+{
+    unsigned int offset, value;
+    int i;
+
+    panel.good = 1;
+    panel.running = 1;
+    for (i = 1; i + 1 < argc; i += 2) {
+        offset = (unsigned int)atoi(argv[i]);
+        value = (unsigned int)atoi(argv[i + 1]);
+        memset(panel.reply, 0, sizeof(panel.reply));
+        panel.reply[offset] = value & 0xff;
+        panel.reply[offset + 1] = value >> 8;
+        printf("CASE\n");
+        check_controls();
+        ask("Which?");
+    }
+    return 0;
+}
+"""
+
+PADS = 16
+# The panel reply's little-endian pad words, one for each pad in each block.
+HIT_FORCE = 0x16
+HOLD = 0x36
+
+
+class TestHwCheckPads(unittest.TestCase):
+    """How the real program reads the DJS-1000's pad words."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        root = Path(temp.name)
+        source = root / "pads.c"
+        source.write_text(PADS_C, encoding="ascii", newline="\n")
+        cls.binary = posix(root) + "/pads"
+        built = POSIX.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                           "-I", posix(APP), posix(source), "-o", cls.binary, "-lm", "-lpthread"])
+        if built.returncode:
+            raise AssertionError(built.stdout + built.stderr)
+
+    def read(self, words: list[tuple[int, int]]) -> list[tuple[list[tuple[int, bool]], str]]:
+        """Each reply's (force, held) for every pad, and the answer it gave."""
+        proc = POSIX.run(["timeout", "60", self.binary, *(str(part) for word in words for part in word)])
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr)
+        found = []
+        for case in proc.stdout.split("CASE\n")[1:]:
+            pads = re.findall(r"^pad (\d+): force up to (\d+)(, never held)?$", case, re.M)
+            self.assertEqual([int(n) for n, _force, _never in pads], list(range(PADS)), case)
+            answer = re.search(r"^Which\? (.+)$", case, re.M)
+            self.assertIsNotNone(answer, case)
+            found.append(([(int(force), not never) for _n, force, never in pads], answer[1]))
+        self.assertEqual(len(found), len(words))
+        return found
+
+    def test_a_pad_is_held_by_its_own_hold_word_above_59(self) -> None:
+        for value, held in ((59, False), (60, True), (0x100, True)):
+            cases = self.read([(HOLD + 2 * n, value) for n in range(PADS)])
+            for n, (pads, _answer) in enumerate(cases):
+                with self.subTest(pad=n, value=value):
+                    self.assertEqual(pads, [(0, held and other == n) for other in range(PADS)])
+
+    def test_a_hit_force_word_is_its_pads_force_and_not_a_hold(self) -> None:
+        cases = self.read([(HIT_FORCE + 2 * n, 1000 + n) for n in range(PADS)])
+        for n, (pads, answer) in enumerate(cases):
+            with self.subTest(pad=n):
+                self.assertEqual(pads, [(1000 + n if other == n else 0, False) for other in range(PADS)])
+                self.assertEqual(answer, "no answer")
+
+    def test_only_a_held_pad_0_or_1_answers_yes_or_no(self) -> None:
+        cases = self.read([(HOLD + 2 * n, 200) for n in range(PADS)])
+        self.assertEqual([answer for _pads, answer in cases], ["yes", "no"] + ["no answer"] * (PADS - 2))
 
 
 class Unit:
