@@ -1,0 +1,25 @@
+Subject: mm: compaction: do not work ahead without huge pages
+
+kcompactd wakes twice a second. When most free memory is in pieces smaller than
+a huge page, it compacts memory ahead of time. That helps to give out huge pages
+quickly. A kernel without huge pages has no use for it. With small page blocks
+its goal is out of reach, too, so it would search again and again.
+
+Leave it off in such a kernel. Compaction for a request that needs it still
+works, and /proc/sys/vm/compaction_proactiveness still switches this on.
+
+---
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -1921,8 +1921,11 @@
+  * Tunable for proactive compaction. It determines how
+  * aggressively the kernel should compact memory in the
+  * background. It takes values in the range [0, 100].
++ * It aims at free huge pages, so it is off without them.
+  */
+-static unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
++static unsigned int __read_mostly sysctl_compaction_proactiveness =
++	IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) ||
++	IS_ENABLED(CONFIG_HUGETLB_PAGE) ? 20 : 0;
+ static int sysctl_extfrag_threshold = 500;
+ static int __read_mostly sysctl_compact_memory;
