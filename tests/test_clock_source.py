@@ -112,7 +112,8 @@ class TestClockSourceFallback(unittest.TestCase):
                 cut(driver, "#define GT_COUNTER0", "GENMASK(15, 8)\n")
                 + cut(kstrtox, "int kstrtobool(const char *s, bool *res)", "\n}\n")
                 + cut(driver, "static bool gt_wanted", 'early_param("arm_global_timer", gt_param);\n')
-                + cut(driver, "static int __init gt_clocksource_init(void)", "\n}\n"),
+                + "".join(cut(driver, f"static int __init {name}(", "\n}\n") for name in
+                          ("gt_start_counter", "gt_clocksource_init", "global_timer_of_register")),
                 encoding="utf-8")
             run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-macros", f"-I{box}",
                  str(REPO_ROOT / "tests" / "clock-fallback.c"), "-o", "check"], box)
