@@ -89,3 +89,4 @@
 
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
+0107-net-fec-sync-only-what-the-controller-can-write.patch
