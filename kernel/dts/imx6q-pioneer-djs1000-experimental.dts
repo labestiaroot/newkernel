@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Pioneer DJ DJS-1000: EXPERIMENTAL SKELETON, NOT BOOTABLE, DISABLED BY DEFAULT.
+ *
+ * Built only with SP16_BOARD=djs1000-experimental (see docs/DJS-1000.md,
+ * "Experimental build", and docs/MIN-CONFIG.md). The 6.12 launcher still refuses BOOTMENU_UNIT=djs1000
+ * (INV-NK-05 / CTRL-HW-08); this file does not change that.
+ *
+ * Rule for this file: only facts marked CONFIRMED in docs/DJS-1000.md, and no
+ * board-level device until the DJS-1000 GPL board file and a capture-kit run
+ * have been reviewed. In particular:
+ *   - NO SP-16 GPIO hogs, pin settings, power-off pin, filter DAC, codec
+ *     links, PMIC node, LVDS panel timing or USB-B controller. Every SP-16
+ *     pin fact is treated as not valid here.
+ *   - NO "pioneer,*" properties: the SP-16 kernel patches key their board
+ *     behaviour on those properties and on "pioneer,toraiz-sp16", so none of
+ *     it applies to this tree.
+ *   - NO memory node: the DJS-1000 RAM size is ASSUMED, not confirmed (the
+ *     capture kit's system.txt has /proc/meminfo and /proc/iomem). Without
+ *     it this kernel is not expected to boot (not run anywhere, QEMU
+ *     included). A memory node alone would not make it a DJS-1000 kernel:
+ *     see docs/DJS-1000.md.
+ *
+ * CONFIRMED and used here: the SoC is an i.MX6 Quad (same stock imx kernel
+ * build as the SP-16).
+ */
+/dts-v1/;
+
+#include "imx6q.dtsi"
+
+/ {
+	model = "Pioneer DJ DJS-1000 (EXPERIMENTAL skeleton, not bootable)";
+	compatible = "pioneer,djs1000-experimental", "fsl,imx6q";
+
+	chosen {
+		/* no stdout-path: the UART pins on the DJS-1000 are not confirmed */
+	};
+};
+
+/*
+ * SoC blocks that imx6q.dtsi enables by default and that power up the PU
+ * domain or drive display hardware. On the SP-16 the PU domain needed board
+ * handling (VDDPU brown-out, stock gating); on the DJS-1000 that is unknown.
+ * Off until reviewed.
+ */
+&gpu_3d { status = "disabled"; };
+&gpu_2d { status = "disabled"; };
+&gpu_vg { status = "disabled"; };
+&vpu { status = "disabled"; };
+&ipu1 { status = "disabled"; };
+&ipu2 { status = "disabled"; };

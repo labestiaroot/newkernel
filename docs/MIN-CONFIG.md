@@ -20,6 +20,8 @@ The steps with `min`:
 
 Any other `SP16_KCONFIG` value stops the build before it writes anything.
 
+`SP16_BOARD=djs1000-experimental` (with `SP16_KCONFIG=min` and an opt-in phrase) builds an EXPERIMENTAL, not bootable DJS-1000 skeleton from the same trimmed base: see [DJS-1000.md](./DJS-1000.md#experimental-build-opt-in-not-bootable). The default board is `sp16`, unchanged.
+
 ## Checking driver coverage
 
 `tools/sp16-dt-driver-check.py` maps every enabled DT node to the Kconfig symbol that builds its driver. It finds the source files that name the node's `compatible`, then follows the Makefiles, including composite objects. It then compares two or more configs:
