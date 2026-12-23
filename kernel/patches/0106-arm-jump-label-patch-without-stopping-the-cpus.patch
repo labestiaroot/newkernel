@@ -9,8 +9,14 @@ that asks for receive timestamps does it too.
 ARMv7 guarantees that a CPU in ARM state runs either the old or the new
 instruction while a B or a NOP is replaced by the other (DDI 0406,
 "Concurrent modification and execution of instructions"). Write each place
-as arm64 does, then interrupt the other CPUs once per key, so that all of
-them use the new code when the caller goes on.
+as arm64 does, then interrupt every CPU once per key. Each one clears its
+branch predictor, which may have learned the old branch again from an
+instruction that was already on its way. After that all of them use the new
+code.
+
+Stopping the CPUs also waited until each of them could switch tasks. An
+interrupt does not. No caller in this tree needs that, and arm64 and x86 do
+not give it either.
 
 The guarantee covers the NOP instruction, not "mov r0, r0", which this code
 wrote so far. Thumb-2 kernels keep the old way.
@@ -35,13 +41,15 @@ wrote so far. Thumb-2 kernels keep the old way.
  	asm goto("1:\n\t"
 --- a/arch/arm/kernel/jump_label.c
 +++ b/arch/arm/kernel/jump_label.c
-@@ -1,9 +1,38 @@
+@@ -1,9 +1,45 @@
  // SPDX-License-Identifier: GPL-2.0
  #include <linux/kernel.h>
  #include <linux/jump_label.h>
 +#include <linux/smp.h>
++#include <asm/barrier.h>
  #include <asm/patch.h>
  #include <asm/insn.h>
++#include <asm/tlbflush.h>
  
 +#ifdef HAVE_JUMP_LABEL_BATCH
 +/* NOP itself: "mov r0, r0" must not be replaced while another CPU runs it. */
@@ -64,17 +72,22 @@ wrote so far. Thumb-2 kernels keep the old way.
 +	return true;
 +}
 +
++static void use_new_code(void *unused)
++{
++	local_flush_bp_all();
++	isb();
++}
++
 +void arch_jump_label_transform_apply(void)
 +{
-+	/* An interrupt makes the other CPUs fetch the new instructions. */
 +	if (!early_boot_irqs_disabled)
-+		kick_all_cpus_sync();
++		on_each_cpu(use_new_code, NULL, 1);
 +}
 +#else
  static void __arch_jump_label_transform(struct jump_entry *entry,
  					enum jump_label_type type,
  					bool is_static)
-@@ -28,3 +57,4 @@
+@@ -28,3 +64,4 @@
  	/* Early parameters can change keys before normal fixmaps exist. */
  	__arch_jump_label_transform(entry, type, early_boot_irqs_disabled);
  }
