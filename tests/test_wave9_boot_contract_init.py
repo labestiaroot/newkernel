@@ -167,6 +167,127 @@ def run_bounded(argv: list[str], env: dict[str, str], timeout: int = RUN_TIMEOUT
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 
+# PID 1 from stage3_init.c with every call that reaches the system replaced.
+# Each step is printed as an EV line. SHIM_DIR holds the files it reads.
+PID1_HARNESS_C = r"""
+#define main stage3_main
+#include "stage3_init.c"
+#undef main
+#include <stdarg.h>
+#include <stdlib.h>
+
+int __real_open(const char *path, int flags, ...);
+FILE *__real_fopen(const char *path, const char *mode);
+
+static const char *shim(const char *name)
+{
+    static char path[512];
+
+    snprintf(path, sizeof(path), "%s/%s", getenv("SHIM_DIR"), name);
+    return path;
+}
+
+static void event(const char *what)
+{
+    printf("EV %s\n", what);
+    fflush(stdout);
+}
+
+int __wrap_open(const char *path, int flags, ...)
+{
+    if (strcmp(path, "/sys/firmware/devicetree/base/compatible") == 0)
+        return __real_open(shim("compatible"), flags);
+    if (strcmp(path, "/proc/cmdline") == 0)
+        return __real_open(shim("cmdline"), flags);
+    if (strcmp(path, "/proc/mounts") == 0)
+        return __real_open(shim("mounts"), flags);
+    if (strcmp(path, "/sys/devices/system/cpu/online") == 0)
+        return __real_open(shim("cpus"), flags);
+    if (strcmp(path, "/dev/spidev0.1") == 0)
+        event("panel");
+    else if (strcmp(path, "/dev/fb0") == 0)
+        event("paint");
+    errno = ENOENT;
+    return -1;
+}
+
+FILE *__wrap_fopen(const char *path, const char *mode)
+{
+    static unsigned int reads;
+    FILE *file;
+
+    if (strcmp(path, "/proc/interrupts") != 0)
+        return NULL;
+    file = __real_fopen(shim("interrupts"), "w");
+    fprintf(file, " 29: %u 1 1 1 GIC-0 29 Level twd\n", ++reads);
+    fclose(file);
+    return __real_fopen(shim("interrupts"), mode);
+}
+
+int __wrap_sysinfo(struct sysinfo *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->totalram = 1000;
+    info->mem_unit = 1U << 20;
+    return 0;
+}
+
+int __wrap_mount(const char *s, const char *t, const char *f, unsigned long n, const void *d)
+{
+    (void)s; (void)t; (void)f; (void)n; (void)d;
+    return 0;
+}
+
+int __wrap_mkdir(const char *path, mode_t mode)
+{
+    (void)path; (void)mode;
+    return 0;
+}
+
+int __wrap_access(const char *path, int mode)
+{
+    (void)path; (void)mode;
+    return 0;
+}
+
+pid_t __wrap_fork(void)
+{
+    event("keeper");
+    return 100;
+}
+
+int __wrap_execv(const char *path, char *const argv[])
+{
+    printf("EV exec %s %s\n", path, argv[1]);
+    exit(0);
+}
+
+int __wrap_pause(void)
+{
+    event("parked");
+    exit(0);
+}
+
+int __wrap_reboot(int how)
+{
+    (void)how;
+    event("reboot");
+    exit(0);
+}
+
+void __wrap_sync(void)
+{
+}
+
+int main(void)
+{
+    return run_pid1_init();
+}
+"""
+PID1_WRAPPED = ("open", "fopen", "sysinfo", "mount", "mkdir", "access", "fork", "execv", "pause",
+                "reboot", "sync")
+
+
 # ---------------------------------------------------------------------------
 # stage3_init
 # ---------------------------------------------------------------------------
@@ -220,6 +341,49 @@ class TestWave9Stage3Init(unittest.TestCase):
             )
             self.assertEqual(proc2.returncode, 1, msg=_combined(proc2))
             self.assertIn("SP16_ZERO_FLASH_VIOLATION", proc2.stdout)
+
+    def test_stage3_init_pid1_starts_apps_on_both_units(self) -> None:
+        djs, sp16 = "pioneer,djs1000", "pioneer,toraiz-sp16"
+        app, dev = "sp16_app=demo", "sp16_app=demo sp16_dev=ssh"
+        run = "exec /bin/sh /etc/sp16-init.sh"
+        good, two_cores = "0-3\n", "0-1\n"
+        flash = "/dev/mtdblock5 /mnt/flash jffs2 rw 0 0\n"
+        cases = (
+            # board, command line, cores, mounts, steps in order
+            (sp16, app, good, "", ["keeper", run]),
+            (sp16, dev, good, "", ["keeper", "paint", run]),
+            (sp16, "", good, "", ["paint", run]),
+            (djs, app, good, "", ["DJS_BRINGUP_OK", "keeper", run]),
+            (djs, dev, good, "", ["DJS_BRINGUP_OK", "keeper", "paint", run]),
+            (djs, app, two_cores, "", ["DJS_BRINGUP_FAIL", "panel", "parked"]),
+            (djs, dev, two_cores, "", ["DJS_BRINGUP_FAIL", "panel", "parked"]),
+            (djs, "", good, "", ["DJS_BRINGUP_OK", "panel", "parked"]),
+            (djs, "", two_cores, "", ["DJS_BRINGUP_FAIL", "panel", "parked"]),
+            (djs, app, good, flash, ["panel", "parked"]),
+            (djs, app + " sp16_qemu_smoke=1", good, "", ["DJS_BRINGUP_OK", "paint", "reboot"]),
+        )
+        with robust_tempdir() as sandbox:
+            source, binary = sandbox / "pid1.c", sandbox / "pid1"
+            source.write_text(PID1_HARNESS_C, encoding="ascii", newline="\n")
+            comp = POSIX.run(
+                ["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{POSIX.to_posix(INITRAMFS_DIR)}",
+                 POSIX.to_posix(source), POSIX.to_posix(FB_POSTCODE_SRC),
+                 "-Wl," + ",".join(f"--wrap={name}" for name in PID1_WRAPPED),
+                 "-o", POSIX.to_posix(binary)],
+                cwd=sandbox,
+            )
+            self.assertEqual(comp.returncode, 0, msg=_combined(comp))
+            for board, cmdline, cpus, mounts, steps in cases:
+                with self.subTest(board=board, cmdline=cmdline, cpus=cpus.strip(), mounts=mounts):
+                    for name, content in (("compatible", board + "\0fsl,imx6q\0"), ("cmdline", cmdline + "\n"),
+                                          ("cpus", cpus), ("mounts", mounts)):
+                        (sandbox / name).write_bytes(content.encode())
+                    proc = POSIX.run(["env", f"SHIM_DIR={POSIX.to_posix(sandbox)}", "timeout", "20",
+                                      POSIX.to_posix(binary)], cwd=sandbox)
+                    self.assertEqual(proc.returncode, 0, msg=_combined(proc))
+                    seen = [line.removeprefix("EV ") for line in proc.stdout.splitlines()
+                            if line.startswith(("EV ", "DJS_BRINGUP_"))]
+                    self.assertEqual(seen, steps, msg=_combined(proc))
 
     def test_stage3_init_check_cmdline(self) -> None:
         with robust_tempdir() as sandbox:

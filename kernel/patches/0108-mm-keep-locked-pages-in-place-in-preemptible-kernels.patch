@@ -1,0 +1,24 @@
+Subject: mm: keep locked pages in place in preemptible kernels
+
+To make room for large blocks, the kernel moves pages to other addresses. It
+also moves pages that a program has locked in memory. A thread that touches
+such a page while it is on its way waits until an ordinary task has moved up
+to 32 pages. That can be a real-time audio thread with locked memory, and the
+task that moves the pages may itself wait for a CPU.
+
+PREEMPT_RT kernels leave locked pages where they are for this reason. Do the
+same with PREEMPT. Large blocks can then be harder to find.
+/proc/sys/vm/compact_unevictable_allowed still changes it at run time.
+
+---
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -691,7 +691,7 @@
+ config COMPACT_UNEVICTABLE_DEFAULT
+ 	int
+ 	depends on COMPACTION
+-	default 0 if PREEMPT_RT
++	default 0 if PREEMPT_RT || PREEMPT
+ 	default 1
+ 
+ #

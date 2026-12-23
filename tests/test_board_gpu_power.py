@@ -283,6 +283,9 @@ class TestGpuPowerDts(unittest.TestCase):
             dec = run(["dtc", "-I", "dtb", "-O", "dts", "-q", str(dtb)])
             self.assertEqual(dec.returncode, 0, msg=dec.stderr)
             tree = dec.stdout
+        cpu0 = extract_block(extract_block(tree, "cpus {"), "cpu@0 {")
+        self.assertRegex(cpu0, r"(?m)^\s*operating-points = <0x")
+        self.assertIn("fsl,soc-operating-points = <", cpu0)
         pgc = extract_block(extract_block(tree, "gpc@20dc000 {"), "pgc {")
         pd1 = extract_block(pgc, "power-domain@1 {")
         self.assertIn("pioneer,stock-gating;", pd1)

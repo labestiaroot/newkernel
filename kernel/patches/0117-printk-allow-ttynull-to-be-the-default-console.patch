@@ -1,0 +1,57 @@
+Subject: printk: allow ttynull to be the default console
+
+Without a console= option or stdout-path, the kernel uses the first console
+that registers. That is the virtual terminal, or without it a serial port,
+connected or not. Each message then keeps interrupts off until it has been
+drawn or sent.
+
+This is mainline commit 2f1f7787b6b8 ("printk: Add an option to allow ttynull
+to be a default console device") by Adam Simonelli, in Linux since 2025. ttynull
+has no write function, so printk() skips it. /dev/console still works and
+discards what is written to it. A console named on the command line or in the
+device tree wins.
+
+One difference: mainline allows the option only without CONFIG_VT_CONSOLE.
+Here both can be on, so that console=tty0 keeps working.
+
+---
+--- a/drivers/tty/Kconfig
++++ b/drivers/tty/Kconfig
+@@ -384,7 +384,23 @@
+ 
+ 	  In order to use this driver, you should redirect the console to this
+ 	  TTY, or boot the kernel with console=ttynull.
++
++	  If unsure, say N.
++
++config NULL_TTY_DEFAULT_CONSOLE
++	bool "Support for console on ttynull"
++	depends on NULL_TTY=y
++	help
++	  Say Y here if you want the NULL TTY to be used as a /dev/console
++	  device by default.
+ 
++	  For example, it might be useful to prevent the kernel from writing
++	  the system log to a virtual terminal that no screen shows, or to a
++	  random device connected to the serial port.
++
++	  Another console driver still might get preferred via the command
++	  line, SPCR, or the device tree.
++
+ 	  If unsure, say N.
+ 
+ config VCC
+--- a/kernel/printk/printk.c
++++ b/kernel/printk/printk.c
+@@ -4322,6 +4322,11 @@
+ 	initcall_t call;
+ 	initcall_entry_t *ce;
+ 
++#ifdef CONFIG_NULL_TTY_DEFAULT_CONSOLE
++	if (!console_set_on_cmdline)
++		add_preferred_console("ttynull", 0, NULL);
++#endif
++
+ 	/* Setup the default TTY line discipline. */
+ 	n_tty_init();
+ 

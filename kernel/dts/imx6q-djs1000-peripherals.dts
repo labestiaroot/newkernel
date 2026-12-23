@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * DJS-1000 with the screen, touch strip, audio, Ethernet, USB and MIDI enabled.
+ * Apps start on this tree. The diagnostic tree keeps them off, so boot that
+ * one first on a new unit.
+ *
+ * Wiring from Pioneer's GPL 3.0.101 board file and drivers.
+ */
+
+#include "imx6q-djs1000.dts"
+#include "imx6q-pioneer-cwx4352.dtsi"
+#include "imx6q-pioneer-audio.dtsi"
+#include "imx6q-pioneer-midi.dtsi"
+
+/*
+ * FEC faces a switch, not a PHY. Its side of the link is fixed, so the carrier
+ * stays up with the LAN cable out. The MAC address comes from the launcher.
+ */
+&fec {
+	assigned-clocks = <&clks IMX6QDL_CLK_ENET_REF>;
+	assigned-clock-rates = <50000000>;
+	status = "okay";
+
+	fixed-link {
+		speed = <100>;
+		full-duplex;
+	};
+};
+
+/* Nothing else releases the switch from reset in this kernel. */
+&gpio2 {
+	ethernet-switch-reset-hog {
+		gpio-hog;
+		gpios = <14 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "ENET_xRST";
+	};
+};
+
+/* USB-A is H1 behind its own power switch, not the SP-16's. */
+/ {
+	reg_usb_a_vbus: regulator-usb-a-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-a-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio1 0 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+/* The switch's fault line stays a plain input, as on the SP-16. */
+&usbh1 {
+	vbus-supply = <&reg_usb_a_vbus>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_djs_usb_a>;
+	disable-over-current;
+	status = "okay";
+};
+
+/*
+ * USB-B faces the computer through a USB2512B hub, with the OTG controller on
+ * port 1 and the LAN bridge on port 2. The hub stays hidden until it has been
+ * configured over I2C. Its port 1 power output feeds the OTG VBUS sense.
+ */
+&i2c2 {
+	status = "okay";
+
+	usb-hub@2c {
+		compatible = "microchip,usb2512b";
+		reg = <0x2c>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pinctrl_djs_usb_hub>;
+		reset-gpios = <&gpio4 16 GPIO_ACTIVE_LOW>;
+		self-powered;
+		individual-port-switching;
+		non-removable-ports = <1 2>;
+	};
+};
+
+&usbotg {
+	status = "okay";
+};
+
+&iomuxc {
+	pinctrl_djs_usb_a: djsusbagrp {
+		fsl,pins = <
+			MX6QDL_PAD_GPIO_0__GPIO1_IO00		0x1b0b0
+			MX6QDL_PAD_GPIO_3__GPIO1_IO03		0x1b0b0
+		>;
+	};
+
+	pinctrl_djs_usb_hub: djsusbhubgrp {
+		fsl,pins = <
+			MX6QDL_PAD_DI0_DISP_CLK__GPIO4_IO16	0x1b0b0
+		>;
+	};
+};
+
+/* The two stock cards' second one, hw:ak4452audio. MasterOut is PCM 1. */
+/ {
+	sound-ak4452 {
+		compatible = "pioneer,djs1000-io-audio";
+		model = "ak4452audio";
+		ssi-controller = <&ssi2>, <&ssi3>;
+		audio-codec = <&ak4452_a>, <&ak4452_b>;
+		audio-adc = <&ak5386_in>;
+	};
+};
+
+/*
+ * Stock declares 22.5792 MHz here, half the SP-16's rate, and divides by half
+ * as much (PM=3), for the same 44.1 kHz.
+ */
+&anaclk1 {
+	clock-frequency = <22579200>;
+};
+
+&ak4452_b {
+	sound-name-prefix = "Master";
+};
+
+&ssi2 {
+	assigned-clocks = <&clks IMX6QDL_CLK_SSI2>;
+	assigned-clock-rates = <22579200>;
+};
+
+&ssi3 {
+	assigned-clocks = <&clks IMX6QDL_CLK_SSI3>;
+	assigned-clock-rates = <22579200>;
+};
+
+/*
+ * A constant-current LED driver sits between PWM2 and the panel. These lines
+ * select stock's duty mode, where PWM alone sets the brightness.
+ */
+&pwm_backlight {
+	pwms = <&pwm2 0 3030303 0>;
+	enable-gpios = <&gpio1 16 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_backlight>;
+};
+
+/*
+ * AD7147 touch strip on native SS0, as stock. PIO, as for the panel. Userspace
+ * drives its power line, GPIO4_IO25.
+ */
+&ecspi3 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_ecspi3 &pinctrl_ecspi3_cs>;
+	status = "okay";
+};
+
+&gpio2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_backlight_iset>;
+
+	backlight-iset-hog {
+		gpio-hog;
+		gpios = <11 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "BL_ISET3";
+	};
+
+	backlight-iset-low-hog {
+		gpio-hog;
+		gpios = <9 GPIO_ACTIVE_HIGH>, <10 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "BL_ISET1_2";
+	};
+};
+
+/*
+ * OUTPUT 2 has a mute and a source switch of its own. Nothing else sets them,
+ * and at power-on it carries INPUT THRU. Start it on MASTER, unmuted, then
+ * release both lines to the application, as for the SP-16's switchable lines.
+ * To change the source without a click: mute, switch, unmute.
+ */
+&gpio4 {
+	pinctrl-0 = <&pinctrl_adda_rst_hog &pinctrl_out2_mute>;
+	gpio-line-names =
+		"", "", "", "", "", "", "", "", "", "",			/*  0..9  */
+		"", "", "", "", "", "", "", "", "", "",			/* 10..19 */
+		"", "", "", "", "", "", "", "", "", "",			/* 20..29 */
+		"", "OUT2_MUTE";					/* 30..31 */
+
+	/* GPIO4_IO31: 1 = muted. */
+	out2-mute-init {
+		gpio-hog;
+		gpios = <31 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "OUT2_MUTE";
+		pioneer,release-after-init;
+	};
+};
+
+/* gpio5 already takes a pinctrl state for the updater MCU select. */
+&gpio5 {
+	pinctrl-0 = <&pinctrl_ucom1_cs_hog &pinctrl_backlight_divon
+		     &pinctrl_input_limiter &pinctrl_out2_sel>;
+	gpio-line-names =
+		"", "", "", "", "",					/*  0..4  */
+		"OUT2_SEL", "LMT_xOFF_ON", "", "", "",			/*  5..9  */
+		"", "", "", "", "", "", "", "", "", "",			/* 10..19 */
+		"", "", "", "", "", "", "", "", "", "",			/* 20..29 */
+		"", "";							/* 30..31 */
+
+	/* GPIO5_IO05: 1 = MASTER, 0 = INPUT THRU. The SP-16's filter select. */
+	out2-sel-init {
+		gpio-hog;
+		gpios = <5 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "OUT2_SEL";
+		pioneer,release-after-init;
+	};
+
+	backlight-divon-hog {
+		gpio-hog;
+		gpios = <16 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "BL_DIVON";
+	};
+};
+
+&iomuxc {
+	pinctrl_input_limiter: inputlimitergrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06	0x130b0
+		>;
+	};
+
+	/* Pulled to the boot level in case a line ever becomes an input. */
+	pinctrl_out2_mute: out2mutegrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT10__GPIO4_IO31	0x130b0
+		>;
+	};
+
+	pinctrl_out2_sel: out2selgrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05	0x1b0b0
+		>;
+	};
+
+	pinctrl_ecspi3_cs: ecspi3csgrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT3__ECSPI3_SS0	0x100b1
+		>;
+	};
+
+	pinctrl_backlight: backlightgrp {
+		fsl,pins = <
+			MX6QDL_PAD_SD1_DAT0__GPIO1_IO16		0x1b0b0
+		>;
+	};
+
+	pinctrl_backlight_iset: backlightisetgrp {
+		fsl,pins = <
+			MX6QDL_PAD_SD4_DAT1__GPIO2_IO09		0x1b0b0
+			MX6QDL_PAD_SD4_DAT2__GPIO2_IO10		0x1b0b0
+			MX6QDL_PAD_SD4_DAT3__GPIO2_IO11		0x1b0b0
+		>;
+	};
+
+	pinctrl_backlight_divon: backlightdivongrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT22__GPIO5_IO16	0x1b0b0
+		>;
+	};
+};
+
+/* Audio runs from anaclk1 through a bypassed PLL4, as on the SP-16. */
+&clks {
+	assigned-clocks = <&clks IMX6QDL_PLL4_BYPASS_SRC>,
+			  <&clks IMX6QDL_PLL4_BYPASS>,
+			  <&clks IMX6QDL_CLK_SSI2_SEL>,
+			  <&clks IMX6QDL_CLK_SSI3_SEL>,
+			  <&clks IMX6QDL_CLK_LDB_DI0_SEL>;
+	assigned-clock-parents = <&clks IMX6QDL_CLK_LVDS1_IN>,
+				 <&clks IMX6QDL_PLL4_BYPASS_SRC>,
+				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
+				 <&clks IMX6QDL_CLK_PLL4_AUDIO_DIV>,
+				 <&clks IMX6QDL_CLK_PLL5_VIDEO_DIV>;
+};
+
+&ipu1 {
+	status = "okay";
+};

@@ -207,7 +207,7 @@ jobs:
                       return
 
               stock_re = re.compile(r"^(stock-kbuild/|loader/|stub/|bootmenu-app/|\.github/workflows/ci\.yml|VERSION)")
-              kernel_re = re.compile(r"^(kernel/|initramfs/|bootmenu-app/|tests/qemu-smoke\.sh|\.github/workflows/ci\.yml|VERSION)")
+              kernel_re = re.compile(r"^(kernel/|stock-kbuild/(check_djs_layout|extract_symvers|qemu_djs)\.py$|stock-kbuild/upstream-ref\.lock\.json$|tools/check-board-image\.py$|initramfs/|bootmenu-app/|tests/qemu-smoke\.sh|\.github/workflows/ci\.yml|VERSION)")
               san_re = re.compile(r"^(loader/|stub/|initramfs/|\.github/workflows/ci\.yml)")
               san_suffixes = (".c", ".h", "Makefile")
 
@@ -321,16 +321,18 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi device-tree-compiler
+          sudo apt-get install -y --no-install-recommends busybox-static gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi libc6-dev-armel-cross gcc-arm-linux-gnueabihf libc6-dev-armhf-cross device-tree-compiler
       - name: Build Stage 2-5 diagnostic and RT host tools
         run: |
           make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
+          make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- clean all
+          make -C bootmenu-app/hw-check CROSS_COMPILE=arm-linux-gnueabihf- clean all
           [ -x work/build-diag/sp16-fb-postcode ]
           [ -x work/build-diag/sp16-ramoops-probe ]
           [ -x work/build-diag/sp16-rt-tune ]
-          [ -z "$(git status --short initramfs/)" ]
+          [ -z "$(git status --short initramfs/ bootmenu-app/)" ]
       - name: Run test suite
         run: sh tests/run-all.sh
 
@@ -374,6 +376,10 @@ jobs:
           "${{ matrix.compiler }}" $SAN_CFLAGS -Iinitramfs \
             initramfs/stage3_init.c initramfs/fb_postcode/fb_postcode.c \
             -o "$SAN_DIR/stage3_init"
+          "${{ matrix.compiler }}" $SAN_CFLAGS bootmenu-app/panel-mute/panel-mute.c \
+            -o "$SAN_DIR/panel-mute"
+          "${{ matrix.compiler }}" $SAN_CFLAGS bootmenu-app/hw-check/hw-check.c \
+            -o "$SAN_DIR/hw-check" -lm -lpthread
 
           "$SAN_DIR/sp16-fb-postcode" --help >/dev/null 2>&1
           "$SAN_DIR/sp16-ramoops-probe" --help >/dev/null 2>&1
@@ -523,12 +529,26 @@ jobs:
         run: |
           mkdir -p "$CCACHE_DIR"
           ccache -z
-          WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
-          [ -s out/zImage-sp16-dtb ]
+          export SP16_WORK_DIR="$CCACHE_BASEDIR"
+          CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
+          # Only this job has the kernel source, so a skip here is a missing check.
+          PYTHONPATH=tests python3 -m unittest -v \
+            test_board_gpu_power \
+            test_board_hw_pins \
+            test_board_image \
+            test_config_dynticks \
+            test_config_min \
+            test_djs_peripherals \
+            > "$CCACHE_BASEDIR/source-tests.log" 2>&1 || { cat "$CCACHE_BASEDIR/source-tests.log"; exit 1; }
+          cat "$CCACHE_BASEDIR/source-tests.log"
+          if grep -q '^OK (.*skipped=' "$CCACHE_BASEDIR/source-tests.log"; then
+            echo "::error::a kernel source test was skipped"
+            exit 1
+          fi
           [ -s out/imx6q-toraiz-sp16.dtb ]
-          zimage_size=$(wc -c < out/zImage-sp16-dtb)
-          echo "out/zImage-sp16-dtb size: ${zimage_size} bytes (max: 16777216)"
-          [ "$zimage_size" -le 16777216 ]
+          [ -s out/imx6q-djs1000.dtb ]
+          [ -s out/imx6q-djs1000-peripherals.dtb ]
+          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb out/zImage-djs1000-peripherals-dtb
           ls -lh out/
           ccache -s
           {
@@ -537,6 +557,14 @@ jobs:
             ccache -s
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure DJS kernel footprint
+        run: |
+          python3 stock-kbuild/check_djs_layout.py --measure-build "$CCACHE_BASEDIR/build-kernel-6.12"
+          python3 stock-kbuild/check_djs_layout.py --measure-build "$CCACHE_BASEDIR/build-kernel-6.12" --tree peripherals
+      - name: Smoke test the DJS device trees in QEMU
+        run: |
+          python3 stock-kbuild/qemu_djs.py --build-dir "$CCACHE_BASEDIR/build-kernel-6.12"
+          python3 stock-kbuild/qemu_djs.py --build-dir "$CCACHE_BASEDIR/build-kernel-6.12" --tree peripherals
       - name: Upload Stage 3 Mainline 6.12 LTS kernel and DTB artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -544,6 +572,10 @@ jobs:
           path: |
             out/zImage-sp16-dtb
             out/imx6q-toraiz-sp16.dtb
+            out/zImage-djs1000-dtb
+            out/imx6q-djs1000.dtb
+            out/zImage-djs1000-peripherals-dtb
+            out/imx6q-djs1000-peripherals.dtb
           retention-days: 14
           if-no-files-found: error
 
@@ -558,7 +590,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi device-tree-compiler kmod
+          sudo apt-get install -y --no-install-recommends busybox-static gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi libc6-dev-armel-cross gcc-arm-linux-gnueabihf libc6-dev-armhf-cross device-tree-compiler kmod
       - name: Download Stage 0 hello_probe.ko artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -579,11 +611,14 @@ jobs:
           make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
+          make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- clean all
+          make -C bootmenu-app/hw-check CROSS_COMPILE=arm-linux-gnueabihf- clean all
       - name: Run full test suite with staged out/ artifacts and INV-FW-03 check
         run: |
-          for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb; do
+          for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb out/zImage-djs1000-peripherals-dtb out/imx6q-djs1000-peripherals.dtb; do
             [ -s "$art" ] || { echo "::error::Missing staged artifact: $art"; exit 1; }
           done
+          python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb out/zImage-djs1000-peripherals-dtb
           sh tests/run-all.sh
           python3 tools/check-cleanroom.py --root .
           {
@@ -593,7 +628,7 @@ jobs:
             echo ""
             echo "| Artifact | Size (bytes) | SHA-256 |"
             echo "| :--- | ---: | :--- |"
-            for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb; do
+            for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb out/zImage-djs1000-dtb out/imx6q-djs1000.dtb out/zImage-djs1000-peripherals-dtb out/imx6q-djs1000-peripherals.dtb; do
               sz=$(wc -c < "$art")
               sum=$(sha256sum "$art" | awk '{print $1}')
               echo "| \`$art\` | $sz | \`$sum\` |"

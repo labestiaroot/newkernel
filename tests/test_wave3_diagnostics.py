@@ -23,6 +23,8 @@ import unittest
 from pathlib import Path
 from typing import Iterator
 
+from test_wave2_loader import board_image
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOADER_DIR = REPO_ROOT / "loader"
 FB_POSTCODE_DIR = REPO_ROOT / "initramfs" / "fb_postcode"
@@ -1036,13 +1038,21 @@ class TestWave3LaunchKernelStage2Flags(unittest.TestCase):
         stage_dir = root / "stage"
         proc_dir = root / "proc"
         sys_cpu_dir = root / "sys_cpu"
+        sys_block_dir = root / "sys_block"
         log_file = root / "shim_calls.log"
         console_file = root / "console.log"
         fb_tool = bin_dir / "sp16-fb-postcode"
 
-        for d in (bin_dir, app_dir, stick_dir, emmc_dir, proc_dir, sys_cpu_dir):
+        for d in (bin_dir, app_dir, stick_dir, emmc_dir, proc_dir, sys_cpu_dir, sys_block_dir):
             d.mkdir(parents=True, exist_ok=True)
         (proc_dir / "101" / "fd").mkdir(parents=True, exist_ok=True)
+        (proc_dir / "101" / "stat").write_bytes(b"101 (init) S 1 101 101 0\n")
+        (proc_dir / "swaps").write_bytes(b"Filename Type Size Used Priority\n")
+        # Two attached devices, a volume of one and the class attribute file.
+        sys_ubi_dir = root / "sys_ubi"
+        for name in ("ubi7", "ubi11", "ubi7_0"):
+            (sys_ubi_dir / name).mkdir(parents=True, exist_ok=True)
+        (sys_ubi_dir / "version").write_bytes(b"1\n")
         for cpu in (1, 2, 3):
             cpu_dir = sys_cpu_dir / f"cpu{cpu}"
             cpu_dir.mkdir(parents=True, exist_ok=True)
@@ -1058,7 +1068,7 @@ class TestWave3LaunchKernelStage2Flags(unittest.TestCase):
         (proc_dir / "mounts").write_text(mounts_text, encoding="utf-8", newline="\n")
 
         ko_bytes = b"\x7fELF" + b"\x00" * 124
-        img_bytes = b"\x00" * 0x24 + b"\x18\x28\x6f\x01" + b"\x00" * 64
+        img_bytes = board_image("pioneer,toraiz-sp16")
         (app_dir / "kexec_ram.ko").write_bytes(ko_bytes)
         (app_dir / "zImage-sp16-dtb").write_bytes(img_bytes)
         ko_sha = hashlib.sha256(ko_bytes).hexdigest()
@@ -1132,6 +1142,8 @@ class TestWave3LaunchKernelStage2Flags(unittest.TestCase):
             "stage": stage_dir,
             "proc": proc_dir,
             "sys_cpu": sys_cpu_dir,
+            "sys_block": sys_block_dir,
+            "sys_ubi": sys_ubi_dir,
             "log": log_file,
             "console": console_file,
             "fb_tool": fb_tool,
@@ -1151,9 +1163,10 @@ class TestWave3LaunchKernelStage2Flags(unittest.TestCase):
             "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
             "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
             "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
-            "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
             "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
             "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+            "SP16_SYS_BLOCK_ROOT": POSIX.to_posix(paths["sys_block"]),
+            "SP16_SYS_UBI_ROOT": POSIX.to_posix(paths["sys_ubi"]),
             "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
             "SP16_SKIP_UNAME_CHECK": "0",
             "SP16_UNAME_R": "",

@@ -34,6 +34,15 @@ sp16_list_has() {
     return 1
 }
 
+# sp16_unit SYS_ROOT -> the unit's name for BOOTMENU_UNIT, from its device tree.
+sp16_unit() {
+    if grep -q '^pioneer,djs1000' "$1/firmware/devicetree/base/compatible" 2>/dev/null; then
+        echo djs1000
+    else
+        echo sp16
+    fi
+}
+
 # sp16_valid_id ID -> contract 3: ^[a-z0-9_-]{1,32}$
 sp16_valid_id() {
     case "$1" in

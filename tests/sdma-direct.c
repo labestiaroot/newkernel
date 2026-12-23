@@ -50,6 +50,8 @@ static bool stop_during_thread;
 
 #define BIT(n) (1UL << (n))
 #define unlikely(x) (x)
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, value) (*(volatile __typeof__(x) *)&(x) = (value))
 #define fls(x) (32 - __builtin_clz((u32)(x)))
 #define __clear_bit(n, p) (*(p) &= ~BIT(n))
 #define spin_lock(l) do { CHECK(!*(l) && irqs_off); *(l) = true; } while (0)
@@ -111,7 +113,14 @@ static void local_bh_enable(void)
 static u32 readl_relaxed(u32 *reg) { return *reg; }
 static u32 readl(u32 *reg) { return *reg; }
 static void writel_relaxed(u32 bits, u32 *reg) { *reg &= ~bits; }
-static void writel(u32 bits, u32 *reg) { CHECK(!bits && !reg); }
+
+/* Only a stopped channel may start, under its lock and with interrupts off. */
+static void writel(u32 bits, u32 *reg)
+{
+	CHECK(reg == &engine.regs[SDMA_H_START] && bits == BIT(UART) && irqs_off);
+	CHECK(engine.channel[UART].vc.lock && !(engine.regs[SDMA_H_STATSTOP] & bits));
+	engine.regs[SDMA_H_STATSTOP] |= bits;
+}
 
 static void period(unsigned int channel)
 {
@@ -236,6 +245,13 @@ int main(void)
 	CHECK(periods[UART] == 1 && !finished[SPI] && engine.deferred == BIT(SPI));
 	sdma_deferred_handler(0, &engine);
 	CHECK(finished[SPI] == 1 && !engine.deferred && tasklets == 1);
+
+	start("MIDI ran dry before the thread", true);
+	raise_irq(UART);
+	CHECK(interrupt() == IRQ_WAKE_THREAD);
+	engine.regs[SDMA_H_STATSTOP] &= ~BIT(UART);
+	CHECK(sdma_deferred_handler(0, &engine) == IRQ_HANDLED && !irqs_off);
+	CHECK(engine.cyclic_restarts == 1 && (engine.regs[SDMA_H_STATSTOP] & BIT(UART)));
 
 	start("option off", false);
 	raise_irq(SPI);

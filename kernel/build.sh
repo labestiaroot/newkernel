@@ -51,10 +51,19 @@ case "$SP16_KCONFIG" in
     exit 1
     ;;
 esac
-DTS_FILE="$SCRIPT_DIR/dts/imx6q-toraiz-sp16.dts"
+SP16_DTS=imx6q-toraiz-sp16.dts
+DJS_DTS=imx6q-djs1000.dts
+DJS_PERIPHERALS_DTS=imx6q-djs1000-peripherals.dts
+SHARED_DTSI=imx6q-pioneer-sampler.dtsi
+PANEL_DTSI=imx6q-pioneer-cwx4352.dtsi
+AUDIO_DTSI=imx6q-pioneer-audio.dtsi
+MIDI_DTSI=imx6q-pioneer-midi.dtsi
 PATCH_SERIES="$SCRIPT_DIR/patches/series"
 
-for req in "$LOCK_FILE" "$CONFIG_FRAGMENT" "$DTS_FILE" "$PATCH_SERIES"; do
+for req in "$LOCK_FILE" "$CONFIG_FRAGMENT" "$SCRIPT_DIR/dts/$SP16_DTS" \
+  "$SCRIPT_DIR/dts/$DJS_DTS" "$SCRIPT_DIR/dts/$DJS_PERIPHERALS_DTS" \
+  "$SCRIPT_DIR/dts/$SHARED_DTSI" "$SCRIPT_DIR/dts/$PANEL_DTSI" \
+  "$SCRIPT_DIR/dts/$AUDIO_DTSI" "$SCRIPT_DIR/dts/$MIDI_DTSI" "$PATCH_SERIES"; do
   if [ ! -f "$req" ]; then
     echo "error: required kernel artifact missing: $req" >&2
     exit 1
@@ -190,7 +199,10 @@ if [ ! -d "$DTS_TARGET_DIR" ]; then
   echo "error: expected i.MX DTS directory missing: $DTS_TARGET_DIR" >&2
   exit 1
 fi
-cp "$DTS_FILE" "$DTS_TARGET_DIR/imx6q-toraiz-sp16.dts"
+cp "$SCRIPT_DIR/dts/$SP16_DTS" "$SCRIPT_DIR/dts/$DJS_DTS" \
+  "$SCRIPT_DIR/dts/$DJS_PERIPHERALS_DTS" "$SCRIPT_DIR/dts/$SHARED_DTSI" \
+  "$SCRIPT_DIR/dts/$PANEL_DTSI" "$SCRIPT_DIR/dts/$AUDIO_DTSI" \
+  "$SCRIPT_DIR/dts/$MIDI_DTSI" "$DTS_TARGET_DIR/"
 
 INITRAMFS_CPIO=""
 if [ "$DTB_ONLY" = "0" ] && [ "$SKIP_INITRAMFS" != "1" ]; then
@@ -318,31 +330,21 @@ else
   make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" olddefconfig
 fi
 
-DTB_REL="nxp/imx/imx6q-toraiz-sp16.dtb"
-make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL"
+# One zImage for both boards, each with its own tree appended. The DJS has two:
+# a diagnostic tree for the first boots and one with the peripherals for apps.
+DTB_REL="nxp/imx/${SP16_DTS%.dts}.dtb"
+DJS_DTB_REL="nxp/imx/${DJS_DTS%.dts}.dtb"
+DJS_PERIPHERALS_DTB_REL="nxp/imx/${DJS_PERIPHERALS_DTS%.dts}.dtb"
+make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL" "$DJS_DTB_REL" "$DJS_PERIPHERALS_DTB_REL"
 
-BUILT_DTB="$BUILD_DIR/arch/arm/boot/dts/$DTB_REL"
-if [ ! -f "$BUILT_DTB" ]; then
-  echo "error: DTB was not produced: $BUILT_DTB" >&2
-  exit 1
-fi
-cp "$BUILT_DTB" "$OUT_DIR/imx6q-toraiz-sp16.dtb"
-
-python3 - "$OUT_DIR/imx6q-toraiz-sp16.dtb" <<'PY'
-import struct
-import sys
-
-with open(sys.argv[1], "rb") as f:
-    data = f.read()
-if len(data) < 40:
-    sys.stderr.write("error: DTB too small\n")
-    sys.exit(1)
-magic, totalsize = struct.unpack_from(">II", data, 0)
-if magic != 0xD00DFEED or totalsize != len(data):
-    sys.stderr.write(f"error: invalid DTB header magic=0x{magic:08x} totalsize={totalsize} len={len(data)}\n")
-    sys.exit(1)
-print(f"DTB OK: {sys.argv[1]} ({len(data)} bytes)")
-PY
+for board_dtb in "$DTB_REL:imx6q-toraiz-sp16.dtb" "$DJS_DTB_REL:imx6q-djs1000.dtb" "$DJS_PERIPHERALS_DTB_REL:imx6q-djs1000-peripherals.dtb"; do
+  BUILT_DTB="$BUILD_DIR/arch/arm/boot/dts/${board_dtb%:*}"
+  if [ ! -f "$BUILT_DTB" ]; then
+    echo "error: DTB was not produced: $BUILT_DTB" >&2
+    exit 1
+  fi
+  cp "$BUILT_DTB" "$OUT_DIR/${board_dtb#*:}"
+done
 
 if [ "$DTB_ONLY" = "1" ]; then
   exit 0
@@ -356,33 +358,8 @@ if [ ! -f "$BUILT_ZIMAGE" ]; then
   exit 1
 fi
 
-OUT_ZIMAGE_DTB="$OUT_DIR/zImage-sp16-dtb"
-cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" > "$OUT_ZIMAGE_DTB"
-
-python3 - "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" "$OUT_ZIMAGE_DTB" <<'PY'
-import struct
-import sys
-
-with open(sys.argv[1], "rb") as f:
-    zimg = f.read()
-with open(sys.argv[2], "rb") as f:
-    dtb = f.read()
-with open(sys.argv[3], "rb") as f:
-    comb = f.read()
-
-if len(comb) > 16777216:
-    sys.stderr.write(f"error: zImage-sp16-dtb exceeds 16 MiB ({len(comb)} bytes)\n")
-    sys.exit(1)
-if len(zimg) < 64:
-    sys.stderr.write("error: zImage too small\n")
-    sys.exit(1)
-(zmagic,) = struct.unpack_from("<I", zimg, 0x24)
-if zmagic != 0x016F2818:
-    sys.stderr.write(f"error: invalid ARM zImage magic 0x{zmagic:08x}\n")
-    sys.exit(1)
-(fdt_magic,) = struct.unpack_from(">I", comb, len(zimg))
-if fdt_magic != 0xD00DFEED:
-    sys.stderr.write(f"error: invalid appended FDT magic 0x{fdt_magic:08x}\n")
-    sys.exit(1)
-print(f"zImage-sp16-dtb OK: {sys.argv[3]} ({len(comb)} bytes = zImage {len(zimg)} + dtb {len(dtb)})")
-PY
+# The launch of both DJS images stays disabled.
+cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" > "$OUT_DIR/zImage-sp16-dtb"
+cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-djs1000.dtb" > "$OUT_DIR/zImage-djs1000-dtb"
+cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-djs1000-peripherals.dtb" > "$OUT_DIR/zImage-djs1000-peripherals-dtb"
+python3 "$REPO_ROOT/tools/check-board-image.py" "$OUT_DIR/zImage-sp16-dtb" "$OUT_DIR/zImage-djs1000-dtb" "$OUT_DIR/zImage-djs1000-peripherals-dtb"

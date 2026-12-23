@@ -10,12 +10,16 @@
 
 #define _XOPEN_SOURCE 700
 
+#include "djs_panel.h"
 #include "fb_postcode/fb_postcode.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <linux/gpio.h>
 #include <linux/reboot.h>
+#include <linux/spi/spidev.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -23,6 +27,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -467,6 +472,132 @@ static int run_check_cmdline_cli(const char *path, const char *flag)
 	return 1;
 }
 
+/* The four per-CPU counters precede the interrupt controller and source. */
+static int djs_timer_count(unsigned long long *total)
+{
+	FILE *irqs = fopen("/proc/interrupts", "r");
+	char line[512];
+	unsigned int a, b, c, d;
+	int found = 0;
+
+	if (!irqs)
+		return -1;
+	while (fgets(line, sizeof(line), irqs)) {
+		if (strstr(line, "GIC") && strstr(line, "twd") &&
+		    sscanf(line, " %*u: %u %u %u %u", &a, &b, &c, &d) == 4) {
+			*total = (unsigned long long)a + b + c + d;
+			found = 1;
+			break;
+		}
+	}
+	fclose(irqs);
+	return found ? 0 : -1;
+}
+
+static int djs_core_check(const char *cpus)
+{
+	struct sysinfo info;
+	unsigned long long mib, before, after;
+	const struct timespec delay = { 0, 50000000L };
+
+	if (strcmp(cpus, "0-3") != 0 || sysinfo(&info) != 0)
+		return -1;
+
+	/* Linux excludes reserved pages from totalram. Allow 1/8 for them. */
+	mib = ((unsigned long long)info.totalram * info.mem_unit) >> 20;
+	printf("DJS_USABLE_MIB: %llu\n", mib);
+	if (mib < 896 || mib > 1024)
+		return -1;
+
+	if (djs_timer_count(&before) || nanosleep(&delay, NULL) ||
+	    djs_timer_count(&after))
+		return -1;
+	printf("DJS_GIC_TWD: %llu -> %llu\n", before, after);
+	return after > before ? 0 : -1;
+}
+
+/* Only two low-intensity pad lamps are used here. Keep HardMute asserted. */
+static void djs_panel_frame(uint8_t frame[128], int failed, int startup,
+			    unsigned int phase)
+{
+	memset(frame, 0, 128);
+	frame[0] = 0x02;
+	frame[0x6c] = 0x01 | (startup ? 0x04 : 0);
+	frame[0x6d] = 4;
+	if (!startup)
+		frame[1 + (phase & 1) * 3 + (failed ? 0 : 1)] = 0x20;
+	djs_panel_seal(frame);
+}
+
+/* Stop trying if the controller or panel fails. Never run this in QEMU. */
+static void djs_panel_report(int failed)
+{
+	const struct timespec delay = { 0, 2000000L };
+	uint8_t frame[128], reply[128];
+	uint32_t tx[32], rx[32];
+	uint32_t mode = SPI_MODE_1 | SPI_CS_WORD;
+	uint8_t bits = 32;
+	unsigned int missed = 0, tick = 0, last = 2, waited = 0;
+	int startup = 1, ready, line;
+	int fd = open("/dev/spidev0.1", O_RDWR | O_CLOEXEC);
+	struct spi_ioc_transfer transfer = { 0 };
+
+	if (fd < 0)
+		return;
+	line = djs_panel_ready_open();
+	if (line < 0) {
+		close(fd);
+		return;
+	}
+	if (ioctl(fd, SPI_IOC_WR_MODE32, &mode) < 0 ||
+	    ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0)
+		goto out;
+
+	/* No level equals 2, so this only takes the level to compare with. */
+	if (djs_panel_ready(line, &last) < 0)
+		goto out;
+
+	transfer.tx_buf = (uintptr_t)tx;
+	transfer.rx_buf = (uintptr_t)rx;
+	transfer.len = sizeof(tx);
+	transfer.speed_hz = 1500000;
+	transfer.bits_per_word = bits;
+
+	while (missed < 250) {
+		ready = djs_panel_ready(line, &last);
+		if (ready < 0)
+			break;
+		missed++;
+		/*
+		 * The line only answers an exchange, so the first one cannot
+		 * wait for it. One more every 50 periods gets a lost link going.
+		 * Its reply does not count, only the line shows a live panel.
+		 */
+		if (!ready && waited++ % 50) {
+			if (nanosleep(&delay, NULL))
+				break;
+			continue;
+		}
+		if (ready)
+			waited = 1;
+		djs_panel_frame(frame, failed, startup, tick / 125);
+		djs_panel_words(tx, frame);
+		if (ioctl(fd, SPI_IOC_MESSAGE(1), &transfer) != (int)sizeof(tx))
+			break;
+		djs_panel_bytes(reply, rx);
+		if (ready && djs_panel_reply_ok(reply)) {
+			missed = 0;
+			startup = 0;
+			tick++;
+		}
+		if (nanosleep(&delay, NULL))
+			break;
+	}
+out:
+	close(line);
+	close(fd);
+}
+
 static int run_pid1_init(void)
 {
 	static char cpus_buf[256];
@@ -478,16 +609,30 @@ static int run_pid1_init(void)
 	int contract_app = 0;
 	int dev_device = 0;
 	int smoke = 0;
+	char compatible[256];
+	int djs;
 
 	mount_early_filesystems();
+
+	/* The first string in the DT compatible list identifies the board. */
+	if (read_text_file("/sys/firmware/devicetree/base/compatible",
+			   compatible, sizeof(compatible), NULL) != 0)
+		compatible[0] = '\0';
+	djs = strcmp(compatible, "pioneer,djs1000") == 0;
 
 	if (read_text_file("/proc/cmdline", cmdline_buf, sizeof(cmdline_buf), NULL) != 0) {
 		cmdline_buf[0] = '\0';
 	}
 	smoke = sp16_cmdline_has_flag(cmdline_buf, "sp16_qemu_smoke=1");
+	if (!djs && !smoke && strcmp(compatible, "pioneer,toraiz-sp16") != 0) {
+		fprintf(stderr, "stage3_init: unknown board, stopping\n");
+		for (;;)
+			pause();
+	}
 	contract_app = !smoke && sp16_cmdline_has_prefix(cmdline_buf, "sp16_app=");
 	dev_device = sp16_cmdline_has_prefix(cmdline_buf, "sp16_dev=");
-	if (contract_app) {
+	/* The DJS starts it after the core check, so a unit parked there resets. */
+	if (contract_app && !djs) {
 		start_watchdog_keeper();
 	}
 
@@ -517,6 +662,12 @@ static int run_pid1_init(void)
 	if (zero_flash_bad != 0) {
 		printf("SP16_ZERO_FLASH_VIOLATION\n");
 		fflush(stdout);
+		if (djs) {
+			if (!smoke)
+				djs_panel_report(1);
+			for (;;)
+				pause();
+		}
 		paint_band_if_available(SP16_FB_BAND_ERR);
 		sync();
 		(void)reboot(LINUX_REBOOT_CMD_HALT);
@@ -526,6 +677,22 @@ static int run_pid1_init(void)
 	}
 	printf("SP16_ZERO_FLASH_OK\n");
 	fflush(stdout);
+
+	if (djs) {
+		int failed = djs_core_check(cpus_buf);
+
+		puts(failed ? "DJS_BRINGUP_FAIL" : "DJS_BRINGUP_OK");
+		fflush(stdout);
+		/* Without an app to start, a bring-up boot ends on the panel. */
+		if (!smoke && (failed || !contract_app))
+			djs_panel_report(failed);
+		if (failed || (!smoke && !contract_app)) {
+			for (;;)
+				pause();
+		}
+		if (contract_app)
+			start_watchdog_keeper();
+	}
 
 	/* contract 0.2 (2.1): an app start shows the app's splash, bands only on test devices */
 	if (!contract_app || dev_device) {
