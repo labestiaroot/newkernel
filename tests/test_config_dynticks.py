@@ -102,6 +102,9 @@ class TestNoFullDynticks(unittest.TestCase):
         self.assertIsNone(cfg.get("CONFIG_RCU_NOCB_CPU"))
         self.assertEqual(cfg.get("CONFIG_PREEMPT"), "y")
         self.assertEqual(cfg.get("CONFIG_HIGH_RES_TIMERS"), "y")
+        # pressure accounting works in every context switch: built in, off until psi=1
+        self.assertEqual(cfg.get("CONFIG_PSI"), "y")
+        self.assertEqual(cfg.get("CONFIG_PSI_DEFAULT_DISABLED"), "y")
 
 
 if __name__ == "__main__":
