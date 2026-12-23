@@ -1,0 +1,23 @@
+Subject: xarray: take shorter turns with interrupts off
+
+When a program calls fsync() or sync(), tag_pages_for_writeback() marks the
+dirty pages of a file with interrupts off and pauses only after 4096 of them.
+That is 16 MB of a recording or a saved sample in one turn, and the interrupt
+of the audio DMA has to wait for it on that CPU. Background writeback does not
+mark pages.
+
+Pause after 256 pages. A pause costs one unlock, a check for waiting tasks
+and one lock.
+
+---
+--- a/include/linux/xarray.h
++++ b/include/linux/xarray.h
+@@ -1779,7 +1779,7 @@
+  * every %XA_CHECK_SCHED loops.
+  */
+ enum {
+-	XA_CHECK_SCHED = 4096,
++	XA_CHECK_SCHED = 256,
+ };
+ 
+ /**

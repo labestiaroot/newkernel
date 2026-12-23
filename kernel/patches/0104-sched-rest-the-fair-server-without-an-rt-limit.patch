@@ -1,0 +1,96 @@
+Subject: sched: rest the fair server while real-time tasks have no limit
+
+Without RT_GROUP_SCHED, 6.12 has no throttling of real-time tasks. The fair
+server does its job: when ordinary tasks wait on a CPU and get less than 50 ms
+in a second, it runs them for up to 50 ms, before every real-time task. A
+program that needs the whole CPU writes -1 to sched_rt_runtime_us, but the
+server does not look at that setting, and without SCHED_DEBUG it has no
+switch of its own.
+
+Do not start the server while there is no limit, stop those that are active
+when the limit goes away, and start them again when it comes back. The default
+limit of 950 ms and the server's 50 ms stay as they are.
+
+A CPU that goes offline stops its server without asking whether it is active.
+With no limit it never is, and stopping it twice would give its bandwidth back
+twice. Leave a server alone that has stopped already.
+
+---
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -415,6 +415,7 @@
+ extern void dl_server_update(struct sched_dl_entity *dl_se, s64 delta_exec);
+ extern void dl_server_start(struct sched_dl_entity *dl_se);
+ extern void dl_server_stop(struct sched_dl_entity *dl_se);
++extern void fair_servers_follow_rt_limit(void);
+ extern void dl_server_init(struct sched_dl_entity *dl_se, struct rq *rq,
+ 		    dl_server_pick_f pick_task);
+ 
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -1871,7 +1871,7 @@
+ 		setup_new_dl_entity(dl_se);
+ 	}
+ 
+-	if (!dl_se->dl_runtime || dl_se->dl_server_active)
++	if (!dl_se->dl_runtime || dl_se->dl_server_active || !rt_bandwidth_enabled())
+ 		return;
+ 
+ 	/*
+@@ -1890,7 +1890,8 @@
+ 
+ void dl_server_stop(struct sched_dl_entity *dl_se)
+ {
+-	if (!dl_se->dl_runtime)
++	/* A CPU that goes offline stops its server without looking. */
++	if (!dl_se->dl_runtime || !dl_se->dl_server_active)
+ 		return;
+ 
+ 	dequeue_dl_entity(dl_se, DEQUEUE_SLEEP);
+@@ -1900,7 +1901,35 @@
+ 	dl_se->dl_defer_idle = 0;
+ 	dl_se->dl_server_active = 0;
+ }
++
++/*
++ * sched_rt_runtime_us = -1 asks that nothing takes time from real-time tasks.
++ * The fair server does, so it rests for as long as there is no limit.
++ */
++void fair_servers_follow_rt_limit(void)
++{
++	int cpu;
+ 
++	for_each_possible_cpu(cpu) {
++		struct rq *rq = cpu_rq(cpu);
++		struct sched_dl_entity *dl_se = &rq->fair_server;
++
++		guard(rq_lock_irqsave)(rq);
++		if (!cpu_online(cpu))
++			continue;
++
++		update_rq_clock(rq);
++		if (rt_bandwidth_enabled()) {
++			if (rq->cfs.h_nr_queued)
++				dl_server_start(dl_se);
++		} else if (dl_server_active(dl_se)) {
++			dl_server_stop(dl_se);
++			/* A task it put before the real-time ones may be running. */
++			resched_curr(rq);
++		}
++	}
++}
++
+ void dl_server_init(struct sched_dl_entity *dl_se, struct rq *rq,
+ 		    dl_server_pick_f pick_task)
+ {
+--- a/kernel/sched/rt.c
++++ b/kernel/sched/rt.c
+@@ -2952,6 +2952,8 @@
+ 		sysctl_sched_rt_period = old_period;
+ 		sysctl_sched_rt_runtime = old_runtime;
+ 	}
++	if (write)
++		fair_servers_follow_rt_limit();
+ 	mutex_unlock(&mutex);
+ 
+ 	/*
