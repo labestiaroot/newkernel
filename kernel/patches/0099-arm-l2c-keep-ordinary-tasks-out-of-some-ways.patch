@@ -1,0 +1,227 @@
+Subject: ARM: l2c: keep ordinary tasks out of part of the cache on request
+
+The four CPUs share one 1 MB L2 cache and all of them fill all 16 ways. A
+task that streams through memory, such as the one that draws the screen,
+evicts the audio engine's voices, tables and code. The next audio period
+then reads them from DDR: on the SP-16 a load costs 38 ns from L2 and 162 ns
+from memory.
+
+The controller has a pair of lockdown registers for each CPU. A set bit stops
+that CPU from filling the way, and lookups still hit in all of them. With
+l2c.shared_ways=N, ordinary tasks fill only the first N ways and real-time
+tasks fill all of them. A thread notifier changes the CPU's registers when it
+switches between the two kinds of task. A switch to idle changes nothing, so
+a CPU that runs only audio never writes them.
+
+The default, 0, installs no notifier and leaves the cache fully shared. The
+value can be changed at run time in /sys/module/l2c/parameters/shared_ways.
+
+---
+--- a/arch/arm/include/asm/hardware/cache-l2x0.h
++++ b/arch/arm/include/asm/hardware/cache-l2x0.h
+@@ -129,6 +129,9 @@
+ #define L310_AUX_CTRL_INSTR_PREFETCH		BIT(29)
+ #define L310_AUX_CTRL_EARLY_BRESP		BIT(30)	/* R2P0+ */
+ 
++/* Cache type register: each CPU has its own pair of lockdown registers */
++#define L310_CACHE_TYPE_LOCKDOWN_BY_MASTER	BIT(26)
++
+ #define L310_LATENCY_CTRL_SETUP(n)		((n) << 0)
+ #define L310_LATENCY_CTRL_RD(n)			((n) << 4)
+ #define L310_LATENCY_CTRL_WR(n)			((n) << 8)
+@@ -166,6 +169,13 @@
+ static inline void l2x0_pmu_register(void __iomem *base, u32 part) {}
+ static inline void l2x0_pmu_suspend(void) {}
+ static inline void l2x0_pmu_resume(void) {}
++#endif
++
++#ifdef CONFIG_CACHE_L2X0_WAYS
++void l2x0_ways_register(void __iomem *base, u32 part, unsigned int ways);
++#else
++static inline void l2x0_ways_register(void __iomem *base, u32 part,
++				      unsigned int ways) {}
+ #endif
+ 
+ struct l2x0_regs {
+--- a/arch/arm/mm/Kconfig
++++ b/arch/arm/mm/Kconfig
+@@ -993,6 +993,15 @@
+ 	  This option enables support for the performance monitoring features
+ 	  of the L220 and PL310 outer cache controllers.
+ 
++config CACHE_L2X0_WAYS
++	bool "Limit the L2C-310 ways that ordinary tasks fill"
++	depends on CACHE_L2X0
++	help
++	  Ordinary tasks can evict the data of real-time tasks from a shared
++	  L2 cache. This option adds l2c.shared_ways, the number of ways that
++	  ordinary tasks may fill. Real-time tasks fill all of them. The
++	  default is 0, which leaves the cache fully shared.
++
+ if CACHE_L2X0
+ 
+ config PL310_ERRATA_588369
+--- a/arch/arm/mm/Makefile
++++ b/arch/arm/mm/Makefile
+@@ -96,6 +96,7 @@
+ obj-$(CONFIG_CACHE_FEROCEON_L2)	+= cache-feroceon-l2.o
+ obj-$(CONFIG_CACHE_L2X0)	+= cache-l2x0.o l2c-l2x0-resume.o
+ obj-$(CONFIG_CACHE_L2X0_PMU)	+= cache-l2x0-pmu.o
++obj-$(CONFIG_CACHE_L2X0_WAYS)	+= cache-l2x0-ways.o
+ obj-$(CONFIG_CACHE_XSC3L2)	+= cache-xsc3l2.o
+ obj-$(CONFIG_CACHE_TAUROS2)	+= cache-tauros2.o
+ obj-$(CONFIG_CACHE_UNIPHIER)	+= cache-uniphier.o
+--- /dev/null
++++ b/arch/arm/mm/cache-l2x0-ways.c
+@@ -0,0 +1,141 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Keep ordinary tasks out of part of a shared L2C-310 cache
++ *
++ * All CPUs fill the same L2 ways, so a task that streams through memory on one
++ * CPU evicts the working set of a real-time task on another. The controller
++ * has lockdown registers for each CPU: a set bit stops that CPU from filling
++ * the way. Lookups still hit in every way, so no maintenance is needed.
++ *
++ * With l2c.shared_ways=N, ordinary tasks fill only the first N ways. Real-time
++ * tasks fill all of them. 0, the default, leaves the cache fully shared.
++ */
++#include <linux/bits.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/percpu.h>
++#include <linux/printk.h>
++#include <linux/sched.h>
++#include <linux/sched/rt.h>
++#include <linux/smp.h>
++
++#include <asm/hardware/cache-l2x0.h>
++#include <asm/thread_notify.h>
++
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "l2c."
++
++static void __iomem *l2c_base;
++static unsigned int l2c_ways;
++static unsigned int shared_ways;
++
++/* Ways that ordinary tasks may not fill, and what each CPU has set now. */
++static u32 closed_ways;
++static DEFINE_PER_CPU(u32, cpu_closed_ways);
++
++static void l2c_close_ways(unsigned int cpu, u32 closed)
++{
++	void __iomem *reg = l2c_base + cpu * L2X0_LOCKDOWN_STRIDE;
++
++	per_cpu(cpu_closed_ways, cpu) = closed;
++	writel_relaxed(closed, reg + L2X0_LOCKDOWN_WAY_D_BASE);
++	writel_relaxed(closed, reg + L2X0_LOCKDOWN_WAY_I_BASE);
++}
++
++static int l2c_ways_notifier(struct notifier_block *unused, unsigned long cmd,
++			     void *t)
++{
++	struct task_struct *next;
++	u32 closed;
++
++	if (cmd != THREAD_NOTIFY_SWITCH)
++		return NOTIFY_DONE;
++
++	/* Idle touches little: keep what the last task had. */
++	next = thread_task((struct thread_info *)t);
++	if (is_idle_task(next))
++		return NOTIFY_OK;
++
++	closed = rt_or_dl_task(next) ? 0 : READ_ONCE(closed_ways);
++	if (closed != __this_cpu_read(cpu_closed_ways))
++		l2c_close_ways(smp_processor_id(), closed);
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block l2c_ways_notifier_block = {
++	.notifier_call = l2c_ways_notifier,
++};
++
++/* CPUs pick up a new limit at their next switch to an ordinary task. */
++static void l2c_limit_ways(void)
++{
++	u32 closed = shared_ways ? GENMASK(l2c_ways - 1, shared_ways) : 0;
++	u32 old = closed_ways;
++	unsigned int cpu;
++
++	WRITE_ONCE(closed_ways, closed);
++	if (closed && !old) {
++		thread_register_notifier(&l2c_ways_notifier_block);
++	} else if (!closed && old) {
++		/* This waits for running notifiers, so nothing closes again. */
++		thread_unregister_notifier(&l2c_ways_notifier_block);
++		for_each_possible_cpu(cpu)
++			l2c_close_ways(cpu, 0);
++	}
++}
++
++static int shared_ways_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int ways;
++	int ret;
++
++	ret = kstrtouint(val, 0, &ways);
++	if (ret)
++		return ret;
++
++	/* The command line is read before the cache is found. */
++	if (!l2c_base && system_state != SYSTEM_BOOTING)
++		return -ENODEV;
++	if (l2c_base && ways >= l2c_ways)
++		return -EINVAL;
++
++	shared_ways = ways;
++	if (l2c_base)
++		l2c_limit_ways();
++
++	return 0;
++}
++
++static const struct kernel_param_ops shared_ways_ops = {
++	.set = shared_ways_set,
++	.get = param_get_uint,
++};
++module_param_cb(shared_ways, &shared_ways_ops, &shared_ways, 0644);
++MODULE_PARM_DESC(shared_ways, "L2 ways that ordinary tasks may fill (0 = all)");
++
++void __init l2x0_ways_register(void __iomem *base, u32 part, unsigned int ways)
++{
++	u32 type = readl_relaxed(base + L2X0_CACHE_TYPE);
++
++	/* Without per-CPU lockdown, one register would limit every CPU. */
++	if ((part & L2X0_CACHE_ID_PART_MASK) != L2X0_CACHE_ID_PART_L310 ||
++	    !(type & L310_CACHE_TYPE_LOCKDOWN_BY_MASTER)) {
++		shared_ways = 0;
++		return;
++	}
++
++	if (shared_ways >= ways) {
++		pr_warn("L2C: ignoring l2c.shared_ways=%u, the cache has %u ways\n",
++			shared_ways, ways);
++		shared_ways = 0;
++	}
++
++	l2c_ways = ways;
++	l2c_base = base;
++	l2c_limit_ways();
++	if (shared_ways)
++		pr_info("L2C: ordinary tasks fill %u of %u ways\n",
++			shared_ways, ways);
++}
+--- a/arch/arm/mm/cache-l2x0.c
++++ b/arch/arm/mm/cache-l2x0.c
+@@ -887,6 +887,7 @@
+ 		data->type, cache_id, aux);
+ 
+ 	l2x0_pmu_register(l2x0_base, cache_id);
++	l2x0_ways_register(l2x0_base, cache_id, ways);
+ 
+ 	return 0;
+ }

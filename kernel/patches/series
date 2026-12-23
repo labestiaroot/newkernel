@@ -84,3 +84,6 @@
 
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
+
+# L2 cache
+0099-arm-l2c-keep-ordinary-tasks-out-of-some-ways.patch
