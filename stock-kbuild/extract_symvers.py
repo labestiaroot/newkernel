@@ -30,8 +30,18 @@ EM_ARM = 40
 EF_ARM_EABI_MASK = 0xFF000000
 EF_ARM_EABI_VER5 = 0x05000000
 EF_ARM_ABI_FLOAT_HARD = 0x00000400
+SHN_UNDEF = 0
 SHN_ABS = 0xFFF1
+SHT_SYMTAB = 2
+SHT_RELA = 4
+SHT_REL = 9
+SHF_ALLOC = 0x2
+STB_WEAK = 2
 R_ARM_ABS32 = 2
+# What apply_relocate() in arch/arm/kernel/module.c of 3.0.101 handles in ARM
+# code: NONE, PC24, ABS32, CALL, JUMP24, V4BX, PREL31, MOVW_ABS_NC, MOVT_ABS.
+# insmod refuses a module with any other type.
+STOCK_RELOC_TYPES = frozenset((0, 1, 2, 28, 29, 40, 42, 43, 44))
 
 THIS_MODULE_SIZE = 0x140
 INIT_MODULE_OFFSET = 0x0BC
@@ -418,6 +428,44 @@ class Elf32ArmModule:
             relocs.append((r_offset, rtype, sym_name))
         return relocs
 
+    def loaded_reloc_types(self) -> dict[int, int]:
+        """Count relocation types in the sections that insmod loads."""
+        counts: dict[int, int] = {}
+        for idx, sh in enumerate(self.shdrs):
+            if sh[1] not in (SHT_REL, SHT_RELA):
+                continue
+            if sh[7] >= len(self.shdrs):
+                raise SymversError(f"{self.label}: section {idx}: invalid relocation target")
+            if not self.shdrs[sh[7]][2] & SHF_ALLOC:
+                continue
+            if sh[1] == SHT_RELA:
+                raise SymversError(f"{self.label}: section {idx}: ARM modules use REL, not RELA")
+            if sh[5] % 8 != 0:
+                raise SymversError(f"{self.label}: section {idx}: relocation size {sh[5]} not multiple of 8")
+            for off in range(sh[4], sh[4] + sh[5], 8):
+                rtype = struct.unpack_from("<I", self.data, off + 4)[0] & 0xFF
+                counts[rtype] = counts.get(rtype, 0) + 1
+        return counts
+
+    def undefined_symbols(self) -> list[str]:
+        """Return the names insmod has to find in the kernel (weak ones may miss)."""
+        names: list[str] = []
+        for sh in self.shdrs:
+            if sh[1] != SHT_SYMTAB:
+                continue
+            str_sh = self.shdrs[sh[6]]
+            strtab = self.data[str_sh[4] : str_sh[4] + str_sh[5]]
+            for off in range(sh[4] + 16, sh[4] + sh[5], 16):
+                st_name, _value, _size, st_info, _other, st_shndx = struct.unpack_from(
+                    "<IIIBBH", self.data, off
+                )
+                if st_shndx != SHN_UNDEF or st_info >> 4 == STB_WEAK:
+                    continue
+                nul = strtab.find(b"\x00", st_name)
+                name = strtab[st_name:nul] if nul >= 0 else strtab[st_name:]
+                names.append(name.decode("ascii", errors="replace"))
+        return names
+
     def exported_crc_symbols(self) -> dict[str, int]:
         """Return __crc_<symbol> SHN_ABS values exported by this module."""
         if ".symtab" not in self.sections:
@@ -589,6 +637,17 @@ def check_module_abi(ko_path: Path, symvers_path: Path) -> None:
             errors.append(
                 f"__versions CRC mismatch for {sym_name!r}: ko=0x{mod_crc:08x} != symvers=0x{expected_crc:08x}"
             )
+
+    for rtype, count in sorted(elf.loaded_reloc_types().items()):
+        if rtype not in STOCK_RELOC_TYPES:
+            errors.append(
+                f"relocation type {rtype} ({count} times) is not handled by the stock kernel; "
+                "build without position-independent code"
+            )
+
+    for sym_name in elf.undefined_symbols():
+        if sym_name not in symvers:
+            errors.append(f"undefined symbol {sym_name!r} is not exported by the stock kernel")
 
     if errors:
         raise SymversError(

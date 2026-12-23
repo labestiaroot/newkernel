@@ -2,4 +2,7 @@ obj-m += kexec_ram.o
 kexec_ram-y := kexec_ram_mod.o kexec_validate.o kexec_trampoline.o
 
 ccflags-y += -I$(src) -Werror=implicit-function-declaration
+# The stock kernel cannot link position-independent code, which is the default
+# of Debian's GCC.
+ccflags-y += -fno-pie -fno-pic
 asflags-y += -I$(src)
