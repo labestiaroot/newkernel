@@ -19,7 +19,7 @@ typedef int irqreturn_t;
 enum dma_status { DMA_IN_PROGRESS, DMA_ERROR };
 enum { IMX_DMATYPE_SSI_SP, IMX_DMATYPE_HDMI, OTHER };
 enum { SDMA_H_INTR, SDMA_H_STATSTOP, SDMA_H_START };
-enum { IMX_DMA_SG_LOOP = 1, IRQ_HANDLED = 1, BD_DONE = 1, BD_RROR = 16 };
+enum { IMX_DMA_SG_LOOP = 1, IRQ_HANDLED = 1, IRQ_WAKE_THREAD = 2, BD_DONE = 1, BD_RROR = 16 };
 struct virt_dma_desc { struct stream *tx; };
 #include <sdma-types.h>
 
@@ -33,7 +33,8 @@ struct sdma_channel {
 struct sdma_engine {
 	struct sdma_channel channel[32];
 	u32 regs[3];
-	u32 late_peers;
+	u32 late_peers, deferred;
+	bool direct_ssi;
 	unsigned int cyclic_errors, cyclic_restarts;
 };
 struct stream {
@@ -60,6 +61,7 @@ static unsigned int cases, completions, irq_reads, status_reads, acks, before_pe
 #define spin_lock(l) do { CHECK(!*(l)); *(l) = true; } while (0)
 #define spin_unlock(l) do { CHECK(*(l)); *(l) = false; } while (0)
 #define atomic_inc(p) (++*(p))
+#define atomic_or(v, p) CHECK(false) /* sdma-direct.c covers the split */
 #define dma_rmb() (++rmb)
 #define dma_wmb() (++wmb)
 #define dev_dbg_ratelimited(...)
