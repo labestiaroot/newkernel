@@ -61,7 +61,7 @@ python3 tools/sp16-dt-driver-check.py --ksrc <linux-6.12.120> --dtb out/imx6q-to
   - the SNVS LPGPR nvmem;
   - the CAAM crypto block with its two job rings.
 - **Filesystems:** ext2/3/4, FUSE and autofs. The unit mounts VFAT and exFAT only.
-- **Networking:** crypto, CAAM and the hardware RNG, and `PTP_1588_CLOCK`. IPv6 and netfilter were already off.
+- **Networking:** the crypto algorithms, CAAM and the hardware RNG, and `PTP_1588_CLOCK`. IPv6 and netfilter were already off.
 - **Other:**
   - VT and console translations, so there is no `/dev/tty0`;
   - the LED class and the power-supply class;
