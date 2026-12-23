@@ -1,0 +1,32 @@
+Subject: mm: let other threads run while a CPU gives back its free pages
+
+Memory compaction first empties two caches of its CPU: the batches of pages on
+their way to the LRU lists, and the free pages. It holds the lock of the first
+cache for both, so no other thread runs on this CPU until hundreds of free pages
+are back on the common lists.
+
+The free pages have a lock of their own, and drain_pages_zone() releases it after
+each batch. Drop the first lock before. The thread still must not move to another
+CPU in between, or it would empty the free pages of the wrong one.
+
+---
+--- a/mm/swap.c
++++ b/mm/swap.c
+@@ -751,10 +751,16 @@
+ 
+ void lru_add_drain_cpu_zone(struct zone *zone)
+ {
++	/*
++	 * This CPU can hold hundreds of free pages. They have a lock of their
++	 * own, so other threads may run between the batches that leave.
++	 */
++	migrate_disable();
+ 	local_lock(&cpu_fbatches.lock);
+ 	lru_add_drain_cpu(smp_processor_id());
+-	drain_local_pages(zone);
+ 	local_unlock(&cpu_fbatches.lock);
++	drain_local_pages(zone);
++	migrate_enable();
+ 	mlock_drain_local();
+ }
+ 
