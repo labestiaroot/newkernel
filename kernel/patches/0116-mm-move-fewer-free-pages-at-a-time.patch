@@ -1,0 +1,43 @@
+Subject: mm: move fewer free pages at a time in preemptible kernels
+
+A CPU exchanges free pages with the common free lists in batches of 63,
+with interrupts off. A freed page can merge with its neighbour up to ten
+times, so one batch takes up to 20,000 instructions.
+
+Use batches of 15 in preemptible kernels. The lock is taken more often, for
+shorter turns.
+
+The periodic decay gives back at most one batch per second and CPU. It
+already releases the lock after each batch, so let it give back up to 4 MB
+per second, whatever the batch size.
+
+---
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -2420,10 +2420,11 @@
+ 	/*
+ 	 * Decrease pcp->high periodically to try to free possible
+ 	 * idle PCP pages.  And, avoid to free too many pages to
+-	 * control latency.  This caps pcp->high decrement too.
++	 * control latency.  This caps pcp->high decrement too.  The pages
++	 * leave in batches below, so the cap need not depend on the batch.
+ 	 */
+ 	if (pcp->high > high_min) {
+-		pcp->high = max3(pcp->count - (batch << CONFIG_PCP_BATCH_SCALE_MAX),
++		pcp->high = max3(pcp->count - (int)(SZ_4M / PAGE_SIZE),
+ 				 pcp->high - (pcp->high >> 3), high_min);
+ 		if (pcp->high > high_min)
+ 			todo = true;
+@@ -5655,6 +5656,12 @@
+ 	 */
+ 	batch = min(zone_managed_pages(zone) >> 10, SZ_1M / PAGE_SIZE);
+ 	batch /= 4;		/* We effectively *= 4 below */
++	/*
++	 * Interrupts are off while a batch moves. A freed page can merge ten
++	 * times on its way, so keep the batch short in preemptible kernels.
++	 */
++	if (IS_ENABLED(CONFIG_PREEMPTION))
++		batch = min_t(int, batch, SZ_64K / PAGE_SIZE);
+ 	if (batch < 1)
+ 		batch = 1;
+ 
