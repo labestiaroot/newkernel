@@ -123,3 +123,6 @@
 0108-mm-keep-locked-pages-in-place-in-preemptible-kernels.patch
 0116-mm-move-fewer-free-pages-at-a-time.patch
 0126-mm-let-other-threads-run-while-free-pages-drain.patch
+0127-mm-let-the-configuration-choose-the-page-block-size.patch
+0128-mm-compaction-do-not-work-ahead-without-huge-pages.patch
+0130-dma-contiguous-align-the-reserve-for-arm.patch
