@@ -112,6 +112,7 @@
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
 0107-net-fec-sync-only-what-the-controller-can-write.patch
 0118-net-fec-poll-fewer-packets-at-a-time.patch
+0129-net-fec-stop-the-controller-when-open-fails.patch
 
 # Console
 0117-printk-allow-ttynull-to-be-the-default-console.patch
