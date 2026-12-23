@@ -1,0 +1,91 @@
+From: sp16 <sp16@localhost>
+Subject: drm/imx/ipuv3: keep the colour encoding of each plane
+
+ipu_plane_atomic_update() sets up the colour conversion twice when a
+plane is switched on: first with the encoding and range the plane asks
+for, then with BT.601 limited range. The second one stays, so video in
+BT.709 is shown with the wrong colours.
+
+The display processor also has a single colour matrix, for whichever
+plane holds video. ipu_dp_setup_channel() loads it with the encoding of
+the plane that is being set up. That can be the other plane: an RGB
+overlay turns the BT.709 video behind it into BT.601.
+
+Use the plane's own values in both places and keep them for each plane,
+so that the matrix gets those of the plane it converts. Two planes with
+video share the matrix after they are blended. It then follows the
+primary plane.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+@@ -673,13 +673,13 @@ static void ipu_plane_atomic_update(struct drm_plane *plane,
+ 	ics = ipu_drm_fourcc_to_colorspace(fb->format->format);
+ 	switch (ipu_plane->dp_flow) {
+ 	case IPU_DP_FLOW_SYNC_BG:
+-		ipu_dp_setup_channel(ipu_plane->dp, DRM_COLOR_YCBCR_BT601,
+-				     DRM_COLOR_YCBCR_LIMITED_RANGE, ics,
++		ipu_dp_setup_channel(ipu_plane->dp, new_state->color_encoding,
++				     new_state->color_range, ics,
+ 				     IPUV3_COLORSPACE_RGB);
+ 		break;
+ 	case IPU_DP_FLOW_SYNC_FG:
+-		ipu_dp_setup_channel(ipu_plane->dp, DRM_COLOR_YCBCR_BT601,
+-				     DRM_COLOR_YCBCR_LIMITED_RANGE, ics,
++		ipu_dp_setup_channel(ipu_plane->dp, new_state->color_encoding,
++				     new_state->color_range, ics,
+ 				     IPUV3_COLORSPACE_UNKNOWN);
+ 		break;
+ 	}
+diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
+--- a/drivers/gpu/ipu-v3/ipu-dp.c
++++ b/drivers/gpu/ipu-v3/ipu-dp.c
+@@ -47,6 +47,8 @@ struct ipu_dp {
+ 	bool in_use;
+ 	bool foreground;
+ 	enum ipu_color_space in_cs;
++	enum drm_color_encoding ycbcr_enc;
++	enum drm_color_range range;
+ };
+ 
+ struct ipu_flow {
+@@ -190,6 +192,8 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+ 	mutex_lock(&priv->mutex);
+ 
+ 	dp->in_cs = in;
++	dp->ycbcr_enc = ycbcr_enc;
++	dp->range = range;
+ 
+ 	if (!dp->foreground)
+ 		flow->out_cs = out;
+@@ -197,9 +201,11 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+ 	if (flow->foreground.in_cs == flow->background.in_cs) {
+ 		/*
+ 		 * foreground and background are of same colorspace, put
+-		 * colorspace converter after combining unit.
++		 * colorspace converter after combining unit. There is only
++		 * one, so the encoding of the background rules.
+ 		 */
+-		ipu_dp_csc_init(flow, ycbcr_enc, range,
++		ipu_dp_csc_init(flow, flow->background.ycbcr_enc,
++				flow->background.range,
+ 				flow->foreground.in_cs, flow->out_cs,
+ 				DP_COM_CONF_CSC_DEF_BOTH);
+ 	} else {
+@@ -209,11 +215,13 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+ 			 * foreground identical to output, apply color
+ 			 * conversion on background
+ 			 */
+-			ipu_dp_csc_init(flow, ycbcr_enc, range,
++			ipu_dp_csc_init(flow, flow->background.ycbcr_enc,
++					flow->background.range,
+ 					flow->background.in_cs,
+ 					flow->out_cs, DP_COM_CONF_CSC_DEF_BG);
+ 		else
+-			ipu_dp_csc_init(flow, ycbcr_enc, range,
++			ipu_dp_csc_init(flow, flow->foreground.ycbcr_enc,
++					flow->foreground.range,
+ 					flow->foreground.in_cs,
+ 					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
+ 	}
