@@ -105,6 +105,8 @@ class TestNoFullDynticks(unittest.TestCase):
         # pressure accounting works in every context switch: built in, off until psi=1
         self.assertEqual(cfg.get("CONFIG_PSI"), "y")
         self.assertEqual(cfg.get("CONFIG_PSI_DEFAULT_DISABLED"), "y")
+        # the page allocator keeps interrupts off for one batch: never scale it up
+        self.assertEqual(cfg.get("CONFIG_PCP_BATCH_SCALE_MAX"), "0")
 
 
 if __name__ == "__main__":
