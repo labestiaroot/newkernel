@@ -134,6 +134,7 @@ esac
 
 # QEMU replaces /chosen/bootargs. Exercise early forced IRQ setup on every
 # smoke boot without importing the board's isolation or affinity policy.
+# The board's tree has no stdout-path, so earlycon needs the UART1 address.
 set -- -M sabrelite -m 1024 -smp 4 -kernel "$QEMU_KERNEL"
 if [ -n "$QEMU_DTB" ]; then
     set -- "$@" -dtb "$QEMU_DTB"
@@ -141,7 +142,7 @@ fi
 
 QEMU_RC=0
 timeout 60 qemu-system-arm "$@" \
-    -append "console=ttymxc0,115200 earlycon threadirqs drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1" \
+    -append "console=ttymxc0,115200 earlycon=ec_imx6q,0x02020000 threadirqs drm_kms_helper.fbdev_emulation=0 panic=-1 sp16_qemu_smoke=1" \
     -nographic -no-reboot -monitor none -serial stdio >"$LOG_FILE" 2>&1 || QEMU_RC=$?
 
 if [ "$QEMU_RC" -ne 0 ]; then
@@ -185,6 +186,7 @@ check_milestone() {
 }
 
 check_milestone "Linux version 6.12."
+check_milestone "earlycon: ec_imx6q0 at MMIO 0x02020000"
 check_milestone "Machine model: Pioneer DJ TORAIZ SP-16"
 check_milestone "ramoops: using 0x100000@0x4ff00000"
 check_milestone "SP16_STAGE3_INIT_START"
