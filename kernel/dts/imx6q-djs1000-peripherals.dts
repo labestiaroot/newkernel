@@ -85,10 +85,49 @@
 	};
 };
 
+/*
+ * OUTPUT 2 has a mute and a source switch of its own. Nothing else sets them,
+ * and at power-on it carries INPUT THRU. Start it on MASTER, unmuted, then
+ * release both lines to the application, as for the SP-16's switchable lines.
+ * To change the source without a click: mute, switch, unmute.
+ */
+&gpio4 {
+	pinctrl-0 = <&pinctrl_adda_rst_hog &pinctrl_out2_mute>;
+	gpio-line-names =
+		"", "", "", "", "", "", "", "", "", "",			/*  0..9  */
+		"", "", "", "", "", "", "", "", "", "",			/* 10..19 */
+		"", "", "", "", "", "", "", "", "", "",			/* 20..29 */
+		"", "OUT2_MUTE";					/* 30..31 */
+
+	/* GPIO4_IO31: 1 = muted. */
+	out2-mute-init {
+		gpio-hog;
+		gpios = <31 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "OUT2_MUTE";
+		pioneer,release-after-init;
+	};
+};
+
 /* gpio5 already takes a pinctrl state for the updater MCU select. */
 &gpio5 {
 	pinctrl-0 = <&pinctrl_ucom1_cs_hog &pinctrl_backlight_divon
-		     &pinctrl_input_limiter>;
+		     &pinctrl_input_limiter &pinctrl_out2_sel>;
+	gpio-line-names =
+		"", "", "", "", "",					/*  0..4  */
+		"OUT2_SEL", "LMT_xOFF_ON", "", "", "",			/*  5..9  */
+		"", "", "", "", "", "", "", "", "", "",			/* 10..19 */
+		"", "", "", "", "", "", "", "", "", "",			/* 20..29 */
+		"", "";							/* 30..31 */
+
+	/* GPIO5_IO05: 1 = MASTER, 0 = INPUT THRU. The SP-16's filter select. */
+	out2-sel-init {
+		gpio-hog;
+		gpios = <5 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "OUT2_SEL";
+		pioneer,release-after-init;
+	};
 
 	backlight-divon-hog {
 		gpio-hog;
@@ -102,6 +141,19 @@
 	pinctrl_input_limiter: inputlimitergrp {
 		fsl,pins = <
 			MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06	0x130b0
+		>;
+	};
+
+	/* Pulled to the boot level in case a line ever becomes an input. */
+	pinctrl_out2_mute: out2mutegrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT10__GPIO4_IO31	0x130b0
+		>;
+	};
+
+	pinctrl_out2_sel: out2selgrp {
+		fsl,pins = <
+			MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05	0x1b0b0
 		>;
 	};
 
