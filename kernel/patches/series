@@ -84,3 +84,6 @@
 
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
+
+# Thumb-2 kernel
+0097-arm-imx-enter-secondary-cpus-in-arm-state.patch
