@@ -59,6 +59,13 @@ for _name, _declared in (
     _FS, _found = re.subn(rf"static inline [^\n]*\b{_name}\([^\n]*", _declared, _FS)
     assert _found == 1, _name
 HEADERS["linux/fs.h"] = _FS
+# The lock can be taken, so a second caller is turned away.
+_TRYLOCK = "static inline int mutex_trylock(struct mutex *m) { (void)m; return 1; }\n"
+_UNLOCK = "static inline void mutex_unlock(struct mutex *m) { (void)m; }\n"
+assert _TRYLOCK in HEADERS["linux/mutex.h"] and _UNLOCK in HEADERS["linux/mutex.h"]
+HEADERS["linux/mutex.h"] = HEADERS["linux/mutex.h"].replace(
+    _TRYLOCK, "static inline int mutex_trylock(struct mutex *m) { if (m->v) return 0; m->v = 1; return 1; }\n"
+).replace(_UNLOCK, "static inline void mutex_unlock(struct mutex *m) { m->v = 0; }\n")
 
 HARNESS_C = r"""
 #include <setjmp.h>
@@ -776,6 +783,12 @@ int main(int argc, char **argv)
     if (fault("initrd-in-the-way"))
         stage_in_the_way(&g_state.initrd);
     running_unit();
+    /* What the trigger itself turns away. */
+    if (fault("no-image"))
+        sp16_payload_free(&g_state.image);
+    g_state.booting = fault("booting");
+    g_state.staging_active = fault("staging");
+    g_state.lock.v = fault("lock-held");
     staged = pages;
     staged_heaps = heaps;
     counting = 1;
@@ -783,7 +796,7 @@ int main(int argc, char **argv)
     switch (setjmp(out)) {
     case 0:
         /* The boot trigger is one of the loader's own two callers. */
-        rc = fault("boot") ? (int)sp16_proc_boot_write(NULL, "1", 1, &at)
+        rc = fault("boot") ? (int)sp16_proc_boot_write(NULL, fault("command-0") ? "0" : "1", 1, &at)
                            : sp16_kexec_execute_handoff();
         break;
     case 1:
@@ -797,8 +810,11 @@ int main(int argc, char **argv)
     /* Only a handoff that reached the jump keeps the flash and its clock. */
     if (held_refs() != (rc == 0x7FFF ? 1 : 0) || apbh_clocked != (rc == 0x7FFF ? 1 : 0))
         event("FLASH_HOLD_WRONG");
-    if (rc != 0x7FFF && (fb_locked || g_state.booting))
+    if (rc != 0x7FFF && (fb_locked || g_state.booting != fault("booting")))
         event("STATE_KEPT");
+    /* The trigger gives back its own lock and only its own. */
+    if (rc != 0x7FFF && g_state.lock.v != fault("lock-held"))
+        event("LOCK_WRONG");
     if (rcu_depth)
         event("RCU_HELD");
     printf("\nRESULT %d %d %d %lu%s\n", rc, mapped, leaked, relaxes, events);
@@ -854,15 +870,15 @@ def refused_steps(log: list[str]) -> list[str]:
     return [line for line in log if line.startswith("kexec_ram: refused while")]
 
 
-def build(sandbox: Path, name: str, defines: list[str]) -> Path:
+def build(sandbox: Path, name: str, defines: list[str], trampoline: str = wave2.MOCK_TRAMP_S) -> Path:
     include = sandbox / "mock_inc"
     for header, body in HEADERS.items():
         path = include / header
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body if body.startswith("#ifndef") else "#pragma once\n" + body,
                         encoding="utf-8", newline="\n")
-    tramp = sandbox / "mock_tramp.S"
-    tramp.write_text(wave2.MOCK_TRAMP_S, encoding="utf-8", newline="\n")
+    tramp = sandbox / f"{name}_tramp.S"
+    tramp.write_text(trampoline, encoding="utf-8", newline="\n")
     source = sandbox / f"{name}.c"
     source.write_text(HARNESS_C.replace("/*ZIMAGE_HEADER*/", wave2.ZIMAGE_HEADER_C),
                       encoding="ascii", newline="\n")
@@ -984,9 +1000,10 @@ class HandoffCases:
     def test_a_second_cpu_refuses_before_anything_is_touched(self) -> None:
         self.assert_refused(("two-cpus",), -EBUSY, ["refused"], "2 CPUs online")
 
-    def assert_step_logged(self, faults: tuple[str, ...], step: str, rc: int) -> Outcome:
+    def assert_step_logged(self, faults: tuple[str, ...], step: str, rc: int,
+                           binary: Path | None = None) -> Outcome:
         """A refused boot trigger names the step and the error in one line."""
-        outcome = self.handoff("boot", *faults)
+        outcome = self.handoff("boot", *faults, binary=binary)
         self.assertEqual(outcome.rc, rc, outcome.log)
         self.assertEqual(refused_steps(outcome.log), [f"kexec_ram: refused while {step} ({rc})"], outcome.log)
         return outcome
@@ -1021,6 +1038,28 @@ class HandoffCases:
 
     def test_a_dtb_that_cannot_be_patched_names_its_step(self) -> None:
         self.assert_step_logged(("dtb-unpatchable",), "patching the DTB", -EINVAL)
+
+    def test_a_request_the_trigger_turns_away_logs_one_line(self) -> None:
+        checking = "kexec_ram: refused while checking the boot request"
+        for fault, rc, line in (("two-cpus", -EBUSY, f"{checking} ({-EBUSY})"),
+                                ("booting", -EBUSY, f"{checking} ({-EBUSY})"),
+                                ("staging", -EBUSY, f"{checking} ({-EBUSY})"),
+                                ("no-image", -ENOENT, f"{checking} ({-ENOENT})"),
+                                ("command-0", -EINVAL, f"{checking} ({-EINVAL})"),
+                                ("lock-held", -EBUSY, "kexec_ram: refused, the loader is busy")):
+            with self.subTest(fault):
+                outcome = self.handoff("boot", ARM, fault)
+                # Each build also has a line of its own from loading the module.
+                log = [text for text in outcome.log if "refused" in text]
+                self.assertEqual((outcome.rc, outcome.events, log), (rc, ["refused"], [line]))
+
+    def test_a_trampoline_of_a_wrong_size_names_its_step(self) -> None:
+        sixteen = "    .byte 0, 0, 0, 0, 0, 0, 0, 0\n" * 2
+        assert sixteen in wave2.MOCK_TRAMP_S
+        for name, body in (("empty_tramp", ""), ("long_tramp", "    .space 4097\n")):
+            with self.subTest(name):
+                binary = build(self.sandbox, name, self.DEFINES, wave2.MOCK_TRAMP_S.replace(sixteen, body))
+                self.assert_step_logged((), "checking the trampoline size", -EINVAL, binary=binary)
 
     def test_a_refused_option_at_the_trigger_names_its_step(self) -> None:
         self.assert_step_logged(("timeout-9",), "checking the image and layout", -EINVAL)
