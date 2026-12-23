@@ -4,9 +4,14 @@ A poll handles up to 64 received packets in softirq context. No thread can run
 on that CPU until it returns, whatever its priority. Packets pile up when they
 arrive in bursts or when the CPU was busy with something else.
 
-Take 8 at a time. After each round the softirq code looks for a waiting thread
-of higher priority and lets it run. The rest of the packets wait in ksoftirqd
-meanwhile.
+Receive 8 at a time. The softirq loop stops between two rounds when a thread of
+higher priority is waiting, after ten rounds, or when its time is up. The
+remaining packets wait for the next softirq on that CPU, at the latest in
+ksoftirqd.
+
+The interrupt thread of the audio DMA has the same priority as the one of this
+controller. It does not end the loop early, but the loop is over after 80
+packets, not 640.
 
 ---
 --- a/drivers/net/ethernet/freescale/fec_main.c
@@ -18,7 +23,7 @@ meanwhile.
 -	netif_napi_add(ndev, &fep->napi, fec_enet_rx_napi);
 +	/*
 +	 * No thread can run on this CPU during a poll, not even the interrupt
-+	 * threads of the audio DMA. So take 8 packets at a time, not 64.
++	 * threads of the audio DMA. So receive 8 packets at a time, not 64.
 +	 */
 +	netif_napi_add_weight(ndev, &fep->napi, fec_enet_rx_napi, 8);
  
