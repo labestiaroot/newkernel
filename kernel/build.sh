@@ -51,10 +51,13 @@ case "$SP16_KCONFIG" in
     exit 1
     ;;
 esac
-DTS_FILE="$SCRIPT_DIR/dts/imx6q-toraiz-sp16.dts"
+SP16_DTS=imx6q-toraiz-sp16.dts
+DJS_DTS=imx6q-djs1000.dts
+SHARED_DTSI=imx6q-pioneer-sampler.dtsi
 PATCH_SERIES="$SCRIPT_DIR/patches/series"
 
-for req in "$LOCK_FILE" "$CONFIG_FRAGMENT" "$DTS_FILE" "$PATCH_SERIES"; do
+for req in "$LOCK_FILE" "$CONFIG_FRAGMENT" "$SCRIPT_DIR/dts/$SP16_DTS" \
+  "$SCRIPT_DIR/dts/$DJS_DTS" "$SCRIPT_DIR/dts/$SHARED_DTSI" "$PATCH_SERIES"; do
   if [ ! -f "$req" ]; then
     echo "error: required kernel artifact missing: $req" >&2
     exit 1
@@ -190,7 +193,8 @@ if [ ! -d "$DTS_TARGET_DIR" ]; then
   echo "error: expected i.MX DTS directory missing: $DTS_TARGET_DIR" >&2
   exit 1
 fi
-cp "$DTS_FILE" "$DTS_TARGET_DIR/imx6q-toraiz-sp16.dts"
+cp "$SCRIPT_DIR/dts/$SP16_DTS" "$SCRIPT_DIR/dts/$DJS_DTS" \
+  "$SCRIPT_DIR/dts/$SHARED_DTSI" "$DTS_TARGET_DIR/"
 
 INITRAMFS_CPIO=""
 if [ "$DTB_ONLY" = "0" ] && [ "$SKIP_INITRAMFS" != "1" ]; then
@@ -318,8 +322,10 @@ else
   make -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" olddefconfig
 fi
 
-DTB_REL="nxp/imx/imx6q-toraiz-sp16.dtb"
-make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL"
+# Compile both boards, but only package the SP-16 for the stock loader.
+DTB_REL="nxp/imx/${SP16_DTS%.dts}.dtb"
+DJS_DTB_REL="nxp/imx/${DJS_DTS%.dts}.dtb"
+make -j"$JOBS" -C "$KSRC_DIR" O="$BUILD_DIR" ARCH="$KARCH" CROSS_COMPILE="$CROSS_COMPILE" CC="$KERNEL_CC" HOSTCC="$KERNEL_HOSTCC" "$DTB_REL" "$DJS_DTB_REL"
 
 BUILT_DTB="$BUILD_DIR/arch/arm/boot/dts/$DTB_REL"
 if [ ! -f "$BUILT_DTB" ]; then

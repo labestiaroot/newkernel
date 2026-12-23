@@ -892,22 +892,21 @@ exec /bin/sh "$SANDBOX/kernel/build.sh" --dtb-only
     printf 'CALL_END\n'
 } >> "${FAKE_MAKE_LOG:?}"
 out_dir=""
-make_dtb=0
 for arg in "$@"; do
     case "$arg" in
         O=*) out_dir=${arg#O=} ;;
-        nxp/imx/imx6q-toraiz-sp16.dtb) make_dtb=1 ;;
     esac
 done
-if [ "$make_dtb" = "1" ]; then
-    mkdir -p "$out_dir/arch/arm/boot/dts/nxp/imx"
-    python3 - "$out_dir/arch/arm/boot/dts/nxp/imx/imx6q-toraiz-sp16.dtb" <<'PY'
+python3 - "$out_dir" "$@" <<'PY'
+from pathlib import Path
 import struct
 import sys
-with open(sys.argv[1], "wb") as handle:
-    handle.write(struct.pack(">II", 0xD00DFEED, 40) + b"\x00" * 32)
+for target in sys.argv[2:]:
+    if target.startswith("nxp/imx/") and target.endswith(".dtb"):
+        path = Path(sys.argv[1]) / "arch/arm/boot/dts" / target
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(struct.pack(">II", 0xD00DFEED, 40) + bytes(32))
 PY
-fi
 exit 0
 '''
 
@@ -956,9 +955,7 @@ exit 0
             (kernel_dir / "configs" / "sp16.config").write_text(
                 "", encoding="utf-8", newline="\n"
             )
-            (kernel_dir / "dts" / "imx6q-toraiz-sp16.dts").write_text(
-                "/dts-v1/;\n", encoding="utf-8", newline="\n"
-            )
+            shutil.copytree(REPO_ROOT / "kernel/dts", kernel_dir / "dts", dirs_exist_ok=True)
             (kernel_dir / "patches" / "series").write_text(
                 "", encoding="utf-8", newline="\n"
             )
@@ -1012,6 +1009,17 @@ exit 0
         log_file = sandbox / "make.log"
         self.assertTrue(log_file.is_file(), "kernel/build.sh never invoked make")
         return self._parse_fake_make_log(log_file.read_text(encoding="utf-8"))
+
+    def test_kernel_build_compiles_both_trees_but_exports_only_sp16(self) -> None:
+        with self._kernel_build_fixture() as sandbox:
+            calls = self._run_kernel_build_fixture(sandbox, with_ccache=False)
+            targets = {arg for call in calls for arg in call["args"] if arg.endswith(".dtb")}
+            self.assertEqual(targets, {"nxp/imx/imx6q-toraiz-sp16.dtb", "nxp/imx/imx6q-djs1000.dtb"})
+            staged = sandbox / "work/src/linux-6.12.120/arch/arm/boot/dts/nxp/imx"
+            for source in (sandbox / "kernel/dts").glob("*.dts*"):
+                self.assertEqual((staged / source.name).read_bytes(), source.read_bytes())
+            exported = {file.name for file in (sandbox / "out").glob("*.dtb")}
+            self.assertEqual(exported, {"imx6q-toraiz-sp16.dtb"})
 
     def test_kernel_build_rebuilds_object_after_patch_removal(self) -> None:
         with self._kernel_build_fixture() as sandbox:

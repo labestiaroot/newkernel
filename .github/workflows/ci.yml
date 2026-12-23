@@ -523,7 +523,9 @@ jobs:
         run: |
           mkdir -p "$CCACHE_DIR"
           ccache -z
-          WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
+          export SP16_WORK_DIR="$CCACHE_BASEDIR"
+          CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
+          PYTHONPATH=tests python3 -m unittest -v test_board_hw_pins.TestSwitchableLinesDts
           [ -s out/zImage-sp16-dtb ]
           [ -s out/imx6q-toraiz-sp16.dtb ]
           zimage_size=$(wc -c < out/zImage-sp16-dtb)
