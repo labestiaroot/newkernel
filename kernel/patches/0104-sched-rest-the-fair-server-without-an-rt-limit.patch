@@ -11,6 +11,10 @@ Do not start the server while there is no limit, stop those that are active
 when the limit goes away, and start them again when it comes back. The default
 limit of 950 ms and the server's 50 ms stay as they are.
 
+A CPU that goes offline stops its server without asking whether it is active.
+With no limit it never is, and stopping it twice would give its bandwidth back
+twice. Leave a server alone that has stopped already.
+
 ---
 --- a/kernel/sched/sched.h
 +++ b/kernel/sched/sched.h
@@ -33,11 +37,20 @@ limit of 950 ms and the server's 50 ms stay as they are.
  		return;
  
  	/*
-@@ -1899,6 +1899,34 @@
- 	dl_se->dl_throttled = 0;
+@@ -1890,7 +1890,8 @@
+ 
+ void dl_server_stop(struct sched_dl_entity *dl_se)
+ {
+-	if (!dl_se->dl_runtime)
++	/* A CPU that goes offline stops its server without looking. */
++	if (!dl_se->dl_runtime || !dl_se->dl_server_active)
+ 		return;
+ 
+ 	dequeue_dl_entity(dl_se, DEQUEUE_SLEEP);
+@@ -1900,7 +1901,35 @@
  	dl_se->dl_defer_idle = 0;
  	dl_se->dl_server_active = 0;
-+}
+ }
 +
 +/*
 + * sched_rt_runtime_us = -1 asks that nothing takes time from real-time tasks.
@@ -46,7 +59,7 @@ limit of 950 ms and the server's 50 ms stay as they are.
 +void fair_servers_follow_rt_limit(void)
 +{
 +	int cpu;
-+
+ 
 +	for_each_possible_cpu(cpu) {
 +		struct rq *rq = cpu_rq(cpu);
 +		struct sched_dl_entity *dl_se = &rq->fair_server;
@@ -65,9 +78,11 @@ limit of 950 ms and the server's 50 ms stay as they are.
 +			resched_curr(rq);
 +		}
 +	}
- }
- 
++}
++
  void dl_server_init(struct sched_dl_entity *dl_se, struct rq *rq,
+ 		    dl_server_pick_f pick_task)
+ {
 --- a/kernel/sched/rt.c
 +++ b/kernel/sched/rt.c
 @@ -2952,6 +2952,8 @@
