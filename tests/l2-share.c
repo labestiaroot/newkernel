@@ -144,7 +144,8 @@ int main(int argc, char **argv)
 	void **at;
 
 	if (kb < 1 || kb > 4096 || !periods || periods > MAX_PERIODS) {
-		fprintf(stderr, "usage: l2-share [KB, 1-4096] [seconds, 1-%lld]\n", MAX_PERIODS * PERIOD_NS / 1000000000LL);
+		fprintf(stderr, "usage: l2-share [KB, 1-4096] [seconds, 1-%lld]\n",
+			MAX_PERIODS / (1000000000LL / PERIOD_NS));
 		return 2;
 	}
 	other = copy_pictures();
