@@ -101,6 +101,8 @@ class TestNoFullDynticks(unittest.TestCase):
         self.assertIsNone(cfg.get("CONFIG_CONTEXT_TRACKING_USER"))
         self.assertIsNone(cfg.get("CONFIG_RCU_NOCB_CPU"))
         self.assertEqual(cfg.get("CONFIG_PREEMPT"), "y")
+        # patch 0108: compaction does not move locked pages
+        self.assertEqual(cfg.get("CONFIG_COMPACT_UNEVICTABLE_DEFAULT"), "0")
         self.assertEqual(cfg.get("CONFIG_HIGH_RES_TIMERS"), "y")
         # pressure accounting works in every context switch: built in, off until psi=1
         self.assertEqual(cfg.get("CONFIG_PSI"), "y")
