@@ -71,6 +71,12 @@ AUD4_PADS = {
     "MX6QDL_PAD_DISP0_DAT23__AUD4_RXD": 0x130B0,
 }
 DSF_SELECT_PAD = "MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05"
+# OUTPUT 2's mute and source switch on the DJS-1000: hog node to
+# bank, line, boot level, line name, pad and pad control value.
+OUT2_LINES = {
+    "out2-mute-init": (4, 31, "output-low", "OUT2_MUTE", "MX6QDL_PAD_DISP0_DAT10__GPIO4_IO31", 0x130B0),
+    "out2-sel-init": (5, 5, "output-high", "OUT2_SEL", DSF_SELECT_PAD, 0x1B0B0),
+}
 
 SSI1, SSI2, SSI3 = "ssi@2028000", "ssi@202c000", "ssi@2030000"
 AUDMUX = "audmux@21d8000"
@@ -339,7 +345,8 @@ class TestPeripheralsTree(CompiledTrees):
         self.assertEqual(light.cells("default-brightness-level"), [len(levels) - 1])
 
     def test_gpio_hogs_are_the_backlight_audio_and_updater_lines(self) -> None:
-        self.assertEqual(self.peripherals.hogs(), sorted(BACKLIGHT_HOGS | AUDIO_HOGS | {UCOM_HOG}))
+        out2 = {line[:3] for line in OUT2_LINES.values()}
+        self.assertEqual(self.peripherals.hogs(), sorted(BACKLIGHT_HOGS | AUDIO_HOGS | out2 | {UCOM_HOG}))
 
     def test_backlight_pads_are_muxed_as_gpio_by_their_users(self) -> None:
         tree = self.peripherals
@@ -571,26 +578,43 @@ class TestDjsAudio(AudioWiring):
                          for pin in tree.pins(group)]
                 self.assertIn(pad_cells(pad), muxed)
 
-    def test_only_the_input_limiter_is_released_to_userspace(self) -> None:
+    def test_only_the_switchable_lines_are_released_to_userspace(self) -> None:
         tree = self.peripherals
-        for name, released in (("input-limiter-init", True), ("adda-reset-hog", False),
-                               ("audio-clk-gate-hog", False)):
-            with self.subTest(hog=name):
-                self.assertEqual("pioneer,release-after-init" in tree.named(name).props, released)
+        released = {node.path.rsplit("/", 1)[-1] for node in tree.nodes.values()
+                    if "pioneer,release-after-init" in node.props}
+        self.assertEqual(released, {"input-limiter-init", *OUT2_LINES})
 
-    def test_filter_select_line_is_left_alone(self) -> None:
+    def test_output_2_starts_on_master_and_unmuted(self) -> None:
         tree = self.peripherals
-        self.assertNotIn((5, 5), [(bank, line) for bank, line, _state in tree.hogs()])
-        self.assertNotIn(pad_cells(DSF_SELECT_PAD)[0], [pad[0] for pad in self.claimed(tree)])
-        self.assertIn(pad_cells(DSF_SELECT_PAD), self.claimed(self.sp16))
-        bank5 = tree.gpio(5)
+        for name, (bank, line, state, line_name, pad, control) in OUT2_LINES.items():
+            with self.subTest(hog=name):
+                hog = tree.named(name)
+                self.assertIs(tree.gpio(bank).children.get(name), hog)
+                self.assertIn((bank, line, state), tree.hogs())
+                self.assertEqual(hog.string("line-name"), line_name)
+                self.assertEqual(pad_cells(pad)[3], GPIO_MUX_MODE)
+                muxed = [(pin[:5], pin[5]) for group in tree.pin_groups(tree.gpio(bank))
+                         for pin in tree.pins(group)]
+                self.assertIn((pad_cells(pad), control), muxed)
+        # The same pin is the SP-16's filter select, which still starts low.
+        self.assertIn((5, 5, "output-low"), self.sp16.hogs())
+
+    def test_no_driver_takes_the_output_2_lines(self) -> None:
+        tree = self.peripherals
+        taken = {(tree.gpio(bank).path, line) for bank, line, *_rest in OUT2_LINES.values()}
         for node in tree.nodes.values():
             for prop in node.props:
                 if prop.endswith("-gpios"):  # controller, line, flags
                     cells = node.cells(prop)
                     for controller, line in zip(cells[::3], cells[1::3]):
                         with self.subTest(node=node.path, prop=prop):
-                            self.assertFalse(tree.phandles[controller] is bank5 and line == 5)
+                            self.assertNotIn((tree.phandles[controller].path, line), taken)
+
+    def test_userspace_finds_the_lines_by_name(self) -> None:
+        for bank, named in ((4, {31: "OUT2_MUTE"}), (5, {5: "OUT2_SEL", 6: "LMT_xOFF_ON"})):
+            with self.subTest(bank=bank):
+                expected = [named.get(line, "") for line in range(32)]
+                self.assertEqual(self.peripherals.gpio(bank).strings("gpio-line-names"), expected)
 
 
 class TestSp16Audio(AudioWiring):
