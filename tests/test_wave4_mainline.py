@@ -155,6 +155,390 @@ def parse_dts_cells(prop_line: str) -> list[int]:
     return [int(tok, 0) for tok in match.group(1).split()]
 
 
+# The panel loop on a fake GPIO chip, ready line and SPI port. Each run records
+# R for a read of the line, p for a poll pause, X for an exchange and T for the
+# pause that ends a period.
+PANEL_GATE_HARNESS_C = r"""
+#define main stage3_main
+#include "stage3_init.c"
+#undef main
+#include <assert.h>
+#include <stdarg.h>
+#include <stdlib.h>
+
+#define SPI_FD 90
+#define CHIP_FD 100
+#define LINE_FD 200
+
+static const char *labels[17];
+static int chip_info_fails = -1, line_fails, spi_missing, mode_fails, bits_fails;
+static int spi_fails_at, spi_short, read_fails_at, sleep_fails_at;
+static int reads_to_toggle, bad_reply, level = 1;
+static int moves_left = -1, deaf_exchanges;
+static int reads, exchanges, sleeps, since_exchange;
+static int open_files, requested_chip = -1;
+static char trace[1 << 16];
+static uint8_t sent[512][128];
+
+static void mark(char what)
+{
+    size_t n = strlen(trace);
+
+    assert(n + 1 < sizeof(trace));
+    trace[n] = what;
+}
+
+int __wrap_open(const char *path, int flags, ...)
+{
+    unsigned int number;
+    char extra;
+
+    (void)flags;
+    if (strcmp(path, "/dev/spidev0.1") == 0) {
+        if (spi_missing)
+            return -1;
+        open_files++;
+        return SPI_FD;
+    }
+    if (sscanf(path, "/dev/gpiochip%u%c", &number, &extra) != 1 ||
+        number >= 17 || !labels[number])
+        return -1;
+    open_files++;
+    return CHIP_FD + (int)number;
+}
+
+int __wrap_close(int fd)
+{
+    assert(fd == SPI_FD || fd == LINE_FD || (fd >= CHIP_FD && fd < CHIP_FD + 17));
+    open_files--;
+    return 0;
+}
+
+int __wrap_ioctl(int fd, unsigned long request, ...)
+{
+    va_list args;
+    void *arg;
+
+    va_start(args, request);
+    arg = va_arg(args, void *);
+    va_end(args);
+
+    if (request == GPIO_GET_CHIPINFO_IOCTL) {
+        struct gpiochip_info *info = arg;
+
+        if (fd - CHIP_FD == chip_info_fails)
+            return -1;
+        strcpy(info->label, labels[fd - CHIP_FD]);
+        return 0;
+    }
+    if (request == GPIO_V2_GET_LINE_IOCTL) {
+        struct gpio_v2_line_request *line = arg;
+
+        assert(line->num_lines == 1 && line->offsets[0] == 31);
+        assert(line->config.flags == GPIO_V2_LINE_FLAG_INPUT);
+        assert(line->config.num_attrs == 0);
+        requested_chip = fd - CHIP_FD;
+        if (line_fails)
+            return -1;
+        open_files++;
+        line->fd = LINE_FD;
+        return 0;
+    }
+    if (request == GPIO_V2_LINE_GET_VALUES_IOCTL) {
+        struct gpio_v2_line_values *values = arg;
+
+        assert(fd == LINE_FD && values->mask == 1);
+        mark('R');
+        if (++reads == read_fails_at)
+            return -1;
+        /* The panel moves the line some reads after an exchange. */
+        if (exchanges > deaf_exchanges && ++since_exchange == reads_to_toggle &&
+            moves_left) {
+            level = !level;
+            moves_left--;
+        }
+        values->bits = level;
+        return 0;
+    }
+    assert(fd == SPI_FD);
+    if (request == SPI_IOC_WR_MODE32)
+        return mode_fails ? -1 : 0;
+    if (request == SPI_IOC_WR_BITS_PER_WORD)
+        return bits_fails ? -1 : 0;
+    assert(request == SPI_IOC_MESSAGE(1));
+    {
+        const struct spi_ioc_transfer *t = arg;
+        uint8_t reply[128] = {0x01};
+        uint16_t crc;
+
+        assert(t->len == 128);
+        mark('X');
+        assert(exchanges < 512);
+        djs_panel_bytes(sent[exchanges], (const uint32_t *)(uintptr_t)t->tx_buf);
+        since_exchange = 0;
+        if (++exchanges == spi_fails_at)
+            return spi_short ? 64 : -1;
+        crc = djs_panel_crc(reply, 124);
+        reply[124] = crc & 0xff;
+        reply[125] = (crc >> 8) ^ (bad_reply ? 1 : 0);
+        djs_panel_words((uint32_t *)(uintptr_t)t->rx_buf, reply);
+        return 128;
+    }
+}
+
+int __wrap_nanosleep(const struct timespec *delay, struct timespec *left)
+{
+    (void)left;
+    assert(delay->tv_sec == 0);
+    assert(delay->tv_nsec == 100000L || delay->tv_nsec == 2000000L);
+    mark(delay->tv_nsec == 100000L ? 'p' : 'T');
+    return ++sleeps == sleep_fails_at ? -1 : 0;
+}
+
+static int count(char what)
+{
+    int n = 0;
+    const char *c;
+
+    for (c = trace; *c; c++)
+        n += *c == what;
+    return n;
+}
+
+/* Twelve reads of a line that does not move, with a pause between each. */
+#define QUIET "RpRpRpRpRpRpRpRpRpRpRpR"
+
+static void expect(const char *want)
+{
+    if (strcmp(trace, want) != 0) {
+        fprintf(stderr, "got  %s\nwant %s\n", trace, want);
+        exit(1);
+    }
+}
+
+static void report(void)
+{
+    djs_panel_report(0);
+    assert(open_files == 0);
+}
+
+/*
+ * The first read only takes the level. So the first frame waits out a quiet
+ * period, and its reply does not end startup.
+ */
+static void starting_level_case(void)
+{
+    reads_to_toggle = 1;
+    spi_fails_at = 3;
+    report();
+    expect("R" QUIET "XTRXTRX");
+    assert(sent[0][0x6c] == 0x05 && sent[1][0x6c] == 0x05);
+    assert(sent[2][0x6c] == 0x01);
+}
+
+int main(int argc, char **argv)
+{
+    const char *name = argc > 1 ? argv[1] : "";
+    int i;
+
+#define CASE(n) if (strcmp(name, n) == 0)
+    labels[0] = "209c000.gpio";
+    labels[1] = "20a0000.gpio";
+    labels[4] = "20ac000.gpio";
+
+    CASE("chip-numbers") {
+        static const int numbers[] = {0, 2, 7, 15};
+
+        labels[4] = NULL;
+        for (i = 0; i < 4; i++) {
+            const char *old = labels[numbers[i]];
+
+            labels[numbers[i]] = "20ac000.gpio";
+            requested_chip = -1;
+            assert(djs_panel_ready_open() == LINE_FD);
+            assert(requested_chip == numbers[i]);
+            assert(open_files == 1);
+            assert(__wrap_close(LINE_FD) == 0);
+            labels[numbers[i]] = old;
+        }
+    } else CASE("unreadable-chip") {
+        chip_info_fails = 1;
+        assert(djs_panel_ready_open() == LINE_FD && requested_chip == 4);
+    } else CASE("no-chip") {
+        labels[4] = "20b0000.gpio";
+        report();
+        expect("");
+        assert(requested_chip == -1);
+    } else CASE("no-line") {
+        line_fails = 1;
+        report();
+        expect("");
+        assert(requested_chip == 4);
+    } else CASE("no-spi") {
+        spi_missing = 1;
+        report();
+        expect("");
+        assert(requested_chip == -1);
+    } else CASE("mode-refused") {
+        mode_fails = 1;
+        report();
+        expect("");
+    } else CASE("word-size-refused") {
+        bits_fails = 1;
+        report();
+        expect("");
+    } else CASE("silent-line-is-primed-once") {
+        reads_to_toggle = 1;
+        spi_fails_at = 4;
+        report();
+        expect("R" QUIET "XTRXTRXTRX");
+        /* Muted from the first frame on. Startup ends with the first reply
+         * that follows a move of the line, never with the priming one. */
+        assert(sent[0][0x6c] == 0x05 && sent[0][0x6d] == 4);
+        assert(sent[1][0x6c] == 0x05);
+        for (i = 2; i < 4; i++)
+            assert(sent[i][0x6c] == 0x01);
+    } else CASE("starting-level-low-is-not-a-move") {
+        level = 0;
+        starting_level_case();
+    } else CASE("starting-level-high-is-not-a-move") {
+        level = 1;
+        starting_level_case();
+    } else CASE("waits-for-the-line") {
+        reads_to_toggle = 5;
+        spi_fails_at = 3;
+        report();
+        expect("R" QUIET "XT" "RpRpRpRpR" "XT" "RpRpRpRpR" "X");
+    } else CASE("last-read-counts") {
+        reads_to_toggle = 12;
+        spi_fails_at = 2;
+        report();
+        expect("R" QUIET "XT" QUIET "X");
+    } else CASE("thirteenth-read-is-next-period") {
+        reads_to_toggle = 13;
+        spi_fails_at = 2;
+        report();
+        expect("R" QUIET "XT" QUIET "T" "RX");
+    } else CASE("lost-link-retries-every-50-periods") {
+        static char want[1 << 16];
+        int period;
+
+        report();
+        strcat(want, "R");
+        for (period = 0; period < 250; period++) {
+            strcat(want, QUIET);
+            if (period % 50 == 0)
+                strcat(want, "X");
+            strcat(want, "T");
+        }
+        expect(want);
+    } else CASE("silent-panel-is-given-up") {
+        bad_reply = 1;
+        report();
+        assert(count('X') == 5 && count('T') == 250);
+        assert(count('R') == 1 + 250 * 12);
+        for (i = 0; i < 5; i++)
+            assert(sent[i][0x6c] == 0x05);
+    } else CASE("stuck-line-with-good-replies-is-given-up") {
+        /* The line never moves, so no reply proves a live panel. */
+        report();
+        assert(count('X') == 5 && count('T') == 250);
+        assert(count('R') == 1 + 250 * 12);
+        for (i = 0; i < 5; i++)
+            assert(sent[i][0x6c] == 0x05);
+    } else CASE("line-stuck-low-never-leaves-startup") {
+        level = 0;
+        report();
+        assert(count('T') <= 251 && count('X') <= 6);
+        for (i = 0; i < exchanges; i++)
+            assert(sent[i][0x6c] == 0x05);
+    } else CASE("line-that-freezes-is-given-up") {
+        /* Three real moves, then the line stays while replies stay valid. */
+        reads_to_toggle = 1;
+        moves_left = 3;
+        report();
+        assert(count('X') == 4 + 5 && count('T') == 4 + 250);
+    } else CASE("retry-recovers-a-lost-link") {
+        /* The first exchange is lost, the one 50 periods later is not. */
+        deaf_exchanges = 1;
+        reads_to_toggle = 1;
+        spi_fails_at = 5;
+        report();
+        assert(exchanges == 5 && count('T') == 51 + 2);
+        for (i = 0; i < 3; i++)
+            assert(sent[i][0x6c] == 0x05);
+        assert(sent[3][0x6c] == 0x01);
+    } else CASE("bad-replies-are-given-up") {
+        bad_reply = 1;
+        level = 0;
+        reads_to_toggle = 1;
+        report();
+        assert(count('X') == 250 && count('T') == 250 && count('R') == 1 + 12 + 249);
+    } else CASE("first-read-fails") {
+        /* The read of the starting level: no frame, nothing left open. */
+        read_fails_at = 1;
+        report();
+        expect("R");
+        assert(exchanges == 0 && sleeps == 0);
+    } else CASE("first-wait-read-fails") {
+        read_fails_at = 2;
+        report();
+        expect("RR");
+        assert(exchanges == 0);
+    } else CASE("later-read-fails") {
+        reads_to_toggle = 1;
+        read_fails_at = 15;
+        report();
+        expect("R" QUIET "XTRXTR");
+    } else CASE("exchange-fails") {
+        level = 0;
+        reads_to_toggle = 1;
+        spi_fails_at = 1;
+        report();
+        expect("R" QUIET "X");
+    } else CASE("short-exchange") {
+        level = 0;
+        reads_to_toggle = 1;
+        spi_fails_at = 2;
+        spi_short = 1;
+        report();
+        expect("R" QUIET "XTRX");
+    } else CASE("poll-pause-interrupted") {
+        sleep_fails_at = 3;
+        report();
+        expect("R" "RpRpRp");
+    } else CASE("period-pause-interrupted") {
+        level = 0;
+        reads_to_toggle = 1;
+        /* After the eleven pauses between the reads. */
+        sleep_fails_at = 12;
+        report();
+        expect("R" QUIET "XT");
+    } else CASE("skipped-period-pause-interrupted") {
+        sleep_fails_at = 11 + 1 + 11 + 1;
+        report();
+        expect("R" QUIET "XT" QUIET "T");
+    } else {
+        return 2;
+    }
+    return 0;
+}
+"""
+
+PANEL_GATE_CASES = (
+    "chip-numbers", "unreadable-chip", "no-chip", "no-line", "no-spi", "mode-refused",
+    "word-size-refused", "silent-line-is-primed-once", "starting-level-low-is-not-a-move",
+    "starting-level-high-is-not-a-move",
+    "waits-for-the-line", "last-read-counts", "thirteenth-read-is-next-period",
+    "lost-link-retries-every-50-periods", "silent-panel-is-given-up",
+    "stuck-line-with-good-replies-is-given-up", "line-stuck-low-never-leaves-startup",
+    "line-that-freezes-is-given-up", "retry-recovers-a-lost-link",
+    "bad-replies-are-given-up", "first-read-fails", "first-wait-read-fails", "later-read-fails", "exchange-fails",
+    "short-exchange", "poll-pause-interrupted", "period-pause-interrupted",
+    "skipped-period-pause-interrupted",
+)
+
+
 class TestWave4LockfileAndZeroVendoring(unittest.TestCase):
     """Validate pinned 6.12.120 lockfile and INV-NK-09 zero vendored kernel source."""
 
@@ -194,6 +578,84 @@ class TestWave4LockfileAndZeroVendoring(unittest.TestCase):
 
 class TestWave4Stage3InitCompiledCAndSandbox(unittest.TestCase):
     """W4-03 / WF-05 / M-01: Compiled stage3_init CLI + initramfs/init sh sandbox."""
+
+    def test_djs_panel_frames_and_spi_words_on_host(self) -> None:
+        with robust_tempdir() as sandbox:
+            source = sandbox / "panel.c"
+            binary = sandbox / "panel"
+            source.write_text(
+                r"""
+#define main stage3_main
+#include "stage3_init.c"
+#undef main
+#include <assert.h>
+#include <stdint.h>
+
+int main(void)
+{
+    uint8_t frame[128], decoded[128];
+    uint32_t words[32];
+    unsigned int phase, i;
+    int failed, startup;
+
+    assert(djs_panel_crc((const uint8_t *)"123456789", 9) == 0x906e);
+    for (failed = 0; failed <= 1; failed++) {
+        for (startup = 0; startup <= 1; startup++) {
+            for (phase = 0; phase < 2; phase++) {
+                uint8_t expected[128] = {0x02};
+                uint16_t crc;
+
+                expected[0x6c] = startup ? 5 : 1;
+                expected[0x6d] = 4;
+                if (!startup)
+                    expected[1 + 3 * phase + (failed ? 0 : 1)] = 0x20;
+                crc = djs_panel_crc(expected, 124);
+                expected[124] = (uint8_t)crc;
+                expected[125] = (uint8_t)(crc >> 8);
+                memset(frame, 0xff, sizeof(frame));
+                djs_panel_frame(frame, failed, startup, phase);
+                assert(memcmp(expected, frame, sizeof(frame)) == 0);
+            }
+        }
+    }
+    for (i = 0; i < sizeof(frame); i++)
+        frame[i] = (uint8_t)(0x80U + i);
+    djs_panel_words(words, frame);
+    assert(words[0] == 0x80818283U);
+    assert(words[31] == 0xfcfdfeffU);
+    djs_panel_bytes(decoded, words);
+    assert(memcmp(frame, decoded, sizeof(frame)) == 0);
+    return 0;
+}
+""", encoding="ascii", newline="\n",
+            )
+            comp = POSIX.run(
+                ["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{POSIX.to_posix(INITRAMFS_DIR)}",
+                 POSIX.to_posix(source), POSIX.to_posix(FB_POSTCODE_DIR / "fb_postcode.c"),
+                 "-o", POSIX.to_posix(binary)],
+                cwd=sandbox,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+            result = POSIX.run([POSIX.to_posix(binary)], cwd=sandbox)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_djs_panel_waits_for_the_ready_line_on_host(self) -> None:
+        with robust_tempdir() as sandbox:
+            source = sandbox / "gate.c"
+            binary = sandbox / "gate"
+            source.write_text(PANEL_GATE_HARNESS_C, encoding="ascii", newline="\n")
+            comp = POSIX.run(
+                ["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", f"-I{POSIX.to_posix(INITRAMFS_DIR)}",
+                 POSIX.to_posix(source), POSIX.to_posix(FB_POSTCODE_DIR / "fb_postcode.c"),
+                 "-Wl,--wrap=open,--wrap=close,--wrap=ioctl,--wrap=nanosleep",
+                 "-o", POSIX.to_posix(binary)],
+                cwd=sandbox,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+            for case in PANEL_GATE_CASES:
+                with self.subTest(case):
+                    result = POSIX.run(["timeout", "20", POSIX.to_posix(binary), case], cwd=sandbox)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_stage3_init_compiles_c99_and_enforces_zero_flash_and_cmdline(self) -> None:
         with robust_tempdir() as sandbox:

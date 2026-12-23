@@ -280,9 +280,9 @@ class TestSwitchableLinesDts(unittest.TestCase):
             assert match is not None
             return [int(item, 0) for item in match.group(1).split()]
 
-        def controller(node: str) -> str:
+        def controller(node: str, active: bool = enabled) -> str:
             block = extract_block(tree, node + " {")
-            expected = "okay" if enabled else "disabled"
+            expected = "okay" if active else "disabled"
             self.assertIn(f'status = "{expected}";', block.split("{", 2)[1], node)
             return block
 
@@ -327,8 +327,18 @@ class TestSwitchableLinesDts(unittest.TestCase):
             self.assertNotIn("phy-handle", fec)
             self.assertNotIn("ethernet-phy@1", fec)
 
-        panel = controller("spi@2008000")
-        self.assertNotRegex(panel, r"@0\s*\{")
+        panel = controller("spi@2008000", active=True)
+        self.assertEqual(re.findall(r"([\w-]+@[0-9a-f]+)\s*\{", panel), ["subucom@1"])
+        for prop in ("dmas", "dma-names", "cs-gpios"):
+            self.assertNotIn(prop + " =", panel)
+        self.assertEqual(cells(panel, "pinctrl-0"), cells(extract_block(tree, "ecspi1grp {"), "phandle"))
+        gpio5 = extract_block(tree, "gpio@20ac000 {")
+        select = extract_block(gpio5, "ucom1-cs-hog {")
+        self.assertIn("gpio-hog;", select)
+        self.assertIn("output-high;", select)
+        self.assertEqual(cells(select, "gpios"), [25, 0])
+        pins = extract_block(tree, "ucom1cshoggrp {")
+        self.assertIn(cells(pins, "phandle")[0], cells(gpio5, "pinctrl-0"))
         strip = controller("spi@2010000")
         self.assertEqual("cs-gpios =" in strip, enabled)
         for bus, device, cs, mode in ((panel, "subucom", 1, 1), (strip, "strip", 0, 3)):
@@ -343,10 +353,31 @@ class TestSwitchableLinesDts(unittest.TestCase):
         tree = self._compile_tree(DTS_PATH.with_name("imx6q-djs1000.dts"))
         self._assert_shared_controls(tree, enabled=False)
         self.assertIn('model = "Pioneer DJ DJS-1000";', tree)
-        for node in ("nand-controller@112000", "mmc@2198000", "serial@2020000"):
+        wdog1 = extract_block(tree, "watchdog@20bc000 {")
+        self.assertIn('status = "okay";', wdog1)
+        self.assertIn("timeout-sec = <0x3c>;", wdog1)
+        self.assertNotIn("watchdog0 =", tree)
+        pgc = extract_block(extract_block(tree, "gpc@20dc000 {"), "pgc {")
+        self.assertIn("power-domain@0 {", pgc)
+        self.assertNotIn("power-domain@1 {", pgc)
+        self.assertNotIn("regulator-vddpu {", tree)
+        cpus = extract_block(tree, "cpus {")
+        for index in range(4):
+            with self.subTest(cpu=index):
+                cpu = extract_block(cpus, f"cpu@{index} {{")
+                for prop in ("pu-supply", "operating-points", "fsl,soc-operating-points"):
+                    self.assertNotRegex(cpu, rf"(?m)^\s*{re.escape(prop)}\s*=")
+        for node in (
+            "nand-controller@112000", "mmc@2198000", "serial@2020000",
+            "asrc@2034000", "dma-controller@110000", "vpu@2040000",
+            "watchdog@20c0000",
+            "ipu@2400000", "ipu@2800000", "gpu@130000", "gpu@134000", "gpu@2204000",
+        ):
             with self.subTest(node=node):
                 block = extract_block(tree, node + " {")
                 self.assertIn('status = "disabled";', block.split("{", 2)[1])
+                if node.startswith(("gpu@", "vpu@")):
+                    self.assertNotIn("power-domains =", block)
 
     def test_compiled_dtb_when_headers_present(self) -> None:
         tree = self._compile_tree(DTS_PATH)

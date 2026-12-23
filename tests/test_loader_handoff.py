@@ -1,0 +1,971 @@
+"""loader/kexec_ram.c handoff: the shutdown both units share.
+
+The loader is compiled for the SP-16 and for the DJS-1000 against stand-ins for
+the stock kernel and run through its handoff with failures injected. The harness
+logs every step, register write and refusal, so each case states the exact order.
+"""
+from __future__ import annotations
+
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import test_wave2_loader as wave2
+
+EBUSY, EINVAL, ENODEV, ENOMEM, EPERM, ESRCH = 16, 22, 19, 12, 1, 3
+REACHED_JUMP = 0x7FFF
+
+HEADERS = dict(wave2.LOADER_MOCK_HEADERS)
+HEADERS["linux/kernel.h"] += "#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))\n"
+HEADERS["linux/module.h"] += "#define MODULE_INFO(tag, info)\n"
+HEADERS["linux/errno.h"] += "#ifndef EPERM\n#define EPERM 1\n#endif\n"
+HEADERS["linux/cpumask.h"] = "unsigned int num_online_cpus(void);\n"
+HEADERS["linux/fb.h"] = (
+    HEADERS["linux/fb.h"]
+    .replace("static inline int lock_fb_info(struct fb_info *i) { (void)i; return fb_lock_ok; }",
+             "int lock_fb_info(struct fb_info *i);")
+    .replace("static int fb_lock_ok = 1;\n", "")
+    .replace("static inline void unlock_fb_info(struct fb_info *i) { (void)i; }",
+             "void unlock_fb_info(struct fb_info *i);")
+)
+# 16-bit writes reach the harness, which keeps and logs the watchdog's.
+_COUNTING_WRITEW = (
+    "static unsigned int mock_mmio_writes;\n"
+    "static inline void writew(u16 v, volatile void *p) { (void)v; (void)p; mock_mmio_writes++; }\n"
+)
+assert _COUNTING_WRITEW in HEADERS["asm/io.h"]
+HEADERS["asm/io.h"] = HEADERS["asm/io.h"].replace(_COUNTING_WRITEW, "void writew(u16 v, volatile void *p);\n")
+_PRINTK = "#define printk printf\n"
+assert _PRINTK in HEADERS["linux/kernel.h"]
+HEADERS["linux/kernel.h"] = HEADERS["linux/kernel.h"].replace(
+    _PRINTK, "int mock_printk(const char *format, ...);\n#define printk mock_printk\n"
+)
+HEADERS.update({
+    "linux/utsname.h": "struct new_utsname { char release[65]; };\nstruct new_utsname *utsname(void);\n",
+    "generated/utsrelease.h": '#define UTS_RELEASE "3.0.101-mock"\n',
+})
+
+HARNESS_C = r"""
+#include <setjmp.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern const unsigned char sp16_kexec_trampoline_start[];
+extern const unsigned char sp16_kexec_trampoline_end[];
+
+#include "kexec_ram.c"
+
+struct proc_dir_entry g_mock_proc_entry;
+int num_registered_fb = 1;
+struct fb_info *registered_fb[1];
+
+static char **faults;
+static int fault_count;
+
+static int fault(const char *name)
+{
+    int i;
+
+    for (i = 0; i < fault_count; i++)
+        if (strcmp(faults[i], name) == 0)
+            return 1;
+    return 0;
+}
+
+/* The value after the argument of the form name-N, or -1 without one. */
+static int fault_value(const char *name)
+{
+    size_t length = strlen(name);
+    int i;
+
+    for (i = 0; i < fault_count; i++)
+        if (strncmp(faults[i], name, length) == 0 && faults[i][length] == '-')
+            return atoi(faults[i] + length + 1);
+    return -1;
+}
+
+static char events[16384];
+
+static void event(const char *name)
+{
+    strcat(events, " ");
+    strcat(events, name);
+}
+
+static void event_at(const char *name, int index)
+{
+    char full[64];
+
+    snprintf(full, sizeof(full), "%s%d", name, index);
+    event(full);
+}
+
+/* Each log line is kept, and the ones that matter for the order are events. */
+int mock_printk(const char *format, ...)
+{
+    char line[256];
+    va_list args;
+
+    va_start(args, format);
+    vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    printf("LOG %s", line);
+    if (strstr(line, "kexec_ram: refused"))
+        event("refused");
+    else if (strstr(line, "kexec_ram: handoff"))
+        event("handoff");
+    else if (strstr(line, "continuing"))
+        event("warn");
+    return 0;
+}
+
+static uint32_t bank_fec[1024], bank_usb[1024], bank_sdma[1024], bank_gpc[1024];
+static uint32_t bank_gpt1[1024], bank_scu[1024], bank_gicd[1024], bank_pl310[1024];
+static uint32_t bank_src[1024], bank_ccm[1024], bank_anatop[1024];
+static uint32_t bank_wdog[1024], bank_apbh[1024], bank_marker[1024];
+/* The hardware layout, not the loader's own macro. */
+#define APBH_SEMA_WORD(n) ((0x140U + (unsigned int)(n) * 0x70U) / 4U)
+static const struct { unsigned long phys; uint32_t *bank; const char *name; } banks[] = {
+    { SP16_CCM_PHYS, bank_ccm, "ccm" }, { SP16_FEC0_PHYS, bank_fec, "fec0" },
+    { SP16_USB_PHYS, bank_usb, "usb" }, { SP16_SDMA_PHYS, bank_sdma, "sdma" },
+    { SP16_GPC_PHYS, bank_gpc, "gpc" }, { SP16_GPT1_PHYS, bank_gpt1, "gpt1" },
+    { SP16_SCU_PHYS, bank_scu, "scu" }, { SP16_GIC_DIST_PHYS, bank_gicd, "gicd" },
+    { SP16_PL310_PHYS, bank_pl310, "pl310" }, { SP16_SRC_PHYS, bank_src, "src" },
+    { SP16_ANATOP_PHYS, bank_anatop, "anatop" }, { SP16_IMX2_WDT_PHYS, bank_wdog, "wdog" },
+    { SP16_APBH_PHYS, bank_apbh, "apbh" }, { SP16_RAMOOPS_MARKER_PHYS, bank_marker, "ramoops" },
+};
+static int mapped;
+static int first_write_seen, marker_seen;
+
+static const char *bank_of(const volatile void *p, unsigned int *offset)
+{
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(banks); i++) {
+        uintptr_t at = (uintptr_t)p - (uintptr_t)banks[i].bank;
+
+        if (at < sizeof(bank_ccm)) {
+            *offset = (unsigned int)at;
+            return banks[i].name;
+        }
+    }
+    return NULL;
+}
+
+void writew(u16 v, volatile void *p)
+{
+    uintptr_t offset = (uintptr_t)p - (uintptr_t)bank_wdog;
+    char full[64];
+
+    /* The loader also paints the screen, which is only a stand-in here. */
+    if (offset >= sizeof(bank_wdog))
+        return;
+    *(volatile u16 *)p = v;
+    snprintf(full, sizeof(full), "wdog+%u=%04x", (unsigned int)offset, (unsigned int)v);
+    event(full);
+}
+
+void *mock_ioremap(unsigned long p, size_t s)
+{
+    char full[64];
+    size_t i;
+
+    (void)s;
+    for (i = 0; i < ARRAY_SIZE(banks); i++) {
+        if (banks[i].phys != p)
+            continue;
+        snprintf(full, sizeof(full), "no-%s", banks[i].name);
+        if (fault(full))
+            return NULL;
+        snprintf(full, sizeof(full), "map:%s", banks[i].name);
+        event(full);
+        mapped++;
+        return banks[i].bank;
+    }
+    return NULL;
+}
+
+void mock_iounmap(void *p)
+{
+    unsigned int offset;
+    char full[64];
+
+    snprintf(full, sizeof(full), "unmap:%s", bank_of(p, &offset));
+    event(full);
+    mapped--;
+}
+
+static int apbh_clocked;
+
+void udelay(unsigned long us) { (void)us; }
+
+u32 mock_readl(const volatile void *p)
+{
+    uintptr_t offset = (uintptr_t)p - (uintptr_t)bank_apbh;
+
+    /* The controller only answers while its clock runs. */
+    if (offset < sizeof(bank_apbh) && !apbh_clocked)
+        event("APBH_READ_UNCLOCKED");
+    return *(const volatile u32 *)p;
+}
+
+void mock_writel(u32 v, volatile void *p)
+{
+    unsigned int offset = 0U;
+    const char *bank = bank_of(p, &offset);
+
+    if (!bank) {
+        event("WRITE_OUTSIDE_THE_REGISTERS");
+        return;
+    }
+    if (!strcmp(bank, "ramoops")) {
+        if (!marker_seen++)
+            event("marker");
+        *(volatile u32 *)p = v;
+        return;
+    }
+    /* The first other 32-bit write is the first thing done to a controller. */
+    if (!first_write_seen) {
+        first_write_seen = 1;
+        event("first_stop");
+    }
+    printf("W %s %03x %08x\n", bank, offset, (unsigned int)v);
+    /* A reset bit clears itself unless the controller is stuck. */
+    if (p == &bank_fec[0x024 / 4] && !fault("fec-stuck"))
+        v &= ~1U;
+    if (p == &bank_sdma[0x024 / 4] && !fault("sdma-stuck"))
+        v &= ~1U;
+    *(volatile u32 *)p = v;
+}
+
+static int rcu_depth;
+static int flash_sleeps;
+
+/*
+ * The processes the loader walks. The two flash threads sleep interruptibly
+ * unless a fault gives them work. The busy rest only look like them. The spare
+ * becomes a second worker when a fault asks for one.
+ */
+static struct task_struct tasks[] = {
+    { "init", 1 }, { "ubi_bgt0d", 1 }, { "ubifs_bgt0_0", 1 },
+    { "flush-ubifs_7_0", 1 }, { "kubi", 1 }, { "spare", 1 },
+};
+static struct task_struct *const ubi = &tasks[1], *const ubifs = &tasks[2];
+static int held_refs(void);
+
+void rcu_read_lock(void) { rcu_depth++; }
+void rcu_read_unlock(void) { rcu_depth--; }
+
+struct task_struct *sp16_test_next_task(struct task_struct *prev)
+{
+    size_t next = prev ? (size_t)(prev - tasks) + 1U : 0U;
+
+    if (rcu_depth != 1)
+        event("TASKS_WALKED_UNLOCKED");
+    return next < ARRAY_SIZE(tasks) ? &tasks[next] : NULL;
+}
+
+void msleep(unsigned int ms)
+{
+    char full[64];
+
+    snprintf(full, sizeof(full), "sleep%u", ms);
+    event(full);
+    if (rcu_depth)
+        event("SLEPT_UNDER_RCU");
+    if (held_refs())
+        event("SLEPT_WITH_THE_FLASH_HELD");
+    else if (++flash_sleeps == fault_value("idle-after"))
+        ubi->state = ubifs->state = TASK_INTERRUPTIBLE;
+}
+
+/*
+ * A running unit: both USB controllers on, every gate the shutdown looks at
+ * open, no pending interrupt and no pending flash DMA.
+ */
+static void running_unit(void)
+{
+    bank_ccm[0x06C / 4] = (3U << 10) | (3U << 20); /* ENET, GPT */
+    bank_ccm[0x07C / 4] = 3U << 6;                 /* SDMA */
+    bank_ccm[0x080 / 4] = 3U;                      /* USBOH3 */
+    if (fault("gates-off"))
+        bank_ccm[0x06C / 4] = bank_ccm[0x07C / 4] = bank_ccm[0x080 / 4] = 0U;
+    bank_usb[0x140 / 4] = bank_usb[0x340 / 4] = 0x00080031U; /* USBCMD */
+    bank_usb[0x148 / 4] = bank_usb[0x348 / 4] = 0x37U;       /* USBINTR */
+    if (!fault("usb-stuck"))
+        bank_usb[0x144 / 4] = bank_usb[0x344 / 4] = 1U << 12; /* HCHalted */
+    bank_scu[0x10C / 4] = 1023U; /* GICC_IAR: spurious */
+    bank_wdog[0] = 0x0030U;      /* WCR out of reset */
+    ubi_devices = 1U;
+    /* Semaphores with no pending work, whatever their other bits hold. */
+    if (fault("apbh-other-bits")) {
+        unsigned int i;
+
+        for (i = 0; i < 16U; i++)
+            bank_apbh[APBH_SEMA_WORD(i)] = 0xFF00FFFFU;
+        bank_apbh[APBH_SEMA_WORD(16)] = 0x00FF0000U;
+    }
+    if (fault_value("apbh-busy") >= 0)
+        bank_apbh[APBH_SEMA_WORD(fault_value("apbh-busy"))] =
+            fault("lowest-bit") ? 1U << 16 : 1U << 23;
+    if (fault_value("ubi-busy") >= 0)
+        ubi->state = fault_value("ubi-busy");
+    if (fault_value("ubifs-busy") >= 0)
+        ubifs->state = fault_value("ubifs-busy");
+    if (fault_value("devices") >= 0)
+        ubi_devices = (unsigned int)fault_value("devices");
+    if (fault("no-ubi-worker"))
+        strcpy(ubi->comm, "gone");
+    if (fault("no-ubifs-worker"))
+        strcpy(ubifs->comm, "gone");
+    if (fault("second-worker"))
+        strcpy(tasks[5].comm, "ubi_bgt1d");
+    if (fault_value("second-busy") >= 0)
+        tasks[5].state = fault_value("second-busy");
+    if (fault("other-busy")) {
+        tasks[3].state = 0;
+        tasks[4].state = 2;
+    }
+}
+
+static char screen[4];
+static struct fb_info screen_info;
+static int fb_locked, fb_locks;
+
+int lock_fb_info(struct fb_info *i)
+{
+    (void)i;
+    event("fb_lock");
+    fb_locks++;
+    if (fb_locks == fault_value("fb-lock-fails"))
+        return 0;
+    if (fb_locks == 2 && fault("screen-moved"))
+        screen_info.fix.smem_start += PAGE_SIZE;
+    fb_locked++;
+    return 1;
+}
+void unlock_fb_info(struct fb_info *i) { (void)i; fb_locked--; event("fb_unlock"); }
+
+unsigned int num_online_cpus(void) { return fault("two-cpus") ? 2U : 1U; }
+
+static struct clk apbh_clock;
+
+/*
+ * The internal flash. By default device 0 is a NAND partition. Other tables
+ * are picked by a fault.
+ */
+static struct mtd_info mtds[40];
+static int mtd_refs[40];
+
+static int mtd_suspend(struct mtd_info *mtd)
+{
+    if (fault("suspend-fails"))
+        return -EBUSY;
+    event_at("nand_suspend", (int)(mtd - mtds));
+    if (fault("wakes-at-suspend"))
+        ubi->state = 0;
+    if (fault("worker-lost-at-suspend"))
+        strcpy(ubi->comm, "gone");
+    return 0;
+}
+static void mtd_resume(struct mtd_info *mtd) { event_at("nand_resume", (int)(mtd - mtds)); }
+
+static struct mtd_info *mtd_entry(int num, int type, int can_suspend, int can_resume)
+{
+    mtds[num].type = type;
+    mtds[num].suspend = can_suspend ? mtd_suspend : NULL;
+    mtds[num].resume = can_resume ? mtd_resume : NULL;
+    return &mtds[num];
+}
+
+struct mtd_info *get_mtd_device(struct mtd_info *mtd, int num)
+{
+    struct mtd_info *found = NULL;
+    int at = fault_value("nand-at");
+
+    if (mtd || num < 0 || num >= 40 || fault("no-mtd"))
+        return NULL;
+    if (at >= 0) {
+        if (num == at)
+            found = mtd_entry(num, MTD_NANDFLASH, 1, 1);
+    } else if (fault("other-devices-first") || fault("no-nand")) {
+        if (num == 0)
+            found = mtd_entry(num, MTD_NORFLASH, 1, 1);
+        else if (num == 1)
+            found = mtd_entry(num, MTD_NANDFLASH, 0, 1);
+        else if (num == 2)
+            found = mtd_entry(num, MTD_NANDFLASH, 1, 0);
+        else if (num == 4 && !fault("no-nand"))
+            found = mtd_entry(num, MTD_NANDFLASH, 1, 1);
+    } else if (num < 3) {
+        found = mtd_entry(num, MTD_NANDFLASH, 1, 1);
+    }
+    if (found) {
+        mtd_refs[num]++;
+        event_at("mtd_get", num);
+    }
+    return found;
+}
+
+void put_mtd_device(struct mtd_info *mtd)
+{
+    mtd_refs[mtd - mtds]--;
+    event_at("mtd_put", (int)(mtd - mtds));
+}
+
+static int held_refs(void)
+{
+    int i, total = 0;
+
+    for (i = 0; i < 40; i++)
+        total += mtd_refs[i];
+    return total;
+}
+
+struct clk *clk_get(struct device *dev, const char *id)
+{
+    if (dev || strcmp(id, "mxs-dma-apbh") || fault("no-apbh-clock"))
+        return NULL;
+    event("apbh_get");
+    return &apbh_clock;
+}
+
+int clk_get_usecount(struct clk *clk) { (void)clk; return 1; }
+int clk_enable(struct clk *clk)
+{
+    (void)clk;
+    if (fault("apbh-clock-enable"))
+        return -EIO;
+    apbh_clocked++;
+    event("apbh_on");
+    return 0;
+}
+void clk_disable(struct clk *clk) { (void)clk; apbh_clocked--; event("apbh_off"); }
+void clk_put(struct clk *clk) { (void)clk; event("apbh_put"); }
+
+void local_irq_save_mock(void)
+{
+    event("irq_save");
+    /* Work that arrives after the flash hold, with no thread left to run. */
+    if (fault_value("late-ubi") >= 0)
+        ubi->state = fault_value("late-ubi");
+    if (fault_value("late-ubifs") >= 0)
+        ubifs->state = fault_value("late-ubifs");
+    if (fault_value("late-apbh") >= 0)
+        bank_apbh[APBH_SEMA_WORD(fault_value("late-apbh"))] = 1U << 16;
+    if (fault("worker-lost-late"))
+        strcpy(ubi->comm, "gone");
+}
+void local_irq_restore_mock(void) { event("irq_restore"); }
+
+#ifdef SP16_DJS1000
+struct new_utsname *utsname(void)
+{
+    static struct new_utsname u = { UTS_RELEASE };
+
+    if (fault("other-release"))
+        strcpy(u.release, "3.0.101-other");
+    return &u;
+}
+#endif
+
+static jmp_buf out;
+void sp16_test_record(const char *ev) { event(ev); }
+/* The barrier right before the trampoline: the handoff got to the jump. */
+void sp16_test_on_isb(void) { longjmp(out, 1); }
+static unsigned long relaxes;
+
+/* Register polls give up, so no run comes near this. */
+void sp16_test_on_cpu_relax(void)
+{
+    if (++relaxes > 100000UL)
+        longjmp(out, 2);
+}
+
+static void mock_flush(void) { event("flush"); }
+static void mock_setup_mm(char mode) { (void)mode; event("setup_mm"); }
+
+unsigned long kallsyms_lookup_name(const char *n)
+{
+    if (strcmp(n, "setup_mm_for_reboot") == 0)
+        return (unsigned long)mock_setup_mm;
+    return strcmp(n, "v7_flush_kern_cache_all") == 0 ? (unsigned long)mock_flush : 0UL;
+}
+
+static int pages;
+
+unsigned long mock_get_free_pages(unsigned int g, unsigned int o)
+{
+    void *p = aligned_alloc(PAGE_SIZE, (size_t)PAGE_SIZE << o);
+
+    (void)g;
+    if (!p)
+        return 0UL;
+    memset(p, 0, (size_t)PAGE_SIZE << o);
+    pages++;
+    return (unsigned long)p;
+}
+
+void mock_free_pages(unsigned long va, unsigned int o)
+{
+    (void)o;
+    pages--;
+    free((void *)va);
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = v & 0xffU;
+    p[1] = (v >> 8) & 0xffU;
+    p[2] = (v >> 16) & 0xffU;
+    p[3] = (v >> 24) & 0xffU;
+}
+
+/*ZIMAGE_HEADER*/
+
+/* Releasing with nothing held, and only once for one hold. */
+static int nand_hold_twice(void)
+{
+    int first, second;
+
+    g_mmio.apbh = bank_apbh;
+    ubi_devices = 1U;
+    events[0] = '\0';
+    sp16_nand_release();
+    printf("EMPTY%s\n", events);
+    first = sp16_nand_hold();
+    sp16_nand_release();
+    sp16_nand_release();
+    second = sp16_nand_hold();
+    sp16_nand_release();
+    printf("TWICE %d %d %d%s\n", first, second, held_refs(), events);
+    return 0;
+}
+
+/* The arming helper on its own: status and register writes per request. */
+static int arm_helper(void)
+{
+    static const uint32_t seconds[] = { 0U, 9U, 10U, 128U, 129U };
+    size_t i;
+    int mapping;
+
+    for (mapping = 1; mapping >= 0; mapping--) {
+        for (i = 0; i < ARRAY_SIZE(seconds); i++) {
+            int rc;
+
+            bank_wdog[0] = 0x0030U;
+            events[0] = '\0';
+            g_mmio.wdog = mapping ? (void *)bank_wdog : NULL;
+            rc = sp16_arm_imx2_wdt(seconds[i]);
+            printf("ARM %d %u %d%s\n", mapping, (unsigned int)seconds[i], rc, events);
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    static uint8_t image[4096];
+    int rc, staged, loaded, leaked;
+
+    faults = argv + 1;
+    fault_count = argc - 1;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (fault("arm-helper"))
+        return arm_helper();
+    if (fault("hold-twice"))
+        return nand_hold_twice();
+    screen_info.var.xres = SP16_FB0_WIDTH;
+    screen_info.var.yres = SP16_FB0_HEIGHT;
+    screen_info.var.bits_per_pixel = SP16_FB0_BPP;
+    screen_info.fix.line_length = SP16_FB0_STRIDE;
+    screen_info.fix.smem_start = 0x18000000UL;
+    screen_info.fix.smem_len = 0x100000U;
+    screen_info.screen_base = screen;
+    registered_fb[0] = &screen_info;
+    if (fault("no-screen"))
+        num_registered_fb = 0;
+
+    loaded = sp16_kexec_ram_init();
+    if (fault("init-only")) {
+        printf("INIT %d %d%s\n", loaded, mapped, events);
+        return 0;
+    }
+#ifdef SP16_DJS1000
+    /* The DJS module refuses to load, so the state is set up here instead. */
+    if (loaded != -EPERM)
+        return 2;
+#else
+    if (loaded != 0)
+        return 2;
+#endif
+    events[0] = '\0';
+    if (fault_value("timeout") >= 0)
+        wdt_timeout_sec = (unsigned int)fault_value("timeout");
+    if (fault("probe"))
+        ramoops_probe = 1U;
+    mutex_init(&g_state.lock);
+    make_zimage_header(image, 0x00800000U, 0x00100000U, 0x8000U);
+    if (sp16_pack_buffer_pages(&g_state.image, image, sizeof(image)) != 0)
+        return 2;
+    running_unit();
+    staged = pages;
+
+    switch (setjmp(out)) {
+    case 0:
+        rc = sp16_kexec_execute_handoff();
+        break;
+    case 1:
+        rc = 0x7FFF;
+        break;
+    default:
+        rc = -9999; /* a poll that never gives up */
+        break;
+    }
+    leaked = rc == 0x7FFF ? 0 : pages - staged;
+    /* Only a handoff that reached the jump keeps the flash and its clock. */
+    if (held_refs() != (rc == 0x7FFF ? 1 : 0) || apbh_clocked != (rc == 0x7FFF ? 1 : 0))
+        event("FLASH_HOLD_WRONG");
+    if (rc != 0x7FFF && (fb_locked || g_state.booting))
+        event("STATE_KEPT");
+    if (rcu_depth)
+        event("RCU_HELD");
+    printf("\nRESULT %d %d %d %lu%s\n", rc, mapped, leaked, relaxes, events);
+    return 0;
+}
+"""
+
+MAPPED = ("ccm", "fec0", "usb", "sdma", "gpc", "gpt1", "scu", "gicd", "pl310", "src", "anatop", "wdog", "apbh")
+# The loader samples the screen first, then holds it through the handoff.
+SCREEN = ["fb_lock", "fb_unlock", "fb_lock"]
+# The DMA clock stays on for the last look before the jump.
+CLOCK_ON = ["apbh_get", "apbh_on"]
+HOLD = ["mtd_get0", "nand_suspend0"] + CLOCK_ON
+RESUME = ["nand_resume0", "mtd_put0"]
+FLASH = ["apbh_off", "apbh_put"] + RESUME
+# WCR 0x0030 armed for 60 s: WT first with WDE clear, then WDE, then service.
+ARMED = ["wdog+0=7730", "wdog+0=7734", "wdog+2=5555", "wdog+2=aaaa"]
+ARM = "timeout-60"
+MARKER = ["map:ramoops", "marker", "unmap:ramoops"]
+# Interrupts off for good, the controllers stopped, the caches flushed, the jump.
+SHUTDOWN = ["irq_off", "fiq_off", "first_stop", "setup_mm", "flush", "outer_flush", "outer_disable", "dsb", "isb"]
+SLEEP = "sleep100"
+
+
+def maps(*missing: str) -> list[str]:
+    """The register mapping, with a warning in place of each block that fails."""
+    return ["warn" if name in missing else f"map:{name}" for name in MAPPED]
+
+
+def unmaps(*missing: str) -> list[str]:
+    return [f"unmap:{name}" for name in reversed(MAPPED) if name not in missing]
+
+
+def jump(*, armed: bool = False, missing: tuple[str, ...] = (), hold: list[str] = HOLD,
+         marker: list[str] = []) -> list[str]:
+    """Every step of a handoff that reaches the jump."""
+    return (SCREEN + maps(*missing) + hold + marker + ["handoff", "irq_save"]
+            + (ARMED if armed else []) + SHUTDOWN)
+
+
+class Outcome:
+    def __init__(self, stdout: str) -> None:
+        lines = stdout.splitlines()
+        fields = lines[-1].split()
+        assert fields[0] == "RESULT", stdout
+        self.rc, self.mapped, self.leaked, self.relaxes = map(int, fields[1:5])
+        self.events = fields[5:]
+        self.log = [line[4:] for line in lines if line.startswith("LOG ")]
+        self.writes = [tuple(line.split()[1:]) for line in lines if line.startswith("W ")]
+
+
+def build(sandbox: Path, name: str, defines: list[str]) -> Path:
+    include = sandbox / "mock_inc"
+    for header, body in HEADERS.items():
+        path = include / header
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body if body.startswith("#ifndef") else "#pragma once\n" + body,
+                        encoding="utf-8", newline="\n")
+    tramp = sandbox / "mock_tramp.S"
+    tramp.write_text(wave2.MOCK_TRAMP_S, encoding="utf-8", newline="\n")
+    source = sandbox / f"{name}.c"
+    source.write_text(HARNESS_C.replace("/*ZIMAGE_HEADER*/", wave2.ZIMAGE_HEADER_C),
+                      encoding="ascii", newline="\n")
+    binary = sandbox / name
+    posix = wave2.POSIX.to_posix
+    built = wave2.POSIX.run(
+        ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+         *defines, f"-I{posix(include)}", f"-I{posix(wave2.LOADER_DIR)}",
+         f"-I{posix(wave2.STUB_DIR)}", posix(wave2.LOADER_DIR / "kexec_validate.c"),
+         posix(tramp), posix(source), "-o", posix(binary)],
+        cwd=sandbox,
+    )
+    if built.returncode:
+        raise AssertionError(built.stdout + built.stderr)
+    return binary
+
+
+class HandoffCases:
+    """Cases that hold for every build. The classes below name the build."""
+
+    DEFINES: list[str] = []
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sandbox = Path(tempfile.mkdtemp(prefix="sp16_loader_handoff_"))
+        cls.addClassCleanup(shutil.rmtree, cls.sandbox, ignore_errors=True)
+        cls.binary = build(cls.sandbox, "loader", cls.DEFINES)
+
+    def run_harness(self, *faults: str, binary: Path | None = None) -> str:
+        proc = wave2.POSIX.run([wave2.POSIX.to_posix(binary or self.binary), *faults], cwd=self.sandbox)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def handoff(self, *faults: str, binary: Path | None = None) -> Outcome:
+        """Run one handoff. Whatever fails, nothing may stay mapped or allocated."""
+        outcome = Outcome(self.run_harness(*faults, binary=binary))
+        self.assertEqual(outcome.leaked, 0, "pages were kept")
+        if outcome.rc != REACHED_JUMP:
+            self.assertEqual(outcome.mapped, 0, "registers stayed mapped")
+            self.assertEqual(outcome.writes, [], "a controller was stopped before a refusal")
+        return outcome
+
+    def assert_jumps(self, faults: tuple[str, ...], events: list[str]) -> Outcome:
+        outcome = self.handoff(*faults)
+        self.assertEqual((outcome.rc, outcome.events), (REACHED_JUMP, events), outcome.log)
+        return outcome
+
+    def assert_refused(self, faults: tuple[str, ...], rc: int, events: list[str], reason: str) -> None:
+        """A refusal says why. The watchdog is asked for, so a write would show."""
+        outcome = self.handoff(ARM, *faults)
+        self.assertEqual((outcome.rc, outcome.events), (rc, events), outcome.log)
+        refusals = [line for line in outcome.log if line.startswith("kexec_ram: refused")]
+        self.assertEqual(len(refusals), 1, outcome.log)
+        self.assertIn(reason, refusals[0])
+
+    def assert_hold_refused(self, faults: tuple[str, ...], rc: int, steps: list[str], reason: str) -> None:
+        """A flash that does not stop ends the handoff before the handoff message."""
+        self.assert_refused(faults, rc, SCREEN + maps() + steps + unmaps() + ["fb_unlock"], reason)
+
+    def assert_last_check_refused(self, faults: tuple[str, ...], rc: int, reason: str,
+                                  missing: tuple[str, ...] = ()) -> None:
+        """A refusal with interrupts masked restores them before the flash resumes."""
+        self.assert_refused(faults, rc, SCREEN + maps(*missing) + HOLD
+                            + ["handoff", "irq_save", "refused", "irq_restore"]
+                            + FLASH + unmaps(*missing) + ["fb_unlock"], reason)
+
+    def test_the_handoff_runs_its_steps_in_order(self) -> None:
+        # Without a timeout the watchdog is left alone.
+        self.assert_jumps((), jump())
+        self.assert_jumps((ARM,), jump(armed=True))
+        self.assert_jumps((ARM, "probe"), jump(armed=True, marker=MARKER))
+        self.assert_jumps((ARM, "probe", "no-ramoops"), jump(armed=True, marker=["warn"]))
+
+    def test_both_usb_controllers_and_the_other_dma_engines_are_stopped(self) -> None:
+        writes = self.handoff().writes
+        for controller in (0x000, 0x200):
+            with self.subTest(controller=controller):
+                interrupts = ("usb", f"{controller + 0x148:03x}", "00000000")
+                command = ("usb", f"{controller + 0x140:03x}", "00080000")
+                self.assertLess(writes.index(interrupts), writes.index(command))
+        self.assertIn(("fec0", "024", "00000001"), writes)
+        self.assertIn(("sdma", "024", "00000001"), writes)
+
+    def test_a_gated_controller_is_left_alone(self) -> None:
+        outcome = self.handoff("gates-off")
+        self.assertEqual(outcome.rc, REACHED_JUMP)
+        self.assertEqual({w[0] for w in outcome.writes} & {"fec0", "usb", "sdma", "gpt1"}, set())
+
+    def test_a_controller_that_never_reports_stopped_does_not_block_the_jump(self) -> None:
+        answering = self.handoff(ARM)
+        self.assertEqual(answering.relaxes, 0)
+        # Each USB controller has its own limit.
+        for name, polls in (("usb-stuck", 20000), ("fec-stuck", 1000), ("sdma-stuck", 1000)):
+            with self.subTest(name):
+                stuck = self.assert_jumps((ARM, name), jump(armed=True))
+                self.assertEqual((stuck.relaxes, stuck.writes), (polls, answering.writes))
+
+    def test_an_unmapped_block_only_warns_and_the_jump_goes_on(self) -> None:
+        whole = self.handoff().writes
+        for name in MAPPED:
+            if name == "apbh":
+                continue
+            with self.subTest(name):
+                outcome = self.assert_jumps((f"no-{name}",), jump(missing=(name,)))
+                self.assertNotIn(name, {w[0] for w in outcome.writes})
+                # Without the clock controller no gate is known, so none is skipped.
+                skipped = {name} if name != "wdog" else set()
+                self.assertEqual({w[0] for w in whole} - {w[0] for w in outcome.writes}, skipped & {w[0] for w in whole})
+                self.assertTrue(any("(0x" in line and "continuing" in line for line in outcome.log), outcome.log)
+
+    def test_without_flash_dma_registers_there_is_no_handoff(self) -> None:
+        self.assert_refused(("no-apbh",), -EBUSY,
+                            SCREEN + maps("apbh") + HOLD + ["refused"] + FLASH + unmaps("apbh") + ["fb_unlock"],
+                            "flash DMA registers unavailable")
+
+    def test_without_watchdog_registers_an_asked_watchdog_refuses(self) -> None:
+        self.assert_last_check_refused(("no-wdog",), -ENOMEM, "no watchdog registers", missing=("wdog",))
+
+    def test_a_second_cpu_refuses_before_anything_is_touched(self) -> None:
+        self.assert_refused(("two-cpus",), -EBUSY, ["refused"], "2 CPUs online")
+
+    def test_a_framebuffer_that_cannot_be_held_refuses(self) -> None:
+        self.assert_refused(("fb-lock-fails-1",), -EBUSY, ["fb_lock", "refused"], "framebuffer unavailable")
+        self.assert_refused(("fb-lock-fails-2",), -EBUSY, SCREEN + ["refused"], "framebuffer unavailable")
+        self.assert_refused(("screen-moved",), -EBUSY, SCREEN + ["refused", "fb_unlock"], "framebuffer changed")
+
+    def test_without_a_screen_the_handoff_goes_on(self) -> None:
+        self.assert_jumps(("no-screen",), jump()[len(SCREEN):])
+
+    def test_an_invalid_watchdog_timeout_takes_nothing(self) -> None:
+        for timeout in ("timeout-9", "timeout-129"):
+            with self.subTest(timeout):
+                outcome = self.handoff(timeout)
+                self.assertEqual((outcome.rc, outcome.events), (-EINVAL, []))
+
+    def test_the_arming_helper_writes_only_for_a_usable_request(self) -> None:
+        results = {}
+        for line in self.run_harness("arm-helper").splitlines():
+            if line.startswith("ARM "):
+                _, mapping, seconds, rc, *steps = line.split()
+                results[int(mapping), int(seconds)] = (int(rc), [s for s in steps if s != "refused"])
+        longest = [word.replace("77", "ff") for word in ARMED]
+        shortest = [word.replace("77", "13") for word in ARMED]
+        self.assertEqual(results, {
+            (1, 0): (0, []), (1, 9): (-EINVAL, []), (1, 10): (0, shortest),
+            (1, 128): (0, longest), (1, 129): (-EINVAL, []),
+            (0, 0): (0, []), (0, 9): (-EINVAL, []), (0, 10): (-ENOMEM, []),
+            (0, 128): (-ENOMEM, []), (0, 129): (-EINVAL, []),
+        })
+
+    def test_without_a_nand_that_can_suspend_there_is_no_handoff(self) -> None:
+        reason = "no internal flash found"
+        self.assert_hold_refused(("no-mtd",), -ENODEV, ["refused"], reason)
+        self.assert_hold_refused(("no-nand",), -ENODEV,
+                                 ["mtd_get0", "mtd_put0", "mtd_get1", "mtd_put1", "mtd_get2", "mtd_put2", "refused"],
+                                 reason)
+        self.assert_hold_refused(("nand-at-32",), -ENODEV, ["refused"], reason)
+
+    def test_devices_that_are_not_the_nand_are_put_back(self) -> None:
+        skipped = ["mtd_get0", "mtd_put0", "mtd_get1", "mtd_put1", "mtd_get2", "mtd_put2"]
+        self.assert_jumps(("other-devices-first",),
+                          jump(hold=skipped + ["mtd_get4", "nand_suspend4"] + CLOCK_ON))
+
+    def test_the_last_scanned_device_can_be_the_nand(self) -> None:
+        self.assert_jumps(("nand-at-31",), jump(hold=["mtd_get31", "nand_suspend31"] + CLOCK_ON))
+
+    def test_a_flash_that_does_not_stop_is_given_back(self) -> None:
+        self.assert_hold_refused(("suspend-fails",), -EBUSY, ["mtd_get0", "mtd_put0", "refused"],
+                                 "did not suspend")
+        suspended = ["mtd_get0", "nand_suspend0"]
+        self.assert_hold_refused(("no-apbh-clock",), -EBUSY, suspended + ["refused"] + RESUME,
+                                 "no flash DMA clock")
+        self.assert_hold_refused(("apbh-clock-enable",), -EBUSY,
+                                 suspended + ["apbh_get", "apbh_put", "refused"] + RESUME,
+                                 "DMA clock did not start")
+
+    def test_pending_work_on_any_flash_dma_channel_refuses(self) -> None:
+        for channel in range(16):
+            for bit in ((), ("lowest-bit",)):
+                with self.subTest(channel=channel, bit=bit):
+                    self.assert_hold_refused((f"apbh-busy-{channel}", *bit), -EBUSY,
+                                             HOLD + ["refused"] + FLASH, f"channel {channel} pending")
+
+    def test_other_semaphore_bits_and_channels_do_not_refuse(self) -> None:
+        self.assert_jumps((ARM, "apbh-other-bits"), jump(armed=True))
+
+    def test_releasing_the_flash_twice_or_unheld_does_nothing(self) -> None:
+        lines = [line for line in self.run_harness("hold-twice").splitlines()
+                 if line.startswith(("EMPTY", "TWICE"))]
+        self.assertEqual(lines[0], "EMPTY")
+        self.assertEqual(lines[1].split(), ["TWICE", "0", "0", "0"] + (HOLD + FLASH) * 2)
+
+    def test_idle_flash_threads_and_other_busy_processes_are_not_waited_for(self) -> None:
+        self.assert_jumps((ARM, "other-busy"), jump(armed=True))
+
+    def test_a_flash_thread_with_work_refuses_before_the_flash_is_touched(self) -> None:
+        for thread in ("ubi-busy", "ubifs-busy"):
+            for state in (0, 2):
+                with self.subTest(thread=thread, state=state):
+                    self.assert_hold_refused((f"{thread}-{state}",), -EBUSY, [SLEEP] * 50 + ["refused"],
+                                             f"flash threads not idle ({-EBUSY})")
+
+    def test_a_flash_thread_that_finishes_in_time_is_waited_for(self) -> None:
+        for sleeps in (1, 50):
+            with self.subTest(sleeps=sleeps):
+                self.assert_jumps((ARM, "ubifs-busy-0", f"idle-after-{sleeps}"),
+                                  jump(armed=True, hold=[SLEEP] * sleeps + HOLD))
+        self.assert_hold_refused(("ubifs-busy-0", "idle-after-51"), -EBUSY, [SLEEP] * 50 + ["refused"],
+                                 "flash threads not idle")
+
+    def test_without_one_worker_for_each_ubi_device_there_is_no_handoff_and_no_wait(self) -> None:
+        for faults in (("no-ubi-worker",), ("devices-0",), ("devices-0", "no-ubi-worker"),
+                       ("devices-2",), ("second-worker",),
+                       # A missing worker is reported even while another is busy.
+                       ("devices-2", "ubi-busy-0"), ("devices-2", "ubifs-busy-2")):
+            with self.subTest(faults=faults):
+                self.assert_hold_refused(faults, -ESRCH, ["refused"], f"flash threads not idle ({-ESRCH})")
+
+    def test_a_refusal_for_the_worker_count_logs_both_numbers(self) -> None:
+        log = self.handoff("devices-2").log
+        self.assertIn("kexec_ram: 1 UBI threads, expected 2", log)
+
+    def test_a_worker_for_each_of_two_devices_is_accepted_and_waited_for(self) -> None:
+        two = ("devices-2", "second-worker")
+        self.assert_jumps((ARM, *two), jump(armed=True))
+        for state in (0, 2):
+            with self.subTest(state=state):
+                self.assert_hold_refused((*two, f"second-busy-{state}"), -EBUSY, [SLEEP] * 50 + ["refused"],
+                                         "flash threads not idle")
+
+    def test_a_missing_ubifs_thread_is_fine(self) -> None:
+        self.assert_jumps((ARM, "no-ubifs-worker"), jump(armed=True))
+
+    def test_flash_work_that_starts_during_the_suspend_gives_the_flash_back(self) -> None:
+        for name, rc in (("worker-lost-at-suspend", -ESRCH), ("wakes-at-suspend", -EBUSY)):
+            with self.subTest(name):
+                self.assert_hold_refused((name,), rc, HOLD + ["refused"] + FLASH,
+                                         f"flash threads not idle ({rc})")
+
+    def test_flash_work_that_arrives_before_the_jump_unwinds_everything(self) -> None:
+        for name, rc, reason in (
+            ("late-ubi-0", -EBUSY, "flash threads not idle"),
+            ("late-ubifs-2", -EBUSY, "flash threads not idle"),
+            ("worker-lost-late", -ESRCH, "flash threads not idle"),
+            ("late-apbh-0", -EBUSY, "channel 0 pending"),
+            ("late-apbh-15", -EBUSY, "channel 15 pending"),
+        ):
+            with self.subTest(name):
+                self.assert_last_check_refused((name,), rc, reason)
+
+
+class TestLoaderHandoffSp16(HandoffCases, unittest.TestCase):
+    def test_the_djs_build_writes_the_same_registers_in_the_same_order(self) -> None:
+        djs = build(self.sandbox, "loader_djs", ["-DSP16_DJS1000"])
+        for faults in ((), (ARM, "probe"), ("gates-off",), ("usb-stuck",), ("no-screen",), ("no-ccm",)):
+            with self.subTest(faults=faults):
+                sp16, other = self.handoff(*faults), self.handoff(*faults, binary=djs)
+                self.assertEqual((other.rc, other.writes, other.events), (sp16.rc, sp16.writes, sp16.events))
+                self.assertTrue(sp16.writes)
+
+
+class TestLoaderHandoffDjs(HandoffCases, unittest.TestCase):
+    DEFINES = ["-DSP16_DJS1000"]
+
+    def test_the_module_refuses_to_load(self) -> None:
+        for faults, rc, reason in (((), -EPERM, "module loading disabled"),
+                                   (("other-release",), -EINVAL, "refused, built for 3.0.101-mock")):
+            with self.subTest(rc=rc):
+                lines = self.run_harness("init-only", *faults).splitlines()
+                status = lines[-1].split()
+                self.assertEqual((status[0], int(status[1]), int(status[2])), ("INIT", rc, 0))
+                self.assertLessEqual(set(status[3:]), {"refused"}, "something was touched")
+                self.assertIn(reason, lines[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

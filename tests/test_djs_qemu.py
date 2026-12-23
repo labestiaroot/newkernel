@@ -22,6 +22,7 @@ SP16_STAGE3_INIT_START
 SP16_UNAME: Linux 6.12.120-sp16
 SP16_CPUS_ONLINE: 0-3
 SP16_ZERO_FLASH_OK
+DJS_BRINGUP_OK
 SP16_STAGE3_INIT_READY
 SP16_QEMU_SMOKE_PASS
 """
@@ -54,9 +55,16 @@ assert not any("usb-storage" in arg for arg in args)
 source = Path(os.environ["SOURCE_DTB"])
 copy = Path(option("-dtb"))
 assert not source.samefile(copy)
-uart = prop(copy, "/aliases", "serial0")
-assert prop(source, uart, "status") == "disabled"
-assert prop(copy, uart, "status") == "okay"
+node = prop(source, "/aliases", "serial0")
+assert prop(copy, "/aliases", "serial0") == node
+assert prop(source, node, "status") == "disabled"
+assert prop(copy, node, "status") == "okay"
+# The watchdog is left as the build has it.
+watchdog = "/soc/bus@2000000/watchdog@20bc000"
+for key in ("status", "timeout-sec"):
+    raw = [subprocess.run(["fdtget", str(tree), watchdog, key], capture_output=True) for tree in (source, copy)]
+    assert (raw[0].returncode, raw[0].stdout) == (raw[1].returncode, raw[1].stdout)
+assert subprocess.run(["fdtget", str(copy), "/aliases", "watchdog0"], capture_output=True).returncode != 0
 assert prop(copy, "/chosen", "stdout-path") == "serial0:115200n8"
 print(os.environ["BOOT_LOG"], flush=True)
 time.sleep(float(os.environ["BOOT_SLEEP"]))
@@ -110,11 +118,14 @@ class TestDjsQemu(unittest.TestCase):
     def test_incomplete_or_failed_boot(self) -> None:
         for case, log in {
             "missing milestone": CONSOLE.replace("SP16_ZERO_FLASH_OK", ""),
+            "missing DJS marker": CONSOLE.replace("DJS_BRINGUP_OK", ""),
             "wrong board": CONSOLE.replace("DJS-1000", "TORAIZ SP-16"),
             "panic": CONSOLE + "Kernel panic - not syncing: fatal exception\n",
             "stall": "rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:\n" + CONSOLE,
-            "reordered": CONSOLE.replace("SP16_ZERO_FLASH_OK\nSP16_STAGE3_INIT_READY",
-                                         "SP16_STAGE3_INIT_READY\nSP16_ZERO_FLASH_OK"),
+            "early DJS marker": CONSOLE.replace("SP16_ZERO_FLASH_OK\nDJS_BRINGUP_OK",
+                                                "DJS_BRINGUP_OK\nSP16_ZERO_FLASH_OK"),
+            "late DJS marker": CONSOLE.replace("DJS_BRINGUP_OK\nSP16_STAGE3_INIT_READY",
+                                               "SP16_STAGE3_INIT_READY\nDJS_BRINGUP_OK"),
             "wrong kernel": CONSOLE.replace("6.12.120", "6.13.0"),
         }.items():
             with self.subTest(case=case):

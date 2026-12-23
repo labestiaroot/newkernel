@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -716,6 +717,280 @@ TRAMPOLINE_ABI_HARNESS_C = textwrap.dedent(
     }
     """
 )
+
+
+# Kernel headers that let loader/kexec_ram.c build as a host program.
+LOADER_MOCK_HEADERS = {
+    "linux/clk.h": (
+        "#ifndef _MOCK_CLK_H\n#define _MOCK_CLK_H\n"
+        "struct device;\nstruct clk { int id; };\n"
+        "struct clk *clk_get(struct device *dev, const char *id);\n"
+        "int clk_get_usecount(struct clk *clk);\nint clk_enable(struct clk *clk);\n"
+        "void clk_disable(struct clk *clk);\nvoid clk_put(struct clk *clk);\n#endif\n"
+    ),
+    "linux/delay.h": "#ifndef _MOCK_DELAY_H\n#define _MOCK_DELAY_H\n"
+                     "void msleep(unsigned int ms);\nvoid udelay(unsigned long us);\n#endif\n",
+    # IS_ERR and PTR_ERR come with linux/fs.h below.
+    "linux/err.h": "#ifndef _MOCK_ERR_H\n#define _MOCK_ERR_H\n#endif\n",
+    "linux/mtd/mtd.h": (
+        "#ifndef _MOCK_MTD_H\n#define _MOCK_MTD_H\n"
+        "#define MTD_NORFLASH 3\n#define MTD_NANDFLASH 4\n"
+        "struct mtd_info { int type; int (*suspend)(struct mtd_info *); void (*resume)(struct mtd_info *); };\n"
+        "struct mtd_info *get_mtd_device(struct mtd_info *mtd, int num);\n"
+        "void put_mtd_device(struct mtd_info *mtd);\n#endif\n"
+    ),
+    "linux/init.h": "#ifndef _MOCK_INIT_H\n#define _MOCK_INIT_H\n#define __init\n#define __exit\n#endif\n",
+    "linux/module.h": (
+        "#ifndef _MOCK_MODULE_H\n#define _MOCK_MODULE_H\n"
+        "#define THIS_MODULE NULL\n"
+        "#define MODULE_LICENSE(x)\n#define MODULE_AUTHOR(x)\n#define MODULE_DESCRIPTION(x)\n"
+        "#define module_init(x)\n#define module_exit(x)\n#endif\n"
+    ),
+    "linux/moduleparam.h": "#ifndef _MOCK_MODPARAM_H\n#define _MOCK_MODPARAM_H\n#define module_param(a,b,c)\n#define MODULE_PARM_DESC(a,b)\n#endif\n",
+    "linux/kernel.h": (
+        "#ifndef _MOCK_KERNEL_H\n#define _MOCK_KERNEL_H\n"
+        "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+        "typedef uint8_t u8;\ntypedef uint16_t u16;\ntypedef uint32_t u32;\n"
+        "typedef long long loff_t;\ntypedef long ssize_t;\n"
+        "#define __user\n#define __iomem\n"
+        "#define KERN_INFO \"\"\n#define KERN_WARNING \"\"\n#define KERN_ERR \"\"\n"
+        "#define printk printf\n"
+        "static inline int scnprintf(char *b, size_t s, const char *f, ...) { (void)b; (void)s; (void)f; return 0; }\n"
+        "#endif\n"
+    ),
+    "linux/errno.h": (
+        "#ifndef _MOCK_LINUX_ERRNO_H\n#define _MOCK_LINUX_ERRNO_H\n"
+        "#ifndef ENOENT\n#define ENOENT 2\n#endif\n"
+        "#ifndef EIO\n#define EIO 5\n#endif\n"
+        "#ifndef ENOMEM\n#define ENOMEM 12\n#endif\n"
+        "#ifndef ENODEV\n#define ENODEV 19\n#endif\n"
+        "#ifndef EFAULT\n#define EFAULT 14\n#endif\n"
+        "#ifndef ESRCH\n#define ESRCH 3\n#endif\n"
+        "#ifndef EBUSY\n#define EBUSY 16\n#endif\n"
+        "#ifndef EINVAL\n#define EINVAL 22\n#endif\n"
+        "#ifndef ERESTARTSYS\n#define ERESTARTSYS 512\n#endif\n"
+        "#endif\n"
+    ),
+    "linux/string.h": "#include <string.h>\n",
+    "linux/list.h": (
+        "#ifndef _MOCK_LIST_H\n#define _MOCK_LIST_H\n"
+        "struct list_head { struct list_head *next, *prev; };\n"
+        "static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }\n"
+        "static inline void list_add(struct list_head *n, struct list_head *h) { (void)n; (void)h; }\n"
+        "static inline void list_del(struct list_head *e) { (void)e; }\n"
+        "#define list_for_each_entry_safe(p, n, head, mem) for ((p) = NULL, (n) = NULL; (p) != NULL; (void)(head), (void)(n))\n"
+        "#endif\n"
+    ),
+    "linux/mutex.h": (
+        "#ifndef _MOCK_MUTEX_H\n#define _MOCK_MUTEX_H\n"
+        "struct mutex { int v; };\n"
+        "static inline void mutex_init(struct mutex *m) { m->v = 0; }\n"
+        "static inline void mutex_lock(struct mutex *m) { (void)m; }\n"
+        "static inline void mutex_unlock(struct mutex *m) { (void)m; }\n"
+        "static inline int mutex_trylock(struct mutex *m) { (void)m; return 1; }\n"
+        "static inline int mutex_lock_interruptible(struct mutex *m) { (void)m; return 0; }\n"
+        "#endif\n"
+    ),
+    "linux/mm.h": (
+        "#ifndef _MOCK_MM_H\n#define _MOCK_MM_H\n"
+        "#include <linux/list.h>\n#include <stdint.h>\n"
+        "#define PAGE_SIZE 4096U\n"
+        "#define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1U) & ~(PAGE_SIZE - 1U))\n"
+        "#define MAX_ORDER 11U\n"
+        "#define GFP_KERNEL 0U\n#define __GFP_ZERO 1U\n"
+        "unsigned long mock_get_free_pages(unsigned int g, unsigned int o);\n"
+        "void mock_free_pages(unsigned long va, unsigned int o);\n"
+        "#define __get_free_pages(g, o) mock_get_free_pages((g), (o))\n"
+        "#define free_pages(v, o) mock_free_pages((v), (o))\n"
+        "static inline unsigned int get_order(size_t s) {\n"
+        "    unsigned int o = 0U;\n"
+        "    size_t sz = PAGE_SIZE;\n"
+        "    while (sz < s && o < 10U) { sz <<= 1; o++; }\n"
+        "    return o;\n"
+        "}\n"
+        "#endif\n"
+    ),
+    "linux/gfp.h": "#include <linux/mm.h>\n",
+    "linux/slab.h": (
+        "#ifndef _MOCK_SLAB_H\n#define _MOCK_SLAB_H\n"
+        "#include <stdlib.h>\n"
+        "static inline void *kmalloc(size_t s, unsigned int g) { (void)g; return malloc(s); }\n"
+        "static inline void *kzalloc(size_t s, unsigned int g) { (void)g; return calloc(1U, s); }\n"
+        "static inline void kfree(const void *p) { free((void *)p); }\n"
+        "#endif\n"
+    ),
+    "linux/vmalloc.h": (
+        "#ifndef _MOCK_VMALLOC_H\n#define _MOCK_VMALLOC_H\n"
+        "#include <stdlib.h>\n"
+        "static inline void *vmalloc(size_t s) { return malloc(s); }\n"
+        "static inline void vfree(const void *p) { free((void *)p); }\n"
+        "#endif\n"
+    ),
+    "linux/magic.h": "#ifndef _MOCK_MAGIC_H\n#define _MOCK_MAGIC_H\n#define TMPFS_MAGIC 0x01021994UL\n#endif\n",
+    "linux/mount.h": (
+        "#ifndef _MOCK_MOUNT_H\n#define _MOCK_MOUNT_H\n"
+        "struct super_block { unsigned long s_magic; };\n"
+        "struct vfsmount { struct super_block *mnt_sb; };\n"
+        "#endif\n"
+    ),
+    "linux/fs.h": (
+        "#ifndef _MOCK_FS_H\n#define _MOCK_FS_H\n"
+        "#include <linux/kernel.h>\n#include <linux/mount.h>\n"
+        "struct inode { unsigned int i_mode; };\n"
+        "struct dentry { struct inode *d_inode; };\n"
+        "struct path { struct dentry *dentry; struct vfsmount *mnt; };\n"
+        "struct file { struct path f_path; void *private_data; };\n"
+        "struct file_operations {\n"
+        "    void *owner;\n"
+        "    int (*open)(struct inode *, struct file *);\n"
+        "    ssize_t (*read)(struct file *, char __user *, size_t, loff_t *);\n"
+        "    ssize_t (*write)(struct file *, const char __user *, size_t, loff_t *);\n"
+        "    int (*release)(struct inode *, struct file *);\n"
+        "    int llseek;\n"
+        "};\n"
+        "#define O_RDONLY 0\n#define O_NOFOLLOW 0\n#define no_llseek 0\n#define default_llseek 1\n"
+        "#define S_ISREG(m) (((m) & 1U) != 0U)\n#define S_ISLNK(m) (0)\n"
+        "#define IS_ERR(p) ((p) == NULL)\n#define PTR_ERR(p) (-2)\n"
+        "static inline struct file *filp_open(const char *p, int f, int m) { (void)p; (void)f; (void)m; return NULL; }\n"
+        "static inline int filp_close(struct file *f, void *id) { (void)f; (void)id; return 0; }\n"
+        "static inline loff_t i_size_read(const struct inode *i) { (void)i; return 0; }\n"
+        "static inline ssize_t vfs_read(struct file *f, char *b, size_t c, loff_t *p) { (void)f; (void)b; (void)c; (void)p; return 0; }\n"
+        "static inline ssize_t simple_read_from_buffer(void *t, size_t c, loff_t *p, const void *f, size_t a) { (void)t; (void)c; (void)p; (void)f; (void)a; return 0; }\n"
+        "#endif\n"
+    ),
+    "linux/proc_fs.h": (
+        "#ifndef _MOCK_PROC_FS_H\n#define _MOCK_PROC_FS_H\n"
+        "#include <linux/fs.h>\n"
+        "struct proc_dir_entry { void *data; };\n"
+        "extern struct proc_dir_entry g_mock_proc_entry;\n"
+        "static inline struct proc_dir_entry *PDE(const struct inode *i) { (void)i; return NULL; }\n"
+        "static inline struct proc_dir_entry *proc_mkdir(const char *n, struct proc_dir_entry *p) { (void)n; (void)p; return &g_mock_proc_entry; }\n"
+        "static inline struct proc_dir_entry *proc_create_data(const char *n, int m, struct proc_dir_entry *p, const struct file_operations *f, void *d) { (void)n; (void)m; (void)p; (void)f; (void)d; return &g_mock_proc_entry; }\n"
+        "static inline void remove_proc_entry(const char *n, struct proc_dir_entry *p) { (void)n; (void)p; }\n"
+        "#endif\n"
+    ),
+    "linux/cpumask.h": "#ifndef _MOCK_CPUMASK_H\n#define _MOCK_CPUMASK_H\nstatic inline unsigned int num_online_cpus(void) { return 1U; }\n#endif\n",
+    # Each harness supplies the process list the loader walks.
+    "linux/sched.h": (
+        "#ifndef _MOCK_SCHED_H\n#define _MOCK_SCHED_H\n"
+        "#include <stddef.h>\n#define TASK_INTERRUPTIBLE 1\n"
+        "struct task_struct { char comm[16]; volatile long state; };\n"
+        "void rcu_read_lock(void);\nvoid rcu_read_unlock(void);\n"
+        "struct task_struct *sp16_test_next_task(struct task_struct *prev);\n"
+        "#define for_each_process(p) for ((p) = sp16_test_next_task(NULL); (p) != NULL; "
+        "(p) = sp16_test_next_task(p))\n"
+        "#endif\n"
+    ),
+    "linux/kallsyms.h": "#ifndef _MOCK_KALLSYMS_H\n#define _MOCK_KALLSYMS_H\nunsigned long kallsyms_lookup_name(const char *n);\n#endif\n",
+    "linux/uaccess.h": (
+        "#ifndef _MOCK_UACCESS_H\n#define _MOCK_UACCESS_H\n"
+        "typedef int mm_segment_t;\n#define KERNEL_DS 0\n"
+        "static inline mm_segment_t get_fs(void) { return 0; }\n"
+        "static inline void set_fs(mm_segment_t s) { (void)s; }\n"
+        "static inline unsigned long copy_from_user(void *t, const void *f, unsigned long n) { (void)t; (void)f; (void)n; return 0UL; }\n"
+        "#endif\n"
+    ),
+    "linux/fb.h": (
+        "#ifndef _MOCK_FB_H\n#define _MOCK_FB_H\n"
+        "#include <linux/kernel.h>\n"
+        "struct fb_var_screeninfo { u32 xres; u32 yres; u32 bits_per_pixel; u32 xoffset; u32 yoffset; };\n"
+        "struct fb_fix_screeninfo { unsigned long smem_start; u32 smem_len; u32 line_length; };\n"
+        "struct fb_info { struct fb_var_screeninfo var; struct fb_fix_screeninfo fix; void *screen_base; };\n"
+        "extern int num_registered_fb;\nextern struct fb_info *registered_fb[1];\n"
+        "static int fb_lock_ok = 1;\n"
+        "static inline int lock_fb_info(struct fb_info *i) { (void)i; return fb_lock_ok; }\n"
+        "static inline void unlock_fb_info(struct fb_info *i) { (void)i; }\n"
+        "static inline int fb_pan_display(struct fb_info *i, struct fb_var_screeninfo *v) { (void)i; (void)v; return 0; }\n"
+        "#endif\n"
+    ),
+    "asm/page.h": "#ifndef _MOCK_ASM_PAGE_H\n#define _MOCK_ASM_PAGE_H\n#define PAGE_OFFSET 0x80000000UL\n#endif\n",
+    "asm/io.h": (
+        "#ifndef _MOCK_ASM_IO_H\n#define _MOCK_ASM_IO_H\n"
+        "#include <linux/kernel.h>\n"
+        "void *mock_ioremap(unsigned long p, size_t s);\n"
+        "void mock_iounmap(void *p);\n"
+        "u32 mock_readl(const volatile void *p);\n"
+        "void mock_writel(u32 v, volatile void *p);\n"
+        "#define ioremap(p, s) mock_ioremap((p), (s))\n"
+        "#define iounmap(p) mock_iounmap((p))\n"
+        "#define readl(p) mock_readl((p))\n"
+        "#define writel(v, p) mock_writel((v), (p))\n"
+        "static inline u16 readw(const volatile void *p) { return *(const volatile u16 *)p; }\n"
+        "static unsigned int mock_mmio_writes;\n"
+        "static inline void writew(u16 v, volatile void *p) { (void)v; (void)p; mock_mmio_writes++; }\n"
+        "static inline void wmb(void) {}\n"
+        "#endif\n"
+    ),
+    "asm/cacheflush.h": (
+        "#ifndef _MOCK_CACHEFLUSH_H\n#define _MOCK_CACHEFLUSH_H\n"
+        "static inline void flush_icache_range(unsigned long s, unsigned long e) { (void)s; (void)e; }\n"
+        "#endif\n"
+    ),
+    "asm/outercache.h": (
+        "#ifndef _MOCK_OUTERCACHE_H\n#define _MOCK_OUTERCACHE_H\n"
+        "void sp16_test_record(const char *ev);\n"
+        "#define outer_flush_all() sp16_test_record(\"outer_flush\")\n"
+        "#define outer_disable() sp16_test_record(\"outer_disable\")\n"
+        "#endif\n"
+    ),
+    "asm/system.h": (
+        "#ifndef _MOCK_ASM_SYSTEM_H\n#define _MOCK_ASM_SYSTEM_H\n"
+        "void sp16_test_record(const char *ev);\n"
+        "void sp16_test_on_isb(void);\n"
+        "void sp16_test_on_cpu_relax(void);\n"
+        "void local_irq_save_mock(void);\nvoid local_irq_restore_mock(void);\n"
+        "#define local_irq_save(f) do { (f) = 0UL; local_irq_save_mock(); } while (0)\n"
+        "#define local_irq_restore(f) do { (void)(f); local_irq_restore_mock(); } while (0)\n"
+        "#define local_irq_disable() sp16_test_record(\"irq_off\")\n"
+        "#define local_fiq_disable() sp16_test_record(\"fiq_off\")\n"
+        "#define dsb() sp16_test_record(\"dsb\")\n"
+        "#define isb() do { sp16_test_record(\"isb\"); sp16_test_on_isb(); } while (0)\n"
+        "#define cpu_relax() sp16_test_on_cpu_relax()\n"
+        "#endif\n"
+    ),
+}
+
+# Eight zero bytes stand in for the assembled trampoline.
+MOCK_TRAMP_S = textwrap.dedent(
+    """\
+    .section .rodata
+    .globl sp16_kexec_trampoline_start
+    .globl sp16_kexec_trampoline_end
+    sp16_kexec_trampoline_start:
+        .byte 0, 0, 0, 0, 0, 0, 0, 0
+        .byte 0, 0, 0, 0, 0, 0, 0, 0
+    sp16_kexec_trampoline_end:
+    .section .note.GNU-stack,"",%progbits
+    """
+)
+
+ZIMAGE_HEADER_C = """\
+/*
+ * A 4096 byte fake zImage header with the endian and ext words and
+ * a size table at 0x100. The unpacked Image size lives at 0x200.
+ */
+#define ZH_TABLE_OFF 0x100U
+#define ZH_PIGGY_OFF 0x200U
+
+static void make_zimage_header(uint8_t *buf, uint32_t kernel_bytes,
+                               uint32_t bss, uint32_t text_offset)
+{
+    memset(buf, 0, 4096U);
+    put_le32(buf + 0x24U, SP16_ZIMAGE_MAGIC);
+    put_le32(buf + 0x28U, 0U);
+    put_le32(buf + 0x2CU, 4096U);
+    put_le32(buf + SP16_ZIMAGE_ENDIAN_OFF, SP16_ZIMAGE_ENDIAN_LE);
+    put_le32(buf + SP16_ZIMAGE_EXT_OFF, SP16_ZIMAGE_EXT_MAGIC);
+    put_le32(buf + SP16_ZIMAGE_TABLE_OFF, ZH_TABLE_OFF);
+    put_le32(buf + ZH_TABLE_OFF + 0U, 6U);
+    put_le32(buf + ZH_TABLE_OFF + 4U, SP16_ZIMAGE_KRNL_SIZE);
+    put_le32(buf + ZH_TABLE_OFF + 8U, ZH_PIGGY_OFF);
+    put_le32(buf + ZH_TABLE_OFF + 12U, bss);
+    put_le32(buf + ZH_TABLE_OFF + 16U, text_offset);
+    put_le32(buf + ZH_TABLE_OFF + 20U, 0x10000U);
+    put_le32(buf + ZH_PIGGY_OFF, kernel_bytes);
+}
+"""
 
 
 class TestWave2ValidatorCompiledC(unittest.TestCase):
@@ -1608,6 +1883,24 @@ class TestWave2MemBaseC(unittest.TestCase):
             self.assertIn("MEM_BASE_PASSED", run_proc.stdout)
 
 
+# The DJS start refuses every path override.
+PATH_OVERRIDES = (
+    "SP16_STAGE_DIR", "SP16_PROC_ROOT", "SP16_SYS_CPU_ROOT", "SP16_BOOTMENU_TMP_DIR",
+    "SP16_SYS_BLOCK_ROOT", "SP16_SYS_UBI_ROOT", "SP16_SYS_NET_ROOT", "SP16_CONSOLE_DEV",
+    "SP16_SUBUCOM_DEV",
+)
+
+
+def with_default_paths(source: Path, defaults: dict[str, str], copy: Path) -> Path:
+    """Copy the launcher with its default paths replaced, so a DJS needs no overrides."""
+    text = source.read_bytes().decode("utf-8").replace("\r\n", "\n")
+    for name, value in defaults.items():
+        text, count = re.subn(rf"(?m)^(\w+)=\$\{{{name}:-[^}}]*\}}$", rf"\1=${{{name}:-{value}}}", text)
+        assert count == 1, name
+    copy.write_bytes(text.encode("utf-8"))
+    return copy
+
+
 class TestWave2LaunchKernelSandbox(unittest.TestCase):
     """Black-box POSIX sh sandbox tests for bootmenu-app/launch-kernel.sh."""
 
@@ -1627,12 +1920,20 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
         stage_dir = root / "stage"
         proc_dir = root / "proc"
         sys_cpu_dir = root / "sys_cpu"
+        sys_block_dir = root / "sys_block"
         log_file = root / "shim_calls.log"
         console_file = root / "console.log"
 
-        for d in (bin_dir, app_dir, stick_dir, emmc_dir, proc_dir, sys_cpu_dir):
+        for d in (bin_dir, app_dir, stick_dir, emmc_dir, proc_dir, sys_cpu_dir, sys_block_dir):
             d.mkdir(parents=True, exist_ok=True)
         (proc_dir / "101" / "fd").mkdir(parents=True, exist_ok=True)
+        (proc_dir / "101" / "stat").write_bytes(b"101 (init) S 1 101 101 0\n")
+        (proc_dir / "swaps").write_bytes(b"Filename Type Size Used Priority\n")
+        # Two attached devices, a volume of one and the class attribute file.
+        sys_ubi_dir = root / "sys_ubi"
+        for name in ("ubi7", "ubi11", "ubi7_0"):
+            (sys_ubi_dir / name).mkdir(parents=True, exist_ok=True)
+        (sys_ubi_dir / "version").write_bytes(b"1\n")
         for cpu in (1, 2, 3):
             cpu_dir = sys_cpu_dir / f"cpu{cpu}"
             cpu_dir.mkdir(parents=True, exist_ok=True)
@@ -1681,7 +1982,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                         if [ "${SHIM_FAIL_REMOUNT:-0}" = "1" ]; then
                             exit 1
                         fi
-                        if [ "${SHIM_KEEP_RW:-0}" != "1" ] && [ -n "${SP16_PROC_ROOT:-}" ] && [ -w "$SP16_PROC_ROOT/mounts" ]; then
+                        if [ "${SHIM_KEEP_RW:-0}" != "1" ] && [ -n "${SHIM_PROC_ROOT:=${SP16_PROC_ROOT:-}}" ] && [ -w "$SHIM_PROC_ROOT/mounts" ]; then
                             mp=""
                             for a in "$@"; do mp="$a"; done
                             awk -v mp="$mp" '{
@@ -1695,7 +1996,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                                     $4 = out
                                 }
                                 print
-                            }' "$SP16_PROC_ROOT/mounts" > "$SP16_PROC_ROOT/mounts.new" && mv "$SP16_PROC_ROOT/mounts.new" "$SP16_PROC_ROOT/mounts"
+                            }' "$SHIM_PROC_ROOT/mounts" > "$SHIM_PROC_ROOT/mounts.new" && mv "$SHIM_PROC_ROOT/mounts.new" "$SHIM_PROC_ROOT/mounts"
                         fi
                         ;;
                     *" -t tmpfs "*)
@@ -1776,6 +2077,8 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             "stage": stage_dir,
             "proc": proc_dir,
             "sys_cpu": sys_cpu_dir,
+            "sys_block": sys_block_dir,
+            "sys_ubi": sys_ubi_dir,
             "log": log_file,
             "console": console_file,
         }
@@ -1795,6 +2098,9 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
         mute_tool: str = "",
         args: list[str] | None = None,
         overrides: dict[str, str] | None = None,
+        script: Path | None = None,
+        shell: list[str] | None = None,
+        net_root: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         base_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         env_vars = {
@@ -1803,9 +2109,10 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             "BOOTMENU_APP_DIR": app_dir_override or POSIX.to_posix(paths["app"]),
             "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
             "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
-            "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
             "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
             "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+            "SP16_SYS_BLOCK_ROOT": POSIX.to_posix(paths["sys_block"]),
+            "SP16_SYS_UBI_ROOT": POSIX.to_posix(paths["sys_ubi"]),
             "SP16_BOOTMENU_TMP_DIR": POSIX.to_posix(paths["app"].parent / "flags"),
             "SP16_SUBUCOM_DEV": POSIX.to_posix(paths["stage"].parent / "panel"),
             "SP16_MUTE_TOOL": mute_tool,
@@ -1819,10 +2126,20 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             "SHIM_FAIL_REMOUNT": fail_remount,
             "SHIM_KEEP_RW": keep_rw,
             "SHIM_FAIL_INSMOD": fail_insmod,
+            "SHIM_PROC_ROOT": POSIX.to_posix(paths["proc"]),
+            "SHIM_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
         }
+        if net_root is not None:
+            env_vars["SP16_SYS_NET_ROOT"] = net_root
+        if unit == "djs1000":
+            defaults = {name: env_vars.pop(name) for name in PATH_OVERRIDES if name in env_vars}
+            script = with_default_paths(script or LAUNCH_SCRIPT, defaults,
+                                        paths["log"].parent / "launch-paths.sh")
         env_vars.update(overrides or {})
+        # An override of None leaves the variable unset.
+        env_vars = {name: value for name, value in env_vars.items() if value is not None}
         proc = POSIX.run(
-            ["sh", POSIX.to_posix(LAUNCH_SCRIPT), *(args or [])],
+            [*(shell or ["sh"]), POSIX.to_posix(script or LAUNCH_SCRIPT), *(args or [])],
             env_vars=env_vars,
             cwd=paths["app"],
         )
@@ -1897,31 +2214,48 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             self.assertFalse(paths["stage"].exists())
             self.assertEqual(before_app, snapshot_tree(paths["app"]))
 
+    DJS_RELEASE = "3.0.101-2790-gc248ed7-svn3142"
+
+    def _djs_sandbox(self, root: Path) -> dict[str, Path]:
+        release = self.DJS_RELEASE
+        disk = root / "disk"
+        paths = self._create_sandbox(disk)
+        # Keep the fake commands' observations outside the filesystem under test.
+        paths["log"] = paths["log"].rename(root / "calls.log")
+        payload = paths["app"] / "djs1000"
+        payload.mkdir()
+        (payload / "kexec_ram.ko").write_bytes((paths["app"] / "kexec_ram.ko").read_bytes())
+        (payload / "zImage-djs1000-dtb").write_bytes((paths["app"] / "zImage-sp16-dtb").read_bytes())
+        (payload / "loader.abi").write_bytes(
+            f"release {release}\noffset printk 16\noffset kallsyms_lookup_name 32\noffset __kmalloc 48\n".encode()
+        )
+        helper = payload / "panel-mute"
+        helper.write_bytes(
+            b'#!/bin/sh\necho "mute $# $1" >> "$SHIM_LOG"\ncat > "$SHIM_LOG.frame"\n'
+        )
+        helper.chmod(0o755)
+        (disk / "panel").write_bytes(b"")  # stands for the panel's device node
+        hashes = {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in sorted(payload.iterdir())}
+        manifest = payload / "SHA256SUMS.txt"
+        manifest.write_bytes("".join(f"{digest}  {name}\n" for name, digest in hashes.items()).encode())
+        symbols = paths["proc"] / "kallsyms"
+        live = (
+            "80008000 T _stext\n80008010 T printk\n80008020 T kallsyms_lookup_name\n"
+            "80008030 T __kmalloc\n80008040 T setup_mm_for_reboot\n80008050 T v7_flush_kern_cache_all\n"
+        )
+        symbols.write_bytes(live.encode())
+        return paths
+
     def test_djs_preflight_checks_live_release_payloads_and_offsets_without_writes(self) -> None:
-        release = "3.0.101-2790-gc248ed7-svn3142"
+        release = self.DJS_RELEASE
         with robust_tempdir() as tmpdir:
             root = Path(tmpdir)
+            paths = self._djs_sandbox(root)
             disk = root / "disk"
-            paths = self._create_sandbox(disk)
-            # Keep the fake commands' observations outside the filesystem under test.
-            paths["log"] = paths["log"].rename(root / "calls.log")
             payload = paths["app"] / "djs1000"
-            payload.mkdir()
-            (payload / "kexec_ram.ko").write_bytes((paths["app"] / "kexec_ram.ko").read_bytes())
-            (payload / "zImage-djs1000-dtb").write_bytes((paths["app"] / "zImage-sp16-dtb").read_bytes())
-            (payload / "loader.abi").write_bytes(
-                f"release {release}\noffset printk 16\noffset kallsyms_lookup_name 32\noffset __kmalloc 48\n".encode()
-            )
-            files = sorted(payload.iterdir())
-            hashes = {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
             manifest = payload / "SHA256SUMS.txt"
-            manifest.write_bytes("".join(f"{digest}  {name}\n" for name, digest in hashes.items()).encode())
             symbols = paths["proc"] / "kallsyms"
-            live = (
-                "80008000 T _stext\n80008010 T printk\n80008020 T kallsyms_lookup_name\n"
-                "80008030 T __kmalloc\n80008040 T setup_mm_for_reboot\n80008050 T v7_flush_kern_cache_all\n"
-            )
-            symbols.write_bytes(live.encode())
+            live = symbols.read_text(encoding="ascii")
 
             def check(ok: bool = False, *, unit: str = "djs1000", uname: str = release,
                       launch: bool = False, image: str = "", **overrides: str) -> None:
@@ -1946,9 +2280,9 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             check(uname="6.12.0", SP16_UNAME_R=release)
             check(SP16_SKIP_UNAME_CHECK="1")
             check(image="zImage-sp16-dtb")
-            for file in files:
+            for file in sorted(set(payload.iterdir()) - {manifest}):
                 with self.subTest(bad_hash=file.name):
-                    digest = hashes[file.name].encode()
+                    digest = hashlib.sha256(file.read_bytes()).hexdigest().encode()
                     original = manifest.read_bytes()
                     manifest.write_bytes(original.replace(digest, b"0" * 64))
                     check()
@@ -2033,8 +2367,9 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                 panel = root / "panel"
                 if tool:
                     call = f"mute 1 {POSIX.to_posix(panel)}"
-                    self.assertEqual(calls.count(call), 1)
-                    self.assertLess(calls.index(call), calls.index("killall -TERM EP085_Main_R"))
+                    first, second = (i for i, c in enumerate(calls) if c == call)
+                    self.assertLess(first, calls.index("killall -TERM EP085_Main_R"))
+                    self.assertLess(calls.index("killall -KILL udevd"), second)
                     self.assertEqual(panel.read_bytes(), b"")
                     frame = (root / "log.frame").read_bytes()
                 else:
@@ -2129,6 +2464,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                     self.assertIn(f"{stage_posix}/kexec_ram.ko", insmod_call)
                     self.assertIn(f"image_path={stage_posix}/zImage-sp16-dtb", insmod_call)
                     self.assertIn("atags_addr=0", insmod_call)
+                    self.assertIn("ubi_devices=2", insmod_call.split())
                     if cmdline:
                         self.assertIn(f"cmdline={cmdline}", insmod_call)
                     else:
@@ -2178,9 +2514,10 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                 "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
                 "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
                 "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
-                "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
                 "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
                 "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+                "SP16_SYS_BLOCK_ROOT": POSIX.to_posix(paths["sys_block"]),
+                "SP16_SYS_UBI_ROOT": POSIX.to_posix(paths["sys_ubi"]),
                 "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
                 "SP16_SKIP_UNAME_CHECK": "0",
                 "SP16_UNAME_R": "",
@@ -2221,7 +2558,7 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                 f"mount -o remount,ro {POSIX.to_posix(paths['emmc'])}",
                 calls,
             )
-            self.assertNotIn(
+            self.assertIn(
                 f"mount -o remount,ro {POSIX.to_posix(paths['stick'])}",
                 calls,
             )
@@ -2372,9 +2709,10 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
                 "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
                 "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
                 "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
-                "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
                 "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
                 "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+                "SP16_SYS_BLOCK_ROOT": POSIX.to_posix(paths["sys_block"]),
+                "SP16_SYS_UBI_ROOT": POSIX.to_posix(paths["sys_ubi"]),
                 "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
                 "SP16_SKIP_UNAME_CHECK": "0",
                 "SP16_UNAME_R": "",
@@ -2450,9 +2788,10 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
                 "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
                 "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
                 "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
-                "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
                 "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
                 "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+                "SP16_SYS_BLOCK_ROOT": POSIX.to_posix(paths["sys_block"]),
+                "SP16_SYS_UBI_ROOT": POSIX.to_posix(paths["sys_ubi"]),
                 "SP16_BOOTMENU_TMP_DIR": POSIX.to_posix(bm_tmp),
                 "SP16_SYS_NET_ROOT": POSIX.to_posix(sys_net),
                 "SP16_CMDLINE": "",
@@ -2477,6 +2816,7 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
 
             insmod_call = calls[idx_insmod]
             self.assertIn("atags_addr=0", insmod_call)
+            self.assertIn("ubi_devices=2", insmod_call.split())
             self.assertIn("nohz_full=3 rcu_nocbs=3", insmod_call)
             self.assertIn(expected_fec_arg, insmod_call)
             self._assert_generated_workqueue(insmod_call)
@@ -2492,9 +2832,10 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
                 "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
                 "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
                 "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
-                "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
                 "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
                 "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+                "SP16_SYS_BLOCK_ROOT": POSIX.to_posix(paths["sys_block"]),
+                "SP16_SYS_UBI_ROOT": POSIX.to_posix(paths["sys_ubi"]),
                 "SP16_BOOTMENU_TMP_DIR": POSIX.to_posix(bm_tmp),
                 "SP16_SYS_NET_ROOT": POSIX.to_posix(sys_net),
                 "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
@@ -2530,9 +2871,10 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
                 "BOOTMENU_APP_DIR": POSIX.to_posix(paths["app"]),
                 "BOOTMENU_STICK": POSIX.to_posix(paths["stick"]),
                 "SP16_STAGE_DIR": POSIX.to_posix(paths["stage"]),
-                "SP16_EMMC_DIR": POSIX.to_posix(paths["emmc"]),
                 "SP16_PROC_ROOT": POSIX.to_posix(paths["proc"]),
                 "SP16_SYS_CPU_ROOT": POSIX.to_posix(paths["sys_cpu"]),
+                "SP16_SYS_BLOCK_ROOT": POSIX.to_posix(paths["sys_block"]),
+                "SP16_SYS_UBI_ROOT": POSIX.to_posix(paths["sys_ubi"]),
                 "SP16_BOOTMENU_TMP_DIR": f"{POSIX.to_posix(sandbox)}/bootmenu_tmp_link",
                 "SP16_SYS_NET_ROOT": POSIX.to_posix(sys_net),
                 "SP16_CONSOLE_DEV": POSIX.to_posix(paths["console"]),
@@ -2547,6 +2889,7 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
             calls = [ln.strip() for ln in paths["log"].read_text(encoding="utf-8").splitlines() if ln.strip()]
             insmod_call = next(c for c in calls if c.startswith("insmod "))
             self.assertIn("atags_addr=0", insmod_call)
+            self.assertIn("ubi_devices=2", insmod_call.split())
             self.assertNotIn("fec.macaddr=", insmod_call)
 
             before_app = snapshot_tree(paths["app"])
@@ -2607,6 +2950,26 @@ class TestWave2LaunchKernelForensics(unittest.TestCase):
                     self.assertFalse(any(c.startswith(("mount ", "insmod ", "killall ")) for c in calls))
                     self.assertFalse(paths["stage"].exists())
                     self.assertEqual(before_app, snapshot_tree(paths["app"]))
+
+    def test_a_root_override_with_a_traversal_is_rejected(self) -> None:
+        roots = {
+            "SP16_PROC_ROOT": "proc", "SP16_SYS_CPU_ROOT": "sys_cpu",
+            "SP16_SYS_BLOCK_ROOT": "sys_block", "SP16_STAGE_DIR": "stage",
+            "SP16_SYS_UBI_ROOT": "sys_ubi",
+        }
+        for name, key in roots.items():
+            with self.subTest(name=name):
+                with robust_tempdir() as tmpdir:
+                    paths = self._create_sandbox(Path(tmpdir))
+                    before = snapshot_tree(Path(tmpdir))
+                    value = f"{POSIX.to_posix(paths[key].parent)}/app/../{paths[key].name}"
+                    proc, calls = self._run_launch(paths, overrides={name: value}, args=["--preflight-only"])
+                    self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+                    self.assertIn("forbidden or traversal path rejected", proc.stdout + proc.stderr)
+                    self.assertEqual(calls, ["uname -r"])
+                    after = snapshot_tree(Path(tmpdir))
+                    before.pop(paths["log"].name), after.pop(paths["log"].name)
+                    self.assertEqual(after, before)
 
 
 class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
@@ -2874,6 +3237,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
             }
 
             for rel_h, body in mock_headers.items():
+                (inc / rel_h).parent.mkdir(parents=True, exist_ok=True)
                 (inc / rel_h).write_text(body, encoding="utf-8", newline="\n")
 
             driver_c = sandbox / "ring0_driver.c"
@@ -3007,218 +3371,15 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
             (inc / "linux").mkdir(parents=True)
             (inc / "asm").mkdir(parents=True)
 
-            mock_headers = {
-                "linux/init.h": "#ifndef _MOCK_INIT_H\n#define _MOCK_INIT_H\n#define __init\n#define __exit\n#endif\n",
-                "linux/module.h": (
-                    "#ifndef _MOCK_MODULE_H\n#define _MOCK_MODULE_H\n"
-                    "#define THIS_MODULE NULL\n"
-                    "#define MODULE_LICENSE(x)\n#define MODULE_AUTHOR(x)\n#define MODULE_DESCRIPTION(x)\n"
-                    "#define module_init(x)\n#define module_exit(x)\n#endif\n"
-                ),
-                "linux/moduleparam.h": "#ifndef _MOCK_MODPARAM_H\n#define _MOCK_MODPARAM_H\n#define module_param(a,b,c)\n#define MODULE_PARM_DESC(a,b)\n#endif\n",
-                "linux/kernel.h": (
-                    "#ifndef _MOCK_KERNEL_H\n#define _MOCK_KERNEL_H\n"
-                    "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-                    "typedef uint8_t u8;\ntypedef uint16_t u16;\ntypedef uint32_t u32;\n"
-                    "typedef long long loff_t;\ntypedef long ssize_t;\n"
-                    "#define __user\n#define __iomem\n"
-                    "#define KERN_INFO \"\"\n#define KERN_WARNING \"\"\n#define KERN_ERR \"\"\n"
-                    "#define printk printf\n"
-                    "static inline int scnprintf(char *b, size_t s, const char *f, ...) { (void)b; (void)s; (void)f; return 0; }\n"
-                    "#endif\n"
-                ),
-                "linux/errno.h": (
-                    "#ifndef _MOCK_LINUX_ERRNO_H\n#define _MOCK_LINUX_ERRNO_H\n"
-                    "#ifndef ENOENT\n#define ENOENT 2\n#endif\n"
-                    "#ifndef EIO\n#define EIO 5\n#endif\n"
-                    "#ifndef ENOMEM\n#define ENOMEM 12\n#endif\n"
-                    "#ifndef EFAULT\n#define EFAULT 14\n#endif\n"
-                    "#ifndef EBUSY\n#define EBUSY 16\n#endif\n"
-                    "#ifndef EINVAL\n#define EINVAL 22\n#endif\n"
-                    "#ifndef ERESTARTSYS\n#define ERESTARTSYS 512\n#endif\n"
-                    "#endif\n"
-                ),
-                "linux/string.h": "#include <string.h>\n",
-                "linux/list.h": (
-                    "#ifndef _MOCK_LIST_H\n#define _MOCK_LIST_H\n"
-                    "struct list_head { struct list_head *next, *prev; };\n"
-                    "static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }\n"
-                    "static inline void list_add(struct list_head *n, struct list_head *h) { (void)n; (void)h; }\n"
-                    "static inline void list_del(struct list_head *e) { (void)e; }\n"
-                    "#define list_for_each_entry_safe(p, n, head, mem) for ((p) = NULL, (n) = NULL; (p) != NULL; (void)(head), (void)(n))\n"
-                    "#endif\n"
-                ),
-                "linux/mutex.h": (
-                    "#ifndef _MOCK_MUTEX_H\n#define _MOCK_MUTEX_H\n"
-                    "struct mutex { int v; };\n"
-                    "static inline void mutex_init(struct mutex *m) { m->v = 0; }\n"
-                    "static inline void mutex_lock(struct mutex *m) { (void)m; }\n"
-                    "static inline void mutex_unlock(struct mutex *m) { (void)m; }\n"
-                    "static inline int mutex_trylock(struct mutex *m) { (void)m; return 1; }\n"
-                    "static inline int mutex_lock_interruptible(struct mutex *m) { (void)m; return 0; }\n"
-                    "#endif\n"
-                ),
-                "linux/mm.h": (
-                    "#ifndef _MOCK_MM_H\n#define _MOCK_MM_H\n"
-                    "#include <linux/list.h>\n#include <stdint.h>\n"
-                    "#define PAGE_SIZE 4096U\n"
-                    "#define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1U) & ~(PAGE_SIZE - 1U))\n"
-                    "#define MAX_ORDER 11U\n"
-                    "#define GFP_KERNEL 0U\n#define __GFP_ZERO 1U\n"
-                    "unsigned long mock_get_free_pages(unsigned int g, unsigned int o);\n"
-                    "void mock_free_pages(unsigned long va, unsigned int o);\n"
-                    "#define __get_free_pages(g, o) mock_get_free_pages((g), (o))\n"
-                    "#define free_pages(v, o) mock_free_pages((v), (o))\n"
-                    "static inline unsigned int get_order(size_t s) {\n"
-                    "    unsigned int o = 0U;\n"
-                    "    size_t sz = PAGE_SIZE;\n"
-                    "    while (sz < s && o < 10U) { sz <<= 1; o++; }\n"
-                    "    return o;\n"
-                    "}\n"
-                    "#endif\n"
-                ),
-                "linux/gfp.h": "#include <linux/mm.h>\n",
-                "linux/slab.h": (
-                    "#ifndef _MOCK_SLAB_H\n#define _MOCK_SLAB_H\n"
-                    "#include <stdlib.h>\n"
-                    "static inline void *kmalloc(size_t s, unsigned int g) { (void)g; return malloc(s); }\n"
-                    "static inline void *kzalloc(size_t s, unsigned int g) { (void)g; return calloc(1U, s); }\n"
-                    "static inline void kfree(const void *p) { free((void *)p); }\n"
-                    "#endif\n"
-                ),
-                "linux/vmalloc.h": (
-                    "#ifndef _MOCK_VMALLOC_H\n#define _MOCK_VMALLOC_H\n"
-                    "#include <stdlib.h>\n"
-                    "static inline void *vmalloc(size_t s) { return malloc(s); }\n"
-                    "static inline void vfree(const void *p) { free((void *)p); }\n"
-                    "#endif\n"
-                ),
-                "linux/magic.h": "#ifndef _MOCK_MAGIC_H\n#define _MOCK_MAGIC_H\n#define TMPFS_MAGIC 0x01021994UL\n#endif\n",
-                "linux/mount.h": (
-                    "#ifndef _MOCK_MOUNT_H\n#define _MOCK_MOUNT_H\n"
-                    "struct super_block { unsigned long s_magic; };\n"
-                    "struct vfsmount { struct super_block *mnt_sb; };\n"
-                    "#endif\n"
-                ),
-                "linux/fs.h": (
-                    "#ifndef _MOCK_FS_H\n#define _MOCK_FS_H\n"
-                    "#include <linux/kernel.h>\n#include <linux/mount.h>\n"
-                    "struct inode { unsigned int i_mode; };\n"
-                    "struct dentry { struct inode *d_inode; };\n"
-                    "struct path { struct dentry *dentry; struct vfsmount *mnt; };\n"
-                    "struct file { struct path f_path; void *private_data; };\n"
-                    "struct file_operations {\n"
-                    "    void *owner;\n"
-                    "    int (*open)(struct inode *, struct file *);\n"
-                    "    ssize_t (*read)(struct file *, char __user *, size_t, loff_t *);\n"
-                    "    ssize_t (*write)(struct file *, const char __user *, size_t, loff_t *);\n"
-                    "    int (*release)(struct inode *, struct file *);\n"
-                    "    int llseek;\n"
-                    "};\n"
-                    "#define O_RDONLY 0\n#define O_NOFOLLOW 0\n#define no_llseek 0\n#define default_llseek 1\n"
-                    "#define S_ISREG(m) (((m) & 1U) != 0U)\n#define S_ISLNK(m) (0)\n"
-                    "#define IS_ERR(p) ((p) == NULL)\n#define PTR_ERR(p) (-2)\n"
-                    "static inline struct file *filp_open(const char *p, int f, int m) { (void)p; (void)f; (void)m; return NULL; }\n"
-                    "static inline int filp_close(struct file *f, void *id) { (void)f; (void)id; return 0; }\n"
-                    "static inline loff_t i_size_read(const struct inode *i) { (void)i; return 0; }\n"
-                    "static inline ssize_t vfs_read(struct file *f, char *b, size_t c, loff_t *p) { (void)f; (void)b; (void)c; (void)p; return 0; }\n"
-                    "static inline ssize_t simple_read_from_buffer(void *t, size_t c, loff_t *p, const void *f, size_t a) { (void)t; (void)c; (void)p; (void)f; (void)a; return 0; }\n"
-                    "#endif\n"
-                ),
-                "linux/proc_fs.h": (
-                    "#ifndef _MOCK_PROC_FS_H\n#define _MOCK_PROC_FS_H\n"
-                    "#include <linux/fs.h>\n"
-                    "struct proc_dir_entry { void *data; };\n"
-                    "extern struct proc_dir_entry g_mock_proc_entry;\n"
-                    "static inline struct proc_dir_entry *PDE(const struct inode *i) { (void)i; return NULL; }\n"
-                    "static inline struct proc_dir_entry *proc_mkdir(const char *n, struct proc_dir_entry *p) { (void)n; (void)p; return &g_mock_proc_entry; }\n"
-                    "static inline struct proc_dir_entry *proc_create_data(const char *n, int m, struct proc_dir_entry *p, const struct file_operations *f, void *d) { (void)n; (void)m; (void)p; (void)f; (void)d; return &g_mock_proc_entry; }\n"
-                    "static inline void remove_proc_entry(const char *n, struct proc_dir_entry *p) { (void)n; (void)p; }\n"
-                    "#endif\n"
-                ),
-                "linux/cpumask.h": "#ifndef _MOCK_CPUMASK_H\n#define _MOCK_CPUMASK_H\nstatic inline unsigned int num_online_cpus(void) { return 1U; }\n#endif\n",
-                "linux/kallsyms.h": "#ifndef _MOCK_KALLSYMS_H\n#define _MOCK_KALLSYMS_H\nunsigned long kallsyms_lookup_name(const char *n);\n#endif\n",
-                "linux/uaccess.h": (
-                    "#ifndef _MOCK_UACCESS_H\n#define _MOCK_UACCESS_H\n"
-                    "typedef int mm_segment_t;\n#define KERNEL_DS 0\n"
-                    "static inline mm_segment_t get_fs(void) { return 0; }\n"
-                    "static inline void set_fs(mm_segment_t s) { (void)s; }\n"
-                    "static inline unsigned long copy_from_user(void *t, const void *f, unsigned long n) { (void)t; (void)f; (void)n; return 0UL; }\n"
-                    "#endif\n"
-                ),
-                "linux/fb.h": (
-                    "#ifndef _MOCK_FB_H\n#define _MOCK_FB_H\n"
-                    "#include <linux/kernel.h>\n"
-                    "struct fb_var_screeninfo { u32 xres; u32 yres; u32 bits_per_pixel; u32 xoffset; u32 yoffset; };\n"
-                    "struct fb_fix_screeninfo { unsigned long smem_start; u32 smem_len; u32 line_length; };\n"
-                    "struct fb_info { struct fb_var_screeninfo var; struct fb_fix_screeninfo fix; void *screen_base; };\n"
-                    "extern int num_registered_fb;\nextern struct fb_info *registered_fb[1];\n"
-                    "static int fb_lock_ok = 1;\n"
-                    "static inline int lock_fb_info(struct fb_info *i) { (void)i; return fb_lock_ok; }\n"
-                    "static inline void unlock_fb_info(struct fb_info *i) { (void)i; }\n"
-                    "static inline int fb_pan_display(struct fb_info *i, struct fb_var_screeninfo *v) { (void)i; (void)v; return 0; }\n"
-                    "#endif\n"
-                ),
-                "asm/page.h": "#ifndef _MOCK_ASM_PAGE_H\n#define _MOCK_ASM_PAGE_H\n#define PAGE_OFFSET 0x80000000UL\n#endif\n",
-                "asm/io.h": (
-                    "#ifndef _MOCK_ASM_IO_H\n#define _MOCK_ASM_IO_H\n"
-                    "#include <linux/kernel.h>\n"
-                    "void *mock_ioremap(unsigned long p, size_t s);\n"
-                    "void mock_iounmap(void *p);\n"
-                    "u32 mock_readl(const volatile void *p);\n"
-                    "void mock_writel(u32 v, volatile void *p);\n"
-                    "#define ioremap(p, s) mock_ioremap((p), (s))\n"
-                    "#define iounmap(p) mock_iounmap((p))\n"
-                    "#define readl(p) mock_readl((p))\n"
-                    "#define writel(v, p) mock_writel((v), (p))\n"
-                    "static inline u16 readw(const volatile void *p) { (void)p; return 0U; }\n"
-                    "static inline void writew(u16 v, volatile void *p) { (void)v; (void)p; }\n"
-                    "static inline void wmb(void) {}\n"
-                    "#endif\n"
-                ),
-                "asm/cacheflush.h": (
-                    "#ifndef _MOCK_CACHEFLUSH_H\n#define _MOCK_CACHEFLUSH_H\n"
-                    "static inline void flush_icache_range(unsigned long s, unsigned long e) { (void)s; (void)e; }\n"
-                    "#endif\n"
-                ),
-                "asm/outercache.h": (
-                    "#ifndef _MOCK_OUTERCACHE_H\n#define _MOCK_OUTERCACHE_H\n"
-                    "void sp16_test_record(const char *ev);\n"
-                    "#define outer_flush_all() sp16_test_record(\"outer_flush\")\n"
-                    "#define outer_disable() sp16_test_record(\"outer_disable\")\n"
-                    "#endif\n"
-                ),
-                "asm/system.h": (
-                    "#ifndef _MOCK_ASM_SYSTEM_H\n#define _MOCK_ASM_SYSTEM_H\n"
-                    "void sp16_test_record(const char *ev);\n"
-                    "void sp16_test_on_isb(void);\n"
-                    "void sp16_test_on_cpu_relax(void);\n"
-                    "#define local_irq_disable() sp16_test_record(\"irq_off\")\n"
-                    "#define local_fiq_disable() sp16_test_record(\"fiq_off\")\n"
-                    "#define dsb() sp16_test_record(\"dsb\")\n"
-                    "#define isb() do { sp16_test_record(\"isb\"); sp16_test_on_isb(); } while (0)\n"
-                    "#define cpu_relax() sp16_test_on_cpu_relax()\n"
-                    "#endif\n"
-                ),
-            }
+            mock_headers = LOADER_MOCK_HEADERS
 
             for rel_h, body in mock_headers.items():
+                (inc / rel_h).parent.mkdir(parents=True, exist_ok=True)
                 (inc / rel_h).write_text(body, encoding="utf-8", newline="\n")
 
             mock_tramp_s = sandbox / "mock_tramp.S"
             mock_tramp_s.write_text(
-                textwrap.dedent(
-                    """\
-                    .section .rodata
-                    .globl sp16_kexec_trampoline_start
-                    .globl sp16_kexec_trampoline_end
-                    sp16_kexec_trampoline_start:
-                        .byte 0, 0, 0, 0, 0, 0, 0, 0
-                        .byte 0, 0, 0, 0, 0, 0, 0, 0
-                    sp16_kexec_trampoline_end:
-                    .section .note.GNU-stack,"",%progbits
-                    """
-                ),
+                MOCK_TRAMP_S,
                 encoding="utf-8",
                 newline="\n",
             )
@@ -3271,6 +3432,98 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     static uint32_t g_mmio_pl310[1024];
                     static uint32_t g_mmio_src[1024];
                     static uint32_t g_mmio_ccm[1024];
+                    static uint32_t g_mmio_wdog[1024];
+                    static uint32_t g_mmio_apbh[1024];
+                    static int g_nand_present = 1, g_nand_refs = 0;
+                    static unsigned int g_nand_suspends = 0U, g_nand_resumes = 0U;
+                    /* What the flash is doing in one handoff. */
+                    struct flash_fault {
+                        int present;
+                        uint32_t pending;          /* APBH channel 3 from the start */
+                        unsigned int timeout;      /* requested watchdog seconds */
+                        int no_wdog;               /* its registers do not map */
+                        const char *thread;        /* flash thread with work at the start */
+                        long state;
+                        unsigned int idle_after;   /* sleeps until it has finished */
+                        int at_suspend;            /* it wakes while the chip is suspended */
+                        const char *late_thread;   /* it wakes once interrupts are masked */
+                        int late_channel;          /* 1 to 16, gets work at the same moment */
+                        const char *gone;          /* flash thread that is not there at the start */
+                        int extra;                 /* one worker more than there are devices */
+                        int no_devices;            /* the launcher counted none */
+                        const char *lost_at_suspend;
+                        const char *lost_late;     /* gone once interrupts are masked */
+                    };
+                    static struct flash_fault g_flash = { .present = 1 };
+                    static int g_clk_refs = 0, g_clk_on = 0;
+                    static unsigned int g_sleeps = 0U, g_bad_sleeps = 0U;
+                    static unsigned int g_irq_saves = 0U, g_irq_restores = 0U;
+                    static int g_rcu_depth = 0, g_unlocked_walks = 0;
+                    /* The two busy processes are not flash threads by name. */
+                    static struct task_struct g_tasks[] = {
+                        { "init", 1 }, { "flush-ubifs_7_0", 0 }, { "kubi", 2 },
+                        { "ubi_bgt0d", 1 }, { "ubifs_bgt0_0", 1 }, { "ubi_bgt1d", 1 }, { "spare", 1 },
+                    };
+                    static struct task_struct g_tasks_at_start[sizeof(g_tasks) / sizeof(g_tasks[0])];
+
+                    static void rename_thread(const char *from, const char *to)
+                    {
+                        size_t i;
+
+                        for (i = 0U; i < sizeof(g_tasks) / sizeof(g_tasks[0]); i++) {
+                            if (from != NULL && strncmp(g_tasks[i].comm, from, strlen(from)) == 0) {
+                                snprintf(g_tasks[i].comm, sizeof(g_tasks[i].comm), "%s", to);
+                            }
+                        }
+                    }
+
+                    static void set_thread(const char *name, long state)
+                    {
+                        size_t i;
+
+                        for (i = 0U; i < sizeof(g_tasks) / sizeof(g_tasks[0]); i++) {
+                            if (name != NULL && strcmp(g_tasks[i].comm, name) == 0) {
+                                g_tasks[i].state = state;
+                            }
+                        }
+                    }
+
+                    void rcu_read_lock(void) { g_rcu_depth++; }
+                    void rcu_read_unlock(void) { g_rcu_depth--; }
+
+                    struct task_struct *sp16_test_next_task(struct task_struct *prev)
+                    {
+                        size_t next = prev == NULL ? 0U : (size_t)(prev - g_tasks) + 1U;
+
+                        if (g_rcu_depth != 1) {
+                            g_unlocked_walks++;
+                        }
+                        return next < sizeof(g_tasks) / sizeof(g_tasks[0]) ? &g_tasks[next] : NULL;
+                    }
+
+                    void msleep(unsigned int ms)
+                    {
+                        if (ms != 100U || g_rcu_depth != 0) {
+                            g_bad_sleeps++;
+                        }
+                        g_sleeps++;
+                        if (g_sleeps == g_flash.idle_after) {
+                            set_thread(g_flash.thread, 1);
+                        }
+                    }
+
+                    void local_irq_save_mock(void)
+                    {
+                        g_irq_saves++;
+                        set_thread(g_flash.late_thread, 0);
+                        rename_thread(g_flash.lost_late, "gone");
+                        if (g_flash.late_channel) {
+                            g_mmio_apbh[(0x140U + (unsigned int)(g_flash.late_channel - 1) * 0x70U) / 4U] =
+                                0x00010000U;
+                        }
+                    }
+                    void local_irq_restore_mock(void) { g_irq_restores++; }
+                    static uint32_t g_mmio_anatop[1024];
                     static int g_sdma_reset_seen = 0;
                     static int g_poison_pages = 0;
                     static unsigned int g_page_alloc_calls = 0U;
@@ -3375,6 +3628,43 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         }
                     }
 
+                    static int mock_nand_suspend(struct mtd_info *mtd)
+                    {
+                        (void)mtd;
+                        g_nand_suspends++;
+                        rename_thread(g_flash.lost_at_suspend, "gone");
+                        if (g_flash.at_suspend) {
+                            set_thread("ubi_bgt0d", 0);
+                        }
+                        return 0;
+                    }
+                    static void mock_nand_resume(struct mtd_info *mtd) { (void)mtd; g_nand_resumes++; }
+                    static struct mtd_info g_mock_nand = { MTD_NANDFLASH, mock_nand_suspend, mock_nand_resume };
+
+                    struct mtd_info *get_mtd_device(struct mtd_info *mtd, int num)
+                    {
+                        if (mtd != NULL || num != 0 || !g_nand_present) {
+                            return NULL;
+                        }
+                        g_nand_refs++;
+                        return &g_mock_nand;
+                    }
+                    void put_mtd_device(struct mtd_info *mtd) { (void)mtd; g_nand_refs--; }
+
+                    static struct clk g_mock_clk;
+                    struct clk *clk_get(struct device *dev, const char *id)
+                    {
+                        if (dev != NULL || strcmp(id, "mxs-dma-apbh") != 0) {
+                            return NULL;
+                        }
+                        g_clk_refs++;
+                        return &g_mock_clk;
+                    }
+                    int clk_enable(struct clk *clk) { (void)clk; g_clk_on++; return 0; }
+                    void clk_disable(struct clk *clk) { (void)clk; g_clk_on--; }
+                    void clk_put(struct clk *clk) { (void)clk; g_clk_refs--; }
+                    void udelay(unsigned long us) { (void)us; }
+
                     void *mock_ioremap(unsigned long p, size_t s)
                     {
                         (void)s;
@@ -3389,6 +3679,9 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                             case SP16_PL310_PHYS:    return g_mmio_pl310;
                             case SP16_SRC_PHYS:      return g_mmio_src;
                             case SP16_CCM_PHYS:      return g_mmio_ccm;
+                            case SP16_ANATOP_PHYS:   return g_mmio_anatop;
+                            case SP16_IMX2_WDT_PHYS: return g_flash.no_wdog ? NULL : g_mmio_wdog;
+                            case SP16_APBH_PHYS:     return g_mmio_apbh;
                             default:                 return NULL;
                         }
                     }
@@ -3403,6 +3696,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     void mock_writel(u32 v, volatile void *p)
                     {
                         volatile uint32_t *reg = (volatile uint32_t *)p;
+                        mock_mmio_writes++;
                         if (reg == &g_mmio_fec[SP16_FEC_ECR / 4U] && (v & SP16_FEC_ECR_RESET) != 0U) {
                             *reg = v & ~SP16_FEC_ECR_RESET;
                             return;
@@ -3432,6 +3726,34 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         memset(g_mmio_pl310, 0, sizeof(g_mmio_pl310));
                         memset(g_mmio_src, 0, sizeof(g_mmio_src));
                         memset(g_mmio_ccm, 0, sizeof(g_mmio_ccm));
+                        memset(g_mmio_anatop, 0, sizeof(g_mmio_anatop));
+                        memset(g_mmio_wdog, 0, sizeof(g_mmio_wdog));
+                        memset(g_mmio_apbh, 0, sizeof(g_mmio_apbh));
+                        /* A handoff that reached the jump keeps the flash held. */
+                        g_nand = NULL;
+                        g_apbh_clk = NULL;
+                        g_clk_refs = 0;
+                        g_clk_on = 0;
+                        g_nand_present = g_flash.present;
+                        g_mmio_apbh[(0x140U + 3U * 0x70U) / 4U] = g_flash.pending;
+                        /* Set once the module is up, like the other faults. */
+                        wdt_timeout_sec = g_flash.timeout;
+                        if (g_tasks_at_start[0].comm[0] == '\\0') {
+                            memcpy(g_tasks_at_start, g_tasks, sizeof(g_tasks));
+                        }
+                        memcpy(g_tasks, g_tasks_at_start, sizeof(g_tasks));
+                        ubi_devices = g_flash.no_devices ? 0U : 2U;
+                        rename_thread(g_flash.gone, "gone");
+                        rename_thread(g_flash.extra ? "spare" : NULL, "ubi_bgt2d");
+                        set_thread(g_flash.thread, g_flash.state);
+                        g_sleeps = 0U;
+                        g_bad_sleeps = 0U;
+                        g_irq_saves = 0U;
+                        g_irq_restores = 0U;
+                        g_unlocked_walks = 0;
+                        g_nand_refs = 0;
+                        g_nand_suspends = 0U;
+                        g_nand_resumes = 0U;
                         g_sdma_reset_seen = 0;
 
                         g_mmio_ccm[SP16_CCM_CCGR1 / 4U] = SP16_CCM_CCGR1_ENET_MASK | SP16_CCM_CCGR1_GPT_MASK;
@@ -3508,31 +3830,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         *out_len = 76U;
                     }
 
-                    /*
-                     * A 4096 byte fake zImage header with the endian and ext words and
-                     * a size table at 0x100. The unpacked Image size lives at 0x200.
-                     */
-                    #define ZH_TABLE_OFF 0x100U
-                    #define ZH_PIGGY_OFF 0x200U
-
-                    static void make_zimage_header(uint8_t *buf, uint32_t kernel_bytes,
-                                                   uint32_t bss, uint32_t text_offset)
-                    {
-                        memset(buf, 0, 4096U);
-                        put_le32(buf + 0x24U, SP16_ZIMAGE_MAGIC);
-                        put_le32(buf + 0x28U, 0U);
-                        put_le32(buf + 0x2CU, 4096U);
-                        put_le32(buf + SP16_ZIMAGE_ENDIAN_OFF, SP16_ZIMAGE_ENDIAN_LE);
-                        put_le32(buf + SP16_ZIMAGE_EXT_OFF, SP16_ZIMAGE_EXT_MAGIC);
-                        put_le32(buf + SP16_ZIMAGE_TABLE_OFF, ZH_TABLE_OFF);
-                        put_le32(buf + ZH_TABLE_OFF + 0U, 6U);
-                        put_le32(buf + ZH_TABLE_OFF + 4U, SP16_ZIMAGE_KRNL_SIZE);
-                        put_le32(buf + ZH_TABLE_OFF + 8U, ZH_PIGGY_OFF);
-                        put_le32(buf + ZH_TABLE_OFF + 12U, bss);
-                        put_le32(buf + ZH_TABLE_OFF + 16U, text_offset);
-                        put_le32(buf + ZH_TABLE_OFF + 20U, 0x10000U);
-                        put_le32(buf + ZH_PIGGY_OFF, kernel_bytes);
-                    }
+                    /*ZIMAGE_HEADER*/
 
                     #define HANDOFF_REACHED_ISB 0x7FFF
 
@@ -3576,6 +3874,107 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                                     name, got, want, calls);
                             return 1;
                         }
+                        return 0;
+                    }
+
+                    /* The SP-16 handoff with the flash stopped, or refusing to stop. */
+                    static int check_flash_hold(const uint8_t *img, size_t len)
+                    {
+                        static const struct {
+                            const char *name;
+                            struct flash_fault fault;
+                            int want;
+                            unsigned int sleeps;
+                            unsigned int stops;
+                            unsigned int masks; /* times interrupts were masked */
+                        } cases[] = {
+                            { "no NAND", { .present = 0 }, -ENODEV, 0U, 0U, 0U },
+                            { "DMA has work", { .present = 1, .pending = 0x00010000U }, -EBUSY, 0U, 1U, 0U },
+                            /* Asked for a watchdog whose registers did not map. */
+                            { "refused after the hold", { .present = 1, .timeout = 60U, .no_wdog = 1 },
+                              -ENOMEM, 0U, 1U, 1U },
+                            { "held to the jump", { .present = 1 }, HANDOFF_REACHED_ISB, 0U, 1U, 1U },
+                            { "armed and held to the jump", { .present = 1, .timeout = 60U },
+                              HANDOFF_REACHED_ISB, 0U, 1U, 1U },
+                            { "ubi running", { .present = 1, .thread = "ubi_bgt0d", .state = 0 },
+                              -EBUSY, 50U, 0U, 0U },
+                            { "ubi uninterruptible", { .present = 1, .thread = "ubi_bgt0d", .state = 2 },
+                              -EBUSY, 50U, 0U, 0U },
+                            { "ubifs running", { .present = 1, .thread = "ubifs_bgt0_0", .state = 0 },
+                              -EBUSY, 50U, 0U, 0U },
+                            { "ubifs uninterruptible", { .present = 1, .thread = "ubifs_bgt0_0", .state = 2 },
+                              -EBUSY, 50U, 0U, 0U },
+                            { "idle after one sleep",
+                              { .present = 1, .thread = "ubi_bgt0d", .state = 0, .idle_after = 1U },
+                              HANDOFF_REACHED_ISB, 1U, 1U, 1U },
+                            { "idle after the last sleep",
+                              { .present = 1, .thread = "ubifs_bgt0_0", .state = 2, .idle_after = 50U },
+                              HANDOFF_REACHED_ISB, 50U, 1U, 1U },
+                            { "wakes during the suspend", { .present = 1, .at_suspend = 1 },
+                              -EBUSY, 0U, 1U, 0U },
+                            { "ubi wakes before the jump",
+                              { .present = 1, .timeout = 60U, .late_thread = "ubi_bgt0d" },
+                              -EBUSY, 0U, 1U, 1U },
+                            { "ubifs wakes before the jump",
+                              { .present = 1, .timeout = 60U, .late_thread = "ubifs_bgt0_0" },
+                              -EBUSY, 0U, 1U, 1U },
+                            /* Every attached device has its worker, or nothing can be trusted. */
+                            { "one ubi worker missing", { .present = 1, .gone = "ubi_bgt1d" },
+                              -ESRCH, 0U, 0U, 0U },
+                            { "one ubi worker too many", { .present = 1, .extra = 1 }, -ESRCH, 0U, 0U, 0U },
+                            { "no device counted", { .present = 1, .no_devices = 1 }, -ESRCH, 0U, 0U, 0U },
+                            { "no device and no worker", { .present = 1, .no_devices = 1, .gone = "ubi_bgt" },
+                              -ESRCH, 0U, 0U, 0U },
+                            { "a worker missing beside a busy one",
+                              { .present = 1, .gone = "ubi_bgt1d", .thread = "ubi_bgt0d", .state = 0 },
+                              -ESRCH, 0U, 0U, 0U },
+                            { "second ubi running", { .present = 1, .thread = "ubi_bgt1d", .state = 0 },
+                              -EBUSY, 50U, 0U, 0U },
+                            { "no ubifs thread", { .present = 1, .gone = "ubifs_bgt0_0" },
+                              HANDOFF_REACHED_ISB, 0U, 1U, 1U },
+                            { "a worker lost during the suspend",
+                              { .present = 1, .lost_at_suspend = "ubi_bgt1d" }, -ESRCH, 0U, 1U, 0U },
+                            { "a worker lost before the jump",
+                              { .present = 1, .timeout = 60U, .lost_late = "ubi_bgt0d" }, -ESRCH, 0U, 1U, 1U },
+                            { "first channel gets work", { .present = 1, .timeout = 60U, .late_channel = 1 },
+                              -EBUSY, 0U, 1U, 1U },
+                            { "last channel gets work", { .present = 1, .timeout = 60U, .late_channel = 16 },
+                              -EBUSY, 0U, 1U, 1U },
+                        };
+                        unsigned int calls = 0U;
+                        size_t i;
+
+                        for (i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+                            int jumped = cases[i].want == HANDOFF_REACHED_ISB;
+                            unsigned int writes;
+                            int got;
+
+                            /* run_handoff() resets the banks, so the faults are set through the hook. */
+                            g_flash = cases[i].fault;
+                            writes = mock_mmio_writes;
+                            got = run_handoff(img, len, 0x12000000UL, &calls);
+                            writes = mock_mmio_writes - writes;
+                            if (got != cases[i].want || g_nand_suspends != cases[i].stops ||
+                                g_nand_resumes != (jumped ? 0U : cases[i].stops) ||
+                                g_nand_refs != (jumped ? 1 : 0) ||
+                                g_clk_refs != (jumped ? 1 : 0) || g_clk_on != (jumped ? 1 : 0) ||
+                                g_sleeps != cases[i].sleeps || g_bad_sleeps != 0U ||
+                                g_rcu_depth != 0 || g_unlocked_walks != 0 ||
+                                g_irq_saves != cases[i].masks ||
+                                g_irq_restores != (jumped ? 0U : cases[i].masks) ||
+                                /* A refusal arms no watchdog and stops no controller. */
+                                (!jumped && writes != 0U)) {
+                                fprintf(stderr, "%s: rc=%d suspends=%u resumes=%u refs=%d clk=%d/%d "
+                                        "sleeps=%u/%u rcu=%d/%d irq=%u/%u writes=%u\\n",
+                                        cases[i].name, got, g_nand_suspends, g_nand_resumes,
+                                        g_nand_refs, g_clk_refs, g_clk_on, g_sleeps, g_bad_sleeps,
+                                        g_rcu_depth, g_unlocked_walks, g_irq_saves, g_irq_restores,
+                                        writes);
+                                return 1;
+                            }
+                        }
+                        g_flash = (struct flash_fault){ .present = 1 };
+                        wdt_timeout_sec = 0U;
                         return 0;
                     }
 
@@ -3989,6 +4388,10 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         sp16_kexec_ram_exit();
                         free_all_mock_allocs();
 
+                        if (check_flash_hold(zimg_only, sizeof(zimg_only))) {
+                            return 1;
+                        }
+
                         /* 5. Boundary: +4 MiB DTB padding exceeding 0x4BEFFFFF returns -EINVAL */
                         load_addr = 0x4BB00000UL;
                         atags_addr = 0UL;
@@ -4138,7 +4541,8 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         return 0;
                     }
                     """
-                ).replace("/*FDT_BUILDER*/", FDT_BUILDER_C),
+                ).replace("/*FDT_BUILDER*/", FDT_BUILDER_C)
+                .replace("/*ZIMAGE_HEADER*/", ZIMAGE_HEADER_C),
                 encoding="utf-8",
                 newline="\n",
             )
