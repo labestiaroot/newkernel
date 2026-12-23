@@ -21,8 +21,12 @@
 		ethernet0 = &fec;
 	};
 
+	/*
+	 * No stdout-path: UART1 has no connector, and each line printed there
+	 * at 115200 baud keeps interrupts off for several ms. For a serial
+	 * console, boot with console=ttymxc0,115200.
+	 */
 	chosen {
-		stdout-path = &uart1;
 		bootargs = "nohz_full=3 rcu_nocbs=3 irqaffinity=0-2 threadirqs workqueue.unbound_cpus=0-2";
 	};
 

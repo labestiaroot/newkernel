@@ -1,0 +1,25 @@
+Subject: net: fec: sync only what the controller can write
+
+Each receive buffer goes back to the controller after its cache lines are
+invalidated in L1 and L2. The driver did that for all 3584 usable bytes of
+the page, even for a 60-byte packet. The controller writes at most
+PKT_MAXBUF_SIZE (1984) bytes into a buffer: fec_enet_enable_ring() sets
+FEC_R_BUFF_SIZE to that value.
+
+Use the same limit for the page pool. That saves 50 of 112 cache lines per
+packet. The rest of the page may stay in the cache, because the controller
+never writes there. The end of the range is a multiple of the line size.
+
+---
+--- a/drivers/net/ethernet/freescale/fec_main.c
++++ b/drivers/net/ethernet/freescale/fec_main.c
+@@ -475,7 +475,8 @@
+ 		.dev = &fep->pdev->dev,
+ 		.dma_dir = xdp_prog ? DMA_BIDIRECTIONAL : DMA_FROM_DEVICE,
+ 		.offset = FEC_ENET_XDP_HEADROOM,
+-		.max_len = FEC_ENET_RX_FRSIZE,
++		/* The controller writes no more than this: see FEC_R_BUFF_SIZE. */
++		.max_len = PKT_MAXBUF_SIZE,
+ 	};
+ 	int err;
+ 

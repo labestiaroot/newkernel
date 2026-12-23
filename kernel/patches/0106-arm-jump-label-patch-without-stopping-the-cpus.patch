@@ -1,0 +1,94 @@
+Subject: ARM: jump_label: change static keys without stopping all CPUs
+
+Each static key is compiled into a NOP or a branch at every place that tests
+it. To flip a key, ARM stopped all CPUs once per place, with interrupts off
+and ahead of every real-time task. The random number generator does this 28
+times in a row when it is ready, some seconds after boot. The first socket
+that asks for receive timestamps does it too.
+
+ARMv7 guarantees that a CPU in ARM state runs either the old or the new
+instruction while a B or a NOP is replaced by the other (DDI 0406,
+"Concurrent modification and execution of instructions"). Write each place
+as arm64 does, then interrupt every CPU once per key. Each one clears its
+branch predictor, which may have learned the old branch again from an
+instruction that was already on its way. After that all of them use the new
+code.
+
+Stopping the CPUs also waited until each of them could switch tasks. An
+interrupt does not. No caller in this tree needs that, and arm64 and x86 do
+not give it either.
+
+The guarantee covers the NOP instruction, not "mov r0, r0", which this code
+wrote so far. Thumb-2 kernels keep the old way.
+
+---
+--- a/arch/arm/include/asm/jump_label.h
++++ b/arch/arm/include/asm/jump_label.h
+@@ -9,6 +9,14 @@
+ 
+ #define JUMP_LABEL_NOP_SIZE 4
+ 
++/*
++ * ARMv7 lets other CPUs run a B or NOP in ARM state while it is replaced by
++ * the other. The 32-bit Thumb encodings have no such guarantee.
++ */
++#if __LINUX_ARM_ARCH__ >= 7 && !defined(CONFIG_THUMB2_KERNEL)
++#define HAVE_JUMP_LABEL_BATCH
++#endif
++
+ static __always_inline bool arch_static_branch(struct static_key *key, bool branch)
+ {
+ 	asm goto("1:\n\t"
+--- a/arch/arm/kernel/jump_label.c
++++ b/arch/arm/kernel/jump_label.c
+@@ -1,9 +1,45 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/kernel.h>
+ #include <linux/jump_label.h>
++#include <linux/smp.h>
++#include <asm/barrier.h>
+ #include <asm/patch.h>
+ #include <asm/insn.h>
++#include <asm/tlbflush.h>
+ 
++#ifdef HAVE_JUMP_LABEL_BATCH
++/* NOP itself: "mov r0, r0" must not be replaced while another CPU runs it. */
++#define ARM_NOP	0xe320f000
++
++bool arch_jump_label_transform_queue(struct jump_entry *entry,
++				     enum jump_label_type type)
++{
++	void *addr = (void *)entry->code;
++	unsigned int insn = ARM_NOP;
++
++	if (type == JUMP_LABEL_JMP)
++		insn = arm_gen_branch(entry->code, entry->target);
++
++	/* Early parameters can change keys before normal fixmaps exist. */
++	if (early_boot_irqs_disabled)
++		__patch_text_early(addr, insn);
++	else
++		__patch_text(addr, insn);
++	return true;
++}
++
++static void use_new_code(void *unused)
++{
++	local_flush_bp_all();
++	isb();
++}
++
++void arch_jump_label_transform_apply(void)
++{
++	if (!early_boot_irqs_disabled)
++		on_each_cpu(use_new_code, NULL, 1);
++}
++#else
+ static void __arch_jump_label_transform(struct jump_entry *entry,
+ 					enum jump_label_type type,
+ 					bool is_static)
+@@ -28,3 +64,4 @@
+ 	/* Early parameters can change keys before normal fixmaps exist. */
+ 	__arch_jump_label_transform(entry, type, early_boot_irqs_disabled);
+ }
++#endif

@@ -46,6 +46,8 @@ jobs:
               -o "$san_dir/stage3_init"
             "$cc" $SAN_CFLAGS bootmenu-app/panel-mute/panel-mute.c \
               -o "$san_dir/panel-mute"
+            "$cc" $SAN_CFLAGS bootmenu-app/hw-check/hw-check.c \
+              -o "$san_dir/hw-check" -lm -lpthread
 
             "$san_dir/sp16-fb-postcode" --help >/dev/null 2>&1
             "$san_dir/sp16-ramoops-probe" --help >/dev/null 2>&1

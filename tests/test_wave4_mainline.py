@@ -1068,6 +1068,7 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
                         'if [ -n "$MOCK_QEMU_RC" ]; then exit "$MOCK_QEMU_RC"; fi',
                         'printf "%s\\n" \\',
                         '  "Linux version 6.12.120-sp16" \\',
+                        '  "earlycon: ec_imx6q0 at MMIO 0x02020000" \\',
                         '  "Machine model: Pioneer DJ TORAIZ SP-16 (DWX3864)" \\',
                         '  "ramoops: using 0x100000@0x4ff00000" \\',
                         '  "SP16_STAGE3_INIT_START" \\',
@@ -1168,7 +1169,7 @@ class TestWave4QemuSmokeScriptGuards(unittest.TestCase):
                     boot = args[args.index("-append") + 1].split()
                     self.assertEqual(boot.count("threadirqs"), 1)
                     self.assertIn("sp16_qemu_smoke=1", boot)
-                    self.assertIn("earlycon", boot)
+                    self.assertIn("earlycon=ec_imx6q,0x02020000", boot)
 
             image.write_bytes(kernel)
             before = snapshot_tree(image.parent), set(image.parent.rglob("*"))

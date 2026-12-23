@@ -1,0 +1,233 @@
+Subject: dmaengine: imx-sdma: read each cyclic descriptor once per period
+
+Buffer descriptors are not cached, so every access goes to memory. The
+cyclic loop read the status of a finished descriptor three times and its
+count once, all from the same word, and wrote the count and the status
+separately. Read the word once, and hand it back in one write after the
+callback. State the alignment of the descriptor, so that the compiler can
+always use one word access.
+
+The loop also read STATSTOP for every channel, although the register has the
+state of all of them. Read it once, after all channels were served. Look at
+a stopped channel again under its lock before restarting it. Its restart now
+waits until the other channels are served. If SDMA finished all its buffers
+again in the meantime, its next interrupt is already pending and restarts it.
+
+For five SSI streams that finish together this leaves 10 of 25 descriptor
+reads, 5 of 10 descriptor writes and 2 of 6 register reads.
+
+---
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -302,7 +302,7 @@
+ 	struct sdma_mode_count  mode;
+ 	u32 buffer_addr;	/* address of the buffer described */
+ 	u32 ext_buffer_addr;	/* extended buffer address */
+-} __attribute__ ((packed));
++} __attribute__ ((packed, aligned(4)));
+ 
+ /**
+  * struct sdma_channel_control - Channel control Block
+@@ -897,11 +897,13 @@
+ 	sdma_enable_channel(sdma, sdmac->channel);
+ }
+ 
+-static void sdma_update_channel_loop(struct sdma_channel *sdmac,
++/* Return whether the caller has to check that SDMA still runs the channel. */
++static bool sdma_update_channel_loop(struct sdma_channel *sdmac,
+ 				     unsigned long pending)
+ {
+ 	unsigned int first = sdmac->desc->buf_tail;
+ 	struct sdma_buffer_descriptor *bd;
++	struct sdma_mode_count mode;
+ 	int error = 0;
+ 	enum dma_status	old_status = sdmac->status;
+ 
+@@ -914,15 +916,17 @@
+ 
+ 		bd = &desc->bd[desc->buf_tail];
+ 
+-		if (bd->mode.status & BD_DONE)
++		/* Descriptors are not cached. Read count and status at once. */
++		mode = READ_ONCE(bd->mode);
++		if (mode.status & BD_DONE)
+ 			break;
+ 
+ 		/* Observe SDMA's count and data after it gave up ownership. */
+ 		dma_rmb();
+ 
+-		if (bd->mode.status & BD_RROR) {
++		if (mode.status & BD_RROR) {
+ 			atomic_inc(&sdmac->sdma->cyclic_errors);
+-			bd->mode.status &= ~BD_RROR;
++			mode.status &= ~BD_RROR;
+ 			sdmac->status = DMA_ERROR;
+ 			error = -EIO;
+ 		}
+@@ -932,8 +936,7 @@
+ 		* the number of bytes present in the current buffer descriptor.
+ 		*/
+ 
+-		desc->chn_real_count = bd->mode.count;
+-		bd->mode.count = desc->period_len;
++		desc->chn_real_count = mode.count;
+ 		desc->buf_ptail = desc->buf_tail;
+ 		if (++desc->buf_tail == desc->num_bd)
+ 			desc->buf_tail = 0;
+@@ -950,11 +953,13 @@
+ 
+ 		/* ALSA may have stopped or replaced the ring in the callback. */
+ 		if (unlikely(sdmac->desc != desc))
+-			return;
++			return false;
+ 
+-		/* Publish the restored count before SDMA can own this BD. */
++		/* Hand the BD back in one write, after all the client wrote. */
+ 		dma_wmb();
+-		bd->mode.status |= BD_DONE;
++		mode.count = desc->period_len;
++		mode.status |= BD_DONE;
++		WRITE_ONCE(bd->mode, mode);
+ 
+ 		if (error)
+ 			sdmac->status = old_status;
+@@ -976,20 +981,44 @@
+ 			    is_sdma_channel_enabled(sdmac->sdma, sdmac->channel)) {
+ 				/* Don't let a high channel take a second lap first. */
+ 				sdmac->sdma->late_peers |= asserted & ~(pending | BIT(0));
+-				return;
++				return false;
+ 			}
+ 		}
+ 	}
+ 
+-	/*
+-	 * SDMA stops cyclic channel when DMA request triggers a channel and no SDMA
+-	 * owned buffer is available (i.e. BD_DONE was set too late).
+-	 */
+-	if (sdmac->desc && !is_sdma_channel_enabled(sdmac->sdma, sdmac->channel)) {
+-		sdma_enable_channel(sdmac->sdma, sdmac->channel);
+-		atomic_inc(&sdmac->sdma->cyclic_restarts);
+-		dev_dbg_ratelimited(sdmac->sdma->dev, "restart cyclic channel %d\n",
+-				    sdmac->channel);
++	return sdmac->desc;
++}
++
++/*
++ * SDMA stops cyclic channel when DMA request triggers a channel and no SDMA
++ * owned buffer is available (i.e. BD_DONE was set too late). One register has
++ * the state of all channels. Read it once after all of them were served.
++ */
++static void sdma_restart_stopped(struct sdma_engine *sdma, unsigned long served)
++{
++	unsigned long stopped = served & ~readl(sdma->regs + SDMA_H_STATSTOP);
++
++	while (unlikely(stopped)) {
++		int channel = fls(stopped) - 1;
++		struct sdma_channel *sdmac = &sdma->channel[channel];
++		struct sdma_desc *desc;
++
++		/*
++		 * The client may have stopped or restarted it since. If SDMA
++		 * finished every buffer again, its next interrupt is pending.
++		 */
++		spin_lock(&sdmac->vc.lock);
++		desc = sdmac->desc;
++		if (desc && (sdmac->flags & IMX_DMA_SG_LOOP) &&
++		    (desc->bd[desc->buf_tail].mode.status & BD_DONE) &&
++		    !is_sdma_channel_enabled(sdma, channel)) {
++			sdma_enable_channel(sdma, channel);
++			atomic_inc(&sdma->cyclic_restarts);
++			dev_dbg_ratelimited(sdma->dev, "restart cyclic channel %d\n",
++					    channel);
++		}
++		spin_unlock(&sdmac->vc.lock);
++		__clear_bit(channel, &stopped);
+ 	}
+ }
+ 
+@@ -1019,31 +1048,32 @@
+ }
+ 
+ /* Called with vc.lock held and interrupts disabled. */
+-static void sdma_service_channel(struct sdma_channel *sdmac,
++static bool sdma_service_channel(struct sdma_channel *sdmac,
+ 				 unsigned long pending)
+ {
+ 	struct sdma_desc *desc = sdmac->desc;
+ 
+ 	if (!desc)
+-		return;
++		return false;
+ 
+ 	if (sdmac->flags & IMX_DMA_SG_LOOP) {
+ 		if (sdmac->peripheral_type != IMX_DMATYPE_HDMI)
+-			sdma_update_channel_loop(sdmac, pending);
+-		else
+-			vchan_cyclic_callback(&desc->vd);
++			return sdma_update_channel_loop(sdmac, pending);
++		vchan_cyclic_callback(&desc->vd);
+ 	} else {
+ 		mxc_sdma_handle_channel_normal(sdmac);
+ 		vchan_cookie_complete(&desc->vd);
+ 		sdma_start_desc(sdmac);
+ 	}
++
++	return false;
+ }
+ 
+ static irqreturn_t sdma_int_handler(int irq, void *dev_id)
+ {
+ 	struct sdma_engine *sdma = dev_id;
+ 	irqreturn_t ret = IRQ_HANDLED;
+-	unsigned long stat, preferred;
++	unsigned long stat, preferred, served = 0;
+ 
+ 	stat = readl_relaxed(sdma->regs + SDMA_H_INTR);
+ 	writel_relaxed(stat, sdma->regs + SDMA_H_INTR);
+@@ -1064,7 +1094,8 @@
+ 		spin_lock(&sdmac->vc.lock);
+ 		if (!sdma->direct_ssi ||
+ 		    sdmac->peripheral_type == IMX_DMATYPE_SSI_SP) {
+-			sdma_service_channel(sdmac, stat);
++			if (sdma_service_channel(sdmac, stat))
++				served |= BIT(channel);
+ 		} else if (sdmac->desc) {
+ 			atomic_or(BIT(channel), &sdma->deferred);
+ 			ret = IRQ_WAKE_THREAD;
+@@ -1072,6 +1103,8 @@
+ 		spin_unlock(&sdmac->vc.lock);
+ 		__clear_bit(channel, &stat);
+ 	}
++	if (served)
++		sdma_restart_stopped(sdma, served);
+ 
+ 	return ret;
+ }
+@@ -1084,7 +1117,7 @@
+ static irqreturn_t sdma_deferred_handler(int irq, void *dev_id)
+ {
+ 	struct sdma_engine *sdma = dev_id;
+-	unsigned long stat = atomic_read(&sdma->deferred);
++	unsigned long stat = atomic_read(&sdma->deferred), served = 0;
+ 
+ 	local_bh_disable();
+ 	local_irq_disable();
+@@ -1094,12 +1127,14 @@
+ 
+ 		spin_lock(&sdmac->vc.lock);
+ 		/* A stop since the interrupt withdraws the completion. */
+-		if (atomic_fetch_andnot(BIT(channel), &sdma->deferred) &
+-		    BIT(channel))
+-			sdma_service_channel(sdmac, stat);
++		if ((atomic_fetch_andnot(BIT(channel), &sdma->deferred) &
++		     BIT(channel)) && sdma_service_channel(sdmac, stat))
++			served |= BIT(channel);
+ 		spin_unlock(&sdmac->vc.lock);
+ 		__clear_bit(channel, &stat);
+ 	}
++	if (served)
++		sdma_restart_stopped(sdma, served);
+ 	local_irq_enable();
+ 	local_bh_enable();
+ 
