@@ -107,6 +107,8 @@ class TestNoFullDynticks(unittest.TestCase):
         self.assertEqual(cfg.get("CONFIG_PSI_DEFAULT_DISABLED"), "y")
         # patch 0108: compaction does not move locked pages
         self.assertEqual(cfg.get("CONFIG_COMPACT_UNEVICTABLE_DEFAULT"), "0")
+        # the page allocator keeps interrupts off for one batch: never scale it up
+        self.assertEqual(cfg.get("CONFIG_PCP_BATCH_SCALE_MAX"), "0")
 
 
 if __name__ == "__main__":
