@@ -131,7 +131,7 @@ SP16_CMDLINE="sp16_ip=${SP16_IP}/24" \
 sh /media/usb1/sda1/apps/live-kernel/launch-kernel.sh --preflight-only
 ```
 
-The kernel does not print to `UART1` unless asked. Read its messages with `dmesg` over SSH. With a soldered serial lead, add `console=ttymxc0,115200` to `SP16_CMDLINE`. Setting `SP16_CMDLINE` replaces the default arguments, so repeat the ones you need. Leave the serial console off when you test audio: each printed line keeps interrupts off for several milliseconds.
+The kernel does not print to `UART1` unless asked. Read its messages with `dmesg` over SSH. With a soldered serial lead, add `console=ttymxc0,115200 earlycon=ec_imx6q,0x02020000` to `SP16_CMDLINE`. Do that to debug a kernel that hangs before SSH is up: without it, only the progress bands on the screen are left. The start-up lines of the bring-up init (`stage3_init`) go to the console only, so `dmesg` does not have them. Setting `SP16_CMDLINE` replaces the default arguments, so repeat the ones you need. Leave the serial console off when you test audio: each printed line keeps interrupts off for several milliseconds.
 
 ### 3.3 Live Strategy A Execution & `/dev/fb0` Progression
 
