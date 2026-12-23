@@ -65,7 +65,7 @@ python3 tools/sp16-dt-driver-check.py --ksrc <linux-6.12.120> --dtb out/imx6q-to
 - **Other:**
   - VT and console translations, so there is no `/dev/tty0`;
   - the LED class and the power-supply class;
-  - `IO_URING`, `SECCOMP`, `CGROUPS`, `UPROBES` and `KEYS`;
+  - `IO_URING`, `SECCOMP`, `CGROUPS` and `UPROBES`;
   - `CPU_THERMAL`, which does nothing without cpufreq;
   - `COMPACTION` (CMA still migrates pages) and `PSTORE_COMPRESS` (ramoops records are stored uncompressed);
   - `RPS`, `BQL`, `NET_FLOW_LIMIT`, `SMP_ON_UP`, `TASKS_TRACE_RCU` and `LOCALVERSION_AUTO`.
