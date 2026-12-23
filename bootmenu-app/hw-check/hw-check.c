@@ -194,9 +194,15 @@ static int button(const uint8_t *reply, unsigned int n)
 	return reply[1 + n / 8] >> (n % 8) & 1;
 }
 
+/* 16 words of how hard each pad was hit, then 16 of how hard it is held. */
+static unsigned int pad_force(const uint8_t *reply, unsigned int n)
+{
+	return le16(reply + 0x16 + 2 * n);
+}
+
 static int pad(const uint8_t *reply, unsigned int n)
 {
-	return le16(reply + 0x18 + 4 * n) > PAD_HELD;
+	return le16(reply + 0x36 + 2 * n) > PAD_HELD;
 }
 
 static void panel_read(uint8_t reply[128])
@@ -421,8 +427,9 @@ static void check_controls(void)
 		return;
 	title("CONTROLS");
 	show("Within 2 minutes, use everything once:");
-	show("every button except POWER, pads, step keys,");
-	show("knobs, tempo slider, touch screen corners.");
+	show("all 16 pads, all 16 step keys, all knobs,");
+	show("all other buttons, the tempo slider and the");
+	show("four screen corners. Do not press POWER.");
 	panel_read(reply);
 	for (i = 0; i < PANEL_BUTTONS; i++)
 		start[i] = button(reply, i);
@@ -439,7 +446,7 @@ static void check_controls(void)
 				buttons++;
 			}
 		for (i = 0; i < PANEL_PADS; i++) {
-			unsigned int value = le16(reply + 0x16 + 4 * i);
+			unsigned int value = pad_force(reply, i);
 
 			if (value > force[i])
 				force[i] = value;
@@ -773,7 +780,7 @@ static void check_audio(int with_tones)
 
 	title("AUDIO TONES");
 	show("Turn the volume down, then connect");
-	show("headphones and speakers.");
+	show("headphones, and speakers to OUTPUT 1 or 2.");
 	show("Quiet tones start in 20 seconds.");
 	pause_ms(20000);
 	a.seconds = 3;
@@ -799,7 +806,7 @@ static void check_audio(int with_tones)
 	memset(a.tone, 0, sizeof(a.tone));
 	if (a.input >= 0) {
 		show("Play music into INPUT, or a cable from");
-		show("OUTPUT 1 to INPUT. 10 seconds.");
+		show("OUTPUT 1 or 2 to INPUT. 10 seconds.");
 		a.tone[1][0] = 440;
 		a.tone[1][1] = 660;
 		a.seconds = 10;
@@ -833,15 +840,15 @@ static void check_midi(const char *path)
 	uint8_t in[64];
 	unsigned int sent = 0, received = 0, matched = 0, i;
 	int fd = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
-	double end = now() + 10;
+	double end = now() + 20;
 
 	title("DIN MIDI");
 	if (fd < 0) {
 		result("midi: %s: %s", path, strerror(errno));
 		return;
 	}
-	show("Sending notes for 10 seconds.");
-	show("A cable from MIDI OUT to IN checks both.");
+	show("Sending notes for 20 seconds. Play into");
+	show("MIDI IN, or connect MIDI OUT to IN.");
 	while (now() < end) {
 		struct pollfd ready = { .fd = fd, .events = POLLIN };
 		ssize_t n;
