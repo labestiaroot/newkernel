@@ -43,7 +43,9 @@ def main():
             "struct sdma_mode_count {", "struct sdma_buffer_descriptor {", "struct sdma_desc {"))))
         (root / "sdma-irq.h").write_text("".join(definitions(source, (
             "static int is_sdma_channel_enabled(", "static void sdma_enable_channel(",
-            "static void sdma_update_channel_loop(", "static irqreturn_t sdma_int_handler("))))
+            "static void sdma_update_channel_loop(",
+            *(entry for entry in ("static void sdma_service_channel(",) if entry in source),
+            "static irqreturn_t sdma_int_handler("))))
         subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-parameter", f"-DBASELINE={int(args.baseline)}",
                         f"-DPREFER_LATE={int(args.prefer_late)}", "-I", root,

@@ -20,7 +20,7 @@ At 44,100 Hz the 64-frame deadline is 1,451.247 µs. Use the negotiated period a
 3. Collect [PCM, SSI and SDMA counters](AUDIO-WINDOW.md) and per-CPU timer snapshots at the boundaries. Verify advancing hardware frames for each active stream and stable trigger times. A timer warning and an XRUN are different observations. A failed capture or restart is a failed trial even when a later run passes.
 4. Repeat with representative MIDI, panel, storage, USB audio and network activity. Change one source of contention at a time. Retest after thermal soak. Keep the watchdog and recovery paths active.
 
-The current tree supports event tracing, timerlat, osnoise and pressure accounting. It uses HZ 250, tick CPU accounting and no IRQ time accounting or syscall ftrace in the resolved rehearsal config. Short `/proc` samples cannot establish per-block attribution. Confirm how any external collector measures syscall entry and exit, threaded IRQ service and missed timer wakeups before relying on its percentages.
+The current tree supports event tracing, timerlat, osnoise and pressure accounting. Pressure accounting is off until the kernel is booted with `psi=1`. It uses HZ 250, tick CPU accounting and no IRQ time accounting or syscall ftrace in the resolved rehearsal config. Short `/proc` samples cannot establish per-block attribution. Confirm how any external collector measures syscall entry and exit, threaded IRQ service and missed timer wakeups before relying on its percentages.
 
 ## First comparisons
 
