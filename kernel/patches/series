@@ -92,6 +92,7 @@
 
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
+0107-net-fec-sync-only-what-the-controller-can-write.patch
 
 # Scheduler
 0104-sched-rest-the-fair-server-without-an-rt-limit.patch
