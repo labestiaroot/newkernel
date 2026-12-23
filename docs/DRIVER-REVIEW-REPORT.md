@@ -665,7 +665,7 @@ Verified first-hand in `v6.12.120` `arch/arm/configs/imx_v6_v7_defconfig:15-26,2
    unpopulated QEMU `sabrelite`.
 
 ### F59 (THERMAL 40–45 °C & LOW-LATENCY HOT-PATH TUNING — Round 17)
-1. `CONFIG_HZ_1000=y` -> `CONFIG_HZ_250=y` in [`sp16.config`](../kernel/configs/sp16.config): first-hand audit of
+1. (Later changed to `HZ_100` for the same reason.) `CONFIG_HZ_1000=y` -> `CONFIG_HZ_250=y` in [`sp16.config`](../kernel/configs/sp16.config): first-hand audit of
    `v6.12.120` `kernel/time/tick-sched.c:1200-1208` shows `nohz_full=3` causes `can_stop_idle_tick(0, ts)` to
    always return `false` on `CPU 0` (`tick_do_timer_cpu`). Switching to `250 Hz` cuts mandatory Core-0
    `WFI`/PL310 standby wakeups and Core-1/2 tick interruptions 4× with zero audio/MIDI latency penalty (SDMA
