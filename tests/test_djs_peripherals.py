@@ -605,7 +605,7 @@ class TestDjsAudio(AudioWiring):
         tree = self.peripherals
         released = {node.path.rsplit("/", 1)[-1] for node in tree.nodes.values()
                     if "pioneer,release-after-init" in node.props}
-        self.assertEqual(released, {"input-limiter-init", *OUT2_LINES})
+        self.assertEqual(released, {"input-limiter-init", "midi-pass-init", *OUT2_LINES})
 
     def test_output_2_starts_on_master_and_unmuted(self) -> None:
         tree = self.peripherals
