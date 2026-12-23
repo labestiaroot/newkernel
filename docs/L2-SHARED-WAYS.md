@@ -66,5 +66,9 @@ worst render times.
 
 `python3 tests/test_l2_ways.py` compiles the code from the patch and checks which
 ways each CPU may fill as audio, screen and idle tasks alternate, when the value
-changes at run time, and on controllers that cannot do this. QEMU does not model
-cache timing, so it cannot show the gain.
+changes at run time, and on controllers that cannot do this.
+
+The kernel also booted in QEMU with a five-stream audio period. With the value at
+0 the lockdown registers were written once each, at boot. At 4 every CPU wrote
+only its own pair, 163 to 455 times in the run. QEMU does not model cache timing,
+so it cannot show the gain.
