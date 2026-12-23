@@ -80,6 +80,7 @@
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
 0061-alsa-pcm-skip-disabled-timestamp-calls.patch
+0101-alsa-check-power-without-a-reference.patch
 0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
 0057-usb-gadget-u_audio-factor-iso-interval.patch
 0058-asoc-imx-sp16-add-djs1000-card.patch
