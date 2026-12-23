@@ -1,0 +1,33 @@
+From: sp16 <sp16@localhost>
+Subject: drm/imx/ipuv3: count each frame once
+
+ipu_crtc_atomic_begin() calls drm_crtc_vblank_on() for every commit. The
+call is meant for a CRTC that was off: it adds one to the frame counter
+and clears the time stamp of the last frame. With the interrupt's own
+count, each flip then moves the counter by two, and the time reads zero
+until the next frame. A program that asks for an event two frames ahead
+and flips meanwhile gets it one frame early.
+
+Call it only when the CRTC is being switched on or set to a new mode.
+Every such commit of an active CRTC has called drm_crtc_vblank_off()
+before.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+@@ -241,7 +241,13 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc,
+ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
+ 				  struct drm_atomic_state *state)
+ {
+-	drm_crtc_vblank_on(crtc);
++	/*
++	 * Only after the CRTC was off: every call adds one to the frame
++	 * counter and clears its time stamp. It can't wait for atomic_enable,
++	 * because atomic_flush needs the vblank interrupt before that.
++	 */
++	if (drm_atomic_crtc_needs_modeset(crtc->state))
++		drm_crtc_vblank_on(crtc);
+ }
+ 
+ static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
