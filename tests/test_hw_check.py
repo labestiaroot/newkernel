@@ -2,8 +2,9 @@
 
 initramfs/djs_panel.h is compiled into a small host harness. run.sh runs under
 sh and BusyBox ash on a fake /sys and /proc with a stand-in for hw-check. The
-real hw-check is built for the host, but only its refusals are run: the guided
-flow takes minutes. build-initramfs.sh runs with a stand-in compiler to get the
+real hw-check is built for the host for its refusals. Its whole guided flow is
+also built into a harness with a virtual clock and fake sound and device calls,
+which shows when the outputs are unmuted. build-initramfs.sh runs with a stand-in compiler to get the
 commands the image has, and run.sh runs with only those.
 """
 from __future__ import annotations
@@ -176,9 +177,260 @@ FAKES = {
     "rmdir": CONFIGFS_RMDIR,
 }
 
+FLOW_C = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+static int fake_open(const char *path, int flags, ...);
+static int fake_ioctl(int fd, unsigned long request, ...);
+static ssize_t fake_readlink(const char *path, char *link, size_t size);
+static int fake_clock_gettime(clockid_t clock, struct timespec *ts);
+static int fake_nanosleep(const struct timespec *wait, struct timespec *left);
+static int fake_vsnprintf(char *line, size_t size, const char *format, va_list args);
+static int fake_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                               void *(*start)(void *), void *data);
+
+#define open(...) fake_open(__VA_ARGS__)
+#define ioctl(...) fake_ioctl(__VA_ARGS__)
+#define readlink(path, link, size) fake_readlink(path, link, size)
+#define clock_gettime(clock, ts) fake_clock_gettime(clock, ts)
+#define nanosleep(wait, left) fake_nanosleep(wait, left)
+#define vsnprintf(line, size, format, args) fake_vsnprintf(line, size, format, args)
+#define pthread_create(thread, attr, start, data) fake_pthread_create(thread, attr, start, data)
+#define main hw_check_main
+#include "hw-check.c"
+#undef main
+#undef vsnprintf
+#undef pthread_create
+
+#define PHONES 700
+
+/* Which audio run goes wrong, and how. Runs are counted from 1. */
+static int bad_run;
+static const char *bad_how = "";
+static int runs, failed_once;
+static double virtual_time;
+static pthread_mutex_t clock_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void advance(double seconds)
+{
+    pthread_mutex_lock(&clock_lock);
+    virtual_time += seconds;
+    pthread_mutex_unlock(&clock_lock);
+}
+
+static int fake_clock_gettime(clockid_t clock, struct timespec *ts)
+{
+    (void)clock;
+    pthread_mutex_lock(&clock_lock);
+    ts->tv_sec = (time_t)virtual_time;
+    ts->tv_nsec = (long)((virtual_time - (double)ts->tv_sec) * 1e9);
+    pthread_mutex_unlock(&clock_lock);
+    return 0;
+}
+
+static int fake_nanosleep(const struct timespec *wait, struct timespec *left)
+{
+    (void)left;
+    advance((double)wait->tv_sec + (double)wait->tv_nsec / 1e9);
+    return 0;
+}
+
+/* There is a sound card and nothing else: no screen, panel, strip or MIDI. */
+static int fake_open(const char *path, int flags, ...)
+{
+    (void)flags;
+    if (strncmp(path, "/dev/snd/pcm", 12) == 0)
+        return strstr(path, "D0p") ? PHONES : strstr(path, "D1p") ? PHONES + 1 : PHONES + 2;
+    errno = ENOENT;
+    return -1;
+}
+
+static ssize_t fake_readlink(const char *path, char *link, size_t size)
+{
+    (void)path;
+    snprintf(link, size, "card0");
+    return 5;
+}
+
+static int fake_ioctl(int fd, unsigned long request, ...)
+{
+    struct snd_xferi *xfer;
+    va_list args;
+    double speed = 1.0;
+    int bad = runs == bad_run;
+
+    va_start(args, request);
+    xfer = va_arg(args, struct snd_xferi *);
+    va_end(args);
+    /* The phones stream sets the pace. The first write only fills the buffer. */
+    if (fd != PHONES || request != (unsigned long)SNDRV_PCM_IOCTL_WRITEI_FRAMES || xfer->frames != PERIOD)
+        return 0;
+    if (bad && strcmp(bad_how, "error") == 0) {
+        errno = EIO;
+        return -1;
+    }
+    if (bad && strcmp(bad_how, "xrun") == 0 && !failed_once) {
+        failed_once = 1;
+        errno = EPIPE;
+        return -1;
+    }
+    if (bad && strcmp(bad_how, "2-percent-slow") == 0)
+        speed = 0.98;
+    if (bad && strcmp(bad_how, "2-percent-fast") == 0)
+        speed = 1.02;
+    if (bad && strcmp(bad_how, "half-percent-slow") == 0)
+        speed = 0.995;
+    advance(PERIOD / (RATE * speed));
+    return 0;
+}
+
+static int fake_vsnprintf(char *line, size_t size, const char *format, va_list args)
+{
+    int length = vsnprintf(line, size, format, args);
+
+    /* Every line that goes to the screen is formatted here. */
+    printf("SHOW %s\n", line);
+    return length;
+}
+
+static int fake_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                               void *(*start)(void *), void *data)
+{
+    if (start == audio_thread) {
+        const struct audio *a = data;
+
+        runs++;
+        printf("RUN %d unmuted=%d seconds=%.0f tone=%u,%u,%u,%u\n", runs, panel.unmute,
+               a->seconds, a->tone[0][0], a->tone[0][1], a->tone[1][0], a->tone[1][1]);
+    }
+    return pthread_create(thread, attr, start, data);
+}
+
+int main(int argc, char **argv)
+{
+    int rc;
+
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    if (argc != 5)
+        return 9;
+    bad_run = atoi(argv[3]);
+    bad_how = argv[4];
+    {
+        char *run[] = { argv[0], argv[1], argv[2], "none", NULL };
+
+        rc = hw_check_main(4, run);
+    }
+    printf("END unmuted=%d\n", panel.unmute);
+    return rc;
+}
+"""
+
+# Each run as (unmuted, seconds, tones): muted, four tones, input, stability.
+MUTED = ("0", "10", "0,0,0,0")
+TONES = [("1", "3", "440,0,0,0"), ("1", "3", "0,440,0,0"), ("1", "3", "0,0,440,0"), ("1", "3", "0,0,0,440")]
+INPUT = ("1", "10", "0,0,440,660")
+STABILITY = ("0", "60", "0,0,0,0")
+NO_TONES = "audio: the muted run was not clean, so no tones"
+NO_MORE = "audio: that tone was not clean, so no more sound"
+
+
+class TestHwCheckAudio(unittest.TestCase):
+    """The real program's guided flow: when it lets sound out."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temp.cleanup)
+        cls.root = Path(temp.name)
+        source = cls.root / "flow.c"
+        source.write_text(FLOW_C, encoding="ascii", newline="\n")
+        cls.binary = posix(cls.root) + "/flow"
+        built = POSIX.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                           "-I", posix(APP), posix(source), "-o", cls.binary, "-lm", "-lpthread"])
+        if built.returncode:
+            raise AssertionError(built.stdout + built.stderr)
+
+    def flow(self, bad_run: int = 0, how: str = "none", unit: str = "djs1000"):
+        """Run the check. Returns its audio runs, report lines and screen lines."""
+        temp = tempfile.TemporaryDirectory(dir=self.root)
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name) / "report-7"
+        folder.mkdir()
+        proc = POSIX.run(["timeout", "60", self.binary, unit, posix(folder / "report.txt"), str(bad_run), how])
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(lines[-1], "END unmuted=0", "the outputs were left open")
+        runs = [tuple(field.split("=")[1] for field in line.split()[2:]) for line in lines if line.startswith("RUN ")]
+        shown = [line[5:] for line in lines if line.startswith("SHOW ")]
+        return runs, (folder / "report.txt").read_text().splitlines(), shown
+
+    def questions(self, report: list[str]) -> list[str]:
+        return [line.split("?")[0] for line in report if "?" in line]
+
+    def test_a_clean_run_gets_every_tone_and_the_input_test(self) -> None:
+        for bad_run, how in ((0, "none"), (1, "half-percent-slow")):
+            with self.subTest(how=how):
+                runs, report, _ = self.flow(bad_run, how)
+                self.assertEqual(runs, [MUTED, *TONES, INPUT, STABILITY])
+                self.assertEqual(self.questions(report),
+                                 [f"Heard it, only {name}" for name in
+                                  ("PHONES left", "PHONES right", "MASTER left", "MASTER right")]
+                                 + ["Any loud pop or crackle"])
+                self.assertNotIn(NO_TONES, report)
+                self.assertNotIn(NO_MORE, report)
+
+    def test_a_muted_run_that_is_not_clean_lets_no_sound_out(self) -> None:
+        for how in ("xrun", "2-percent-slow", "2-percent-fast"):
+            with self.subTest(how=how):
+                runs, report, _ = self.flow(1, how)
+                self.assertEqual(runs, [MUTED, STABILITY])
+                self.assertEqual(report.count(NO_TONES), 1, report)
+                self.assertEqual(self.questions(report), [])
+                self.assertNotIn("== INPUT", report)
+
+    def test_a_muted_run_that_stops_lets_no_sound_out(self) -> None:
+        runs, report, _ = self.flow(1, "error")
+        self.assertEqual([run for run in runs if run[0] != "0"], [], runs)
+        self.assertEqual(self.questions(report), [])
+        self.assertTrue(any(line.startswith("rate, muted: stopped") for line in report), report)
+
+    def test_a_tone_that_is_not_clean_is_the_last_sound(self) -> None:
+        for bad_run, how in ((2, "xrun"), (3, "error"), (4, "2-percent-slow"), (5, "2-percent-fast")):
+            with self.subTest(tone=bad_run - 1, how=how):
+                runs, report, _ = self.flow(bad_run, how)
+                self.assertEqual(runs, [MUTED, *TONES[:bad_run - 1], STABILITY])
+                self.assertEqual(report.count(NO_MORE), 1, report)
+                # Only the clean tones before it were asked about.
+                self.assertEqual(len(self.questions(report)), bad_run - 2, report)
+                self.assertNotIn("== INPUT", report)
+
+    def test_the_sp16_runs_no_tone(self) -> None:
+        runs, report, _ = self.flow(unit="sp16")
+        self.assertEqual(runs, [MUTED, STABILITY])
+        self.assertNotIn(NO_TONES, report)
+
+    def test_the_last_page_names_the_report_folder(self) -> None:
+        _, report, shown = self.flow()
+        self.assertEqual(shown[-4:], ["Connect a computer to USB-B now.", "The unit restarts in about a minute.",
+                                      "Do not cut the power before that.", "Results: report-7"])
+        self.assertIn("== LAST CHECKS", report)
+
+
 FAKE_HW_CHECK = """
     printf '%s\\n' "$@" > "$HW_SEEN"
     ls "${2%/*}" > "$HW_SEEN.files"
+    cp "${2%/*}/usb.txt" "$HW_SEEN.usb"
+    echo "hw-check" >> "$FAKE_LOG"
     echo "fake result" >> "$2"
     exit "$HW_CODE"
     """
@@ -283,8 +535,29 @@ class TestHwCheckRun(unittest.TestCase):
                 self.assertEqual(unit.report("report.txt").splitlines(),
                                  ["fake result", f"hw-check ended with {code}"])
                 before = (unit.root / "seen.files").read_text().split()
-                for name in ("system.txt", "network.txt", "usb.txt", "dmesg-start.txt"):
+                for name in ("system.txt", "usb.txt", "dmesg-start.txt"):
                     self.assertIn(name, before)
+                self.assertNotIn("network.txt", before)
+
+    def test_the_network_and_usb_b_tests_wait_for_hw_check(self) -> None:
+        for code in (0, 1, 139):
+            with self.subTest(code=code):
+                unit = self.fresh()
+                unit.controller("not attached")
+                unit.put("sys/class/net/eth0/statistics/rx_packets", "41\n")
+                self.ran(unit, code, FAKE_ROUTE="198.51.100.1")
+                calls = [c.split()[0] for c in unit.calls()]
+                checked = calls.index("hw-check")
+                self.assertEqual({c for c in calls[:checked]} & {"ping", "sleep", "mount"}, set())
+                self.assertIn("dd", calls[:checked])
+                self.assertEqual((calls[checked:].count("ping"), calls[checked:].count("sleep")), (1, 30))
+                before = (unit.root / "seen.usb").read_text()
+                self.assertIn("==== stick write", before)
+                self.assertNotIn("usb-b", before)
+                after = unit.report("usb.txt")
+                self.assertTrue(after.startswith(before), after)
+                self.assertIn("==== usb-b", after[len(before):])
+                self.assertEqual(after.count("==== stick write"), 1)
 
     def test_the_din_midi_node_is_the_card_with_a_midi_port(self) -> None:
         for cards, node in (((), "none"), (("card0/pcm0p",), "none"),
@@ -349,7 +622,7 @@ class TestHwCheckRun(unittest.TestCase):
         return [p.name for p in (unit.sys / "kernel" / "config" / "usb_gadget").iterdir()]
 
     def test_the_usb_b_midi_device_is_offered_and_removed(self) -> None:
-        for state, waits in (("not attached", 15), ("configured", 0)):
+        for state, waits in (("not attached", 30), ("configured", 0)):
             with self.subTest(state=state):
                 unit = self.fresh()
                 unit.controller(state)
@@ -488,7 +761,7 @@ class TestHwCheckImageCommands(unittest.TestCase):
             texts = [proc.stderr] + [path.read_text() for path in (unit.home / "report-1").iterdir()]
             self.assertNotIn("not found", "".join(texts))
             self.assertIn("ping -c 10 -W 2 198.51.100.1", unit.calls())
-            self.assertEqual([c.split()[0] for c in unit.calls()].count("sleep"), 15)
+            self.assertEqual([c.split()[0] for c in unit.calls()].count("sleep"), 30)
             self.assertEqual(list((unit.sys / "kernel" / "config" / "usb_gadget").iterdir()), [])
 
 
