@@ -4,12 +4,16 @@ The SP-16 boots with threadirqs. Every SDMA interrupt then only wakes a
 FIFO 50 kernel thread, and that thread wakes the audio thread. The hop costs
 two context switches, two interrupt mask updates and a scheduling delay in
 each audio period. It buys no preemption: irq_forced_thread_fn() runs the
-handler with interrupts disabled.
+handler with interrupts disabled. The thread also waits for whatever holds
+its CPU at FIFO 50 or above. Against another forced handler nothing changes,
+because that one runs with interrupts disabled as well.
 
 With imx_sdma.ssi_direct_irq=1, serve SSI channels in the hard interrupt, as
-a kernel without threadirqs does. SPI and UART completions finish in a
-tasklet, and threadirqs would send that to ksoftirqd at normal priority.
-Leave those channels to the interrupt thread, in the same context as before.
+a kernel without threadirqs does. The SP-16 device tree gives DMA to the SSIs
+only: panel SPI and serial MIDI work without it. Should another peripheral
+get a channel, its completion stays on the interrupt thread, in the same
+context as before. SPI and UART completions finish in a tasklet, which
+threadirqs would otherwise send to ksoftirqd at normal priority.
 
 A deferred completion is recorded and taken under the channel lock, and a
 stop withdraws it, so the thread cannot complete the descriptor that replaced
@@ -105,9 +109,9 @@ the stopped one. The option is off by default and ignored without threadirqs.
 +}
 +
 +/*
-+ * SPI and UART completions finish in a tasklet. From a hard interrupt,
-+ * threadirqs would hand that to ksoftirqd at normal priority. Run them here
-+ * in the context irq_forced_thread_fn() gives the whole handler otherwise.
++ * Not used by the SP-16, where only the SSIs have DMA. SPI and UART finish in
++ * a tasklet, which threadirqs would hand to ksoftirqd from a hard interrupt.
++ * Run them in the context irq_forced_thread_fn() gives the whole handler.
 + */
 +static irqreturn_t sdma_deferred_handler(int irq, void *dev_id)
 +{
