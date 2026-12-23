@@ -41,11 +41,12 @@ def main():
             "struct sdma_mode_count {", "struct sdma_buffer_descriptor {", "struct sdma_desc {"))))
         (root / "sdma-irq.h").write_text("".join(definitions(source, (
             "static int is_sdma_channel_enabled(", "static void sdma_enable_channel(",
-            "static void sdma_update_channel_loop(", "static void mxc_sdma_handle_channel_normal(",
-            "static void sdma_service_channel(", "static irqreturn_t sdma_int_handler(",
+            "static bool sdma_update_channel_loop(", "static void sdma_restart_stopped(",
+            "static void mxc_sdma_handle_channel_normal(",
+            "static bool sdma_service_channel(", "static irqreturn_t sdma_int_handler(",
             "static irqreturn_t sdma_deferred_handler("))))
         subprocess.run([*compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-Wno-unused-parameter", "-Wno-sign-compare", "-I", root,
+                        "-Wno-unused-parameter", "-Wno-address-of-packed-member", "-Wno-sign-compare", "-I", root,
                         Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
         before = snapshot(root)
         result = subprocess.run([*runner, "./check"], cwd=root, timeout=5)

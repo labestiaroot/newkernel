@@ -101,10 +101,16 @@ class TestNoFullDynticks(unittest.TestCase):
         self.assertIsNone(cfg.get("CONFIG_CONTEXT_TRACKING_USER"))
         self.assertIsNone(cfg.get("CONFIG_RCU_NOCB_CPU"))
         self.assertEqual(cfg.get("CONFIG_PREEMPT"), "y")
+        # patch 0108: compaction does not move locked pages
+        self.assertEqual(cfg.get("CONFIG_COMPACT_UNEVICTABLE_DEFAULT"), "0")
         self.assertEqual(cfg.get("CONFIG_HIGH_RES_TIMERS"), "y")
         # pressure accounting works in every context switch: built in, off until psi=1
         self.assertEqual(cfg.get("CONFIG_PSI"), "y")
         self.assertEqual(cfg.get("CONFIG_PSI_DEFAULT_DISABLED"), "y")
+        # the kernel scans blocks of this size with interrupts off (2^10 pages = 4 MB)
+        self.assertEqual(cfg.get("CONFIG_ARCH_FORCE_MAX_ORDER"), "10")
+        # the page allocator keeps interrupts off for one batch: never scale it up
+        self.assertEqual(cfg.get("CONFIG_PCP_BATCH_SCALE_MAX"), "0")
 
 
 if __name__ == "__main__":
