@@ -5,7 +5,8 @@ idle entry and exit and `clock_gettime()`. On the i.MX6Q that was the GPT, a
 3 MHz counter behind the peripheral bus. Patch 0094 lets the SP-16 use the
 counter in the Cortex-A9 private region, next to the local timers. Patch 0095
 reads its low word only, one access instead of three. The local timers keep
-the clock events, and the GPT stays registered.
+the clock events, and the GPT stays registered. Patch 0100 keeps the GPT when
+the counter does not run, or when `arm_global_timer=off` is on the command line.
 
 **Not yet run on a unit.** In QEMU the kernel selects the counter and the
 time never went backwards. QEMU gives exact instruction and register-access
@@ -37,10 +38,8 @@ GPT. Add `-global cortex-a9-arm-cpu.midr=0x412fc09a` to test the counter.
 2. Pin [`sysbench`](evidence/audio-cpu-2026-12-18/scripts/sysbench.c) to
    CPU 1 and run it. The published `clock_gettime(MONOTONIC)` minimum on the
    GPT is 980 ns, and the null syscall is 470 ns. Then write `mxc_timer1` to
-   `current_clocksource` and repeat in the same boot. This moves
-   `clock_gettime()` and the high-resolution timers back to the GPT, not
-   `sched_clock`.
-3. Compare the previous image and this one with the same project playing:
+   `current_clocksource` and repeat in the same boot.
+3. Compare this image with and without `arm_global_timer=off`, with the same project playing:
    time per block, late blocks, XRUNs and wake-to-run delay, at least two
    boots each, in both orders.
 4. Check the rate. A wrong rate now shifts the time of day, not only timers.
@@ -50,11 +49,18 @@ GPT. Add `-global cortex-a9-arm-cpu.midr=0x412fc09a` to test the counter.
 5. Record power and temperature, idle and playing. A lower CPU load must not
    come with a higher idle draw.
 
-`clocksource=mxc_timer1` on the command line goes back only in part.
-`sched_clock` and `udelay()` still read the counter. If it does not run at all,
-the first `udelay()` never returns, and the option cannot help: switch the
-unit off and start the stock system. To remove the counter completely, delete
-`/soc/timer@a00200` from the device tree.
+## Going back to the GPT
+
+`arm_global_timer=off` on the command line leaves the counter alone. The GPT then
+serves everything, as before these patches, so one image can be compared with
+itself.
+
+`clocksource=mxc_timer1`, or writing it to `current_clocksource`, goes back only
+in part: `sched_clock` and `udelay()` still read the counter.
+
+If the counter stands still at boot, the driver prints a warning and leaves the
+GPT in place. Without that check the first `udelay()` would never return. The
+driver does not check the rate.
 
 `SP16_CMDLINE` replaces the command line of the device tree. To add an option,
 copy `/proc/cmdline` from a normal boot and give the launcher the complete

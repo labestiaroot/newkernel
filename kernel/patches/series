@@ -89,3 +89,4 @@
 # Time source
 0094-arm-imx-offer-a9-global-timer-on-imx6q.patch
 0095-clocksource-arm-global-timer-read-one-word-on-imx6q.patch
+0100-clocksource-arm-global-timer-let-the-board-keep-its-other-timer.patch
