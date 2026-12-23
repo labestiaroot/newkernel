@@ -10,13 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 - DJS-1000 exit codes, supported firmware and the checks that need a unit (`docs/01-bringup/DJS1000-DIAGNOSTIC.md`).
 - A second DJS-1000 device tree enables the screen, the touch strip, audio, Ethernet, USB and DIN MIDI.
-- `launch-kernel.sh --app ID` starts an app on Linux 6.12 on either unit. The DJS-1000 starts apps the way the SP-16 does, with the second device tree. DJS launch stays disabled.
+- `launch-kernel.sh --app ID` starts an app on Linux 6.12 on either unit. The DJS-1000 starts apps the way the SP-16 does, with the second device tree.
 - A guided hardware check app for Linux 6.12 (`bootmenu-app/hw-check/`). It tests the unit's screen, controls, audio, MIDI, network and USB, and saves the results on the stick.
 - The build makes two DJS-1000 kernel images beside the SP-16 one from the same kernel. The release bundle still holds only the SP-16 image.
 - The SP-16 and DJS-1000 kernels have IP multicast, as the stock kernels do.
 - The DJS-1000 diagnostic tree leaves the GPU and VPU power domain unmanaged. The diagnostic checks usable RAM and timer interrupts on four cores. On a unit, it uses muted panel lamps to show the Stage 3 result.
-- DJS-1000 preflight checks the stock loader, kernel image and any captured symbol offsets. The DJS module refuses insertion.
-- The launcher has one launch path for the SP-16 and the DJS-1000, with a panel mute helper in the DJS bundle. A DJS start that stalls resets to stock after 60 seconds. DJS launch stays disabled.
+- DJS-1000 preflight checks the stock loader, kernel image and any captured symbol offsets.
+- The launcher has one launch path for the SP-16 and the DJS-1000, with a panel mute helper in the DJS bundle. Linux 6.12 now starts on a DJS-1000, from a bundle built with the unit's own stock report. A DJS start that stalls resets to stock after 60 seconds.
 - Before a handoff on either unit, the launcher makes all storage read-only, waits for the stock application to exit and mutes again. The loader then stops the internal flash. It refuses the handoff if any of this fails.
 - The offline DJS shutdown check flags active Ethernet and writable storage, and can compare interrupt activity across two captures.
 - **Opt-in trimmed SP-16 kernel config (`SP16_KCONFIG=min`, `kernel/configs/sp16-min.config`, `docs/MIN-CONFIG.md`):** `SP16_KCONFIG=min sh kernel/build.sh` builds `allnoconfig` + the SP-16's platform, drivers and userspace ABI + `sp16.config` (policy last, so it wins). The default build is unchanged (its `.config` is identical apart from build-time paths) and CI still builds the default only. `tools/sp16-min-kconfig.py` merges the fragments and fails the build when an asked symbol does not survive `allnoconfig`; `tools/sp16-dt-driver-check.py` maps every enabled DT node to the symbol that builds its driver and compares configs; `tests/test_config_min.py` runs both. Result: zImage -21 %, 84 vs 232 registered drivers. On a unit, one boot each with a 32-frame period and a 10 min soak: 0 xruns, average block 274 vs 281 µs, worst 817 vs 797 µs (within boot-to-boot spread). Known issue, under investigation: an intermittent early-boot freeze, seen once on min and once on the full image with `imx_sdma.ssi_ring_cache=1`.

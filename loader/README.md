@@ -7,14 +7,12 @@ Implements the out-of-tree Linux `3.0.101-2790-gc248ed7` kernel module `kexec_ra
 
 ## DJS-1000 build
 
-The default build targets the SP-16. For the [DJS preflight](../stock-kbuild/README.md#prepare-a-djs-preflight),
+The default build targets the SP-16. For the [DJS bundle](../stock-kbuild/README.md#prepare-a-djs-bundle),
 `build-loader.sh --board djs1000` builds against the DJS stock tree. The module
 carries a board tag and checks the running release at initialization. The SP-16
 and DJS modules are not interchangeable. Both run the same shutdown and jump.
 
-The DJS module refuses insertion before loading an image or creating procfs
-entries. The bundle builder requires the `djs_handoff=blocked` tag to reject
-older modules. No physical DJS handoff has been verified.
+The DJS handoff has run on one unit.
 
 ## Responsibilities
 - **Exact ABI & `vermagic` Compliance:** Built against `stock-kbuild/` extracted `Module.symvers` (`__kcrctab`) so `insmod` succeeds with `vermagic` `3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7` without `MODULE_FORCE_LOAD`.
