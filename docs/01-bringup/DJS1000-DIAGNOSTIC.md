@@ -50,8 +50,10 @@ reply, stops the indication. Standby and updater commands are never sent.
 
 The indication starts in Stage 3. It cannot distinguish a failure before
 PID 1 from a controller or panel communication failure. QEMU skips panel
-traffic. The protocol and chip selection still need physical validation
-before relying on this indication.
+traffic. On a unit, the two pads alternate in green as described.
+
+Nothing drives the display in this tree, so the picture breaks up after a
+while. Cut the power once the pads are read.
 
 ## Power during diagnostics
 
