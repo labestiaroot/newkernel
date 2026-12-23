@@ -200,7 +200,7 @@ find_open_fd() {
     fof_unread=
     for fof_dir in "$PROC_ROOT"/[0-9]*; do
         # A file closed during the listing also fails it, so try again.
-        for fof_try in 1 2 3; do
+        for _ in 1 2 3; do
             fof_rc=0
             fof_list=$(ls -l "$fof_dir/fd" 2>/dev/null) || fof_rc=1
             case "$fof_list" in
