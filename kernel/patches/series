@@ -76,8 +76,18 @@
 0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
 0090-gpu-ipu-v3-keep-boot-display-until-released.patch
+0110-drm-imx-ipuv3-count-each-frame-once.patch
+0111-drm-imx-ipuv3-show-the-alpha-of-the-new-picture.patch
+0112-drm-imx-ipuv3-keep-the-colour-encoding-of-each-plane.patch
+0113-gpu-ipu-v3-set-up-every-format-on-offer.patch
+0114-drm-imx-ipuv3-leave-the-alpha-of-an-overlay-alone.patch
+0125-gpu-ipu-v3-drop-old-interrupts-at-switch-on.patch
 0091-clk-imx6q-keep-boot-display-clocks.patch
 0092-drm-imx-ldb-keep-boot-display.patch
+0120-drm-etnaviv-give-events-back-when-power-up-fails.patch
+0121-drm-etnaviv-cool-only-an-awake-gpu.patch
+0122-drm-etnaviv-hold-module-clocks-while-scaling.patch
+0123-drm-etnaviv-keep-the-idle-wait-short-when-cooled.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
@@ -112,6 +122,7 @@
 # Memory
 0108-mm-keep-locked-pages-in-place-in-preemptible-kernels.patch
 0116-mm-move-fewer-free-pages-at-a-time.patch
+0126-mm-let-other-threads-run-while-free-pages-drain.patch
 0127-mm-let-the-configuration-choose-the-page-block-size.patch
 0128-mm-compaction-do-not-work-ahead-without-huge-pages.patch
 0130-dma-contiguous-align-the-reserve-for-arm.patch

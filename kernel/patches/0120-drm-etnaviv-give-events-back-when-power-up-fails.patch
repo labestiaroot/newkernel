@@ -1,0 +1,42 @@
+Subject: drm/etnaviv: give events back when the GPU cannot power up
+
+event_alloc() marks its events as taken and then powers up the GPU. If
+that fails it returns the completions but leaves the events marked, so
+each failed job loses one for good. Runtime PM remembers the error, so
+every later job fails as well. The 31st finds no free event:
+find_first_zero_bit() returns ETNA_NR_EVENTS, and the driver clears
+the memory behind the event array. That is the completion it uses
+next.
+
+Clear the marks as well. etnaviv_gpu_submit() must not drop a power
+reference on this path either: pm_runtime_resume_and_get() has already
+dropped its own, and with another user of the GPU the count would be
+one too low.
+
+The board refuses to power up a GPU domain whose supply or isolation
+is in doubt, so this path can be reached.
+
+---
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+@@ -1210,6 +1210,11 @@ static int event_alloc(struct etnaviv_gpu *gpu, unsigned nr_events,
+ out_rpm:
+ 	for (i = 0; i < rpm_count; i++)
+ 		pm_runtime_put_autosuspend(gpu->dev);
++
++	spin_lock(&gpu->event_spinlock);
++	for (i = 0; i < nr_events; i++)
++		clear_bit(events[i], gpu->event_bitmap);
++	spin_unlock(&gpu->event_spinlock);
+ out:
+ 	for (i = 0; i < acquired; i++)
+ 		complete(&gpu->event_free);
+@@ -1391,7 +1396,6 @@ struct dma_fence *etnaviv_gpu_submit(struct etnaviv_gem_submit *submit)
+ 	ret = event_alloc(gpu, nr_events, event);
+ 	if (ret) {
+ 		DRM_ERROR("no free events\n");
+-		pm_runtime_put_noidle(gpu->dev);
+ 		return NULL;
+ 	}
+ 
