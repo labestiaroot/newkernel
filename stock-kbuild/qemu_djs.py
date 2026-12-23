@@ -35,7 +35,8 @@ FAILURES = (
     re.compile(r"(^|\s)rcu_(preempt|sched) (self-)?detected (expedited )?stalls?( on CPU|, but suppressed)"),
     re.compile(r"rcu_(preempt|sched) kthread (starved|timer wakeup didn't happen) for \d+ jiffies"),
 )
-APPEND = "console=ttymxc0,115200 earlycon panic=-1 sp16_qemu_smoke=1"
+# No fbdev: SabreLite has no display, so each screen update would wait for a timeout.
+APPEND = "console=ttymxc0,115200 earlycon panic=-1 drm_kms_helper.fbdev_emulation=0 sp16_qemu_smoke=1"
 
 
 def fdt(*args):
