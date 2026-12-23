@@ -40,6 +40,9 @@ muted except during the tones and the input test. Those only run after a muted
 run at the right rate without dropouts, and stop at the first tone that is not
 clean. Keep headphones and speakers disconnected until the screen asks for them.
 
+For the input test, never connect OUTPUT 2 to INPUT. OUTPUT 2 passes INPUT
+through when the unit starts, so that cable could feed back.
+
 At the end, `run.sh` tests the network and offers a USB MIDI device on USB-B
 for up to 30 seconds. Then the unit restarts by itself. Do not cut the power
 before that, because the report is still being written.
@@ -57,4 +60,5 @@ name:
 | `interrupts-end.txt` | Interrupt counts after the check |
 
 MAC addresses, IP addresses and serial numbers are masked. The app does not
-touch the internal flash, the backlight or the watchdog.
+touch the internal flash, the backlight or the watchdog. Its report and a 32 MiB
+write test go to the volume it was started from.

@@ -229,8 +229,49 @@ static void lamps_all(uint8_t r, uint8_t g, uint8_t b)
 		lamp(i, r, g, b);
 }
 
-static void panel_unmute(int on)
+/* OUTPUT 2 on the DJS-1000 has its own mute, GPIO4_IO31, and starts unmuted. */
+static int out2_mute = -1;
+
+/* Take the line, muted from this call on. */
+static void out2_mute_open(void)
 {
+	struct gpiochip_info info;
+	struct gpio_v2_line_request request;
+	char path[32];
+	unsigned int i;
+	int chip;
+
+	for (i = 0; i < 16 && out2_mute < 0; i++) {
+		snprintf(path, sizeof(path), "/dev/gpiochip%u", i);
+		chip = open(path, O_RDWR | O_CLOEXEC);
+		if (chip < 0)
+			continue;
+		memset(&info, 0, sizeof(info));
+		if (ioctl(chip, GPIO_GET_CHIPINFO_IOCTL, &info) == 0 &&
+		    strcmp(info.label, "20a8000.gpio") == 0) {
+			memset(&request, 0, sizeof(request));
+			request.offsets[0] = 31;
+			request.num_lines = 1;
+			request.config.flags = GPIO_V2_LINE_FLAG_OUTPUT;
+			request.config.num_attrs = 1;
+			request.config.attrs[0].mask = 1;
+			request.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
+			request.config.attrs[0].attr.values = 1;
+			strcpy(request.consumer, "hw-check");
+			if (ioctl(chip, GPIO_V2_GET_LINE_IOCTL, &request) == 0)
+				out2_mute = request.fd;
+		}
+		close(chip);
+	}
+}
+
+/* The panel mutes OUTPUT 1 and PHONES, the line OUTPUT 2. */
+static void outputs_unmute(int on)
+{
+	struct gpio_v2_line_values values = { .bits = !on, .mask = 1 };
+
+	if (ioctl(out2_mute, GPIO_V2_LINE_SET_VALUES_IOCTL, &values) < 0)
+		result("audio: OUTPUT 2 mute: %s", strerror(errno));
 	pthread_mutex_lock(&panel.lock);
 	panel.unmute = on;
 	pthread_mutex_unlock(&panel.lock);
@@ -738,7 +779,7 @@ static double decibels(double level)
 	return level > 0 ? 20 * log10(level) : -144;
 }
 
-/* Without the panel nothing can unmute a unit, so no tone is asked about. */
+/* Tones need the panel and the OUTPUT 2 mute, to let sound out and stop it. */
 static void check_audio(int with_tones)
 {
 	static const struct { const char *what; unsigned int tone[2][2]; } tones[] = {
@@ -773,6 +814,10 @@ static void check_audio(int with_tones)
 		goto out;
 	if (!with_tones)
 		goto stability;
+	if (out2_mute < 0) {
+		result("audio: no control of the OUTPUT 2 mute, so no tones");
+		goto stability;
+	}
 	if (!audio_good(&a)) {
 		result("audio: the muted run was not clean, so no tones");
 		goto stability;
@@ -790,9 +835,9 @@ static void check_audio(int with_tones)
 			break;
 		show("Tone, 440 Hz");
 		memcpy(a.tone, tones[i].tone, sizeof(a.tone));
-		panel_unmute(1);
+		outputs_unmute(1);
 		audio_run(&a, tones[i].what);
-		panel_unmute(0);
+		outputs_unmute(0);
 		if (!audio_good(&a)) {
 			result("audio: that tone was not clean, so no more sound");
 			goto stability;
@@ -806,13 +851,13 @@ static void check_audio(int with_tones)
 	memset(a.tone, 0, sizeof(a.tone));
 	if (a.input >= 0) {
 		show("Play music into INPUT, or a cable from");
-		show("OUTPUT 1 or 2 to INPUT. 10 seconds.");
+		show("OUTPUT 1 to INPUT. 10 seconds.");
 		a.tone[1][0] = 440;
 		a.tone[1][1] = 660;
 		a.seconds = 10;
-		panel_unmute(1);
+		outputs_unmute(1);
 		audio_run(&a, "input");
-		panel_unmute(0);
+		outputs_unmute(0);
 		for (i = 0; i < 2; i++)
 			result("input %s: peak %.1f dBFS, about %.0f Hz",
 			       i ? "right" : "left", decibels(a.peak[i]), a.input_hz[i]);
@@ -887,6 +932,7 @@ int main(int argc, char **argv)
 	/* Only the DJS panel's frame is known here. */
 	with_panel = strcmp(argv[1], "djs1000") == 0;
 	if (with_panel) {
+		out2_mute_open();
 		panel.running = 1;
 		if (pthread_create(&thread, NULL, panel_thread, NULL) != 0)
 			with_panel = panel.running = 0;

@@ -214,6 +214,14 @@ static int fake_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
 #undef pthread_create
 
 #define PHONES 700
+/* The fake gpiochips and the line requested from one of them. */
+#define OTHER_CHIP 600
+#define MUTE_CHIP 601
+#define MUTE_LINE 650
+
+/* "ok", "absent" for no such chip, or "busy" for a refused request. */
+static const char *gpio_how = "ok";
+static int line_value = -1, pcm_opens;
 
 /* Which audio run goes wrong, and how. Runs are counted from 1. */
 static int bad_run;
@@ -246,12 +254,18 @@ static int fake_nanosleep(const struct timespec *wait, struct timespec *left)
     return 0;
 }
 
-/* There is a sound card and nothing else: no screen, panel, strip or MIDI. */
+/* A sound card and two gpiochips, and nothing else: no screen, panel, strip or MIDI. */
 static int fake_open(const char *path, int flags, ...)
 {
     (void)flags;
-    if (strncmp(path, "/dev/snd/pcm", 12) == 0)
+    if (strncmp(path, "/dev/snd/pcm", 12) == 0) {
+        pcm_opens++;
         return strstr(path, "D0p") ? PHONES : strstr(path, "D1p") ? PHONES + 1 : PHONES + 2;
+    }
+    if (strcmp(path, "/dev/gpiochip0") == 0)
+        return OTHER_CHIP;
+    if (strcmp(path, "/dev/gpiochip1") == 0 && strcmp(gpio_how, "absent") != 0)
+        return MUTE_CHIP;
     errno = ENOENT;
     return -1;
 }
@@ -263,16 +277,59 @@ static ssize_t fake_readlink(const char *path, char *link, size_t size)
     return 5;
 }
 
+static int fake_gpio(int fd, unsigned long request, void *arg)
+{
+    if (request == (unsigned long)GPIO_GET_CHIPINFO_IOCTL) {
+        struct gpiochip_info *info = arg;
+
+        strcpy(info->label, fd == MUTE_CHIP ? "20a8000.gpio" : "20a4000.gpio");
+    } else if (request == (unsigned long)GPIO_V2_GET_LINE_IOCTL) {
+        struct gpio_v2_line_request *line = arg;
+        const struct gpio_v2_line_config *config = &line->config;
+        int value = 0;
+        unsigned int i;
+
+        for (i = 0; i < config->num_attrs; i++)
+            if (config->attrs[i].attr.id == GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES &&
+                (config->attrs[i].mask & 1))
+                value = (int)(config->attrs[i].attr.values & 1);
+        printf("REQUEST chip=%d lines=%u offset=%u output=%d value=%d pcm=%d\n", fd,
+               line->num_lines, line->offsets[0],
+               config->flags == GPIO_V2_LINE_FLAG_OUTPUT, value, pcm_opens);
+        if (strcmp(gpio_how, "busy") == 0) {
+            errno = EBUSY;
+            return -1;
+        }
+        line_value = value;
+        line->fd = MUTE_LINE;
+    } else if (request == (unsigned long)GPIO_V2_LINE_SET_VALUES_IOCTL && fd == MUTE_LINE) {
+        const struct gpio_v2_line_values *values = arg;
+
+        if (values->mask & 1) {
+            line_value = (int)(values->bits & 1);
+            printf("LINE %d\n", line_value);
+        }
+    } else {
+        errno = EBADF;
+        return -1;
+    }
+    return 0;
+}
+
 static int fake_ioctl(int fd, unsigned long request, ...)
 {
+    void *arg;
     struct snd_xferi *xfer;
     va_list args;
     double speed = 1.0;
     int bad = runs == bad_run;
 
     va_start(args, request);
-    xfer = va_arg(args, struct snd_xferi *);
+    arg = va_arg(args, void *);
     va_end(args);
+    if (fd == OTHER_CHIP || fd == MUTE_CHIP || fd == MUTE_LINE || fd == -1)
+        return fake_gpio(fd, request, arg);
+    xfer = arg;
     /* The phones stream sets the pace. The first write only fills the buffer. */
     if (fd != PHONES || request != (unsigned long)SNDRV_PCM_IOCTL_WRITEI_FRAMES || xfer->frames != PERIOD)
         return 0;
@@ -311,8 +368,8 @@ static int fake_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
         const struct audio *a = data;
 
         runs++;
-        printf("RUN %d unmuted=%d seconds=%.0f tone=%u,%u,%u,%u\n", runs, panel.unmute,
-               a->seconds, a->tone[0][0], a->tone[0][1], a->tone[1][0], a->tone[1][1]);
+        printf("RUN %d unmuted=%d seconds=%.0f tone=%u,%u,%u,%u out2=%d\n", runs, panel.unmute,
+               a->seconds, a->tone[0][0], a->tone[0][1], a->tone[1][0], a->tone[1][1], line_value);
     }
     return pthread_create(thread, attr, start, data);
 }
@@ -322,8 +379,9 @@ int main(int argc, char **argv)
     int rc;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc != 5)
+    if (argc != 6)
         return 9;
+    gpio_how = argv[5];
     bad_run = atoi(argv[3]);
     bad_how = argv[4];
     {
@@ -331,7 +389,7 @@ int main(int argc, char **argv)
 
         rc = hw_check_main(4, run);
     }
-    printf("END unmuted=%d\n", panel.unmute);
+    printf("END unmuted=%d out2=%d\n", panel.unmute, line_value);
     return rc;
 }
 """
@@ -343,6 +401,9 @@ INPUT = ("1", "10", "0,0,440,660")
 STABILITY = ("0", "60", "0,0,0,0")
 NO_TONES = "audio: the muted run was not clean, so no tones"
 NO_MORE = "audio: that tone was not clean, so no more sound"
+NO_MUTE = "audio: no control of the OUTPUT 2 mute, so no tones"
+# The one request: GPIO4_IO31 as an output, muted, before any PCM is opened.
+REQUEST = "REQUEST chip=601 lines=1 offset=31 output=1 value=1 pcm=0"
 
 
 class TestHwCheckAudio(unittest.TestCase):
@@ -361,17 +422,34 @@ class TestHwCheckAudio(unittest.TestCase):
         if built.returncode:
             raise AssertionError(built.stdout + built.stderr)
 
-    def flow(self, bad_run: int = 0, how: str = "none", unit: str = "djs1000"):
-        """Run the check. Returns its audio runs, report lines and screen lines."""
+    def flow(self, bad_run: int = 0, how: str = "none", unit: str = "djs1000", gpio: str = "ok"):
+        """Run the check. Returns its audio runs, report lines and screen lines.
+
+        OUTPUT 2's mute line has to follow the panel mute at every run and at the end.
+        """
         temp = tempfile.TemporaryDirectory(dir=self.root)
         self.addCleanup(temp.cleanup)
         folder = Path(temp.name) / "report-7"
         folder.mkdir()
-        proc = POSIX.run(["timeout", "60", self.binary, unit, posix(folder / "report.txt"), str(bad_run), how])
+        proc = POSIX.run(["timeout", "60", self.binary, unit, posix(folder / "report.txt"), str(bad_run), how, gpio])
         self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr)
         lines = proc.stdout.splitlines()
-        self.assertEqual(lines[-1], "END unmuted=0", "the outputs were left open")
-        runs = [tuple(field.split("=")[1] for field in line.split()[2:]) for line in lines if line.startswith("RUN ")]
+        self.requests = [line for line in lines if line.startswith("REQUEST ")]
+        held = unit == "djs1000" and gpio == "ok"
+        self.assertEqual(lines[-1], f"END unmuted=0 out2={1 if held else -1}", "the outputs were left open")
+        runs, events = [], []
+        for line in lines:
+            if line.startswith("LINE "):
+                events.append(line)
+            elif line.startswith("RUN "):
+                *run, out2 = (field.split("=")[1] for field in line.split()[2:])
+                self.assertEqual(out2, str(1 - int(run[0])) if held else "-1", line)
+                runs.append(tuple(run))
+                events.append(f"RUN {run[0]}")
+        # The line opens just before an unmuted run and closes right after it.
+        opened = ["LINE 0", "RUN 1", "LINE 1"] if held else ["RUN 1"]
+        expected = [event for run in runs for event in (opened if run[0] == "1" else ["RUN 0"])]
+        self.assertEqual(events, expected)
         shown = [line[5:] for line in lines if line.startswith("SHOW ")]
         return runs, (folder / "report.txt").read_text().splitlines(), shown
 
@@ -415,8 +493,23 @@ class TestHwCheckAudio(unittest.TestCase):
                 self.assertEqual(len(self.questions(report)), bad_run - 2, report)
                 self.assertNotIn("== INPUT", report)
 
+    def test_output_2_is_muted_before_any_audio_is_opened(self) -> None:
+        self.flow()
+        self.assertEqual(self.requests, [REQUEST])
+
+    def test_without_the_output_2_mute_there_is_no_tone(self) -> None:
+        for gpio, requests in (("absent", []), ("busy", [REQUEST])):
+            with self.subTest(gpio=gpio):
+                runs, report, _ = self.flow(gpio=gpio)
+                self.assertEqual(self.requests, requests)
+                self.assertEqual(runs, [MUTED, STABILITY])
+                self.assertEqual(report.count(NO_MUTE), 1, report)
+                self.assertEqual(self.questions(report), [])
+                self.assertNotIn("== INPUT", report)
+
     def test_the_sp16_runs_no_tone(self) -> None:
         runs, report, _ = self.flow(unit="sp16")
+        self.assertEqual(self.requests, [])
         self.assertEqual(runs, [MUTED, STABILITY])
         self.assertNotIn(NO_TONES, report)
 
