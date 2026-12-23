@@ -105,6 +105,8 @@ class TestNoFullDynticks(unittest.TestCase):
         # pressure accounting works in every context switch: built in, off until psi=1
         self.assertEqual(cfg.get("CONFIG_PSI"), "y")
         self.assertEqual(cfg.get("CONFIG_PSI_DEFAULT_DISABLED"), "y")
+        # patch 0108: compaction does not move locked pages
+        self.assertEqual(cfg.get("CONFIG_COMPACT_UNEVICTABLE_DEFAULT"), "0")
 
 
 if __name__ == "__main__":

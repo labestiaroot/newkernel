@@ -87,5 +87,8 @@
 0058-asoc-imx-sp16-add-djs1000-card.patch
 0103-alsa-pcm-skip-position-queries-between-periods.patch
 
+# Memory
+0108-mm-keep-locked-pages-in-place-in-preemptible-kernels.patch
+
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
