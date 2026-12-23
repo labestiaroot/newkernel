@@ -55,7 +55,9 @@ struct virt_dma_chan {
 };
 #define BIT(n) (1UL << (n))
 #define atomic_andnot(v, p) (*(p) &= ~(v))
-#define module_param(name, type, mode)
+/* As in the kernel, a parameter keeps the address of its variable. */
+#define module_param(name, type, mode) \
+	static void *param_##name __attribute__((unused)) = &name
 #define MODULE_PARM_DESC(name, desc)
 #include <ring-types.h>
 
