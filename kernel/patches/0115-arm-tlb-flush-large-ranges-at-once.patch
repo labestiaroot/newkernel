@@ -1,0 +1,52 @@
+Subject: ARM: tlb: flush large ranges at once
+
+flush_tlb_range() flushes one page at a time, however large the range is.
+Unmapping 48 MB takes 24,833 of these flushes. Up to 10,000 of them run
+under the page table lock, so nothing else can be scheduled on that CPU.
+
+Each one is broadcast. On a Cortex-A9, every main TLB operation also empties
+the micro TLBs, and on every CPU that receives it (Cortex-A9 TRM r4p1, "Micro
+TLB"). The main TLB has at most 512 entries, so beyond 512 pages the loop
+costs more flushes than there can be entries.
+
+Flush the whole address space above that size, and the whole TLB for kernel
+ranges. arm64 has had such a limit since 2014, against soft lockups. In 6.12
+it is 512 pages too.
+
+---
+--- a/arch/arm/kernel/smp_tlb.c
++++ b/arch/arm/kernel/smp_tlb.c
+@@ -217,9 +217,21 @@
+ 	broadcast_tlb_a15_erratum();
+ }
+ 
++/*
++ * Above this size, flush everything at once. The main TLB of a Cortex-A9 has
++ * at most 512 entries, and each flush of a single page also empties the micro
++ * TLBs of all CPUs.
++ */
++#define MAX_TLB_FLUSH_RANGE	(512 * PAGE_SIZE)
++
+ void flush_tlb_range(struct vm_area_struct *vma,
+                      unsigned long start, unsigned long end)
+ {
++	if (end - start > MAX_TLB_FLUSH_RANGE) {
++		flush_tlb_mm(vma->vm_mm);
++		return;
++	}
++
+ 	if (tlb_ops_need_broadcast()) {
+ 		struct tlb_args ta;
+ 		ta.ta_vma = vma;
+@@ -234,6 +246,11 @@
+ 
+ void flush_tlb_kernel_range(unsigned long start, unsigned long end)
+ {
++	if (end - start > MAX_TLB_FLUSH_RANGE) {
++		flush_tlb_all();
++		return;
++	}
++
+ 	if (tlb_ops_need_broadcast()) {
+ 		struct tlb_args ta;
+ 		ta.ta_start = start;
