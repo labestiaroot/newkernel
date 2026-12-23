@@ -480,6 +480,7 @@ check_djs_symbols() {
 check_board_tree() {
     # The zImage header: magic, start and end, little-endian, at offset 36.
     # Stock's od takes no -t, so its hexdump prints the bytes.
+    # shellcheck disable=SC2046 # one argument per byte
     set -- "$1" $(dd if="$1" bs=4 skip=9 count=3 2>/dev/null | hexdump -v -e '1/1 "%u\n"')
     [ $# = 13 ] && [ "$2 $3 $4 $5" = "24 40 111 1" ] || return 1
     zimage=$((${10} + ${11} * 256 + ${12} * 65536 + ${13} * 16777216 - (${6} + ${7} * 256 + ${8} * 65536 + ${9} * 16777216)))
