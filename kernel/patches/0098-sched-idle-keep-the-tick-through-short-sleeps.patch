@@ -1,0 +1,56 @@
+Subject: sched/idle: let short sleeps keep the tick on request
+
+Linux 6.12.120 keeps the tick when a CPU goes idle and stops it once a tick
+lands in the sleep. That suits a CPU that goes on sleeping. The audio CPU
+wakes for every 64-frame period, 1.45 ms, and the tick is 4 ms. Each tick
+that lands in its sleep stops the tick, and the wakeup a moment later starts
+it again: next-timer lookup, timer migration, idle balancing state and two
+timer programmings, for a sleep that never outlasts one tick.
+
+nohz_idle_ticks is the number of ticks one sleep must see before it stops the
+tick. The default, 1, is the present behaviour. With 2, a CPU whose sleeps are
+shorter than a tick never stops it, and a CPU that stays idle takes one more
+tick per sleep and then stops as before. It can be changed at run time in
+/sys/module/kernel/parameters/nohz_idle_ticks.
+
+---
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -264,6 +264,14 @@
+ }
+ 
+ /*
++ * Ticks one idle period must see before it stops the tick. With 1, a CPU that
++ * always wakes within a tick still stops and restarts it whenever a tick lands
++ * in its sleep. With 2, only a sleep longer than a tick can stop it.
++ */
++static unsigned int nohz_idle_ticks __read_mostly = 1;
++core_param(nohz_idle_ticks, nohz_idle_ticks, uint, 0644);
++
++/*
+  * Generic idle loop implementation
+  *
+  * Called with polling cleared.
+@@ -271,7 +279,8 @@
+ static void do_idle(void)
+ {
+ 	int cpu = smp_processor_id();
+-	bool got_tick = false;
++	unsigned int ticks = 0;
++	bool stop_tick = false;
+ 
+ 	/*
+ 	 * Check if we need to update blocked load
+@@ -343,9 +352,10 @@
+ 			tick_nohz_idle_restart_tick();
+ 			cpu_idle_poll();
+ 		} else {
+-			cpuidle_idle_call(got_tick);
++			cpuidle_idle_call(stop_tick);
+ 		}
+-		got_tick = tick_nohz_idle_got_tick();
++		stop_tick = tick_nohz_idle_got_tick() &&
++			    ++ticks >= READ_ONCE(nohz_idle_ticks);
+ 		arch_cpu_idle_exit();
+ 	}
+ 

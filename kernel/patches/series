@@ -84,3 +84,6 @@
 
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
+
+# Idle tick
+0098-sched-idle-keep-the-tick-through-short-sleeps.patch
