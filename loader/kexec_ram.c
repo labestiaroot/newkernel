@@ -256,6 +256,7 @@ struct sp16_kexec_state {
 	char bootargs[SP16_CMDLINE_MAX_LEN + 1U];
 	int staging_active;
 	int booting;
+	const char *stage;
 	struct proc_dir_entry *proc_dir;
 	struct proc_dir_entry *proc_image;
 	struct proc_dir_entry *proc_dtb;
@@ -1382,6 +1383,16 @@ static int sp16_pack_buffer_pages(struct sp16_payload_buf *dst,
 	return 0;
 }
 
+/* Every refused launch names its step. Some steps say more themselves. */
+static int sp16_log_refusal(int rc)
+{
+	if (rc != 0) {
+		printk(KERN_ERR "kexec_ram: refused while %s (%d)\n",
+		       g_state.stage, rc);
+	}
+	return rc;
+}
+
 SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 {
 	sp16_setup_mm_fn_t setup_mm_fn;
@@ -1429,6 +1440,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 #endif
 	int rc;
 
+	g_state.stage = "checking the image and layout";
 	if (g_state.image.bytes < SP16_ZIMAGE_MIN_SIZE) {
 		return -ENOENT;
 	}
@@ -1588,9 +1600,9 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	layout.kernel_image_bytes = sp16_le32(piggy_size);
 	layout.kernel_bss_bytes = zsizes.bss_bytes;
 	layout.text_offset = zsizes.text_offset;
+	g_state.stage = "locking the framebuffer";
 	rc = sp16_fb0_lock(&fb);
 	if (rc) {
-		printk(KERN_ERR "kexec_ram: refused, framebuffer unavailable (%d)\n", rc);
 		return rc;
 	}
 	fb_smem_start = 0U;
@@ -1602,6 +1614,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		}
 		unlock_fb_info(fb);
 	}
+	g_state.stage = "checking the memory layout";
 	rc = sp16_kexec_validate_layout(&layout);
 	if (rc != 0) {
 		printk(KERN_ERR "kexec_ram: layout rejected (copy=%u kernel=%u+%u)\n",
@@ -1610,6 +1623,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return rc;
 	}
 
+	g_state.stage = "finding kernel symbols";
 	setup_mm_fn = (sp16_setup_mm_fn_t)kallsyms_lookup_name("setup_mm_for_reboot");
 	flush_fn = (sp16_flush_cache_fn_t)kallsyms_lookup_name("v7_flush_kern_cache_all");
 	if (setup_mm_fn == NULL || flush_fn == NULL) {
@@ -1617,12 +1631,14 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return -ENOENT;
 	}
 
+	g_state.stage = "checking the trampoline size";
 	tramp_size = (unsigned long)sp16_kexec_trampoline_end -
 		     (unsigned long)sp16_kexec_trampoline_start;
 	if (tramp_size == 0UL || tramp_size > PAGE_SIZE) {
 		return -EINVAL;
 	}
 
+	g_state.stage = "building the command line";
 	/* Do not retain a derived address across a failed handoff. */
 	memcpy(g_state.bootargs, g_state.cmdline, sizeof(g_state.bootargs));
 	if (fb_smem_start && sp16_kexec_append_fb_paddr(g_state.bootargs,
@@ -1631,10 +1647,12 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	}
 
 	if (have_dtb) {
+		g_state.stage = "allocating the DTB copy";
 		dtb_work = vmalloc(dtb_cap);
 		if (dtb_work == NULL) {
 			return -ENOMEM;
 		}
+		g_state.stage = "reading the DTB";
 		if (dtb_from_appended) {
 			rc = sp16_payload_read_bytes(&g_state.image,
 						     (size_t)header_size,
@@ -1653,6 +1671,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			vfree(dtb_work);
 			return rc;
 		}
+		g_state.stage = "patching the DTB";
 		patched_len = dtb_src_len;
 		rc = sp16_fdt_patch_chosen(
 			dtb_work, dtb_cap, &patched_len, g_state.bootargs,
@@ -1664,6 +1683,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			vfree(dtb_work);
 			return rc;
 		}
+		g_state.stage = "storing the patched DTB";
 		rc = sp16_pack_buffer_pages(&patched_dtb, dtb_work, patched_len);
 		vfree(dtb_work);
 		dtb_work = NULL;
@@ -1672,6 +1692,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		}
 	}
 
+	g_state.stage = "moving the image pages";
 	rc = sp16_relocate_payload_conflicts(&g_state.image,
 					     image_dst, total_dst_bytes);
 	if (rc != 0) {
@@ -1679,6 +1700,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return rc;
 	}
 	if (have_dtb) {
+		g_state.stage = "moving the DTB pages";
 		rc = sp16_relocate_payload_conflicts(&patched_dtb,
 						     image_dst, total_dst_bytes);
 		if (rc != 0) {
@@ -1686,6 +1708,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			return rc;
 		}
 	}
+	g_state.stage = "moving the initrd pages";
 	rc = sp16_relocate_payload_conflicts(&g_state.initrd,
 					     image_dst, total_dst_bytes);
 	if (rc != 0) {
@@ -1693,6 +1716,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return rc;
 	}
 
+	g_state.stage = "sizing the chunk list";
 	/* One more chunk clears the word after the zImage. */
 	max_chunks = 1U + g_state.image.num_pages +
 		     (have_dtb ? patched_dtb.num_pages : 0U) +
@@ -1703,17 +1727,20 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 		return -ENOMEM;
 	}
 
+	g_state.stage = "allocating the trampoline page";
 	tramp_page = sp16_alloc_safe_order_pages(0U, image_dst, total_dst_bytes);
 	if (tramp_page == NULL) {
 		sp16_payload_free(&patched_dtb);
 		return -ENOMEM;
 	}
+	g_state.stage = "allocating the arguments page";
 	args_page = sp16_alloc_safe_order_pages(0U, image_dst, total_dst_bytes);
 	if (args_page == NULL) {
 		sp16_free_order_va(tramp_page, 0U);
 		sp16_payload_free(&patched_dtb);
 		return -ENOMEM;
 	}
+	g_state.stage = "allocating the chunk list";
 	chunks_page = sp16_alloc_safe_order_pages(chunks_order,
 						  image_dst, total_dst_bytes);
 	if (chunks_page == NULL) {
@@ -1756,17 +1783,18 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 							 g_state.initrd.bytes);
 	}
 
+	g_state.stage = "locking the framebuffer";
 	rc = sp16_fb0_lock(&fb);
 	if (rc) {
-		printk(KERN_ERR "kexec_ram: refused, framebuffer unavailable (%d)\n", rc);
 		goto release_pages;
 	}
+	g_state.stage = "checking the framebuffer again";
 	rc = sp16_fb0_prepare_and_band0(fb, &layout, fb_smem_start);
 	if (rc) {
-		printk(KERN_ERR "kexec_ram: refused, framebuffer changed (%d)\n", rc);
 		goto release_pages;
 	}
 
+	g_state.stage = "writing the trampoline";
 	memcpy(tramp_virt, (const void *)sp16_kexec_trampoline_start, tramp_size);
 	/* The zero word after the arguments is a chunk source. */
 	memset(args_page, 0, PAGE_SIZE);
@@ -1789,12 +1817,14 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 
 #ifndef SP16_HOST_TEST
 	sp16_map_quiesce_mmio();
+	g_state.stage = "holding the internal flash";
 	rc = sp16_nand_hold();
 	if (rc) {
 		goto release_pages;
 	}
 #endif
 	if (ramoops_probe == 1U) {
+		g_state.stage = "writing the ramoops marker";
 		rc = sp16_write_ramoops_marker(fb_smem_start, (uint32_t)wdt_timeout_sec);
 		if (rc) {
 			goto release_pages;
@@ -1807,8 +1837,10 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 #ifndef SP16_HOST_TEST
 	/* No stock thread may run between this check and the jump. */
 	local_irq_save(irq_flags);
+	g_state.stage = "checking the internal flash again";
 	rc = sp16_nand_quiet();
 	if (!rc) {
+		g_state.stage = "arming the watchdog";
 		rc = sp16_arm_imx2_wdt((uint32_t)wdt_timeout_sec);
 	}
 	if (rc) {
@@ -2305,18 +2337,21 @@ static ssize_t sp16_proc_boot_write(struct file *file,
 	}
 
 	if (!mutex_trylock(&g_state.lock)) {
+		printk(KERN_ERR "kexec_ram: refused, the loader is busy\n");
 		return -EBUSY;
 	}
+	g_state.stage = "checking the boot request";
 	rc = sp16_kexec_validate_boot_trigger(cmd, count,
 					      g_state.image.bytes,
 					      num_online_cpus(),
 					      g_state.booting || g_state.staging_active);
 	if (rc != 0) {
+		sp16_log_refusal(rc);
 		mutex_unlock(&g_state.lock);
 		return rc;
 	}
 
-	rc = sp16_kexec_execute_handoff();
+	rc = sp16_log_refusal(sp16_kexec_execute_handoff());
 	mutex_unlock(&g_state.lock);
 	return (rc != 0) ? rc : (ssize_t)count;
 }
@@ -2460,39 +2495,41 @@ SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 #endif
 	memset(&g_state, 0, sizeof(g_state));
 	mutex_init(&g_state.lock);
+	g_state.stage = "checking the module options";
 
 	rc = sp16_kexec_validate_wdt_timeout((uint32_t)wdt_timeout_sec);
 	if (rc != 0) {
-		return rc;
+		return sp16_log_refusal(rc);
 	}
 	if (ramoops_probe > 1U) {
-		return -EINVAL;
+		return sp16_log_refusal(-EINVAL);
 	}
 
 	rc = sp16_kexec_validate_load_addr((uint32_t)load_addr, 0U);
 	if (rc != 0) {
-		return rc;
+		return sp16_log_refusal(rc);
 	}
 	rc = sp16_validate_atags_addr(atags_addr, (uint32_t)load_addr, 0U);
 	if (rc != 0) {
-		return rc;
+		return sp16_log_refusal(rc);
 	}
 	if (cmdline != NULL && cmdline[0] != '\0') {
 		rc = sp16_kexec_validate_cmdline(cmdline, strlen(cmdline),
 						 g_state.cmdline,
 						 sizeof(g_state.cmdline));
 		if (rc != 0) {
-			return rc;
+			return sp16_log_refusal(rc);
 		}
 	}
 
 	if (image_path != NULL && image_path[0] != '\0') {
-		rc = sp16_load_l1_image(image_path);
+		g_state.stage = "reading the kernel image";
+		rc = sp16_log_refusal(sp16_load_l1_image(image_path));
 		if (rc != 0) {
 			sp16_payload_free(&g_state.image);
 			return rc;
 		}
-		rc = sp16_kexec_execute_handoff();
+		rc = sp16_log_refusal(sp16_kexec_execute_handoff());
 		sp16_payload_free(&g_state.image);
 		return rc;
 	}
