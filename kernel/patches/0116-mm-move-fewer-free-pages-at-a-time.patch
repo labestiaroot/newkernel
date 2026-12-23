@@ -2,8 +2,7 @@ Subject: mm: move fewer free pages at a time in preemptible kernels
 
 A CPU exchanges free pages with the common free lists in batches of 63,
 with interrupts off. A freed page can merge with its neighbour up to ten
-times, so one batch takes up to 20,000 instructions. When a program ends,
-several batches follow each other in one softirq.
+times, so one batch takes up to 20,000 instructions.
 
 Use batches of 15 in preemptible kernels. The lock is taken more often, for
 shorter turns.
