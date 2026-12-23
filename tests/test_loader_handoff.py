@@ -515,16 +515,45 @@ static int pages, heaps;
 /* Only what the handoff itself allocates is counted. */
 static int counting, page_calls, heap_calls;
 
+/*
+ * The loader works out a page's physical address from where it is mapped, so
+ * every page comes from a fixed place. A host heap address could land in the
+ * new kernel's way by chance and add a move.
+ */
+#define VA_OF(phys) ((phys) + SP16_STOCK_PAGE_OFFSET - SP16_STOCK_PHYS_OFFSET)
 /* A page whose physical address lies where the new kernel will be written. */
-#define IN_THE_WAY (0x12000000UL + SP16_STOCK_PAGE_OFFSET - SP16_STOCK_PHYS_OFFSET)
+#define IN_THE_WAY VA_OF(0x12000000UL)
+/* The pages clear of it and of ramoops. None is used twice. */
+#define CLEAR_PAGES VA_OF(0x30000000UL)
+#define CLEAR_COUNT 256UL
+
+static void *map_at(unsigned long at, size_t size)
+{
+    void *p = mmap((void *)at, size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+
+    if (p != (void *)at)
+        exit(3);
+    return p;
+}
+
+static void *clear_pages(unsigned long count)
+{
+    static unsigned long used;
+    static char *arena;
+
+    if (!arena)
+        arena = map_at(CLEAR_PAGES, CLEAR_COUNT * PAGE_SIZE);
+    if (count > CLEAR_COUNT - used)
+        exit(4);
+    used += count;
+    return arena + (used - count) * PAGE_SIZE;
+}
 
 static void *in_the_way(const void *content)
 {
-    void *p = mmap((void *)IN_THE_WAY, PAGE_SIZE, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    void *p = map_at(IN_THE_WAY, PAGE_SIZE);
 
-    if (p != (void *)IN_THE_WAY)
-        exit(3);
     if (content)
         memcpy(p, content, PAGE_SIZE);
     return p;
@@ -559,20 +588,16 @@ unsigned long mock_get_free_pages(unsigned int g, unsigned int o)
         pages++;
         return (unsigned long)in_the_way(NULL);
     }
-    p = aligned_alloc(PAGE_SIZE, (size_t)PAGE_SIZE << o);
-    if (!p)
-        return 0UL;
-    memset(p, 0, (size_t)PAGE_SIZE << o);
+    p = clear_pages(1UL << o);
     pages++;
     return (unsigned long)p;
 }
 
 void mock_free_pages(unsigned long va, unsigned int o)
 {
+    (void)va;
     (void)o;
     pages--;
-    if (va != IN_THE_WAY)
-        free((void *)va);
 }
 
 static void put_le32(uint8_t *p, uint32_t v)
@@ -612,10 +637,7 @@ ssize_t vfs_read(struct file *f, char *b, size_t c, loff_t *p)
 /* A staged page is moved to where it has to be moved away again. */
 static void stage_in_the_way(struct sp16_payload_buf *buf)
 {
-    void *moved = in_the_way(buf->pages[0]);
-
-    free(buf->pages[0]);
-    buf->pages[0] = moved;
+    buf->pages[0] = in_the_way(buf->pages[0]);
 }
 
 static void put_be32(uint8_t *p, uint32_t v)
