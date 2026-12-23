@@ -534,6 +534,7 @@ jobs:
             test_board_hw_pins \
             test_config_dynticks \
             test_config_min \
+            test_djs_peripherals \
             > "$CCACHE_BASEDIR/source-tests.log" 2>&1 || { cat "$CCACHE_BASEDIR/source-tests.log"; exit 1; }
           cat "$CCACHE_BASEDIR/source-tests.log"
           if grep -q '^OK (.*skipped=' "$CCACHE_BASEDIR/source-tests.log"; then
