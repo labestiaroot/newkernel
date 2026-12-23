@@ -1,0 +1,82 @@
+From: sp16 <sp16@localhost>
+Subject: drm/imx/ipuv3: leave the alpha of an overlay alone
+
+The blender has one alpha setting, for the plane in front. Each update of
+a primary plane that isn't in front resets it to "primary plane fully
+transparent", which shows an overlay opaque. An overlay in front sets it
+back in the same commit. Both ask for the registers to be taken over at
+the next frame, so if a frame starts between the two, an overlay with
+alpha of its own is opaque for that frame. The same can happen in the
+commit that hides an overlay, which is only switched off later.
+
+Reset it only while no overlay is involved, before or after the commit.
+Every plane that was shown is part of every commit, so an overlay in
+front sets its alpha itself, and nothing is blended without one.
+
+ipu_dp_set_global_alpha() also writes the plane in front and the kind of
+alpha one after the other. By then the takeover is already requested, by
+the overlay's position, so an overlay that comes to the front can be
+opaque for a frame too. Write both at once.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+@@ -573,6 +573,8 @@ static void ipu_plane_atomic_update(struct drm_plane *plane,
+ 									   plane);
+ 	struct ipu_plane_state *ipu_state = to_ipu_plane_state(new_state);
+ 	struct drm_crtc_state *crtc_state = new_state->crtc->state;
++	struct drm_crtc_state *old_crtc_state =
++		drm_atomic_get_old_crtc_state(state, new_state->crtc);
+ 	struct drm_framebuffer *fb = new_state->fb;
+ 	struct drm_rect *dst = &new_state->dst;
+ 	unsigned long eba, ubo, vbo;
+@@ -593,7 +595,9 @@ static void ipu_plane_atomic_update(struct drm_plane *plane,
+ 			ipu_dp_set_global_alpha(ipu_plane->dp,
+ 						!fb->format->has_alpha, 0xff,
+ 						true);
+-		} else {
++		} else if ((crtc_state->plane_mask | old_crtc_state->plane_mask) ==
++			   drm_plane_mask(plane)) {
++			/* An overlay sets its own alpha, and is still on here when it goes. */
+ 			ipu_dp_set_global_alpha(ipu_plane->dp, true, 0, true);
+ 		}
+ 		break;
+diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
+--- a/drivers/gpu/ipu-v3/ipu-dp.c
++++ b/drivers/gpu/ipu-v3/ipu-dp.c
+@@ -87,25 +87,21 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable,
+ 
+ 	mutex_lock(&priv->mutex);
+ 
+-	reg = readl(flow->base + DP_COM_CONF);
+-	if (bg_chan)
+-		reg &= ~DP_COM_CONF_GWSEL;
+-	else
+-		reg |= DP_COM_CONF_GWSEL;
+-	writel(reg, flow->base + DP_COM_CONF);
+-
+ 	if (enable) {
+ 		reg = readl(flow->base + DP_GRAPH_WIND_CTRL) & 0x00FFFFFFL;
+ 		writel(reg | ((u32) alpha << 24),
+ 			     flow->base + DP_GRAPH_WIND_CTRL);
+-
+-		reg = readl(flow->base + DP_COM_CONF);
+-		writel(reg | DP_COM_CONF_GWAM, flow->base + DP_COM_CONF);
+-	} else {
+-		reg = readl(flow->base + DP_COM_CONF);
+-		writel(reg & ~DP_COM_CONF_GWAM, flow->base + DP_COM_CONF);
+ 	}
+ 
++	/* In one write, because the next frame may already take it over. */
++	reg = readl(flow->base + DP_COM_CONF);
++	reg &= ~(DP_COM_CONF_GWSEL | DP_COM_CONF_GWAM);
++	if (!bg_chan)
++		reg |= DP_COM_CONF_GWSEL;
++	if (enable)
++		reg |= DP_COM_CONF_GWAM;
++	writel(reg, flow->base + DP_COM_CONF);
++
+ 	ipu_srm_dp_update(priv->ipu, true);
+ 
+ 	mutex_unlock(&priv->mutex);
