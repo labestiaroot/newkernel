@@ -1,9 +1,9 @@
 Subject: mm: let other threads run while a CPU gives back its free pages
 
-Memory compaction first empties two caches of its CPU: the batches of pages on
-their way to the LRU lists, and the free pages. It holds the lock of the first
-cache for both, so no other thread runs on this CPU until hundreds of free pages
-are back on the common lists.
+When memory compaction has moved the pages out of a part of memory, it empties
+two caches of its CPU: the batches of pages on their way to the LRU lists, and
+the free pages. It holds the lock of the first cache for both, so no other thread
+runs on this CPU until hundreds of free pages are back on the common lists.
 
 The free pages have a lock of their own, and drain_pages_zone() releases it after
 each batch. Drop the first lock before. The thread still must not move to another
