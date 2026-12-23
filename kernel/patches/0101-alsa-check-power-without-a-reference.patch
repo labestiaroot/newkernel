@@ -1,0 +1,30 @@
+Subject: ALSA: core: check a powered card without taking a reference
+
+snd_power_wait() takes a power reference and drops it before it returns, so
+nothing the caller does is covered by it. Each call still costs two atomic
+updates of a line that all streams of the card share and, when it drops the
+last reference, a wake_up() with its lock although nobody sleeps. Every PCM
+ioctl from user space on a connected stream makes this call.
+
+Return at once when the card is powered up and not going away. A card that
+sleeps, resumes or shuts down takes the old path. Control reads and writes
+still take a reference with snd_power_ref_and_wait() and hold it.
+
+---
+--- a/sound/core/init.c
++++ b/sound/core/init.c
+@@ -1184,6 +1184,14 @@
+ int snd_power_wait(struct snd_card *card)
+ {
+ 	int ret;
++
++	/*
++	 * A reference would be gone again before the caller goes on, so it
++	 * protects nothing here. PCM ioctls come this way.
++	 */
++	if (snd_power_get_state(card) == SNDRV_CTL_POWER_D0 &&
++	    !READ_ONCE(card->shutdown))
++		return 0;
+ 
+ 	ret = snd_power_ref_and_wait(card);
+ 	if (!ret)
