@@ -94,15 +94,25 @@
 0058-asoc-imx-sp16-add-djs1000-card.patch
 0103-alsa-pcm-skip-position-queries-between-periods.patch
 
+# USB storage
+0109-usb-core-unmap-storage-reads-in-the-waiting-task.patch
+
 # Files
 0105-xarray-take-shorter-turns-with-interrupts-off.patch
+
+# Address translation
+0115-arm-tlb-flush-large-ranges-at-once.patch
 
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
 0107-net-fec-sync-only-what-the-controller-can-write.patch
+
+# Console
+0117-printk-allow-ttynull-to-be-the-default-console.patch
 
 # Scheduler
 0104-sched-rest-the-fair-server-without-an-rt-limit.patch
 
 # Memory
 0108-mm-keep-locked-pages-in-place-in-preemptible-kernels.patch
+0116-mm-move-fewer-free-pages-at-a-time.patch
