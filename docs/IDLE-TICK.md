@@ -22,6 +22,28 @@ the tick:
 setting is unrelated to `nohz=off`, which keeps the tick on every CPU all the
 time.
 
+## Measured in QEMU
+
+One kernel image, the audio CPU, a synthetic five-stream 64-frame period:
+
+| | `1` | `2` |
+| :--- | ---: | ---: |
+| Periods in which the tick was stopped and restarted | 12 to 29 % | none in 1,200 |
+| Kernel instructions per period | 27,567 | 27,163 |
+| Kernel code lines (32 bytes) per period | 1,296 | 1,309 |
+| Kernel data lines per period | 651 | 675 |
+| Median wake latency, normal speed, 14 runs | 20.6 us | 17.9 us |
+| p99 wake latency, same runs | 24.6 us | 27.4 us |
+
+The first four rows are means of three runs of 400 periods at half speed, where
+a period sees twice its usual share of ticks. The setting works as intended, but
+**it saves no cache lines**, and the p99 does not improve. Latencies are virtual
+time, not SP-16 time.
+
+`CONFIG_HZ_100` instead of `CONFIG_HZ_250` did more in the same test: 1,133 code
+lines and 620 data lines, against 1,333 and 667 for the same kernel at 250. It
+also makes ordinary timeouts coarser, 10 ms instead of 4 ms.
+
 ## Compare on one boot
 
 The value can change while audio runs:
