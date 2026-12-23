@@ -307,6 +307,11 @@ static void ipu_dc_disable(struct ipu_soc *i) { controller = false; }
 static void ipu_di_enable(struct ipu_di *di) { CHECK(controller); screen = true; }
 static void ipu_di_disable(struct ipu_di *di) { screen = false; }
 
+/* The report of a late memory has its own test, ipu-screen-data.py */
+struct delayed_work { int unused; };
+#define ipu_late_start(crtc) CHECK((crtc) && screen)
+#define ipu_late_stop(crtc) CHECK((crtc) && screen)
+
 /* The end-of-frame interrupt: a status bit that every frame sets, and Linux's handling of it */
 #define IPU_CM_REG(offset) (offset)
 #define IPU_NUM_IRQS 480
