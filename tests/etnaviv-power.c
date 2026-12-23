@@ -16,7 +16,7 @@
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
-typedef uint64_t u64;
+typedef unsigned long long u64;	/* as in the kernel, on every machine */
 typedef int32_t s32;
 typedef u64 ktime_t;
 typedef int irqreturn_t;
@@ -526,12 +526,14 @@ static bool fence_after(u32 a, u32 b) { return (s32)(a - b) > 0; }
 static struct dma_fence *etnaviv_gpu_fence_alloc(struct etnaviv_gpu *g)
 {
 	static struct dma_fence fences[64];
+	struct dma_fence *fence;
 
 	lockdep_assert_held(&g->lock);
 	if (fence_fails)
 		return NULL;
-	fences[++g->next_fence % ARRAY_SIZE(fences)].seqno = g->next_fence;
-	return &fences[g->next_fence % ARRAY_SIZE(fences)];
+	fence = &fences[++g->next_fence % ARRAY_SIZE(fences)];
+	fence->seqno = g->next_fence;
+	return fence;
 }
 
 static void job_done(struct etnaviv_gem_submit *submit)
@@ -941,6 +943,21 @@ static void enter(int self)
 		swapcontext(&contexts[self], &main_context);
 }
 
+/* On its own: getcontext() makes compilers wary of every variable beside it. */
+static void start(int thread)
+{
+	ucontext_t *context = &contexts[thread];
+
+	if (getcontext(context))
+		FAIL("no thread %d", thread);
+	context->uc_stack.ss_sp = stacks[thread];
+	context->uc_stack.ss_size = sizeof(stacks[thread]);
+	context->uc_link = NULL;
+	makecontext(context, (void (*)(void))enter, 1, thread);
+	alive[thread] = true;
+	wake[thread] = 0;
+}
+
 static void test_threads(unsigned int runs, bool idle)
 {
 	unsigned int run, sleeps = 0, rests = 0;
@@ -955,15 +972,8 @@ static void test_threads(unsigned int runs, bool idle)
 		nr_submits = 0;
 		jobs_wanted = 40;
 		threaded = true;
-		for (i = 0; i < THREADS; i++) {
-			getcontext(&contexts[i]);
-			contexts[i].uc_stack.ss_sp = stacks[i];
-			contexts[i].uc_stack.ss_size = sizeof(stacks[i]);
-			contexts[i].uc_link = NULL;
-			makecontext(&contexts[i], (void (*)(void))enter, 1, i);
-			alive[i] = true;
-			wake[i] = 0;
-		}
+		for (i = 0; i < THREADS; i++)
+			start(i);
 		deadline = 1000000000ull;
 		while (alive[WORKER] || alive[KILLER] || alive[THERMAL] || alive[DEBUG] ||
 		       status != SUSPENDED || dev.usage) {

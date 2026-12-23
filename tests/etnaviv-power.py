@@ -77,7 +77,8 @@ def main():
             piece(driver / "etnaviv_sched.c", "static void etnaviv_sched_free_job("))
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                         "-Wno-unused-function", "-Wno-sign-compare", "-Wno-missing-field-initializers",
-                        "-Wno-deprecated-declarations", f"-DIDLE_CLOCK={int(idle_clock)}",
+                        "-Wno-deprecated-declarations", "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                        f"-DIDLE_CLOCK={int(idle_clock)}",
                         "-I", root, "-I", driver, Path(__file__).resolve().with_suffix(".c"), "-o", "check"],
                        cwd=root, check=True)
         for case in args.case or CASES:
