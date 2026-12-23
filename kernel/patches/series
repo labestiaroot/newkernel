@@ -87,6 +87,8 @@
 0092-drm-imx-ldb-keep-boot-display.patch
 0164-drm-imx-ipuv3-take-one-interrupt-per-picture.patch
 0165-drm-imx-ipuv3-don-t-report-a-new-picture-for-an-old-frame.patch
+0134-gpu-ipu-v3-give-a-single-output-the-whole-fifo.patch
+0135-drm-imx-ipuv3-tell-when-memory-is-too-slow.patch
 0120-drm-etnaviv-give-events-back-when-power-up-fails.patch
 0121-drm-etnaviv-cool-only-an-awake-gpu.patch
 0122-drm-etnaviv-hold-module-clocks-while-scaling.patch

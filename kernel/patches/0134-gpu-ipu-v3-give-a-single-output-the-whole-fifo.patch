@@ -1,0 +1,80 @@
+From: sp16 <sp16@localhost>
+Subject: gpu: ipu-v3: give a single output the whole display FIFO
+
+The display FIFO holds 2048 pixels. Two planes of the first output and the
+plane of the second one get 512 each, and the rest stays unused. At the
+33 MHz of the SP-16's panel, 512 pixels last 15.5 us. If memory answers
+later than that, the picture shifts or tears.
+
+A board with one output has no use for the share of the second. Give the
+two planes of the first output 1024 pixels each, 31 us, until a second
+output is set up. The stock kernel offers the same split with dmfc=3, an
+option that the SP-16 does not start it with.
+
+The size of a burst does not change, nor what the memory has to deliver
+over a frame.
+
+The outputs are set up one after the other, before either is used, so the
+FIFO is never shared out while it is in use.
+
+---
+diff --git a/drivers/gpu/ipu-v3/ipu-dmfc.c b/drivers/gpu/ipu-v3/ipu-dmfc.c
+--- a/drivers/gpu/ipu-v3/ipu-dmfc.c
++++ b/drivers/gpu/ipu-v3/ipu-dmfc.c
+@@ -152,11 +152,39 @@
+ }
+ EXPORT_SYMBOL_GPL(ipu_dmfc_config_wait4eot);
+ 
++/*
++ * Share out the FIFO, 8 slots of 256 pixels. The two planes of the first
++ * output get four each, or two each if a second output needs its share.
++ */
++static void ipu_dmfc_share_out(struct ipu_dmfc_priv *priv, bool second_output)
++{
++	int i;
++
++	for (i = 0; i < DMFC_NUM_CHANNELS; i++) {
++		switch (dmfcdata[i].ipu_channel) {
++		case IPUV3_CHANNEL_MEM_BG_SYNC:
++		case IPUV3_CHANNEL_MEM_FG_SYNC:
++			priv->channels[i].slots = second_output ? 2 : 4;
++			break;
++		case IPUV3_CHANNEL_MEM_DC_SYNC:
++			priv->channels[i].slots = second_output ? 2 : 0;
++			break;
++		}
++	}
++
++	writel(second_output ? 0x00000050 : 0x00000000, priv->base + DMFC_WR_CHAN);
++	writel(second_output ? 0x00005654 : 0x00004c48, priv->base + DMFC_DP_CHAN);
++}
++
+ struct dmfc_channel *ipu_dmfc_get(struct ipu_soc *ipu, int ipu_channel)
+ {
+ 	struct ipu_dmfc_priv *priv = ipu->dmfc_priv;
+ 	int i;
+ 
++	/* The outputs are set up one after the other, before either is used. */
++	if (ipu_channel == IPUV3_CHANNEL_MEM_DC_SYNC)
++		ipu_dmfc_share_out(priv, true);
++
+ 	for (i = 0; i < DMFC_NUM_CHANNELS; i++)
+ 		if (dmfcdata[i].ipu_channel == ipu_channel)
+ 			return &priv->channels[i];
+@@ -193,15 +221,9 @@
+ 		priv->channels[i].priv = priv;
+ 		priv->channels[i].ipu = ipu;
+ 		priv->channels[i].data = &dmfcdata[i];
+-
+-		if (dmfcdata[i].ipu_channel == IPUV3_CHANNEL_MEM_BG_SYNC ||
+-		    dmfcdata[i].ipu_channel == IPUV3_CHANNEL_MEM_FG_SYNC ||
+-		    dmfcdata[i].ipu_channel == IPUV3_CHANNEL_MEM_DC_SYNC)
+-			priv->channels[i].slots = 2;
+ 	}
+ 
+-	writel(0x00000050, priv->base + DMFC_WR_CHAN);
+-	writel(0x00005654, priv->base + DMFC_DP_CHAN);
++	ipu_dmfc_share_out(priv, false);
+ 	writel(0x202020f6, priv->base + DMFC_WR_CHAN_DEF);
+ 	writel(0x2020f6f6, priv->base + DMFC_DP_CHAN_DEF);
+ 	writel(0x00000003, priv->base + DMFC_GENERAL1);
