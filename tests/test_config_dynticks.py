@@ -111,6 +111,8 @@ class TestNoFullDynticks(unittest.TestCase):
         self.assertEqual(cfg.get("CONFIG_ARCH_FORCE_MAX_ORDER"), "10")
         # the page allocator keeps interrupts off for one batch: never scale it up
         self.assertEqual(cfg.get("CONFIG_PCP_BATCH_SCALE_MAX"), "0")
+        # kernel messages go to dmesg and pstore only, unless a console is named
+        self.assertEqual(cfg.get("CONFIG_NULL_TTY_DEFAULT_CONSOLE"), "y")
 
 
 if __name__ == "__main__":
