@@ -96,7 +96,7 @@
 0107-net-fec-sync-only-what-the-controller-can-write.patch
 
 # Console
-0117-tty-ttynull-default-console.patch
+0117-printk-allow-ttynull-to-be-the-default-console.patch
 
 # Scheduler
 0104-sched-rest-the-fair-server-without-an-rt-limit.patch
