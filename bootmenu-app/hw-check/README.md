@@ -18,9 +18,11 @@ start it with `launch-kernel.sh --app hw-check`.
 
 ## What it checks
 
-`run.sh` first records the system, the network and a write test on the volume.
-It then offers a USB MIDI device on USB-B for 15 seconds. `hw-check` follows
-with the parts that need a person:
+Leave USB-B unplugged when you start the app from the stock software. The last
+page says when to connect it.
+
+`run.sh` first records the system and a write test on the volume. `hw-check`
+follows with the parts that need a person:
 
 | Step | DJS-1000 | SP-16 |
 | --- | --- | --- |
@@ -34,11 +36,18 @@ with the parts that need a person:
 
 On the DJS-1000, the first pad answers yes and the second one answers no. A
 question without an answer times out and is recorded as such. The outputs stay
-muted except during the tones. Turn the speakers down first.
+muted except during the tones and the input test. Those only run after a muted
+run at the right rate without dropouts, and stop at the first tone that is not
+clean. Keep headphones and speakers disconnected until the screen asks for them.
+
+At the end, `run.sh` tests the network and offers a USB MIDI device on USB-B
+for up to 30 seconds. Then the unit restarts by itself. Do not cut the power
+before that, because the report is still being written.
 
 ## Reports
 
-Each run makes a new `data/hw-check/report-N` folder:
+Each run makes a new `data/hw-check/report-N` folder. The last page shows its
+name:
 
 | File | Content |
 | --- | --- |

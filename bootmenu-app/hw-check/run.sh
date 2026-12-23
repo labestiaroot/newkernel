@@ -61,7 +61,8 @@ stick_speed() {
     rm -f "$OUT/speed.tmp"
 }
 
-# A MIDI device on USB-B. It is removed again after the wait.
+# A MIDI device on USB-B. It is removed again after the wait. This runs last,
+# because nothing may be connected there while the stock system hands over.
 usb_b() {
     udc=$(ls "$SYS/class/udc" 2>/dev/null | head -n 1)
     [ -n "$udc" ] || { echo "no USB device controller"; return; }
@@ -76,7 +77,7 @@ usb_b() {
     ln -s "$g/functions/midi.usb0" "$g/configs/c.1/"
     if echo "$udc" > "$g/UDC"; then
         s=0
-        while [ "$s" -lt 15 ] && [ "$(cat "$SYS/class/udc/$udc/state")" != configured ]; do
+        while [ "$s" -lt 30 ] && [ "$(cat "$SYS/class/udc/$udc/state")" != configured ]; do
             sleep 1
             s=$((s + 1))
         done
@@ -105,9 +106,7 @@ usb_b() {
 sync
 dmesg | mask > "$OUT/dmesg-start.txt"
 sync
-section "network" network > "$OUT/network.txt"
-sync
-{ section "stick write" stick_speed; section "usb-b" usb_b; } > "$OUT/usb.txt" 2>&1
+section "stick write" stick_speed > "$OUT/usb.txt" 2>&1
 sync
 
 # The DIN port is the raw MIDI card made by the serial driver.
@@ -121,6 +120,10 @@ done
 "$APP/hw-check" "$BOOTMENU_UNIT" "$OUT/report.txt" "$midi"
 rc=$?
 echo "hw-check ended with $rc" >> "$OUT/report.txt"
+sync
+# Init starts apps before the network is up, so this waits until the end.
+section "network" network > "$OUT/network.txt"
+section "usb-b" usb_b >> "$OUT/usb.txt" 2>&1
 dmesg | mask > "$OUT/dmesg-end.txt"
 section "interrupts" cat "$PROC/interrupts" > "$OUT/interrupts-end.txt"
 sync

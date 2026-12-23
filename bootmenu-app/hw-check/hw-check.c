@@ -720,6 +720,12 @@ static void audio_run(struct audio *a, const char *name)
 		       a->realtime ? "" : ", not realtime");
 }
 
+/* Tones only follow a run at the right rate and without a dropout. */
+static int audio_good(const struct audio *a)
+{
+	return !a->error && a->xruns == 0 && fabs(a->rate / RATE - 1) <= 0.01;
+}
+
 static double decibels(double level)
 {
 	return level > 0 ? 20 * log10(level) : -144;
@@ -758,16 +764,18 @@ static void check_audio(int with_tones)
 	audio_run(&a, "rate, muted");
 	if (a.error)
 		goto out;
-	if (fabs(a.rate / RATE - 1) > 0.01)
-		result("audio: wrong rate, tones will be off by x%.2f", a.rate / RATE);
-
 	if (!with_tones)
 		goto stability;
+	if (!audio_good(&a)) {
+		result("audio: the muted run was not clean, so no tones");
+		goto stability;
+	}
 
 	title("AUDIO TONES");
-	show("TURN THE VOLUME DOWN on phones, speakers.");
-	show("Quiet tones start in 10 seconds.");
-	pause_ms(10000);
+	show("Turn the volume down, then connect");
+	show("headphones and speakers.");
+	show("Quiet tones start in 20 seconds.");
+	pause_ms(20000);
 	a.seconds = 3;
 	for (i = 0; i < ARRAY_LEN(tones); i++) {
 		title(tones[i].what);
@@ -778,6 +786,10 @@ static void check_audio(int with_tones)
 		panel_unmute(1);
 		audio_run(&a, tones[i].what);
 		panel_unmute(0);
+		if (!audio_good(&a)) {
+			result("audio: that tone was not clean, so no more sound");
+			goto stability;
+		}
 		snprintf(question, sizeof(question), "Heard it, only %s?", tones[i].what);
 		ask(question);
 	}
@@ -850,6 +862,7 @@ static void check_midi(const char *path)
 int main(int argc, char **argv)
 {
 	pthread_t thread;
+	char *name;
 	int with_panel;
 
 	if (argc != 4) {
@@ -883,10 +896,16 @@ int main(int argc, char **argv)
 	check_strip();
 	check_audio(with_panel);
 	check_midi(argv[3]);
-	title("DONE");
-	show("The results are on the stick.");
-	show("The unit now restarts to stock.");
-	pause_ms(5000);
+	/* run.sh tests the network and USB-B while this page stays up. */
+	name = strrchr(argv[2], '/');
+	if (name)
+		*name = '\0';
+	name = strrchr(argv[2], '/');
+	title("LAST CHECKS");
+	show("Connect a computer to USB-B now.");
+	show("The unit restarts in about a minute.");
+	show("Do not cut the power before that.");
+	show("Results: %s", name ? name + 1 : argv[2]);
 	if (with_panel) {
 		lamps_all(0, 0, 0);
 		pthread_mutex_lock(&panel.lock);
