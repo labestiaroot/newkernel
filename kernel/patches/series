@@ -76,14 +76,14 @@
 0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
 0090-gpu-ipu-v3-keep-boot-display-until-released.patch
-0091-clk-imx6q-keep-boot-display-clocks.patch
-0092-drm-imx-ldb-keep-boot-display.patch
 0110-drm-imx-ipuv3-count-each-frame-once.patch
 0111-drm-imx-ipuv3-show-the-alpha-of-the-new-picture.patch
 0112-drm-imx-ipuv3-keep-the-colour-encoding-of-each-plane.patch
 0113-gpu-ipu-v3-set-up-every-format-on-offer.patch
 0114-drm-imx-ipuv3-leave-the-alpha-of-an-overlay-alone.patch
 0125-gpu-ipu-v3-drop-old-interrupts-at-switch-on.patch
+0091-clk-imx6q-keep-boot-display-clocks.patch
+0092-drm-imx-ldb-keep-boot-display.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
