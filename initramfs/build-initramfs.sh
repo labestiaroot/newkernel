@@ -140,7 +140,7 @@ if [ -n "$SP16_ARM_BUSYBOX" ]; then
     verify_arm32_binary "$SP16_ARM_BUSYBOX" "SP16_ARM_BUSYBOX"
     cp "$SP16_ARM_BUSYBOX" "$ROOTFS_DIR/bin/busybox"
     chmod 0755 "$ROOTFS_DIR/bin/busybox"
-    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir sync \
+    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir rmdir sync \
         umount mv rm ln grep tr cut head tail wc tee date uptime printf \
         kill ps setsid readlink dirname basename touch sort uniq stat df \
         free top env test expr seq timeout vi less hexdump sha256sum md5sum \
@@ -184,7 +184,7 @@ mkdir -p "$ROOTFS_DIR/mnt"
 # build id: the init scripts' content hash (printed at start, to tell images apart)
 cat "$SCRIPT_DIR/init" "$SCRIPT_DIR/sp16-app-init.sh" "$SCRIPT_DIR/sp16-bootlib.sh" \
     "$SCRIPT_DIR/sp16-udhcpc.sh" "$SCRIPT_DIR/sp16-status.cgi" "$SCRIPT_DIR/stage3_init.c" \
-    "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" "$SCRIPT_DIR/splash/sp16-splash.c" \
+    "$SCRIPT_DIR/djs_panel.h" "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" "$SCRIPT_DIR/splash/sp16-splash.c" \
     | sha256sum | cut -c1-12 > "$ROOTFS_DIR/etc/sp16-build-id"
 
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOTFS_DIR/etc/passwd"
