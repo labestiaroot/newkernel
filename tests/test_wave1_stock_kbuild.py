@@ -157,8 +157,15 @@ def build_synthetic_ko(
     e_flags: int = EF_ARM_EABI_VER5,
     reloc_type: int = R_ARM_ABS32,
     exported_crcs: list[tuple[str, int]] | None = None,
+    code_reloc_types: tuple[int, ...] = (),
+    code_section_flags: int = 0x6,
+    undefined: tuple[tuple[str, int], ...] = (),
 ) -> bytes:
-    """Build a minimal valid ELF32-ARM ET_REL .ko module for ABI tests."""
+    """Build a minimal valid ELF32-ARM ET_REL .ko module for ABI tests.
+
+    ``code_reloc_types`` adds a section with these relocations, and ``undefined``
+    adds undefined symbols as ``(name, binding)`` (1 is global, 2 is weak).
+    """
     if versions is None:
         versions = [
             ("module_layout", 0x39B98A92),
@@ -191,6 +198,9 @@ def build_synthetic_ko(
         symtab_parts.append(
             struct.pack("<IIIBBH", crc_sym_off, exp_crc, 0, 0x10, 0, 0xFFF1)
         )
+    for undef_name, binding in undefined:
+        symtab_parts.append(struct.pack("<IIIBBH", len(strtab_buf), 0, 0, binding << 4, 0, 0))
+        strtab_buf.extend(undef_name.encode("ascii") + b"\x00")
     strtab_data = bytes(strtab_buf)
     symtab_data = b"".join(symtab_parts)
 
@@ -218,6 +228,14 @@ def build_synthetic_ko(
         (".symtab", 2, 0, symtab_data, 4, 1, 4, 16),
         (".rel.gnu.linkonce.this_module", 9, 0, rel_data, 5, 3, 4, 8),
     ]
+    if code_reloc_types:
+        code_rel = b"".join(
+            struct.pack("<II", 4 * i, (1 << 8) | rtype) for i, rtype in enumerate(code_reloc_types)
+        )
+        section_defs += [
+            (".text", 1, code_section_flags, b"\x00" * 4 * len(code_reloc_types), 0, 0, 4, 0),
+            (".rel.text", 9, 0, code_rel, 5, 7, 4, 8),
+        ]
 
     shstr_buf = bytearray(b"\x00")
     sh_name_offsets: dict[str, int] = {"": 0}
@@ -492,6 +510,41 @@ class TestWave1ExtractorAndAbiFuzzing(unittest.TestCase):
                 msg=abi_proc.stdout + abi_proc.stderr,
             )
             self.assertIn("ABI OK", abi_proc.stdout)
+
+    def test_check_abi_rejects_code_the_stock_kernel_cannot_link(self) -> None:
+        """insmod on 3.0.101 refuses position-independent code; --check-abi must too."""
+        symvers_content = (
+            "0x39b98a92\tmodule_layout\tvmlinux\tEXPORT_SYMBOL\n"
+            "0x27e1a049\tprintk\tvmlinux\tEXPORT_SYMBOL\n"
+        )
+        stock = (0, 1, 2, 28, 29, 40, 42, 43, 44)
+        cases = [
+            ("stock_types", {"code_reloc_types": stock}, None),
+            ("kernel_symbol", {"undefined": (("printk", 1),)}, None),
+            ("weak_symbol", {"undefined": (("__optional", 2),)}, None),
+            ("debug_section", {"code_reloc_types": (3,), "code_section_flags": 0}, None),
+            ("rel32", {"code_reloc_types": (*stock, 3)}, "relocation type 3 (1 times)"),
+            ("base_prel", {"code_reloc_types": (25, 25)}, "relocation type 25 (2 times)"),
+            ("got_brel", {"code_reloc_types": (26,)}, "relocation type 26 (1 times)"),
+            ("got_symbol", {"undefined": (("_GLOBAL_OFFSET_TABLE_", 1),)}, "'_GLOBAL_OFFSET_TABLE_'"),
+            ("unknown_symbol", {"undefined": (("printk", 1), ("no_such", 1))}, "'no_such'"),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sandbox = Path(tmpdir)
+            symvers_path = sandbox / "Module.symvers"
+            symvers_path.write_text(symvers_content, encoding="utf-8")
+            for name, options, message in cases:
+                with self.subTest(case=name):
+                    ko_path = sandbox / f"{name}.ko"
+                    ko_path.write_bytes(build_synthetic_ko(**options))
+                    before = snapshot_tree(sandbox)
+                    proc = run_extractor("--check-abi", str(ko_path), "--symvers", str(symvers_path))
+                    self.assertEqual(snapshot_tree(sandbox), before)
+                    if message is None:
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                    else:
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(message, proc.stderr)
 
     def test_check_abi_rejects_corrupt_crc_size_vermagic_and_preserves_disk(self) -> None:
         symvers_content = (
