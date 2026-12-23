@@ -189,8 +189,8 @@ int main(void)
 			}
 			break;
 		case 5:
-			/* A CPU leaves with its server stopped, as set_rq_offline() does, or comes back. */
-			if (rq->online && rq->fair_server.dl_server_active) {
+			/* A CPU leaves and stops its server without asking, as sched_cpu_dying() does, or comes back. */
+			if (rq->online) {
 				rq->locked = rq->clock_new = true;
 				dl_server_stop(&rq->fair_server);
 				rq->locked = false;
