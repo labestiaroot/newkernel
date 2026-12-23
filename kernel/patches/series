@@ -88,6 +88,9 @@
 0058-asoc-imx-sp16-add-djs1000-card.patch
 0103-alsa-pcm-skip-position-queries-between-periods.patch
 
+# USB storage
+0109-usb-core-unmap-storage-reads-in-the-waiting-task.patch
+
 # Files
 0105-xarray-take-shorter-turns-with-interrupts-off.patch
 
