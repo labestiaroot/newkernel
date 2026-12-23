@@ -1,10 +1,11 @@
 """Time source of the SP-16 kernel: the Cortex-A9 global timer, not the GPT.
 
-Both checks run real tools on the patched 6.12.120 source that kernel/build.sh
+The checks run real tools on the patched 6.12.120 source that kernel/build.sh
 leaves in SP16_WORK_DIR, and skip without it:
 - the kernel's own Kconfig resolves defconfig + sp16.config, alone and with the
   options under which the counter would stop or change rate;
-- cpp + dtc compile the board tree, and fdtget reads the result back.
+- cpp + dtc compile the board tree, and fdtget reads the result back;
+- the C compiler builds the driver's start code against a model of the counter.
 """
 from __future__ import annotations
 
@@ -89,6 +90,33 @@ class TestClockSourceTree(unittest.TestCase):
             # Same clock as the local timers: both count at the peripheral clock.
             self.assertEqual(cells(gt, "clocks"), cells(twd, "clocks"))
             self.assertEqual(cells(gt, "interrupt-parent"), cells(twd, "interrupt-parent"))
+
+
+def cut(source: str, start: str, end: str) -> str:
+    """One definition of the driver, unchanged, with its line numbers."""
+    at = source.index(start)
+    return f'#line {source.count(chr(10), 0, at) + 1}\n{source[at:source.index(end, at) + len(end)]}\n'
+
+
+class TestClockSourceFallback(unittest.TestCase):
+    def test_the_other_timer_stays_when_the_counter_cannot_be_used(self) -> None:
+        linux = find_linux_src()
+        if linux is None or shutil.which("cc") is None:
+            self.skipTest("patched 6.12.120 source (SP16_WORK_DIR) or a C compiler not available")
+        assert linux is not None
+        driver = (linux / "drivers" / "clocksource" / "arm_global_timer.c").read_text(encoding="utf-8")
+        kstrtox = (linux / "lib" / "kstrtox.c").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="sp16_clock_") as tmp:
+            box = Path(tmp)
+            (box / "clock-under-test.h").write_text(
+                cut(driver, "#define GT_COUNTER0", "GENMASK(15, 8)\n")
+                + cut(kstrtox, "int kstrtobool(const char *s, bool *res)", "\n}\n")
+                + cut(driver, "static bool gt_wanted", 'early_param("arm_global_timer", gt_param);\n')
+                + cut(driver, "static int __init gt_clocksource_init(void)", "\n}\n"),
+                encoding="utf-8")
+            run(["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-macros", f"-I{box}",
+                 str(REPO_ROOT / "tests" / "clock-fallback.c"), "-o", "check"], box)
+            run(["./check"], box)
 
 
 if __name__ == "__main__":
