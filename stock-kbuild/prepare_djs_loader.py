@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from check_djs_layout import Dimensions, build_paths, layout, loader_limits, read_report, section
+from check_djs_layout import Dimensions, add_tree_argument, build_paths, layout, loader_limits, read_report, section
 from extract_symvers import SymversError, check_module_abi, load_symvers_file, stock_abi
 
 
@@ -82,7 +82,7 @@ def prepare(args):
             raise ValueError("stock text offsets disagree with the loader profile")
     else:
         print("Warning: no captured text offsets. Live verification required.", file=sys.stderr)
-    paths = build_paths(args.build_dir)
+    paths = build_paths(args.build_dir, args.tree)
     image = paths.zimage.read_bytes() + paths.dtb.read_bytes()
     if len(image) > limit("ZIMAGE_MAX_SIZE"):
         raise ValueError("appended image exceeds the module input limit")
@@ -108,6 +108,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("module", "mute-tool", "symvers", "manifest", "build-dir", "report", "output"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    add_tree_argument(parser)
     parser.set_defaults(initrd_bytes=0)
     args = parser.parse_args()
     try:

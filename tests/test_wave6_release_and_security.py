@@ -333,6 +333,49 @@ class TestWave6WorkflowAndContainerPinning(unittest.TestCase):
 class TestWave6ReleaseWorkflowContract(unittest.TestCase):
     """Verify deterministic release bundle, SPDX 2.3 SBOM, attestation, and draft gate."""
 
+    BUNDLE_DRIVER_SH = r'''#!/bin/sh
+set -eu
+cd "$1"
+export PATH="$1/bin:$PATH" GITHUB_WORKSPACE="$1" GITHUB_REPOSITORY=octo/demo LISTING="$1/listing"
+exec bash -eo pipefail step.sh
+'''
+
+    def test_release_bundle_holds_only_the_sp16_image(self) -> None:
+        if not _POSIX.available:
+            self.skipTest("POSIX shell (or WSL on Windows) is required to run the bundle step")
+        steps = _load_workflow(WORKFLOWS_DIR / "release.yml")["jobs"]["release"]["steps"]
+        [step] = [s["run"] for s in steps if "bundle=" in str(s.get("run", ""))]
+        step = step.replace("${{ steps.meta.outputs.version }}", "9.9.9")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = ["LICENSE", "VERSION", "CHANGELOG.md", "bootmenu-app/app.ini",
+                       "bootmenu-app/launch-kernel.sh", "stock-kbuild/upstream-ref.lock.json",
+                       "kernel/upstream-ref.lock.json"]
+            # Everything the build leaves in out/, the DJS files included.
+            built = ["hello_probe.ko", "kexec_ram.ko", "zImage-sp16-dtb", "imx6q-toraiz-sp16.dtb",
+                     "zImage-djs1000-dtb", "imx6q-djs1000.dtb"]
+            for name in sources + [f"out/{n}" for n in built]:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(f"{name}\n".encode())
+            (root / "bin").mkdir()
+            # Stand-ins for the two tools a host may lack. zip records its file list.
+            for name, body in (("zip", 'cat >"$LISTING"\nfor a in "$@"; do\n'
+                                       '    case "$a" in *.zip) cp "$LISTING" "$a" ;; esac\ndone\n'),
+                               ("jq", "echo '{}'\n")):
+                (root / "bin" / name).write_bytes(("#!/bin/sh\n" + body).encode())
+                (root / "bin" / name).chmod(0o755)
+            (root / "step.sh").write_bytes(step.encode())
+            (root / "driver.sh").write_bytes(self.BUNDLE_DRIVER_SH.encode())
+            proc = _POSIX.run(["sh", _POSIX.to_posix(root / "driver.sh"), _POSIX.to_posix(root)])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            listed = {line.removeprefix("./apps/live-kernel/")
+                      for line in (root / "listing").read_text().splitlines()}
+        self.assertEqual(listed, {
+            "LICENSE", "VERSION", "CHANGELOG.md", "app.ini", "launch-kernel.sh", "SHA256SUMS.txt",
+            "locks/stock-kbuild.upstream-ref.lock.json", "locks/kernel.upstream-ref.lock.json",
+            "hello_probe.ko", "kexec_ram.ko", "zImage-sp16-dtb", "imx6q-toraiz-sp16.dtb",
+        })
+
     def test_release_workflow_stages_bundle_sbom_provenance_and_draft(self) -> None:
         # --- release.yml structured assertions ---
         rel_path = WORKFLOWS_DIR / "release.yml"
@@ -879,6 +922,9 @@ export CACHE_DIR="$SANDBOX/work/cache"
 export OUT_DIR="$SANDBOX/out"
 export SKIP_INITRAMFS=1
 export SP16_SDMA_FW=none
+if [ "${3:-}" = "full" ]; then
+    exec /bin/sh "$SANDBOX/kernel/build.sh"
+fi
 exec /bin/sh "$SANDBOX/kernel/build.sh" --dtb-only
 '''
 
@@ -901,11 +947,25 @@ python3 - "$out_dir" "$@" <<'PY'
 from pathlib import Path
 import struct
 import sys
+boards = {"imx6q-toraiz-sp16.dtb": "pioneer,toraiz-sp16", "imx6q-djs1000.dtb": "pioneer,djs1000",
+          "imx6q-djs1000-peripherals.dtb": "pioneer,djs1000"}
 for target in sys.argv[2:]:
     if target.startswith("nxp/imx/") and target.endswith(".dtb"):
         path = Path(sys.argv[1]) / "arch/arm/boot/dts" / target
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(struct.pack(">II", 0xD00DFEED, 40) + bytes(32))
+        # A root node whose only property is the board's compatible.
+        value = boards[path.name].encode() + b"\0"
+        body = struct.pack(">I4xIII", 1, 3, len(value), 0) + value + bytes(-len(value) % 4)
+        body += struct.pack(">II", 2, 9)
+        # The file name in the strings block tells the two DJS trees apart.
+        strings = b"compatible\0" + path.name.encode() + b"\0"
+        header = struct.pack(">10I", 0xD00DFEED, 56 + len(body) + len(strings), 56, 56 + len(body),
+                             40, 17, 16, 0, len(strings), len(body))
+        path.write_bytes(header + bytes(16) + body + strings)
+    elif target == "zImage":
+        path = Path(sys.argv[1]) / "arch/arm/boot/zImage"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes(36) + struct.pack("<III", 0x016F2818, 0, 112) + bytes(64))
 PY
 exit 0
 '''
@@ -986,6 +1046,9 @@ exit 0
                 json.dumps(lock), encoding="utf-8", newline="\n"
             )
 
+            (sandbox / "tools").mkdir()
+            shutil.copy2(TOOLS_DIR / "check-board-image.py", sandbox / "tools")
+
             driver = sandbox / "driver.sh"
             driver.write_text(self.KERNEL_BUILD_DRIVER_SH, encoding="utf-8", newline="\n")
             yield sandbox
@@ -1010,7 +1073,7 @@ exit 0
         self.assertTrue(log_file.is_file(), "kernel/build.sh never invoked make")
         return self._parse_fake_make_log(log_file.read_text(encoding="utf-8"))
 
-    def test_kernel_build_compiles_every_tree_but_exports_only_sp16(self) -> None:
+    def test_kernel_build_compiles_and_exports_every_tree(self) -> None:
         with self._kernel_build_fixture() as sandbox:
             calls = self._run_kernel_build_fixture(sandbox, with_ccache=False)
             targets = {arg for call in calls for arg in call["args"] if arg.endswith(".dtb")}
@@ -1020,7 +1083,36 @@ exit 0
             for source in (sandbox / "kernel/dts").glob("*.dts*"):
                 self.assertEqual((staged / source.name).read_bytes(), source.read_bytes())
             exported = {file.name for file in (sandbox / "out").glob("*.dtb")}
-            self.assertEqual(exported, {"imx6q-toraiz-sp16.dtb"})
+            self.assertEqual(exported, {"imx6q-toraiz-sp16.dtb", "imx6q-djs1000.dtb",
+                                        "imx6q-djs1000-peripherals.dtb"})
+            self.assertEqual(list((sandbox / "out").glob("zImage*")), [])
+
+    def test_kernel_build_appends_each_boards_tree_to_one_zimage(self) -> None:
+        with self._kernel_build_fixture() as sandbox:
+            proc = _POSIX.run(["sh", _POSIX.to_posix(sandbox / "driver.sh"),
+                               _POSIX.to_posix(sandbox), "0", "full"])
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            out = sandbox / "out"
+            kernel = (sandbox / "work/build-kernel-6.12/arch/arm/boot/zImage").read_bytes()
+            for image, dtb in (("zImage-sp16-dtb", "imx6q-toraiz-sp16.dtb"),
+                               ("zImage-djs1000-dtb", "imx6q-djs1000.dtb"),
+                               ("zImage-djs1000-peripherals-dtb", "imx6q-djs1000-peripherals.dtb")):
+                self.assertEqual((out / image).read_bytes(), kernel + (out / dtb).read_bytes(), image)
+            built = sandbox / "work/build-kernel-6.12/arch/arm/boot/dts/nxp/imx"
+            # Each DJS image takes its own tree.
+            diagnostic = (built / "imx6q-djs1000.dtb").read_bytes()
+            peripherals = (built / "imx6q-djs1000-peripherals.dtb").read_bytes()
+            self.assertNotEqual(diagnostic, peripherals)
+            self.assertEqual((out / "imx6q-djs1000.dtb").read_bytes(), diagnostic)
+            self.assertEqual((out / "imx6q-djs1000-peripherals.dtb").read_bytes(), peripherals)
+
+    def test_kernel_build_fails_when_the_image_check_refuses(self) -> None:
+        with self._kernel_build_fixture() as sandbox:
+            tool = sandbox / "tools/check-board-image.py"
+            tool.write_bytes(b"raise SystemExit(1)\n")
+            proc = _POSIX.run(["sh", _POSIX.to_posix(sandbox / "driver.sh"),
+                               _POSIX.to_posix(sandbox), "0", "full"])
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_kernel_build_refuses_a_missing_device_tree_source(self) -> None:
         for name in sorted(path.name for path in (REPO_ROOT / "kernel/dts").glob("*.dts*")):
@@ -1199,6 +1291,12 @@ exit 0
         )
         self._assert_outputs(outputs, stock=False, kernel=True, sanitizers=False)
         self.assertIn("run_kernel_6_12: **true**", summary)
+
+    def test_board_image_checker_pr_runs_the_kernel_job(self) -> None:
+        outputs, _summary, _calls = self._run_path_gates(
+            event="pull_request", pages=[["tools/check-board-image.py"]]
+        )
+        self._assert_outputs(outputs, stock=False, kernel=True, sanitizers=False)
 
     def test_loader_c_pr_runs_stock_and_sanitizers_only(self) -> None:
         outputs, summary, _calls = self._run_path_gates(

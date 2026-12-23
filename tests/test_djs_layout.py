@@ -100,18 +100,32 @@ MINIMAL_DTS = """/dts-v1/;
 """
 
 
-def make_build(root: Path, minimal_dtb: bool = False) -> Path:
-    """Lay out a synthetic build. The minimal tree needs only dtc, not the kernel headers."""
-    boot = root / "arch/arm/boot"
-    dtb = boot / "dts/nxp/imx/imx6q-djs1000.dtb"
-    dtb.parent.mkdir(parents=True)
+TREE_NAMES = {"diagnostic": "imx6q-djs1000", "peripherals": "imx6q-djs1000-peripherals"}
+
+
+def make_tree(root: Path, tree: str = "diagnostic", minimal_dtb: bool = False) -> Path:
+    """Compile one DJS tree into the build. The minimal tree needs only dtc, not the kernel headers."""
+    dtb = root / "arch/arm/boot/dts/nxp/imx" / f"{TREE_NAMES[tree]}.dtb"
+    dtb.parent.mkdir(parents=True, exist_ok=True)
     if minimal_dtb:
+        text = MINIMAL_DTS
+        if tree == "peripherals":
+            for mode in ("peripheral", "host"):
+                usb = f'status = "disabled"; dr_mode = "{mode}";'
+                text = text.replace(usb, usb.replace("disabled", "okay"))
         source = root / "minimal.dts"
-        source.write_text(MINIMAL_DTS, encoding="ascii", newline="\n")
+        source.write_text(text, encoding="ascii", newline="\n")
         subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(dtb), str(source)], check=True)
         source.unlink()
     else:
-        compile_dtb(DTS_PATH.with_name(dtb.with_suffix(".dts").name), dtb)
+        compile_dtb(DTS_PATH.with_name(f"{TREE_NAMES[tree]}.dts"), dtb)
+    return dtb
+
+
+def make_build(root: Path, minimal_dtb: bool = False) -> Path:
+    """Lay out a synthetic build with the diagnostic tree."""
+    boot = root / "arch/arm/boot"
+    dtb = make_tree(root, minimal_dtb=minimal_dtb)
     system_map = root / "System.map"
     system_map.write_bytes(b"c0008000 T _text\nc1408000 B _end\n")
     image = boot / "Image"
@@ -435,6 +449,59 @@ class TestDjsLayout(unittest.TestCase):
                             proc = run_check(CHECK, root, report, mode, str(root))
                             self.assertNotEqual(proc.returncode, 0)
 
+    @unittest.skipUnless(shutil.which("fdtget") and shutil.which("dtc"), "FDT tools not available")
+    def test_each_tree_passes_only_as_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trees = {"diagnostic": make_build(root), "peripherals": make_tree(root, "peripherals")}
+            built = {tree: dtb.read_bytes() for tree, dtb in trees.items()}
+            self.assertNotEqual(len(built["diagnostic"]), len(built["peripherals"]))
+
+            def check(tree: str | None, ok: bool) -> None:
+                chosen = () if tree is None else ("--tree", tree)
+                size = len(built[tree or "diagnostic"])
+                for mode, report in (("--measure-build", None), ("--build-dir", REPORT)):
+                    proc = run_check(CHECK, root, report, mode, str(root), *chosen)
+                    self.assertEqual(proc.returncode == 0, ok, msg=f"{mode} {proc.stdout}{proc.stderr}")
+                    if ok and report is None:
+                        self.assertIn(f"--dtb-bytes {size} ", proc.stdout)
+
+            for tree in (None, "diagnostic", "peripherals"):
+                with self.subTest(tree=tree):
+                    check(tree, True)
+            for tree, other in (("diagnostic", "peripherals"), ("peripherals", "diagnostic")):
+                with self.subTest(wrong_contents=tree):
+                    trees[tree].write_bytes(built[other])
+                    check(tree, False)
+                    trees[tree].write_bytes(built[tree])
+                with self.subTest(not_built=tree):
+                    trees[tree].unlink()
+                    check(tree, False)
+                    check(other, True)
+                    trees[tree].write_bytes(built[tree])
+            unknown = run_check(CHECK, root, None, "--measure-build", str(root), "--tree", "full")
+            self.assertNotEqual(unknown.returncode, 0)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("dtc", "fdtget", "fdtput")),
+                         "FDT tools not available")
+    def test_the_peripherals_tree_needs_both_usb_ports_in_their_roles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_build(root, minimal_dtb=True)
+            dtb = make_tree(root, "peripherals", minimal_dtb=True)
+            original = dtb.read_bytes()
+            args = ("--build-dir", str(root), "--tree", "peripherals")
+            self.assertEqual(run_check(CHECK, root, REPORT, *args).returncode, 0)
+            for address, wrong_role in (("2184000", "host"), ("2184200", "peripheral")):
+                node = f"/soc/bus@2100000/usb@{address}"
+                for prop, value in (("status", "disabled"), ("dr_mode", wrong_role)):
+                    with self.subTest(node=node, prop=prop):
+                        dtb.write_bytes(original)
+                        subprocess.run(["fdtput", "-t", "s", str(dtb), node, prop, value], check=True)
+                        proc = run_check(CHECK, root, REPORT, *args)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(node.rsplit("/", 1)[1], proc.stderr)
+
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("dtc", "fdtget", "fdtput")),
                          "FDT tools not available")
     def test_dtb_cannot_restrict_usable_memory(self) -> None:
@@ -492,12 +559,12 @@ class TestDjsLoaderBundle(unittest.TestCase):
             data = {"board": "djs1000", "vermagic": vermagic.rstrip(), "symbols": symbols}
             manifest.write_bytes(json.dumps(data).encode())
 
-            def check(ok: bool = False) -> str:
+            def check(ok: bool = False, *extra: str) -> str:
                 before = snapshot(root)
                 proc = subprocess.run(
                     [sys.executable, "-B", str(CHECK.with_name("prepare_djs_loader.py")),
                      "--module", str(module), "--mute-tool", str(tool), "--symvers", str(symvers), "--manifest", str(manifest),
-                     "--build-dir", str(build), "--report", str(report), "--output", str(output)],
+                     "--build-dir", str(build), "--report", str(report), "--output", str(output), *extra],
                     cwd=root, capture_output=True, text=True, check=False,
                 )
                 if not ok:
@@ -597,6 +664,28 @@ class TestDjsLoaderBundle(unittest.TestCase):
             self.assertEqual((output / module.name).read_bytes(), module.read_bytes())
             packed = (build / "arch/arm/boot/zImage").read_bytes() + dtb.read_bytes()
             self.assertEqual((output / "zImage-djs1000-dtb").read_bytes(), packed)
+
+            diagnostic = output.rename(root / "diagnostic")
+            tool.chmod(0o755)
+            with self.subTest(tree="peripherals not built"):
+                check(False, "--tree", "peripherals")
+            peripherals = make_tree(build, "peripherals", minimal_dtb=True)
+            good_tree = peripherals.read_bytes()
+            for chosen, target, other in (("peripherals", peripherals, dtb), ("diagnostic", dtb, peripherals)):
+                with self.subTest(wrong_contents=chosen):
+                    original = target.read_bytes()
+                    target.write_bytes(other.read_bytes())
+                    check(False, "--tree", chosen)
+                    target.write_bytes(original)
+            check(True, "--tree", "peripherals")
+            appended = (build / "arch/arm/boot/zImage").read_bytes() + good_tree
+            self.assertNotEqual(appended, packed)
+            self.assertEqual((output / "zImage-djs1000-dtb").read_bytes(), appended)
+            self.assertEqual({p.name for p in output.iterdir()}, {p.name for p in diagnostic.iterdir()})
+            manifest_lines = (output / "SHA256SUMS.txt").read_text().split()
+            self.assertIn(hashlib.sha256(appended).hexdigest(), manifest_lines)
+            output.rename(root / "peripherals")
+            diagnostic.rename(output)
             abi = (output / "loader.abi").read_text().splitlines()
             self.assertIn(f"release {release}", abi)
             for i, (name, _) in enumerate(versions[:3], start=1):

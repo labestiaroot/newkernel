@@ -19,7 +19,7 @@ and stock kernel need:
 - **Mute.** The bundle carries its own mute helper with a DJS request, so the
   outputs must be muted before anything is shut down.
 - **Boot arguments.** The DJS device tree has none, so none are repeated when
-  the launcher adds the Ethernet address.
+  the launcher adds the Ethernet address. With `--app` it gets the SP-16's.
 - **Watchdog.** The DJS has no reachable console, so the launcher always asks the
   loader for a 60 second watchdog. A start that stalls resets to stock.
 - **No overrides.** Every `SP16_*` override the launcher knows is refused,
@@ -36,8 +36,22 @@ sends the request, then waits for three valid frames that arrived after it. Buil
 `make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi-`. It must be
 static, since the stock userland has an older libc.
 
+## Starting an app
+
+`launch-kernel.sh --app ID` starts `apps/ID` of the session folder on Linux 6.12,
+on either unit. The launcher finds the volume and folder from `BOOTMENU_STICK`
+and passes them on the kernel command line, as described in
+[Starting an app](../initramfs/README.md#starting-an-app-boot-contract-02).
+The session must be on the first partition of a USB stick or on the internal
+volume. Leave only one USB stick in the unit. When the app exits, the unit restarts to stock.
+
+A boot menu that sets `SP16_CMDLINE` with `sp16_app=` itself does not need the
+option. With bootmenu 1.3.0, an `app.ini` with `exe=/bin/sh` and
+`args=launch-kernel.sh --app ID` makes a menu entry.
+
 ## Launch path
 - **Unit & Payload Preflight (`launch-kernel.sh`):** Verifies `BOOTMENU_UNIT` is `sp16` or `djs1000` (exit `1`), validates `zImage-dtb` + `kexec_ram.ko` integrity via `openssl dgst -sha256` (exit `2`, never `sha256sum`), stages payloads in a dedicated `128 MiB` `tmpfs` (never `10 MiB` `/tmp`), and supports `--preflight-only` dry runs (exit `0`).
+- **Board match.** After the digest check, the image's appended device tree must name the unit that bootmenu reported. A kernel image built for the other unit returns 2 before anything changes. After staging, the copies are checked again and a mismatch returns 4.
 - **Mute helper.** With `SP16_MUTE_TOOL` set, preflight checks the executable and target without running the helper. Launch checks both again and sends the existing 128-byte request on standard input. The helper receives the target path as its only argument. It must reject an incomplete request and report failure with a nonzero exit code. An invalid helper or target at preflight returns 1. After RAM staging, a failed recheck, helper failure or failed settling delay returns 4 before daemon shutdown. Volatile staging files may remain and the mute state is unknown. The launcher does not bound a hung helper.
 - **Physical isolation.** A helper exit code cannot confirm physical mute. The default path without a helper still skips raw writes to a character device. Neither preflight nor a successful launch qualifies a muted audio trial. That requires independent isolation and mute verification through handoff, abort and return.
 - **Shutdown.** The launcher detaches the log, mutes, then asks the stock software to stop. It waits up to 10 seconds for the stock application to exit and for the panel to be free, and returns 4 otherwise, also when a live process cannot be read. It then mutes again, so that no other program can send the last request.

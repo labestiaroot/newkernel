@@ -7,9 +7,11 @@ Houses all target kernel configuration, Device Tree sources, pinned upstream ref
 
 ## Device trees
 
-The build compiles both boards. Only the SP-16 tree is packaged with the kernel.
-A second [DJS-1000 tree](dts/imx6q-djs1000-peripherals.dts) enables the screen, touch strip, audio, Ethernet, USB and DIN MIDI.
-It has never booted.
+The build makes one zImage and appends each board's tree to it: `zImage-sp16-dtb` and `zImage-djs1000-dtb`.
+[`check-board-image.py`](../tools/check-board-image.py) checks them. The release bundle holds only the SP-16 one.
+`zImage-djs1000-dtb` takes the diagnostic tree. `zImage-djs1000-peripherals-dtb` is the one that starts apps.
+Its [DJS-1000 tree](dts/imx6q-djs1000-peripherals.dts) enables the screen, touch strip, audio, Ethernet, USB and DIN MIDI.
+It has never booted on a unit.
 The [DJS-1000 diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md) runs in QEMU.
 The DJS launcher allows preflight only.
 

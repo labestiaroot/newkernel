@@ -15,6 +15,12 @@ When the stock-side boot menu starts a 6.12 app, the command line carries
 `sp16_app=<id> sp16_source=emmc|usb sp16_folder=<rel> sp16_contract=0.2`
 (plus `sp16_splash=`, `sp16_ip=`, `sp16_dev=`, `sp16_dev_http_port=`). Then:
 
+Both units start apps this way. On a DJS-1000, `stage3_init.c` checks the cores,
+RAM and timers first. If that fails, it shows red pads and leaves the watchdog
+alone, so the unit resets to stock. The DJS needs the image with the
+[peripherals tree](../kernel/README.md#device-trees). `BOOTMENU_UNIT` is `sp16`
+or `djs1000`, from the device tree.
+
 - **`stage3_init.c`** starts **`sp16-wdog`** (`sp16_wdog/`) right after the virtual file systems: it holds
   `/dev/watchdog` (WDOG1, armed for 60 s by `kexec_ram`) and feeds it. It never writes the magic close `V`;
   `SIGUSR1` = restart now (timeout 1 s loaded first, then feeding stops; ack in `/run/sp16-wdog.ack`),

@@ -129,3 +129,63 @@ retry the image or write a backup over internal storage.
 Require repeatable cold starts with observable kernel entry, four online
 CPUs, RAM and timer checks, Stage 3 and normal stock operation after each
 test. QEMU cannot establish any of those outcomes on a physical DJS.
+
+## Supported stock firmware
+
+The DJS bundle is built from one unit's own stock report. The launcher and
+the module accept only the exact stock kernel release and symbol offsets
+they were built for. A bundle built for one firmware version is refused on
+another. No prebuilt DJS bundle is released.
+
+## Exit codes and messages
+
+The boot menu shows only the exit code of a failed app. The launcher's
+message is in its log on the stick.
+
+| Code | Meaning | What to do |
+|---|---|---|
+| 1 | Wrong unit, release, symbols, watchdog state or option. A plain DJS launch always ends here. | Read the log. Nothing was changed. |
+| 2 | A file is missing or fails its checksum, or the image was not built for this unit. | Copy the whole bundle again. Do not mix files from two builds. |
+| 3 | Storage could not be made read-only, its mounts could not be read, or swap is in use. | The stock system is already stopped. Switch off and on. |
+| 4 | The RAM copy, the mute or the module load failed, or the stock software did not stop. | Switch off and on, then check free memory. The log covers only the RAM copy. |
+
+`--preflight-only` can end only with 0, 1 or 2. Codes 3 and 4 need a launch,
+which stays disabled on a DJS. The log on the stick stops just before the
+mute, so a later failure shows nothing there.
+
+## Checks that need a unit
+
+Run them in this order and stop at the first failure.
+
+Read-only, on stock. A USB stick is enough, with no shell or network on
+the unit:
+
+1. `--preflight-only` passes with a bundle built from a fresh stock report.
+2. A fresh report shows which processes hold devices, the watchdog state
+   and the multimedia clocks.
+
+For check 1, install the [app folder](../../bootmenu-app/README.md)
+on the stick with the [DJS bundle](../../stock-kbuild/README.md#prepare-a-djs-preflight)
+in its `djs1000/` subfolder. In its `app.ini`, set `exe=/bin/sh` and
+`args=launch-kernel.sh --preflight-only`, because bootmenu 1.3.0 does not list
+an app whose `exe` is a script. Start it from the menu, then read
+`bootmenu.log` on a computer. Restore `app.ini` afterwards.
+
+Before any boot, from review: the early failure section above.
+
+First boot, with the diagnostic image:
+
+3. Green pads show on the panel.
+4. A power cycle returns to normal stock, several times in a row.
+5. An image that stops early on purpose returns to stock within 70 seconds.
+
+Peripherals, with the second tree:
+
+6. Audio clock rate first, then levels, pops, mute, input and xruns.
+7. Screen timing and backlight levels, then the touch strip and panel.
+8. Ethernet traffic, the MAC address and a cable replug.
+9. USB-A devices, the USB-B hub, hotplug and DIN MIDI.
+
+Without an app to start, the boot stops after the Stage 3 result. Checks 6 to 9
+need a bundle built with `--tree peripherals` and an app started with
+[`--app`](../../bootmenu-app/README.md#starting-an-app).

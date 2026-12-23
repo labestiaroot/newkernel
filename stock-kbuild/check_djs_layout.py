@@ -15,6 +15,11 @@ from extract_symvers import stock_abi
 
 LOADER = Path(__file__).resolve().parents[1] / "loader"
 PAGE = 4096
+# Device tree name and the USB state it must declare. Apps need the stick.
+TREES = {
+    "diagnostic": ("imx6q-djs1000.dtb", "disabled"),
+    "peripherals": ("imx6q-djs1000-peripherals.dtb", "okay"),
+}
 RAM_BYTES = 1 << 30
 
 
@@ -129,14 +134,14 @@ class BuildPaths(NamedTuple):
     system_map: Path
 
 
-def build_paths(directory):
+def build_paths(directory, tree="diagnostic"):
     boot = Path(directory) / "arch/arm/boot"
-    return BuildPaths(boot / "zImage", boot / "Image", boot / "dts/nxp/imx/imx6q-djs1000.dtb",
+    return BuildPaths(boot / "zImage", boot / "Image", boot / "dts/nxp/imx" / TREES[tree][0],
                       Path(directory) / "System.map")
 
 
-def build_dimensions(directory, ram_start, limit):
-    paths = build_paths(directory)
+def build_dimensions(directory, ram_start, limit, tree="diagnostic"):
+    paths = build_paths(directory, tree)
     zimage, dtb = paths.zimage, paths.dtb
     data = zimage.read_bytes()
     if len(data) < limit("ZIMAGE_TABLE_OFF") + 4:
@@ -187,8 +192,8 @@ def build_dimensions(directory, ram_start, limit):
     bus = emmc.rsplit("/", 1)[0]
     for controller, mode in (("usb@2184000", "peripheral"), ("usb@2184200", "host")):
         node = f"{bus}/{controller}"
-        if prop(node, "status") != "disabled" or prop(node, "dr_mode") != mode:
-            raise ValueError(f"expected disabled USB {mode} at {node}")
+        if prop(node, "status") != TREES[tree][1] or prop(node, "dr_mode") != mode:
+            raise ValueError(f"unexpected USB {mode} state at {node}")
 
     symbols = paths.system_map.read_text(encoding="utf-8")
 
@@ -247,7 +252,7 @@ def layout(args, sizes, limit, base, ram_start):
     if args.build_dir is not None:
         if any(value is not None for value in sizes):
             raise ValueError("choose either --build-dir or manual dimensions")
-        sizes = build_dimensions(args.build_dir, ram_start, limit)
+        sizes = build_dimensions(args.build_dir, ram_start, limit, args.tree)
     elif None in sizes:
         raise ValueError("supply --build-dir or image, DTB and kernel byte counts")
     if not limit("ZIMAGE_MIN_SIZE") <= sizes.image <= limit("ZIMAGE_MAX_SIZE"):
@@ -271,6 +276,11 @@ def layout(args, sizes, limit, base, ram_start):
     return output, copy
 
 
+def add_tree_argument(parser):
+    parser.add_argument("--tree", choices=TREES, default="diagnostic",
+                        help="DJS device tree to use, apps need peripherals")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, nargs="?")
@@ -280,6 +290,7 @@ def main():
     parser.add_argument("--dtb-bytes", type=int)
     parser.add_argument("--initrd-bytes", type=int, help="separate initrd only")
     parser.add_argument("--kernel-bytes", type=int, help="uncompressed footprint including BSS")
+    add_tree_argument(parser)
     args = parser.parse_args()
     try:
         limit, base, ram_start = loader_limits()
@@ -287,7 +298,7 @@ def main():
         if args.measure_build is not None:
             if any(value is not None for value in (args.report, args.build_dir, args.initrd_bytes, *sizes)):
                 parser.error("--measure-build takes only the build directory")
-            measured = build_dimensions(args.measure_build, ram_start, limit)
+            measured = build_dimensions(args.measure_build, ram_start, limit, args.tree)
             print(f"--image-bytes {measured.image} --dtb-bytes {measured.dtb} --kernel-bytes {measured.kernel}")
             return 0
         if args.report is None:

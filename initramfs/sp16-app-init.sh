@@ -756,9 +756,10 @@ if [ "$IS_DEV" = 1 ] && [ "${SPLASH_SHOWN:-0}" != 1 ]; then
 fi
 rm -f "$NEXT_REQ"
 : > "$APP_LOG"
+UNIT=$(sp16_unit "$SYS_ROOT")
 (
     cd "$APP_DIR" || exit 127
-    export BOOTMENU_UNIT=sp16 BOOTMENU_APP_ID="$APP_ID" BOOTMENU_APP_DIR="$APP_DIR" \
+    export BOOTMENU_UNIT="$UNIT" BOOTMENU_APP_ID="$APP_ID" BOOTMENU_APP_DIR="$APP_DIR" \
         BOOTMENU_STICK="$SESSION" HOME="$APP_HOME" BOOTMENU_KERNEL=6.12
     # env= lines (repeatable): NAME=value with ${STICK} and ${APP_DIR} replaced
     sp16_ini_all "$INI" env > "$RUN/app.env" 2>/dev/null

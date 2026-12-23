@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * DJS-1000 with the screen, touch strip, audio, Ethernet, USB and MIDI enabled.
- * Compile only, never booted. The diagnostic tree keeps them off, so boot that
- * one first.
+ * Apps start on this tree. Never booted on a unit. The diagnostic tree keeps
+ * them off, so boot that one first.
  *
  * Wiring from Pioneer's GPL 3.0.101 board file and drivers.
  */

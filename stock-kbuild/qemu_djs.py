@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from check_djs_layout import build_dimensions, build_paths, loader_limits
+from check_djs_layout import add_tree_argument, build_dimensions, build_paths, loader_limits
 
 MILESTONES = (
     "Linux version 6.12.",
@@ -35,7 +35,8 @@ FAILURES = (
     re.compile(r"(^|\s)rcu_(preempt|sched) (self-)?detected (expedited )?stalls?( on CPU|, but suppressed)"),
     re.compile(r"rcu_(preempt|sched) kthread (starved|timer wakeup didn't happen) for \d+ jiffies"),
 )
-APPEND = "console=ttymxc0,115200 earlycon panic=-1 sp16_qemu_smoke=1"
+# No fbdev: SabreLite has no display, so each screen update would wait for a timeout.
+APPEND = "console=ttymxc0,115200 earlycon panic=-1 drm_kms_helper.fbdev_emulation=0 sp16_qemu_smoke=1"
 
 
 def fdt(*args):
@@ -89,12 +90,13 @@ def boot(paths, dtb, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--build-dir", type=Path, required=True, help="ARM kernel output directory")
-    parser.add_argument("--timeout", type=int, default=120, help="seconds before QEMU is stopped")
+    parser.add_argument("--timeout", type=int, default=300, help="seconds before QEMU is stopped")
+    add_tree_argument(parser)
     args = parser.parse_args()
     try:
         limit, _, ram_start = loader_limits()
-        build_dimensions(args.build_dir, ram_start, limit)
-        paths = build_paths(args.build_dir)
+        build_dimensions(args.build_dir, ram_start, limit, args.tree)
+        paths = build_paths(args.build_dir, args.tree)
         with tempfile.TemporaryDirectory(prefix="djs-qemu-") as tmp:
             copy = Path(tmp) / paths.dtb.name
             console_tree(paths.dtb, copy)

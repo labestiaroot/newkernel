@@ -96,6 +96,17 @@ if command -v python3 >/dev/null 2>&1; then
     if python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$T/st.json" 2>/dev/null; then ok; else bad "status json does not parse"; fi
 fi
 
+# ---- the unit's name ------------------------------------------------------------
+# unit_of COMPATIBLE: the device tree's list, NUL separated
+unit_of() {
+    mkdir -p "$T/unit/firmware/devicetree/base"
+    printf '%b' "$1" > "$T/unit/firmware/devicetree/base/compatible"
+    sp16_unit "$T/unit"
+}
+check "unit: DJS" djs1000 "$(unit_of 'pioneer,djs1000\0fsl,imx6q\0')"
+check "unit: SP-16" sp16 "$(unit_of 'pioneer,toraiz-sp16\0fsl,imx6q\0')"
+check "unit: no device tree" sp16 "$(sp16_unit "$T/no-tree")"
+
 # ---- the whole app start in the sandbox ------------------------------------------
 # mk_case NAME CMDLINE: fake /proc, run dir and a session folder on "the volume"
 mk_case() {
@@ -171,6 +182,20 @@ check "happy: session ssh keys added after dropbear (same background job)" yes \
     "$(awk '/SP16_K612_SSH:/ { d = NR } /session ssh keys added|the session.s ssh keys|no ssh\/authorized_keys/ { k = NR } END { print (d && k && d < k) ? "yes" : "no" }' "$C/out.log")"
 for m in SP16_K612_INIT SP16_K612_APPINI SP16_K612_APP_START SP16_K612_BOOTS_RESET SP16_K612_APP_EXIT SP16_K612_NEXT SP16_K612_RESTART SP16_K612_SYSRQ_B SP16_K612_REBOOT_F; do
     grep -q "$m" "$C/out.log" && ok || bad "happy: marker $m missing"
+done
+
+# 1b. the app is told which unit it runs on
+for unit in "djs1000 pioneer,djs1000" "sp16 pioneer,toraiz-sp16"; do
+    name=${unit% *}
+    mk_case "unit-$name" "$BASE"
+    S=$C/vol/sp16boot
+    mkdir -p "$C/sys/firmware/devicetree/base"
+    printf '%s\0fsl,imx6q\0' "${unit#* }" > "$C/sys/firmware/devicetree/base/compatible"
+    printf 'name=D\nexe=go.sh\nkernel=6.12\n' > "$S/apps/demo/app.ini"
+    printf 'echo "$BOOTMENU_UNIT" > "$BOOTMENU_STICK/unit.out"\n' > "$S/apps/demo/go.sh"
+    rc=$(run_case)
+    check "unit-$name: exit" 0 "$rc"
+    check "unit-$name: BOOTMENU_UNIT" "$name" "$(cat "$S/unit.out" 2>/dev/null)"
 done
 
 # 2. quick crash: k612.boots untouched, next = menu, no bands without sp16_dev

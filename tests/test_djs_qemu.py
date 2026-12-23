@@ -10,9 +10,9 @@ import unittest
 from pathlib import Path
 
 if __package__:
-    from .test_djs_layout import CHECK, make_build, snapshot
+    from .test_djs_layout import CHECK, make_build, make_tree, snapshot
 else:
-    from test_djs_layout import CHECK, make_build, snapshot
+    from test_djs_layout import CHECK, make_build, make_tree, snapshot
 
 
 LAUNCHER = CHECK.with_name("qemu_djs.py")
@@ -59,6 +59,11 @@ node = prop(source, "/aliases", "serial0")
 assert prop(copy, "/aliases", "serial0") == node
 assert prop(source, node, "status") == "disabled"
 assert prop(copy, node, "status") == "okay"
+# The copy comes from the tree that was asked for.
+for usb in ("usb@2184000", "usb@2184200"):
+    node_status = "/soc/bus@2100000/" + usb
+    assert prop(copy, node_status, "status") == prop(source, node_status, "status")
+assert copy.name == source.name
 # The watchdog is left as the build has it.
 watchdog = "/soc/bus@2000000/watchdog@20bc000"
 for key in ("status", "timeout-sec"):
@@ -114,6 +119,25 @@ class TestDjsQemu(unittest.TestCase):
         result = self.launch()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.mark.exists())
+
+    def test_each_tree_is_booted_when_asked_for(self) -> None:
+        diagnostic, peripherals = self.dtb, make_tree(self.root, "peripherals")
+        for tree, dtb in (("diagnostic", diagnostic), ("peripherals", peripherals)):
+            with self.subTest(tree=tree):
+                self.dtb = dtb
+                result = self.launch(CONSOLE, 0, "--tree", tree)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue(self.mark.exists())
+
+    def test_a_tree_under_the_other_name_never_reaches_qemu(self) -> None:
+        diagnostic, peripherals = self.dtb, make_tree(self.root, "peripherals")
+        built = {"diagnostic": diagnostic.read_bytes(), "peripherals": peripherals.read_bytes()}
+        for tree, dtb, other in (("diagnostic", diagnostic, "peripherals"),
+                                 ("peripherals", peripherals, "diagnostic")):
+            with self.subTest(tree=tree):
+                dtb.write_bytes(built[other])
+                self.assert_rejected(self.launch(CONSOLE, 0, "--tree", tree), qemu_ran=False)
+                dtb.write_bytes(built[tree])
 
     def test_incomplete_or_failed_boot(self) -> None:
         for case, log in {

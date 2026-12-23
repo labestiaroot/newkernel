@@ -735,9 +735,10 @@ static int run_pid1_init(void)
 		for (;;)
 			pause();
 	}
-	contract_app = !djs && !smoke && sp16_cmdline_has_prefix(cmdline_buf, "sp16_app=");
+	contract_app = !smoke && sp16_cmdline_has_prefix(cmdline_buf, "sp16_app=");
 	dev_device = sp16_cmdline_has_prefix(cmdline_buf, "sp16_dev=");
-	if (contract_app) {
+	/* The DJS starts it after the core check, so a unit parked there resets. */
+	if (contract_app && !djs) {
 		start_watchdog_keeper();
 	}
 
@@ -788,17 +789,19 @@ static int run_pid1_init(void)
 
 		puts(failed ? "DJS_BRINGUP_FAIL" : "DJS_BRINGUP_OK");
 		fflush(stdout);
-		/* Never enter the SP-16 app, display or watchdog paths. */
-		if (!smoke)
+		/* Without an app to start, a bring-up boot ends on the panel. */
+		if (!smoke && (failed || !contract_app))
 			djs_panel_report(failed);
-		if (failed || !smoke) {
+		if (failed || (!smoke && !contract_app)) {
 			for (;;)
 				pause();
 		}
+		if (contract_app)
+			start_watchdog_keeper();
 	}
 
 	/* contract 0.2 (2.1): an app start shows the app's splash, bands only on test devices */
-	if (!djs && (!contract_app || dev_device)) {
+	if (!contract_app || dev_device) {
 		paint_band4_if_available();
 	}
 
