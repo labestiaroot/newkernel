@@ -6,18 +6,33 @@ code of the next period then comes from L2 or DDR again. On the SP-16 one
 dependent load takes about 38 ns from L2 and about 160 ns from DDR
 ([measurements](AUDIO_CPU_EVIDENCE.md)). A simple instruction takes about 1 ns.
 
-Counted in QEMU with a synthetic five-stream period, on the audio CPU:
+Counted in QEMU with a synthetic five-stream period at half speed, on the audio
+CPU. Each value is the mean of two runs of 400 periods:
 
-| Per period | ARM kernel |
-|---|---|
-| Instructions | about 27,000 |
-| Distinct 32-byte lines of kernel code | about 1,300 (42 KB) |
-| Distinct 32-byte lines of kernel data | about 670 (21 KB) |
+| Per period | Instructions | Kernel code lines | Kernel data lines | `zImage` |
+|---|---|---|---|---|
+| ARM | 27,700 | 1,333 | 667 | 6,440,528 |
+| **Thumb-2** | 27,874 | **1,048 (-21 %)** | 658 | 6,047,768 |
+| ARM, `-Os` | 30,921 | 1,461 (+10 %) | 777 | 5,726,960 |
+| ARM, `SP16_KCONFIG=min` | 28,119 | 1,310 (-2 %) | 654 | 4,422,720 |
+| Thumb-2, `SP16_KCONFIG=min` | 27,943 | 1,044 (-22 %) | 657 | 4,138,160 |
 
-The code lines belong to more than 400 functions, and the largest has 39. No
-single path stands out, so smaller code everywhere helps more than one faster
-function. The counts include the timer tick at half speed, which is twice its
-usual share. They are exact. The time they cost on the SP-16 is not measured.
+A line is 32 bytes, so the ARM kernel uses about 42 KB of code per period and
+the Thumb-2 kernel about 33 KB. Images are without the CI initramfs.
+
+* The ARM code lines belong to more than 400 functions, and the largest has 39.
+  No single path stands out, so smaller code everywhere helps more than one
+  faster function.
+* Thumb-2 executes slightly more instructions: 35,260 against 34,599 over all
+  CPUs in one period at normal speed, and 151 against 136 in a null system call.
+* `-Os` makes the image smaller and the audio path larger. It replaces inlined
+  code with calls. It is not proposed.
+* The minimal configuration makes the image smaller and leaves the audio path
+  as it was. It combines with Thumb-2.
+
+These are counts of what a period needs, not of cache misses. Two runs of one
+image differ by up to 5 % because timer ticks fall differently. **The time saved
+on the SP-16 is not measured.**
 
 `CONFIG_THUMB2_KERNEL` compiles the kernel in Thumb-2, which mixes 16-bit and
 32-bit instructions. ARM and Thumb programs still run. The kernel is still
