@@ -76,6 +76,10 @@
 0090-gpu-ipu-v3-keep-boot-display-until-released.patch
 0091-clk-imx6q-keep-boot-display-clocks.patch
 0092-drm-imx-ldb-keep-boot-display.patch
+0120-drm-etnaviv-give-events-back-when-power-up-fails.patch
+0121-drm-etnaviv-cool-only-an-awake-gpu.patch
+0122-drm-etnaviv-hold-module-clocks-while-scaling.patch
+0123-drm-etnaviv-keep-the-idle-wait-short-when-cooled.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch

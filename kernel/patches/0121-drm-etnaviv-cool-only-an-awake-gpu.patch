@@ -1,0 +1,78 @@
+Subject: drm/etnaviv: let the cooling device touch only an awake GPU
+
+The cooling device writes the clock register unless the GPU is runtime
+suspended. While the GPU is being suspended or resumed it is not, yet
+its clocks may be off and its power domain down. A register access then
+gets no answer, which can hang the bus.
+
+The thermal zone of this chip binds every cooling device to its passive
+trip, so at that temperature the two can meet: a GPU that is used now
+and then goes to sleep and wakes up all the time.
+
+Note under the GPU lock whether the registers are in reach: from the
+end of initialization or resume until suspend begins. The cooling
+device writes only then. Otherwise the new level is applied on resume,
+as before. During initialization the clock is loaded once more at the
+end, for a level that changed since the reset.
+
+---
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+@@ -885,6 +885,9 @@ int etnaviv_gpu_init(struct etnaviv_gpu *gpu)
+ 	/* Now program the hardware */
+ 	mutex_lock(&gpu->lock);
+ 	etnaviv_gpu_hw_init(gpu);
++	/* The cooling level can have changed since the reset */
++	etnaviv_gpu_update_clock(gpu);
++	gpu->awake = true;
+ 	mutex_unlock(&gpu->lock);
+ 
+ 	pm_runtime_mark_last_busy(gpu->dev);
+@@ -1678,6 +1681,11 @@ int etnaviv_gpu_wait_idle(struct etnaviv_gpu *gpu, unsigned int timeout_ms)
+ 
+ static void etnaviv_gpu_hw_suspend(struct etnaviv_gpu *gpu)
+ {
++	/* The clocks and maybe the power go next: keep everyone else out */
++	mutex_lock(&gpu->lock);
++	gpu->awake = false;
++	mutex_unlock(&gpu->lock);
++
+ 	if (gpu->state == ETNA_GPU_STATE_RUNNING) {
+ 		/* Replace the last WAIT with END */
+ 		mutex_lock(&gpu->lock);
+@@ -1707,6 +1715,7 @@ static int etnaviv_gpu_hw_resume(struct etnaviv_gpu *gpu)
+ 
+ 	etnaviv_gpu_update_clock(gpu);
+ 	etnaviv_gpu_hw_init(gpu);
++	gpu->awake = true;
+ 
+ 	mutex_unlock(&gpu->lock);
+ 
+@@ -1739,9 +1748,13 @@ etnaviv_gpu_cooling_set_cur_state(struct thermal_cooling_device *cdev,
+ {
+ 	struct etnaviv_gpu *gpu = cdev->devdata;
+ 
++	/*
++	 * A GPU that is asleep, or on its way there or back, has no clock to
++	 * answer a register access with. It takes the new scale when it wakes.
++	 */
+ 	mutex_lock(&gpu->lock);
+ 	gpu->freq_scale = state;
+-	if (!pm_runtime_suspended(gpu->dev))
++	if (gpu->awake)
+ 		etnaviv_gpu_update_clock(gpu);
+ 	mutex_unlock(&gpu->lock);
+ 
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.h b/drivers/gpu/drm/etnaviv/etnaviv_gpu.h
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.h
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.h
+@@ -158,6 +158,8 @@ struct etnaviv_gpu {
+ 	struct clk *clk_core;
+ 	struct clk *clk_shader;
+ 
++	/* clocks on and registers in reach; set and read under the lock */
++	bool awake;
+ 	unsigned int freq_scale;
+ 	unsigned int fe_waitcycles;
+ 	unsigned long base_rate_core;
