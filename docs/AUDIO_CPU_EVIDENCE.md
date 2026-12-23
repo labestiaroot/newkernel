@@ -444,6 +444,6 @@ The SDMA IRQ covers non-audio clients too. An effective mask by itself says noth
 
 ### Real-time threads without a limit
 
-Linux 6.12 as built here does not throttle real-time threads. Its fair server stands in for that. If an ordinary thread waits on a CPU and gets less than 50 ms in a second, the server runs it for up to 50 ms, before every real-time thread. This needs a real-time load above 95 % on that CPU, and then it is a long dropout.
+Linux 6.12 as built here does not throttle real-time threads. Its fair server stands in for that. If an ordinary thread waits on a CPU and gets less than 50 ms in a second, the server runs it for up to 50 ms, before every real-time thread. This needs a real-time load of about 95 % on that CPU, and then it is a long dropout. In QEMU, with an ordinary busy thread on the same CPU, no period was lost at 93 % and up to 54 ms at a time from 94.5 %.
 
 `sp16-rt-tune --apply --unthrottle-rt`, or `-1` in `/proc/sys/kernel/sched_rt_runtime_us`, switches the server off on all CPUs (patch `0104`). Any other value switches it on again, and it is on by default. Without it nothing protects ordinary threads: a real-time thread that never sleeps stops all of them on its CPU, including kernel threads that cannot move to another one. Use it only for an app whose real-time threads always sleep between blocks.
