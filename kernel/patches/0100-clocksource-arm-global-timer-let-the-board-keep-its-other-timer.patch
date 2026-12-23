@@ -10,7 +10,7 @@ both time sources can be compared with one image.
 
 ---
 --- a/drivers/clocksource/arm_global_timer.c	2026-12-23 03:47:22
-+++ b/drivers/clocksource/arm_global_timer.c	2026-12-23 03:47:22
++++ b/drivers/clocksource/arm_global_timer.c	2026-12-23 04:01:22
 @@ -54,7 +54,14 @@
  static unsigned long gt_target_rate;
  static int gt_ppi;
@@ -26,9 +26,16 @@ both time sources can be compared with one image.
  /*
   * To get the value from the Global Timer Counter register proceed as follows:
   * 1. Read the upper 32-bit timer counter register
-@@ -285,6 +292,9 @@
+@@ -283,8 +290,15 @@
+ 	register_current_timer_delay(&gt_delay_timer);
+ }
  
- static int __init gt_clocksource_init(void)
+-static int __init gt_clocksource_init(void)
++/*
++ * sched_clock and udelay() cannot leave this counter once they use it, and
++ * udelay() would never return if it stood still. Find out first.
++ */
++static int __init gt_start_counter(void)
  {
 +	unsigned int tries = 1000;
 +	u32 start;
@@ -36,14 +43,10 @@ both time sources can be compared with one image.
  	writel(0, gt_base + GT_CONTROL);
  	writel(0, gt_base + GT_COUNTER0);
  	writel(0, gt_base + GT_COUNTER1);
-@@ -293,6 +303,18 @@
+@@ -293,6 +307,19 @@
  			  CONFIG_ARM_GT_INITIAL_PRESCALER_VAL - 1) |
  	       GT_CONTROL_TIMER_ENABLE, gt_base + GT_CONTROL);
  
-+	/*
-+	 * sched_clock and udelay() cannot leave this counter once they use it,
-+	 * and udelay() would never return if it stood still.
-+	 */
 +	start = readl_relaxed(gt_base + GT_COUNTER0);
 +	while (readl_relaxed(gt_base + GT_COUNTER0) == start) {
 +		if (!--tries) {
@@ -52,10 +55,15 @@ both time sources can be compared with one image.
 +		}
 +	}
 +
++	return 0;
++}
++
++static int __init gt_clocksource_init(void)
++{
  #ifdef CONFIG_CLKSRC_ARM_GLOBAL_TIMER_SCHED_CLOCK
  	sched_clock_register(gt_sched_clock_read, GT_TIME_BITS, gt_target_rate);
  #endif
-@@ -364,6 +386,11 @@
+@@ -364,6 +391,11 @@
  	static unsigned long gt_clk_rate;
  	int err;
  
@@ -67,3 +75,21 @@ both time sources can be compared with one image.
  	/*
  	 * In A9 r2p0 the comparators for each processor with the global timer
  	 * fire when the timer value is greater than or equal to. In previous
+@@ -400,6 +432,17 @@
+ 
+ 	gt_clk_rate = clk_get_rate(gt_clk);
+ 	gt_target_rate = gt_clk_rate / CONFIG_ARM_GT_INITIAL_PRESCALER_VAL;
++
++	/*
++	 * Before the notifier: taking that back flushes work, which enables
++	 * interrupts, and it is too early for them.
++	 */
++	err = gt_start_counter();
++	if (err) {
++		pr_warn("global-timer: the counter does not run\n");
++		goto out_clk;
++	}
++
+ 	gt_clk_rate_change_nb.notifier_call =
+ 		gt_clk_rate_change_cb;
+ 	err = clk_notifier_register(gt_clk, &gt_clk_rate_change_nb);
