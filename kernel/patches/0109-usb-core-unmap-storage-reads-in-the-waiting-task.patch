@@ -2,10 +2,11 @@ Subject: usb: core: unmap storage reads in the waiting task
 
 A finished USB read is unmapped before its completion runs. On this
 controller that means invalidating every cache line of the buffer, in L1
-and L2. For a USB stick that is up to 120 KB, 3840 lines, per transfer. It
-happens in softirq context on the CPU that serves USB, where nothing else
-can be scheduled. With threadirqs the audio DMA thread runs on the same CPU
-at the same priority and waits.
+and L2. For a USB stick that is up to 120 KB, 3840 lines, per transfer by
+default. It happens in softirq context on the CPU that serves USB, where
+nothing else can be scheduled. With threadirqs and the default interrupt
+placement the audio DMA thread runs on the same CPU at the same priority
+and waits.
 
 The task that started the transfer sleeps in usb_sg_wait() at that moment
 and can be preempted at any time. Let it do the unmapping. The mapping
