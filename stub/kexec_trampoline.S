@@ -164,3 +164,5 @@ sp16_kexec_trampoline_start:
 	.ltorg
 	.size sp16_kexec_trampoline_start, . - sp16_kexec_trampoline_start
 sp16_kexec_trampoline_end:
+
+	.section .note.GNU-stack,"",%progbits

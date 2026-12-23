@@ -25,9 +25,37 @@ release and the stock modules' version strings and symbol CRCs. The second comma
 checks a candidate module against the supplied table. Use the table from the
 first command. A symbol table alone does not identify its board.
 
-A pass covers the module ABI only. The stock build and boot scripts still target
-the SP-16. Memory reservations, hardware shutdown and the DJS loader handoff
-require separate verification.
+A pass covers the module ABI only. Memory reservations, hardware shutdown
+and the DJS loader handoff require separate verification.
+
+### Prepare a DJS preflight
+
+Use a prepared DJS GPL tree with the matching stock configuration and release.
+Place the verified DJS `Module.symvers` at its root. Keep this tree separate
+from the SP-16 tree. Use the export manifest from the same extraction and a
+complete stock report with the runtime lookup names. Choose a new private
+output directory outside the checkout.
+
+~~~sh
+DJS_KSRC_DIR="$DJS_TREE" OUT_DIR="$MODULE_OUT" sh loader/build-loader.sh --board djs1000
+make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- BUILD_DIR="$WORK_DIR"
+python3 stock-kbuild/prepare_djs_loader.py \
+  --module "$MODULE_OUT/djs1000/kexec_ram.ko" --symvers "$DJS_TREE/Module.symvers" \
+  --mute-tool "$WORK_DIR/panel-mute" --manifest "$WORK_DIR/manifest.json" \
+  --build-dir "$WORK_DIR/build-kernel-6.12" --report "$REPORT" --output "$PRIVATE_DIR/djs1000"
+~~~
+
+The tool checks the module ABI and board tag, the exported CRCs, the stock
+report and the DJS build layout. It appends the DJS DTB to the shared zImage.
+A report with a `==== runtime text offsets` section must include exactly the
+`offset` lines from `loader.abi`, in any order. Values are decimal byte offsets
+from the running kernel's `_stext`. Older reports without the section produce
+a warning. The launcher still checks the running kernel independently.
+The output contains the image, module, mute helper, stock release and symbol offsets in
+`loader.abi`, and their SHA-256 manifest. Keep the input files from one stable
+build. Digests detect accidental changes, but do not authenticate the source.
+The bundle contains no launch script and is excluded from SP-16 packaging.
+See [read-only preflight](../bootmenu-app/README.md#djs-1000).
 
 ### Check a proposed DJS memory layout
 
@@ -60,9 +88,12 @@ fb0 smem_start=0x<hex> smem_len=<bytes> line_length=<bytes>
 
 Exit zero means the proposed ranges fit the captured map and the 64 MiB staging
 window in the [loader contract](../docs/00-inception/LOADER-ABI-CONTRACT.md).
-The check models separate loader inputs at the default address. It does not
-inspect binaries, verify decompressor scratch space, track live DMA or authorize
-a boot. Keep reports and build artifacts outside the repository.
+The window and pad come from the loader header, and the loader checks the same
+rules at run time. With a build directory, the zImage size table must match the
+linked kernel span. The offline check requires the six-word ARM 6.12 record,
+the expected text offset and 64 KiB heap. It rejects usable memory overrides
+that could change the decompression base. It models separate inputs at the default
+address. It does not track live DMA or authorize a boot. Keep reports and build artifacts outside the repository.
 
 ### Inspect a build and a stock shutdown snapshot
 
@@ -102,12 +133,29 @@ and `==== driver bindings` with one `/sys/.../driver -> target` line per
 binding. Include the USB device and interface driver links. Keep all three
 sections from the same capture.
 
-A bootmenu capture normally shows secondary CPUs, the USB MIDI gadget and
-the storage device holding the report. The shutdown check reports these as
-blockers and returns 1. Missing sections also fail. Exit zero means only that
-these blockers were absent from the supplied snapshot. A host controller
-halt cannot establish that device-mode USB endpoints have drained. The
-check leaves the hardware untouched and never unloads modules.
+A bootmenu capture normally shows secondary CPUs. The shutdown check reports
+them as a blocker and returns 1. Missing sections also fail. Exit zero means
+only that no listed blocker was in the supplied snapshot. The check leaves the
+hardware untouched and never unloads modules.
+
+To look for activity after client shutdown, compare two independent RAM
+captures from the same boot. Take both with only CPU 0 online. Include
+the original single-CPU GIC rows under `==== relevant interrupts` in each.
+
+~~~sh
+python3 stock-kbuild/check_djs_shutdown.py "$AFTER" --baseline "$BEFORE"
+~~~
+
+When present, the storage and Ethernet sections must show no writable
+storage and no IFF_UP flag on eth0. Older reports without these sections
+cannot establish those conditions.
+
+Both samples must pass the snapshot checks. USB devices and the MIDI gadget may
+stay bound, since the loader stops both controllers itself. A changed module,
+binding, IRQ owner or counter blocks the comparison. Shared IRQ activity cannot
+identify which endpoint fired. Quiet interrupts cannot establish DMA completion.
+The checker cannot verify when a capture was taken. It never grants boot
+permission.
 
 ### Boot the DJS tree in QEMU
 
@@ -121,10 +169,10 @@ python3 stock-kbuild/qemu_djs.py --build-dir "$WORK_DIR/build-kernel-6.12"
 
 The runner first applies the build checks above. It then copies the DJS tree
 to a temporary directory and, in the copy only, enables the `serial0` UART
-without DMA and points `/chosen` at it. QEMU's SabreLite machine boots the
-zImage with that copy on four cores and 1 GiB, with no network and no
-storage. The Stage 3 init must print its milestones in order: the 6.12
-kernel, the DJS model, the CPU list, the zero-flash check and the smoke pass.
+without DMA and points `/chosen` at it. SabreLite boots the zImage on four cores and
+1 GiB with no network or storage. The [diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md)
+checks the kernel, model, online CPUs, mounts, RAM and timer interrupts
+before accepting the smoke pass.
 A panic, an RCU stall, a timeout or a nonzero QEMU exit fails the run.
 
 A pass shows only that the kernel, the DJS tree and the initramfs start on
@@ -133,26 +181,10 @@ pins, audio, USB, display, power or stock handoff. It never touches a unit.
 
 ### DJS handoff requirements
 
-Keep the DJS launcher guard in place. Treat the following checks as ordered
-requirements for a future diagnostic. The offline commands above cannot
-complete them.
-
-1. Keep the stock drivers in control while checking the board, kernel, payload
-   and recovery path. Stage all inputs in RAM. Finish storage access before
-   releasing the USB stick. Confirm internal storage has no pending requests.
-2. Stop new MIDI submissions and close ALSA clients. Keep the USB MIDI module
-   loaded. Prevent reconnection, drain deferred work, then verify that both
-   device endpoints have stopped and their queues have emptied. Treat a flush
-   timeout or unknown endpoint state as a failure. A disconnect alone leaves
-   the controller able to accept a new configuration.
-3. Check the USB host separately after storage release. Confirm the host
-   schedules have stopped. Verify Ethernet, SDMA, SPI and card controller
-   completion through their owners. Account for active display scanout in
-   the memory map. A driver binding or interrupt count cannot show DMA idle.
-4. Verify CPU 0 is the only online CPU. Recheck the live allocations and all
-   idle conditions before transferring control. Stop before the irreversible
-   part of handoff if any check is unavailable. Do not use a hardware reset
-   as evidence of successful shutdown.
+The DJS uses the [loader](../loader/README.md)'s SP-16 shutdown. Keep the DJS
+launcher guard in place until a unit has passed it. Before the module loads, all
+inputs must be in RAM, all storage read-only, Ethernet down and CPU 0 the only
+one online. The offline commands above cannot certify a physical shutdown.
 
 ## SP-16 responsibilities
 - **`uImage` Unpacking & `__kcrctab` Extraction:** Unpacks a user-supplied BYO-UPD `uImage` (`4,732,596 B`, `0x27051956` header, `PAGE_OFFSET=0x80000000`), locates `__ksymtab`, `__ksymtab_gpl`, `__ksymtab_strings`, `__kcrctab`, and `__kcrctab_gpl`, and generates a clean Kbuild `Module.symvers` plus `symvers-manifest.json`.

@@ -608,7 +608,7 @@ def load_symvers_file(symvers_path: Path) -> dict[str, int]:
     return crcs
 
 
-def check_module_abi(ko_path: Path, symvers_path: Path, abi: StockABI) -> None:
+def check_module_abi(ko_path: Path, symvers_path: Path, abi: StockABI) -> Elf32ArmModule:
     """Check the selected stock ABI on a .ko module."""
     if not ko_path.is_file():
         raise SymversError(f"Module not found: {ko_path}")
@@ -672,6 +672,7 @@ def check_module_abi(ko_path: Path, symvers_path: Path, abi: StockABI) -> None:
         raise SymversError(
             f"ABI parity check FAILED for {ko_path}:\n  " + "\n  ".join(errors)
         )
+    return elf
 
 
 def parse_overrides(raw_overrides: list[str]) -> dict[str, int]:
@@ -788,6 +789,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=PAGE_OFFSET_DEFAULT,
         help=f"Kernel PAGE_OFFSET hex string (default: {PAGE_OFFSET_DEFAULT}).",
     )
+    parser.add_argument("--print-release", action="store_true", help="Print the selected stock kernel release.")
     parser.add_argument("--check-abi", help="Path to compiled .ko module for ABI validation.")
     parser.add_argument("--symvers", help="Path to Module.symvers for --check-abi.")
     return parser
@@ -798,6 +800,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.print_release:
+            if args.check_abi or args.uimage or args.out_symvers or args.out_manifest:
+                raise SymversError("--print-release cannot run with extraction or ABI checks")
+            print(stock_abi(args.board).release)
+            return 0
         if args.check_abi:
             if not args.symvers:
                 raise SymversError("--check-abi requires --symvers")

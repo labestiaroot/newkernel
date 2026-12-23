@@ -44,6 +44,8 @@ jobs:
             "$cc" $SAN_CFLAGS -Iinitramfs \
               initramfs/stage3_init.c initramfs/fb_postcode/fb_postcode.c \
               -o "$san_dir/stage3_init"
+            "$cc" $SAN_CFLAGS bootmenu-app/panel-mute/panel-mute.c \
+              -o "$san_dir/panel-mute"
 
             "$san_dir/sp16-fb-postcode" --help >/dev/null 2>&1
             "$san_dir/sp16-ramoops-probe" --help >/dev/null 2>&1

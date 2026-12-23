@@ -16,8 +16,6 @@ from extract_symvers import stock_abi
 LOADER = Path(__file__).resolve().parents[1] / "loader"
 PAGE = 4096
 RAM_BYTES = 1 << 30
-# LOADER-ABI-CONTRACT section 3 ends staging at the trampoline boundary.
-STAGING_BYTES = 64 * 1024 * 1024
 
 
 class Region(NamedTuple):
@@ -52,10 +50,14 @@ def section(lines, name):
 
 def read_report(path: Path) -> list[str]:
     lines = path.read_text(encoding="utf-8").strip().splitlines()
-    if not lines or lines[0] != "DJS-1000 stock Linux under bootmenu, Pioneer app stopped":
+    header = "DJS-1000 stock Linux under bootmenu"
+    if not lines or lines[0] not in (header, header + ", Pioneer app stopped"):
         raise ValueError("expected a DJS-1000 bootmenu report")
     if lines[-1] != "==== end" or lines.count("==== end") != 1:
         raise ValueError("incomplete report")
+    if lines[0] == header or "==== Pioneer app check" in lines:
+        if section(lines, "Pioneer app check") != ["EP113 absent"]:
+            raise ValueError("Pioneer app shutdown was not confirmed")
     release = one(section(lines, "/proc/sys/kernel/osrelease"), "release")
     if release != stock_abi("djs1000").release:
         raise ValueError("unsupported DJS stock release")
@@ -136,13 +138,13 @@ def build_paths(directory):
 def build_dimensions(directory, ram_start, limit):
     paths = build_paths(directory)
     zimage, dtb = paths.zimage, paths.dtb
-    with zimage.open("rb") as stream:
-        header = stream.read(48)
-    if len(header) != 48:
+    data = zimage.read_bytes()
+    if len(data) < limit("ZIMAGE_TABLE_OFF") + 4:
         raise ValueError("truncated zImage")
-    magic, start, end = struct.unpack_from("<III", header, 36)
-    if magic != limit("ZIMAGE_MAGIC") or end - start != zimage.stat().st_size:
+    magic, start, end = struct.unpack_from("<III", data, 36)
+    if magic != limit("ZIMAGE_MAGIC") or end - start != len(data):
         raise ValueError("expected a standalone ARM zImage")
+    unpacked = zimage_kernel_bytes(data, limit)
 
     with dtb.open("rb") as stream:
         prefix = stream.read(8)
@@ -162,6 +164,18 @@ def build_dimensions(directory, ram_start, limit):
     if (prop(memory, "device_type") != "memory"
             or prop(memory, "reg", "x").split() != [f"{ram_start:x}", f"{RAM_BYTES:x}"]):
         raise ValueError("unexpected DJS memory declaration")
+    # ARM fdt_check_mem_start can override the PC-derived base on these trees.
+    def entries(node, flag):
+        result = subprocess.run(["fdtget", flag, str(dtb.resolve()), node],
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise ValueError(f"cannot list DTB entries at {node}")
+        return result.stdout.splitlines()
+
+    if ("linux,usable-memory" in entries(memory, "-p")
+            or ("chosen" in entries("/", "-l")
+                and "linux,usable-memory-range" in entries("/chosen", "-p"))):
+        raise ValueError("unexpected usable memory override")
     emmc = prop("/aliases", "mmc0")
     if not emmc.startswith("/") or not emmc.endswith("/mmc@2198000") or prop(emmc, "status") != "disabled":
         raise ValueError("expected disabled DJS eMMC")
@@ -185,7 +199,33 @@ def build_dimensions(directory, ram_start, limit):
     footprint = address("_end") - address("_text")
     if not 0 < paths.image.stat().st_size <= footprint:
         raise ValueError("Image size disagrees with the linked kernel span")
+    if unpacked != footprint:
+        raise ValueError("zImage size table disagrees with the linked kernel span")
     return Dimensions(end - start, dtb.stat().st_size, footprint)
+
+
+def zimage_kernel_bytes(data, limit):
+    # The loader reads the same table before the handoff.
+    endian, ext, table = struct.unpack_from("<III", data, limit("ZIMAGE_ENDIAN_OFF"))
+    if endian != limit("ZIMAGE_ENDIAN_LE") or ext != limit("ZIMAGE_EXT_MAGIC"):
+        raise ValueError("zImage has no size table")
+    table_end = table + limit("ZIMAGE_TABLE_BYTES")
+    if table % 4 or table < limit("ZIMAGE_TABLE_OFF") + 4 or table_end > len(data):
+        raise ValueError("zImage size table out of range")
+    count, tag, piggy, bss, text, heap = struct.unpack_from("<6I", data, table)
+    if (count * 4 != limit("ZIMAGE_TABLE_BYTES") or tag != limit("ZIMAGE_KRNL_SIZE")
+            or piggy < table_end or piggy + 4 > len(data)):
+        raise ValueError("unexpected zImage size table")
+    # The stock map check uses this exact output address.
+    if text != limit("DDR3_MIN_LOAD_ADDR") - limit("STOCK_PHYS_OFFSET"):
+        raise ValueError("unexpected kernel text offset")
+    # ARM 6.12 reserves MALLOC_SIZE above its stack. Keep the rest of the pad free.
+    if heap != limit("ZIMAGE_HEAP_BYTES") or heap >= limit("ZIMAGE_BSS_PAD_BYTES"):
+        raise ValueError("invalid decompressor heap")
+    image = struct.unpack_from("<I", data, piggy)[0]
+    if not image or image + bss > 0xffffffff:
+        raise ValueError("invalid kernel span")
+    return image + bss
 
 
 def loader_limits():
@@ -223,7 +263,7 @@ def layout(args, sizes, limit, base, ram_start):
     dtb = min(dtb_max, aligned(sizes.dtb + PAGE))
     size = (aligned(sizes.image) + limit("ZIMAGE_BSS_PAD_BYTES")
             + dtb + aligned(args.initrd_bytes))
-    if size > STAGING_BYTES or base + size - 1 > limit("DDR3_MAX_LOAD_ADDR"):
+    if size > limit("STAGING_MAX_BYTES") or base + size - 1 > limit("DDR3_MAX_LOAD_ADDR"):
         raise ValueError("copy exceeds staging window")
     output = Region("decompression", start, start + sizes.kernel)
     copy = Region("copy", base, base + size)

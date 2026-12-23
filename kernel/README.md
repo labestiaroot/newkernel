@@ -8,8 +8,8 @@ Houses all target kernel configuration, Device Tree sources, pinned upstream ref
 ## Device trees
 
 The build compiles both boards. Only the SP-16 tree is packaged with the kernel.
-The DJS-1000 tree is for compile checks only. It has no verified memory layout or boot path.
-Keep the SP-16 launcher guard in place.
+The [DJS-1000 diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md) runs in QEMU.
+The DJS launcher allows preflight only.
 
 The [shared include](dts/imx6q-pioneer-sampler.dtsi) describes matching pin assignments
 and bus settings. Each board enables its own controllers. Keep power, DMA policy, clock

@@ -96,6 +96,126 @@ int sp16_kexec_validate_load_addr(uint32_t load_addr, uint32_t image_size)
 	return 0;
 }
 
+/* A non-empty range [start, start + bytes) that does not wrap past 4 GiB. */
+static int sp16_range_valid(uint32_t start, uint32_t bytes)
+{
+	return bytes != 0U && (0xFFFFFFFFU - start) >= (bytes - 1U);
+}
+
+static int sp16_ranges_overlap(uint32_t a, uint32_t a_bytes,
+			       uint32_t b, uint32_t b_bytes)
+{
+	return a <= b + (b_bytes - 1U) && b <= a + (a_bytes - 1U);
+}
+
+int sp16_kexec_zimage_table_offset(const uint8_t *hdr, size_t hdr_len,
+				   uint32_t image_len, uint32_t *table_off)
+{
+	uint32_t off;
+
+	if (hdr == NULL || table_off == NULL ||
+	    hdr_len < SP16_ZIMAGE_TABLE_OFF + 4U) {
+		return -EINVAL;
+	}
+	if (sp16_read_le32(hdr + SP16_ZIMAGE_ENDIAN_OFF) != SP16_ZIMAGE_ENDIAN_LE ||
+	    sp16_read_le32(hdr + SP16_ZIMAGE_EXT_OFF) != SP16_ZIMAGE_EXT_MAGIC) {
+		return -EINVAL;
+	}
+	off = sp16_read_le32(hdr + SP16_ZIMAGE_TABLE_OFF);
+	if ((off & 0x3U) != 0U || off < SP16_ZIMAGE_TABLE_OFF + 4U ||
+	    off > image_len || image_len - off < SP16_ZIMAGE_TABLE_BYTES) {
+		return -EINVAL;
+	}
+	*table_off = off;
+	return 0;
+}
+
+int sp16_kexec_parse_zimage_table(const uint8_t *table, size_t table_len,
+				  uint32_t image_len,
+				  struct sp16_zimage_sizes *out)
+{
+	uint32_t piggy_off;
+
+	if (table == NULL || out == NULL ||
+	    table_len < SP16_ZIMAGE_TABLE_BYTES) {
+		return -EINVAL;
+	}
+	/* Word count including itself, then the tag and its values. */
+	if (sp16_read_le32(table) != SP16_ZIMAGE_TABLE_BYTES / 4U ||
+	    sp16_read_le32(table + 20) != SP16_ZIMAGE_HEAP_BYTES ||
+	    sp16_read_le32(table + 4) != SP16_ZIMAGE_KRNL_SIZE) {
+		return -EINVAL;
+	}
+	piggy_off = sp16_read_le32(table + 8);
+	if (piggy_off < SP16_ZIMAGE_TABLE_OFF + 4U ||
+	    piggy_off > image_len || image_len - piggy_off < 4U) {
+		return -EINVAL;
+	}
+	out->piggy_size_off = piggy_off;
+	out->bss_bytes = sp16_read_le32(table + 12);
+	out->text_offset = sp16_read_le32(table + 16);
+	return 0;
+}
+
+int sp16_kexec_validate_layout(const struct sp16_kexec_layout *layout)
+{
+	uint32_t kernel_start;
+	uint32_t kernel_bytes;
+	uint32_t image_end;
+
+	if (layout == NULL || layout->image_bytes == 0U ||
+	    layout->copy_bytes < layout->image_bytes ||
+	    layout->copy_bytes > SP16_STAGING_MAX_BYTES) {
+		return -EINVAL;
+	}
+	if (sp16_kexec_validate_load_addr(layout->load_addr,
+					  layout->copy_bytes) != 0) {
+		return -EINVAL;
+	}
+
+	/* The decompressor works after the zImage, before the next payload. */
+	image_end = layout->load_addr + layout->image_bytes;
+	if (layout->next_dst != 0U &&
+	    (layout->next_dst < image_end ||
+	     layout->next_dst - layout->load_addr >= layout->copy_bytes ||
+	     layout->next_dst - image_end < SP16_ZIMAGE_BSS_PAD_BYTES)) {
+		return -EINVAL;
+	}
+
+	/*
+	 * The kernel and its BSS must end at or below the zImage, so the
+	 * decompressor never relocates itself over the DTB or initrd.
+	 */
+	if (layout->text_offset >= ~SP16_ZRELADDR_MASK + 1U ||
+	    layout->kernel_image_bytes == 0U ||
+	    (0xFFFFFFFFU - layout->kernel_image_bytes) <
+		    layout->kernel_bss_bytes) {
+		return -EINVAL;
+	}
+	kernel_start = (layout->load_addr & SP16_ZRELADDR_MASK) +
+		       layout->text_offset;
+	kernel_bytes = layout->kernel_image_bytes + layout->kernel_bss_bytes;
+	if (kernel_start < SP16_DDR3_MIN_LOAD_ADDR ||
+	    kernel_start > layout->load_addr ||
+	    layout->load_addr - kernel_start < kernel_bytes) {
+		return -EINVAL;
+	}
+
+	/* The live framebuffer is neither copied over nor decompressed over. */
+	if (layout->fb_bytes != 0U) {
+		if (!sp16_range_valid(layout->fb_start, layout->fb_bytes)) {
+			return -EINVAL;
+		}
+		if (sp16_ranges_overlap(layout->fb_start, layout->fb_bytes,
+					layout->load_addr, layout->copy_bytes) ||
+		    sp16_ranges_overlap(layout->fb_start, layout->fb_bytes,
+					kernel_start, kernel_bytes)) {
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 int sp16_kexec_validate_zimage(const uint8_t *buf, size_t len)
 {
 	uint32_t magic;
@@ -489,6 +609,13 @@ struct sp16_fdt_hdr {
 	uint32_t size_dt_struct;
 };
 
+/* The properties of the node being scanned that make it a memory node. */
+struct sp16_fdt_mem_node {
+	int is_memory;
+	size_t reg_off;
+	size_t reg_len;
+};
+
 struct sp16_fdt_chosen_scan {
 	size_t root_end;
 	int found_chosen;
@@ -502,6 +629,11 @@ struct sp16_fdt_chosen_scan {
 	int initrd_end_found;
 	size_t initrd_end_off;
 	size_t initrd_end_old_pad;
+	uint32_t addr_cells;
+	uint32_t size_cells;
+	uint32_t mem_base;
+	int mem_found;
+	int mem_covers_base;
 };
 
 static size_t sp16_fdt_align4(size_t n)
@@ -566,9 +698,37 @@ static int sp16_fdt_str_eq(const uint8_t *fdt, const struct sp16_fdt_hdr *h,
 	return memcmp(fdt + h->off_dt_strings + nameoff, target, tlen) == 0;
 }
 
-static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h,
-				struct sp16_fdt_chosen_scan *out)
+/* Finish one node: see whether its regions hold the base being looked for. */
+static void sp16_fdt_end_mem_node(const uint8_t *fdt,
+				  struct sp16_fdt_mem_node *node,
+				  struct sp16_fdt_chosen_scan *out)
 {
+	size_t off;
+
+	if (node->is_memory) {
+		for (off = 0U; node->reg_len - off >= 8U; off += 8U) {
+			uint32_t base;
+			uint32_t size;
+
+			base = sp16_read_be32(fdt + node->reg_off + off);
+			size = sp16_read_be32(fdt + node->reg_off + off + 4U);
+			if (size == 0U) {
+				continue;
+			}
+			out->mem_found = 1;
+			if (out->mem_base >= base &&
+			    out->mem_base - base < size) {
+				out->mem_covers_base = 1;
+			}
+		}
+	}
+	memset(node, 0, sizeof(*node));
+}
+
+static int sp16_fdt_scan(const uint8_t *fdt, const struct sp16_fdt_hdr *h,
+			 uint32_t mem_base, struct sp16_fdt_chosen_scan *out)
+{
+	struct sp16_fdt_mem_node mem_node;
 	size_t cur;
 	size_t end;
 	unsigned int depth;
@@ -577,6 +737,10 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 	int found_end;
 
 	memset(out, 0, sizeof(*out));
+	memset(&mem_node, 0, sizeof(mem_node));
+	out->addr_cells = 1U;
+	out->size_cells = 1U;
+	out->mem_base = mem_base;
 	if (h->size_dt_struct < 4U) {
 		return -EINVAL;
 	}
@@ -621,6 +785,7 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 				out->found_chosen = 1;
 				in_chosen = 1;
 			}
+			sp16_fdt_end_mem_node(fdt, &mem_node, out);
 			depth++;
 			cur = name_pos + pad_name;
 		} else if (tok == SP16_FDT_END_NODE) {
@@ -633,6 +798,7 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 			} else if (depth == 1U) {
 				out->root_end = cur;
 			}
+			sp16_fdt_end_mem_node(fdt, &mem_node, out);
 			depth--;
 			cur += 4U;
 		} else if (tok == SP16_FDT_PROP) {
@@ -657,6 +823,26 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 			pad_prop = sp16_fdt_align4((size_t)prop_len);
 			if (pad_prop > (end - (cur + 12U))) {
 				return -EINVAL;
+			}
+			/* These can change the ARM decompressor's chosen RAM base. */
+			if (sp16_fdt_str_eq(fdt, h, nameoff, "linux,usable-memory") ||
+			    sp16_fdt_str_eq(fdt, h, nameoff, "linux,usable-memory-range")) {
+				return -EINVAL;
+			}
+			if (sp16_fdt_str_eq(fdt, h, nameoff, "device_type")) {
+				mem_node.is_memory = prop_len == 7U &&
+					memcmp(fdt + cur + 12U, "memory", 7U) == 0;
+			} else if (sp16_fdt_str_eq(fdt, h, nameoff, "reg")) {
+				mem_node.reg_off = cur + 12U;
+				mem_node.reg_len = (size_t)prop_len;
+			} else if (depth == 1U && prop_len == 4U &&
+				   sp16_fdt_str_eq(fdt, h, nameoff,
+						   "#address-cells")) {
+				out->addr_cells = sp16_read_be32(fdt + cur + 12U);
+			} else if (depth == 1U && prop_len == 4U &&
+				   sp16_fdt_str_eq(fdt, h, nameoff,
+						   "#size-cells")) {
+				out->size_cells = sp16_read_be32(fdt + cur + 12U);
 			}
 			if (in_chosen && depth == 2U) {
 				if (!out->bootargs_found &&
@@ -696,6 +882,38 @@ static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h
 		return -EINVAL;
 	}
 	return 0;
+}
+
+static int sp16_fdt_scan_chosen(const uint8_t *fdt, const struct sp16_fdt_hdr *h,
+				struct sp16_fdt_chosen_scan *out)
+{
+	return sp16_fdt_scan(fdt, h, 0U, out);
+}
+
+/*
+ * The decompressor keeps the RAM base it takes from its own address only if a
+ * memory node covers it. Otherwise it unpacks at the lowest declared region,
+ * which the layout checks know nothing about. With no region it keeps the base.
+ */
+int sp16_fdt_check_mem_base(const uint8_t *fdt, size_t len, uint32_t load_addr)
+{
+	struct sp16_fdt_hdr h;
+	struct sp16_fdt_chosen_scan scan;
+	int rc;
+
+	rc = sp16_kexec_validate_dtb(fdt, len);
+	if (rc != 0) {
+		return rc;
+	}
+	sp16_fdt_load_hdr(fdt, &h);
+	rc = sp16_fdt_scan(fdt, &h, load_addr & SP16_ZRELADDR_MASK, &scan);
+	if (rc != 0) {
+		return rc;
+	}
+	if (scan.addr_cells != 1U || scan.size_cells != 1U) {
+		return -EINVAL;
+	}
+	return (!scan.mem_found || scan.mem_covers_base) ? 0 : -EINVAL;
 }
 
 static void sp16_fdt_shift_right(uint8_t *fdt, struct sp16_fdt_hdr *h,

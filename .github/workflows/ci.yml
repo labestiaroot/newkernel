@@ -321,16 +321,17 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi device-tree-compiler
+          sudo apt-get install -y --no-install-recommends busybox-static gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi libc6-dev-armel-cross device-tree-compiler
       - name: Build Stage 2-5 diagnostic and RT host tools
         run: |
           make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
+          make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- clean all
           [ -x work/build-diag/sp16-fb-postcode ]
           [ -x work/build-diag/sp16-ramoops-probe ]
           [ -x work/build-diag/sp16-rt-tune ]
-          [ -z "$(git status --short initramfs/)" ]
+          [ -z "$(git status --short initramfs/ bootmenu-app/)" ]
       - name: Run test suite
         run: sh tests/run-all.sh
 
@@ -374,6 +375,8 @@ jobs:
           "${{ matrix.compiler }}" $SAN_CFLAGS -Iinitramfs \
             initramfs/stage3_init.c initramfs/fb_postcode/fb_postcode.c \
             -o "$SAN_DIR/stage3_init"
+          "${{ matrix.compiler }}" $SAN_CFLAGS bootmenu-app/panel-mute/panel-mute.c \
+            -o "$SAN_DIR/panel-mute"
 
           "$SAN_DIR/sp16-fb-postcode" --help >/dev/null 2>&1
           "$SAN_DIR/sp16-ramoops-probe" --help >/dev/null 2>&1
@@ -575,7 +578,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi device-tree-compiler kmod
+          sudo apt-get install -y --no-install-recommends busybox-static gcc gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi libc6-dev-armel-cross device-tree-compiler kmod
       - name: Download Stage 0 hello_probe.ko artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -596,6 +599,7 @@ jobs:
           make -C initramfs/fb_postcode BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/ramoops BUILD_DIR=../../work/build-diag clean all
           make -C initramfs/rt_audio BUILD_DIR=../../work/build-diag clean all
+          make -C bootmenu-app/panel-mute CROSS_COMPILE=arm-linux-gnueabi- clean all
       - name: Run full test suite with staged out/ artifacts and INV-FW-03 check
         run: |
           for art in out/hello_probe.ko out/kexec_ram.ko out/zImage-sp16-dtb out/imx6q-toraiz-sp16.dtb; do
