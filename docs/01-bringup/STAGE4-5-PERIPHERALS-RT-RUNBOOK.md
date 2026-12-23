@@ -143,7 +143,7 @@ All three SSI ports (`SSI1`/`AUD4`, `SSI2`/`AUD5`, `SSI3`/`AUD6`) lock synchrono
 ### 3.2 `ERR-11` Relay Guard (`GPIO5_IO05=0`) & Mandatory `RED-09` Teardown Order
 
 1. **Permanent `GPIO5_IO05 = 0` (`ERR-11`):** `GPIO5_IO05` (Linux pin `133`, `SEL_xDSF_THRU`) controls `RY6200`/`RY5400`. Value `0` maintains normal runtime routing (`AK4458 DRY` -> `MAIN OUT` and `AK4452 Send` -> Prophet-6 -> `AK5386 Return`); value `1` engages Factory Audio Test Mode. [`imx6q-toraiz-sp16.dts`](../../kernel/dts/imx6q-toraiz-sp16.dts) enforces `output-low` via `dsf-thru-hog`.
-2. **Never `snd_pcm_link()` / Single-Process Rule:** Calling `snd_pcm_link()` or splitting `SSI2` and `SSI3` across separate processes triggers a fatal `spin_lock_irqsave` deadlock (`imx-ssi.c:384`). Open all 5 streams unlinked in one process (`SSI2` master opened before `SSI3` slave).
+2. **Never `snd_pcm_link()` / Single-Process Rule:** Calling `snd_pcm_link()` or splitting `SSI2` and `SSI3` across separate processes triggers a fatal `spin_lock_irqsave` deadlock (`imx-ssi.c:384`). Open all 5 streams unlinked in one process (`SSI2` master opened before `SSI3` slave). `SSI3` has clocks only while an `SSI2` stream runs, so never test `hw:ak4452audio,1` on its own.
 3. **Mandatory `RED-09` Slave-First Teardown Sequence:** Closing `SSI2` clock master while `SSI3` slave is still running deadlocks `imx-ssi`. Always stop/close PCM streams in this exact order:
 
 ```text

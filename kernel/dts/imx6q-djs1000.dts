@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Pioneer DJ DJS-1000 (i.MX6Quad). Diagnostic boot in QEMU only.
+ * The SP-16 loader and its memory reservations do not apply to this board.
+ */
+/dts-v1/;
+
+#include "imx6q-pioneer-sampler.dtsi"
+
+/ {
+	model = "Pioneer DJ DJS-1000";
+	compatible = "pioneer,djs1000", "fsl,imx6q";
+};
+
+/*
+ * Stock can enter handoff with the PU rail gated or in bypass. The GPC
+ * driver probes every pgc child, even with all GPU and VPU users off.
+ * Keep the ARM domain and interrupt controller, but leave PU power and
+ * its internal regulator alone until the board's live state is known.
+ */
+/delete-node/ &pd_pu;
+/delete-node/ &reg_pu;
+
+/* The diagnostic kernel runs at the inherited clock without DVFS. */
+&cpu0 {
+	/delete-property/ pu-supply;
+	/delete-property/ operating-points;
+	/delete-property/ fsl,soc-operating-points;
+};
+
+&cpu1 {
+	/delete-property/ pu-supply;
+	/delete-property/ operating-points;
+	/delete-property/ fsl,soc-operating-points;
+};
+
+&cpu2 {
+	/delete-property/ pu-supply;
+	/delete-property/ operating-points;
+	/delete-property/ fsl,soc-operating-points;
+};
+
+&cpu3 {
+	/delete-property/ pu-supply;
+	/delete-property/ operating-points;
+	/delete-property/ fsl,soc-operating-points;
+};
+
+/* Use the panel alone for a muted Stage 3 indication. No panel DMA. */
+&gpio5 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_ucom1_cs_hog>;
+};
+
+&ecspi1 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+};
+
+/* Keep unused multimedia and DMA engines idle during the core checks. */
+&asrc {
+	status = "disabled";
+};
+
+&dma_apbh {
+	status = "disabled";
+};
+
+&gpu_2d {
+	/delete-property/ power-domains;
+	status = "disabled";
+};
+
+&gpu_3d {
+	/delete-property/ power-domains;
+	status = "disabled";
+};
+
+&gpu_vg {
+	/delete-property/ power-domains;
+	status = "disabled";
+};
+
+&ipu1 {
+	status = "disabled";
+};
+
+&ipu2 {
+	status = "disabled";
+};
+
+&vpu {
+	/delete-property/ power-domains;
+	status = "disabled";
+};
+
+&wdog2 {
+	status = "disabled";
+};
+
+&gpmi {
+	status = "disabled";
+};
+
+/* Keep DDR automatic power saving off, as on the SP-16. */
+&mmdc0 {
+	pioneer,mmdc-no-power-saving;
+};
+
+/* USB-A uses H1. Leave power and overcurrent handling to DJS bring-up. */
+&usbh1 {
+	dr_mode = "host";
+	status = "disabled";
+};
+
+/* USB-B reaches the OTG controller through the onboard hub. */
+&usbotg {
+	dr_mode = "peripheral";
+	status = "disabled";
+};

@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Audio wiring on both the SP-16 and the DJS-1000: two AK4452 DACs and an
+ * AK5386 input on SSI2 and SSI3. Each board sets the audio clock rate and
+ * describes its own machine driver card.
+ */
+#include <dt-bindings/sound/fsl-imx-audmux.h>
+
+/ {
+	clocks {
+		/* Audio master clock on the LVDS1 (CLK1) input pads. */
+		anaclk1: anaclk1 {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+		};
+	};
+
+	/* Input ADC on SSI2 / AUD5. No control port, straps only. */
+	ak5386_in: codec-ak5386-in {
+		compatible = "asahi-kasei,ak5386";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "In";
+	};
+};
+
+&audmux {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_audmux_i2s>;
+	status = "okay";
+
+	mux-ssi2 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT2_SSI1>;
+		fsl,port-config = <
+			IMX_AUDMUX_V2_PTCR_SYN
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT5)
+		>;
+	};
+
+	mux-aud5 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT5>;
+		fsl,port-config = <
+			(IMX_AUDMUX_V2_PTCR_TFSDIR |
+			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT2_SSI1) |
+			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
+			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT2_SSI1) |
+			 IMX_AUDMUX_V2_PTCR_SYN)
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT2_SSI1)
+		>;
+	};
+
+	/*
+	 * SSI3 is a clock consumer, as on stock: port 7 (SSI3) takes TX
+	 * frame sync and bit clock from port 2 (SSI2), PTCR = 0x8C400800.
+	 */
+	mux-ssi3 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT7>;
+		fsl,port-config = <
+			(IMX_AUDMUX_V2_PTCR_TFSDIR |
+			 IMX_AUDMUX_V2_PTCR_TFSEL(MX51_AUDMUX_PORT2_SSI1) |
+			 IMX_AUDMUX_V2_PTCR_TCLKDIR |
+			 IMX_AUDMUX_V2_PTCR_TCSEL(MX51_AUDMUX_PORT2_SSI1) |
+			 IMX_AUDMUX_V2_PTCR_SYN)
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT6)
+		>;
+	};
+
+	/*
+	 * AUD6: data only. PTCR = SYN (0x800): the AUD6_TXC/AUD6_TXFS pads
+	 * are INPUTS, never driven by the SoC (stock does the same). Do not
+	 * set TFSDIR/TCLKDIR here: the PCB clock routing of these pads is
+	 * not known and driving them could fight another clock driver.
+	 */
+	mux-aud6 {
+		fsl,audmux-port = <MX51_AUDMUX_PORT6>;
+		fsl,port-config = <
+			IMX_AUDMUX_V2_PTCR_SYN
+			IMX_AUDMUX_V2_PDCR_RXDSEL(MX51_AUDMUX_PORT7)
+		>;
+	};
+};
+
+&gpio4 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_adda_rst_hog>;
+
+	/*
+	 * GPIO4_IO30 ADDA_xRST (active low) resets the audio converters. Hold
+	 * it released (pad HIGH) for the whole kernel lifetime instead of
+	 * giving it to one codec driver: 6.12 ak4458.c asserts its reset in
+	 * runtime suspend, which would also hold every other codec on this
+	 * line in reset. The hog also keeps the line away from userspace
+	 * gpioset. Do not add reset-gpios to any codec node while this hog
+	 * exists (the line would be busy).
+	 */
+	adda-reset-hog {
+		gpio-hog;
+		gpios = <30 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "ADDA_xRST";
+	};
+};
+
+/*
+ * GPIO5_IO06 LMT_xOFF/ON (stock "pin 134"): audio input limiter, 1 = on.
+ * Stock board code drives it 0 at boot ("Audio Input Limit Off"). Set once at
+ * gpiochip probe, then released to the application as an output (patch 0016).
+ * Each board muxes the pad.
+ */
+&gpio5 {
+	input-limiter-init {
+		gpio-hog;
+		gpios = <6 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "LMT_xOFF_ON";
+		pioneer,release-after-init;
+	};
+};
+
+&gpio7 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_audio_clk_hog>;
+
+	/* CLK_CONT powers the circuit that feeds anaclk1. */
+	audio-clk-gate-hog {
+		gpio-hog;
+		gpios = <12 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "CLK_CONT";
+	};
+};
+
+&i2c1 {
+	status = "okay";
+
+	/* Headphone DAC on SSI2 / AUD5 */
+	ak4452_a: dac@12 {
+		compatible = "asahi-kasei,ak4452";
+		reg = <0x12>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Headphone";
+		/* kernel/patches/0003: register setup as on the stock kernel */
+		pioneer,stock-codec-setup;
+	};
+
+	/* Second DAC on SSI3 / AUD6. Each board names what it feeds. */
+	ak4452_b: dac@13 {
+		compatible = "asahi-kasei,ak4452";
+		reg = <0x13>;
+		#sound-dai-cells = <0>;
+		pioneer,stock-codec-setup;
+	};
+};
+
+/*
+ * pioneer,fixed-baudclk (kernel/patches/0004): fsl_ssi divides the audio clock
+ * with PM only and never re-rates it, so STCCR ends up as on stock.
+ * fsl,fifo-watermark = <4> (kernel/patches/0011): leave 11 words of TX/RX
+ * FIFO headroom (+57% over default wm=8's 7 words) with 4-word bursts and
+ * full single-FIFO ROM-script SDMA compatibility. (Note: in 6.12 imx-dma.h,
+ * IMX_DMATYPE_SSI_DUAL is 22; 10 is ATA. Dual-FIFO stays deferred pending HIL.)
+ */
+&ssi2 {
+	pioneer,fixed-baudclk;
+	fsl,fifo-watermark = <4>;
+	status = "okay";
+};
+
+/* SSI3 is a clock consumer (bit clock and frame sync from SSI2) */
+&ssi3 {
+	pioneer,fixed-baudclk;
+	fsl,fifo-watermark = <4>;
+	status = "okay";
+};
+
+&iomuxc {
+	pinctrl_audmux_i2s: audmuxi2sgrp {
+		fsl,pins = <
+			/* AUD5 (SSI2 -> headphone DAC and input ADC, clock master) */
+			MX6QDL_PAD_DISP0_DAT16__AUD5_TXC	0x130b0
+			MX6QDL_PAD_DISP0_DAT17__AUD5_TXD	0x110b0
+			MX6QDL_PAD_DISP0_DAT18__AUD5_TXFS	0x130b0
+			MX6QDL_PAD_DISP0_DAT19__AUD5_RXD	0x130b0
+			/*
+			 * AUD6 (SSI3 -> second DAC): TXC/TXFS are muxed as on
+			 * stock but stay inputs (mux-aud6 PTCR = SYN)
+			 */
+			MX6QDL_PAD_DI0_PIN15__AUD6_TXC		0x130b0
+			MX6QDL_PAD_DI0_PIN2__AUD6_TXD		0x110b0
+			MX6QDL_PAD_DI0_PIN3__AUD6_TXFS		0x130b0
+			MX6QDL_PAD_DI0_PIN4__AUD6_RXD		0x130b0
+		>;
+	};
+
+	pinctrl_audio_clk_hog: audioclkhoggrp {
+		fsl,pins = <
+			/* GPIO7_IO12 CLK_CONT */
+			MX6QDL_PAD_GPIO_17__GPIO7_IO12		0x1b0b0
+		>;
+	};
+};

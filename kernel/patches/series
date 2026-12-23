@@ -26,6 +26,7 @@
 0022-asoc-imx-sp16-enforce-wire-geometry.patch
 0023-arm-init-static-keys-before-early-irq-options.patch
 0045-arm-jump-label-use-early-patch-before-irqs.patch
+0106-arm-jump-label-patch-without-stopping-the-cpus.patch
 0012-usb-gadget-udc-add-epson-s1r72v27.patch
 0013-regulator-anatop-pioneer-force-ldo-bypass.patch
 0014-pmdomain-imx-gpc-pioneer-always-on.patch
@@ -71,6 +72,7 @@
 0071-alsa-pcm-propagate-drain-start-failures.patch
 0077-dma-imx-sdma-balance-channel-release.patch
 0096-dma-imx-sdma-serve-ssi-periods-in-the-interrupt-on-request.patch
+0102-dma-imx-sdma-read-each-ssi-descriptor-once.patch
 0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
 0090-gpu-ipu-v3-keep-boot-display-until-released.patch
@@ -80,11 +82,36 @@
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
 0061-alsa-pcm-skip-disabled-timestamp-calls.patch
+0101-alsa-check-power-without-a-reference.patch
 0056-usb-gadget-u_audio-preserve-playback-on-capture-open.patch
 0057-usb-gadget-u_audio-factor-iso-interval.patch
+0058-asoc-imx-sp16-add-djs1000-card.patch
+0103-alsa-pcm-skip-position-queries-between-periods.patch
+
+# USB storage
+0109-usb-core-unmap-storage-reads-in-the-waiting-task.patch
+
+# Files
+0105-xarray-take-shorter-turns-with-interrupts-off.patch
+0119-mm-collect-15-pages-per-batch.patch
+
+# Address translation
+0115-arm-tlb-flush-large-ranges-at-once.patch
 
 # Ethernet clock maintenance
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
+0107-net-fec-sync-only-what-the-controller-can-write.patch
+0118-net-fec-poll-fewer-packets-at-a-time.patch
+
+# Console
+0117-printk-allow-ttynull-to-be-the-default-console.patch
+
+# Scheduler
+0104-sched-rest-the-fair-server-without-an-rt-limit.patch
+
+# Memory
+0108-mm-keep-locked-pages-in-place-in-preemptible-kernels.patch
+0116-mm-move-fewer-free-pages-at-a-time.patch
 
 # Time source
 0094-arm-imx-offer-a9-global-timer-on-imx6q.patch

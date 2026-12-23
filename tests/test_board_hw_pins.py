@@ -105,6 +105,24 @@ def find_linux_src() -> Path | None:
     return next((p for p in candidates if p.is_dir()), None)
 
 
+def compile_dtb(source: Path, dtb: Path) -> None:
+    linux = find_linux_src()
+    if linux is None or shutil.which("dtc") is None or shutil.which("cpp") is None:
+        raise unittest.SkipTest("kernel headers (SP16_WORK_DIR) or dtc not available")
+    imx_dts = linux / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx"
+    with robust_tempdir() as sandbox:
+        pre = sandbox / "board.pre.dts"
+        cpp = run(
+            ["cpp", "-nostdinc", f"-I{linux / 'include'}", f"-I{imx_dts}", f"-I{source.parent}",
+             "-undef", "-x", "assembler-with-cpp", str(source), "-o", str(pre)]
+        )
+        if cpp.returncode:
+            raise AssertionError(cpp.stderr)
+        comp = run(["dtc", "-I", "dts", "-O", "dtb", "-q", "-o", str(dtb), str(pre)])
+        if comp.returncode:
+            raise AssertionError(comp.stderr)
+
+
 class PatchSandboxMixin:
     """Apply a series patch in a sandbox and hand back the patched files."""
 
@@ -213,15 +231,15 @@ class TestHogReleasePatch(PatchSandboxMixin, unittest.TestCase):
 
 
 LINES = {
-    # (DTS controller label, compiled node, hog node, line, name)
-    "SEL_xDSF_THRU": ("&gpio5 {", "gpio@20ac000 {", "dsf-thru-init {", 5),
-    "LMT_xOFF_ON": ("&gpio5 {", "gpio@20ac000 {", "input-limiter-init {", 6),
-    "MIDI_PASS": ("&gpio1 {", "gpio@209c000 {", "midi-pass-init {", 5),
+    # (compiled node, hog node, line)
+    "SEL_xDSF_THRU": ("gpio@20ac000 {", "dsf-thru-init {", 5),
+    "LMT_xOFF_ON": ("gpio@20ac000 {", "input-limiter-init {", 6),
+    "MIDI_PASS": ("gpio@209c000 {", "midi-pass-init {", 5),
 }
 
 
 class TestSwitchableLinesDts(unittest.TestCase):
-    def _assert_hog(self, block: str, line: int, name: str, compiled: bool) -> None:
+    def _assert_hog(self, block: str, line: int, name: str) -> None:
         self.assertIn("gpio-hog;", block)
         self.assertIn("output-low;", block)
         self.assertNotIn("output-high;", block)
@@ -232,42 +250,128 @@ class TestSwitchableLinesDts(unittest.TestCase):
         assert cells is not None
         first = cells.group(1).split()[0]
         self.assertEqual(int(first, 0), line)
-        if not compiled:
-            self.assertIn("GPIO_ACTIVE_HIGH", block)
+        self.assertEqual(int(cells.group(1).split()[1], 0), 0, "active high")
 
-    def test_source_hogs_set_zero_then_release(self) -> None:
-        dts = DTS_PATH.read_text(encoding="utf-8")
-        self.assertNotIn("dsf-thru-hog {", dts)
-        self.assertNotIn("midi-pass-hog {", dts)
-        for name, (ctl, _node, hog, line) in LINES.items():
-            block = extract_block(extract_block(dts, ctl), hog)
-            self._assert_hog(block, line, name, compiled=False)
-        # pads idle at 0 if a line is ever left an input (100k pull-down)
-        for pad in ("MX6QDL_PAD_DISP0_DAT11__GPIO5_IO05", "MX6QDL_PAD_DISP0_DAT12__GPIO5_IO06",
-                    "MX6QDL_PAD_GPIO_5__GPIO1_IO05"):
-            self.assertRegex(dts, re.escape(pad) + r"\s+0x130b0")
-
-    def test_compiled_dtb_when_headers_present(self) -> None:
-        linux = find_linux_src()
-        if linux is None or shutil.which("dtc") is None or shutil.which("cpp") is None:
-            self.skipTest("kernel headers (SP16_WORK_DIR) or dtc not available")
-        imx_dts = linux / "arch" / "arm" / "boot" / "dts" / "nxp" / "imx"
+    def _compile_tree(self, source: Path) -> str:
         with robust_tempdir() as sandbox:
-            pre = sandbox / "sp16.pre.dts"
-            dtb = sandbox / "sp16.dtb"
-            cpp = run(
-                ["cpp", "-nostdinc", f"-I{linux / 'include'}", f"-I{imx_dts}", f"-I{DTS_PATH.parent}",
-                 "-undef", "-x", "assembler-with-cpp", str(DTS_PATH), "-o", str(pre)]
-            )
-            self.assertEqual(cpp.returncode, 0, msg=cpp.stderr)
-            comp = run(["dtc", "-I", "dts", "-O", "dtb", "-q", "-o", str(dtb), str(pre)])
-            self.assertEqual(comp.returncode, 0, msg=comp.stderr)
+            dtb = sandbox / "board.dtb"
+            compile_dtb(source, dtb)
             dec = run(["dtc", "-I", "dtb", "-O", "dts", "-q", str(dtb)])
             self.assertEqual(dec.returncode, 0, msg=dec.stderr)
-            tree = dec.stdout
-        for name, (_ctl, node, hog, line) in LINES.items():
+            return dec.stdout
+
+    def _assert_shared_controls(self, tree: str, *, enabled: bool) -> None:
+        def cells(block: str, key: str) -> list[int]:
+            match = re.search(r"^\s*" + re.escape(key) + r" = <([^>]+)>;", block, re.M)
+            self.assertIsNotNone(match, f"missing {key} in {block}")
+            assert match is not None
+            return [int(item, 0) for item in match.group(1).split()]
+
+        def controller(node: str, active: bool = enabled) -> str:
+            block = extract_block(tree, node + " {")
+            expected = "okay" if active else "disabled"
+            self.assertIn(f'status = "{expected}";', block.split("{", 2)[1], node)
+            return block
+
+        memory = extract_block(tree, "memory@10000000 {")
+        self.assertIn('device_type = "memory";', memory)
+        self.assertEqual(cells(memory, "reg"), [0x10000000, 1024 ** 3])
+        if not enabled:
+            self.assertNotIn('compatible = "ramoops";', tree)
+
+        for node, group in (("serial@21e8000", "uart2grp"), ("pwm@2084000", "pwm2grp")):
+            pins = extract_block(tree, group + " {")
+            self.assertEqual(cells(controller(node), "pinctrl-0"), cells(pins, "phandle"))
+
+        i2c1 = controller("i2c@21a0000")
+        self.assertEqual(cells(i2c1, "clock-frequency"), [300_000])
+        self.assertEqual(cells(controller("i2c@21a4000"), "clock-frequency"), [100_000])
+        if not enabled:
+            self.assertNotIn("dac@10 {", i2c1)
+            self.assertNotIn("sound-ak4458 {", tree)
+            self.assertNotIn("codec-ak5386-dsf {", tree)
+            self.assertNotIn("dsf-thru-init {", extract_block(tree, "gpio@20ac000 {"))
+            self.assertNotIn("audio-clk-gate-hog {", extract_block(tree, "gpio@20b4000 {"))
+            self.assertNotIn("pwm-backlight {", tree)
+            self.assertNotIn("panel-cwx4352 {", tree)
+
+        otg = controller("usb@2184000")
+        host = controller("usb@2184200")
+        mode = "host" if enabled else "peripheral"
+        self.assertIn(f'dr_mode = "{mode}";', otg)
+        self.assertIn('dr_mode = "host";', host)
+        for port in (otg, host):
+            self.assertEqual("vbus-supply =" in port, enabled)
+
+        fec = controller("ethernet@2188000")
+        self.assertIn('phy-mode = "rmii";', fec)
+        enet = extract_block(tree, "enetgrp {")
+        self.assertIn(cells(enet, "phandle")[0], cells(fec, "pinctrl-0"))
+        if enabled:
+            phy = extract_block(fec, "ethernet-phy@1 {")
+            self.assertEqual(cells(fec, "phy-handle"), cells(phy, "phandle"))
+        else:
+            self.assertNotIn("phy-handle", fec)
+            self.assertNotIn("ethernet-phy@1", fec)
+
+        panel = controller("spi@2008000", active=True)
+        self.assertEqual(re.findall(r"([\w-]+@[0-9a-f]+)\s*\{", panel), ["subucom@1"])
+        for prop in ("dmas", "dma-names", "cs-gpios"):
+            self.assertNotIn(prop + " =", panel)
+        self.assertEqual(cells(panel, "pinctrl-0"), cells(extract_block(tree, "ecspi1grp {"), "phandle"))
+        gpio5 = extract_block(tree, "gpio@20ac000 {")
+        select = extract_block(gpio5, "ucom1-cs-hog {")
+        self.assertIn("gpio-hog;", select)
+        self.assertIn("output-high;", select)
+        self.assertEqual(cells(select, "gpios"), [25, 0])
+        pins = extract_block(tree, "ucom1cshoggrp {")
+        self.assertIn(cells(pins, "phandle")[0], cells(gpio5, "pinctrl-0"))
+        strip = controller("spi@2010000")
+        self.assertEqual("cs-gpios =" in strip, enabled)
+        for bus, device, cs, mode in ((panel, "subucom", 1, 1), (strip, "strip", 0, 3)):
+            with self.subTest(device=device):
+                child = extract_block(bus, f"{device}@{cs} {{")
+                self.assertEqual(cells(child, "reg"), [cs])
+                self.assertEqual(cells(child, "spi-max-frequency"), [1_500_000])
+                self.assertEqual("spi-cpha;" in child, bool(mode & 1))
+                self.assertEqual("spi-cpol;" in child, bool(mode & 2))
+
+    def test_djs_tree_keeps_unverified_controllers_disabled(self) -> None:
+        tree = self._compile_tree(DTS_PATH.with_name("imx6q-djs1000.dts"))
+        self._assert_shared_controls(tree, enabled=False)
+        self.assertIn('model = "Pioneer DJ DJS-1000";', tree)
+        wdog1 = extract_block(tree, "watchdog@20bc000 {")
+        self.assertIn('status = "okay";', wdog1)
+        self.assertIn("timeout-sec = <0x3c>;", wdog1)
+        self.assertNotIn("watchdog0 =", tree)
+        pgc = extract_block(extract_block(tree, "gpc@20dc000 {"), "pgc {")
+        self.assertIn("power-domain@0 {", pgc)
+        self.assertNotIn("power-domain@1 {", pgc)
+        self.assertNotIn("regulator-vddpu {", tree)
+        cpus = extract_block(tree, "cpus {")
+        for index in range(4):
+            with self.subTest(cpu=index):
+                cpu = extract_block(cpus, f"cpu@{index} {{")
+                for prop in ("pu-supply", "operating-points", "fsl,soc-operating-points"):
+                    self.assertNotRegex(cpu, rf"(?m)^\s*{re.escape(prop)}\s*=")
+        for node in (
+            "nand-controller@112000", "mmc@2198000", "serial@2020000",
+            "asrc@2034000", "dma-controller@110000", "vpu@2040000",
+            "watchdog@20c0000",
+            "ipu@2400000", "ipu@2800000", "gpu@130000", "gpu@134000", "gpu@2204000",
+        ):
+            with self.subTest(node=node):
+                block = extract_block(tree, node + " {")
+                self.assertIn('status = "disabled";', block.split("{", 2)[1])
+                if node.startswith(("gpu@", "vpu@")):
+                    self.assertNotIn("power-domains =", block)
+
+    def test_compiled_dtb_when_headers_present(self) -> None:
+        tree = self._compile_tree(DTS_PATH)
+        self._assert_shared_controls(tree, enabled=True)
+        for name, (node, hog, line) in LINES.items():
             ctl_block = extract_block(tree, node)
-            self._assert_hog(extract_block(ctl_block, hog), line, name, compiled=True)
+            self._assert_hog(extract_block(ctl_block, hog), line, name)
             names = re.search(r"gpio-line-names = ([^;]+);", ctl_block)
             self.assertIsNotNone(names, f"{node} has no gpio-line-names")
             assert names is not None

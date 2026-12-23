@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * DIN MIDI wiring on both the SP-16 and the DJS-1000: UART2 and the THRU gate
+ * on GPIO1_IO05.
+ */
+
+&gpio1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&pinctrl_midi_pass>;
+
+	/* Schematic net names; userspace finds the lines by name (gpio-cdev). */
+	gpio-line-names =
+		"", "", "", "", "", "MIDI_PASS", "", "", "", "",	/*  0..9  */
+		"", "", "", "", "", "", "", "", "", "",			/* 10..19 */
+		"", "", "", "", "", "", "", "", "", "",			/* 20..29 */
+		"", "";							/* 30..31 */
+
+	/*
+	 * GPIO1_IO05 MIDI_PASS (stock pin 5) switches IC3201, the DIN MIDI
+	 * THRU gate: 0 = DIN OUT carries UART2 TX, 1 = DIN IN passed through to
+	 * DIN OUT in hardware. Stock board code (board-mx6q_sabresd.c,
+	 * mx6q_live_sampler_init_uart) drives it 0 at boot ("default thru OFF");
+	 * stock's midi_thru.ko (/proc/midi_through) sets 1 for THRU and 0 for
+	 * OUT, so the application owns the line. Boot level 0, set once at
+	 * gpiochip probe and then released (patch 0016,
+	 * pioneer,release-after-init).
+	 * Note: stock THRU ON also re-muxes the GPIO_7 pad (UART2 TX) to
+	 * GPIO1_IO07 and drives it low; THRU OFF muxes it back to UART2 TX.
+	 * That pad stays UART2 TX here (userspace cannot re-mux it).
+	 * Userspace: never request this line as an input (H-05 output-only).
+	 */
+	midi-pass-init {
+		gpio-hog;
+		gpios = <5 GPIO_ACTIVE_HIGH>;
+		output-low;
+		line-name = "MIDI_PASS";
+		pioneer,release-after-init;
+	};
+};
+
+&uart2 {
+	/*
+	 * 31250-baud DIN MIDI: force low-latency PIO with RX FIFO trigger = 1
+	 * byte (kernel/patches/0010) instead of SDMA + 8-byte aging timer
+	 * (which adds ~2.56 ms jitter to 1-byte MIDI clocks and Note-Ons) and
+	 * frees two SDMA channels for audio/SPI.
+	 */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	fsl,rx-trigger-level = <1>;
+	status = "okay";
+
+	midi {
+		compatible = "serial-midi";
+		current-speed = <31250>;
+	};
+};
+
+&iomuxc {
+	pinctrl_midi_pass: midipassgrp {
+		fsl,pins = <
+			/*
+			 * GPIO1_IO05 MIDI_PASS -> IC3201 DIN MIDI THRU gate. 100k
+			 * pull-DOWN: an input left floating idles at 0 = THRU off.
+			 */
+			MX6QDL_PAD_GPIO_5__GPIO1_IO05		0x130b0
+		>;
+	};
+};

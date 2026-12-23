@@ -3,7 +3,7 @@
 
 Extracts exported kernel symbols and their CONFIG_MODVERSIONS CRCs directly from
 a stock U-Boot uImage (uncompressed piggy Image) + kallsyms symbol map, cross-
-verifies all 15 stock .ko modules, and validates out-of-tree .ko binary ABI
+verifies stock .ko modules for the selected board, and validates out-of-tree .ko binary ABI
 parity (ELF32 ARM EABI5 soft-float, vermagic, struct module layout, __versions).
 """
 from __future__ import annotations
@@ -12,12 +12,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import struct
 import sys
 import time
 import zlib
 from pathlib import Path
+from typing import NamedTuple
 
 UIMAGE_MAGIC = 0x27051956
 UIMAGE_HEADER_SIZE = 64
@@ -47,10 +49,27 @@ THIS_MODULE_SIZE = 0x140
 INIT_MODULE_OFFSET = 0x0BC
 CLEANUP_MODULE_OFFSET = 0x138
 
-EXPECTED_VERMAGIC_EXACT = (
-    "3.0.101-2790-gc248ed7 SMP preempt mod_unload modversions ARMv7 "
-)
-EXPECTED_VERMAGIC_STRIPPED = EXPECTED_VERMAGIC_EXACT.rstrip()
+STOCK_DIR = Path(__file__).resolve().parent
+LOCK = json.loads((STOCK_DIR / "upstream-ref.lock.json").read_text(encoding="utf-8"))
+DEFAULT_BOARD = "sp16"
+
+
+class StockABI(NamedTuple):
+    board: str
+    release: str
+    minimum_modules: int
+
+    @property
+    def vermagic(self) -> str:
+        # The kernel includes a trailing space in the module metadata.
+        return self.release + " " + LOCK["vermagic"].split(" ", 1)[1] + " "
+
+
+def stock_abi(board: str) -> StockABI:
+    profile = LOCK["boards"][board]
+    release = LOCK["vermagic"].split(" ", 1)[0] + profile["releaseSuffix"]
+    return StockABI(board, release, profile["minimumModules"])
+
 
 REQUIRED_KALLSYMS = (
     "_stext",
@@ -64,7 +83,6 @@ REQUIRED_KALLSYMS = (
     "__stop___kcrctab_gpl",
 )
 
-MIN_STOCK_MODULES = 15
 PAGE_OFFSET_DEFAULT = "0x80000000"
 
 
@@ -491,16 +509,17 @@ class Elf32ArmModule:
 
 
 def verify_stock_ko_directory(
-    ko_dir: Path, vmlinux_crcs: dict[str, int]
+    ko_dir: Path, vmlinux_crcs: dict[str, int], abi: StockABI
 ) -> list[dict[str, object]]:
     """Verify all stock .ko modules recursively against extracted CRCs and vermagic."""
     if not ko_dir.is_dir():
         raise SymversError(f"Stock .ko directory not found: {ko_dir}")
 
     ko_paths = sorted(ko_dir.rglob("*.ko"), key=lambda p: p.name)
-    if len(ko_paths) < MIN_STOCK_MODULES:
+    count = len({p.name for p in ko_paths})
+    if count < abi.minimum_modules:
         raise SymversError(
-            f"Found {len(ko_paths)} .ko files in {ko_dir}, require >= {MIN_STOCK_MODULES}"
+            f"Found {count} distinct .ko files in {ko_dir}, require >= {abi.minimum_modules}"
         )
 
     parsed_modules: list[tuple[Path, bytes, Elf32ArmModule]] = []
@@ -524,9 +543,9 @@ def verify_stock_ko_directory(
     for ko_path, ko_bytes, elf in parsed_modules:
         modinfo = elf.modinfo_dict()
         raw_vermagic = modinfo.get("vermagic", "")
-        if raw_vermagic != EXPECTED_VERMAGIC_EXACT:
+        if raw_vermagic != abi.vermagic:
             failures.append(
-                f"{ko_path.name}: vermagic {raw_vermagic!r} != {EXPECTED_VERMAGIC_EXACT!r}"
+                f"{ko_path.name}: vermagic {raw_vermagic!r} != {abi.vermagic!r}"
             )
 
         matched = 0
@@ -589,8 +608,8 @@ def load_symvers_file(symvers_path: Path) -> dict[str, int]:
     return crcs
 
 
-def check_module_abi(ko_path: Path, symvers_path: Path) -> None:
-    """Enforce full 3.0.101-2790-gc248ed7 binary ABI parity on a .ko module."""
+def check_module_abi(ko_path: Path, symvers_path: Path, abi: StockABI) -> Elf32ArmModule:
+    """Check the selected stock ABI on a .ko module."""
     if not ko_path.is_file():
         raise SymversError(f"Module not found: {ko_path}")
 
@@ -602,9 +621,9 @@ def check_module_abi(ko_path: Path, symvers_path: Path) -> None:
 
     modinfo = elf.modinfo_dict()
     vermagic = modinfo.get("vermagic", "")
-    if vermagic != EXPECTED_VERMAGIC_EXACT:
+    if vermagic != abi.vermagic:
         errors.append(
-            f"vermagic mismatch: got {vermagic!r}, expected {EXPECTED_VERMAGIC_EXACT!r}"
+            f"vermagic mismatch: got {vermagic!r}, expected {abi.vermagic!r}"
         )
 
     tm_size = elf.this_module_size()
@@ -653,6 +672,7 @@ def check_module_abi(ko_path: Path, symvers_path: Path) -> None:
         raise SymversError(
             f"ABI parity check FAILED for {ko_path}:\n  " + "\n  ".join(errors)
         )
+    return elf
 
 
 def parse_overrides(raw_overrides: list[str]) -> dict[str, int]:
@@ -670,7 +690,16 @@ def parse_overrides(raw_overrides: list[str]) -> dict[str, int]:
 
 
 def run_extraction(args: argparse.Namespace) -> None:
-    """Execute uImage extraction, optional 15-module verification, and atomic output."""
+    """Extract exports for one board and validate before writing either output."""
+    abi = stock_abi(args.board)
+    if Path(args.out_symvers).resolve() == Path(args.out_manifest).resolve():
+        raise SymversError("Manifest and symbol table must have different output paths")
+    if abi.board != DEFAULT_BOARD:
+        if not args.verify_stock_ko_dir:
+            raise SymversError(f"{abi.board} extraction requires --verify-stock-ko-dir")
+        for path in (args.out_symvers, args.out_manifest):
+            if Path(path).resolve().is_relative_to(STOCK_DIR):
+                raise SymversError("Keep board-specific outputs outside stock-kbuild")
     uimage_path = Path(args.uimage)
     if not uimage_path.is_file():
         raise SymversError(f"uImage not found: {uimage_path}")
@@ -678,6 +707,12 @@ def run_extraction(args: argparse.Namespace) -> None:
     uimage_sha256 = hashlib.sha256(uimage_bytes).hexdigest()
 
     image = decompress_uimage_payload(uimage_bytes)
+    releases = set(re.findall(rb"Linux version ([0-9]+\.[0-9]+\.[^\s\x00]+) ", image))
+    if releases and releases != {abi.release.encode("ascii")}:
+        raise SymversError(f"Kernel release mismatch for {abi.board}, expected {abi.release}")
+    if not releases and abi.board != DEFAULT_BOARD:
+        raise SymversError(f"Missing Linux version banner for {abi.board}")
+
     overrides = parse_overrides(args.override_sym or [])
     ksyms = parse_kallsyms(Path(args.kallsyms), overrides=overrides)
     raw_entries = extract_vmlinux_symbols(image, ksyms)
@@ -692,7 +727,7 @@ def run_extraction(args: argparse.Namespace) -> None:
     verified_modules: list[dict[str, object]] = []
     if args.verify_stock_ko_dir:
         verified_modules = verify_stock_ko_directory(
-            Path(args.verify_stock_ko_dir), vmlinux_crcs
+            Path(args.verify_stock_ko_dir), vmlinux_crcs, abi
         )
 
     symvers_lines = [
@@ -703,7 +738,8 @@ def run_extraction(args: argparse.Namespace) -> None:
 
     manifest = {
         "schemaVersion": "1.0.0",
-        "vermagic": EXPECTED_VERMAGIC_STRIPPED,
+        "board": abi.board,
+        "vermagic": abi.vermagic.rstrip(),
         "sourceUImageSha256": uimage_sha256,
         "architecture": "ARMv7",
         "pageOffset": args.page_offset,
@@ -729,6 +765,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Stock 3.0.101 Module.symvers extractor and ARMv7 ABI validator."
     )
+    parser.add_argument(
+        "--board", choices=LOCK["boards"], default=DEFAULT_BOARD,
+        help="Stock ABI to verify (default: %(default)s).",
+    )
     parser.add_argument("--uimage", help="Path to stock U-Boot uImage.")
     parser.add_argument("--kallsyms", help="Path to kallsyms.txt symbol table.")
     parser.add_argument("--out-symvers", help="Output Module.symvers path.")
@@ -737,7 +777,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--verify-stock-ko-dir",
         "--verify-stock-ko",
         dest="verify_stock_ko_dir",
-        help="Directory containing >= 15 stock .ko modules to cross-verify.",
+        help="Directory of stock .ko modules from the same release (required for DJS-1000).",
     )
     parser.add_argument(
         "--override-sym",
@@ -749,6 +789,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=PAGE_OFFSET_DEFAULT,
         help=f"Kernel PAGE_OFFSET hex string (default: {PAGE_OFFSET_DEFAULT}).",
     )
+    parser.add_argument("--print-release", action="store_true", help="Print the selected stock kernel release.")
     parser.add_argument("--check-abi", help="Path to compiled .ko module for ABI validation.")
     parser.add_argument("--symvers", help="Path to Module.symvers for --check-abi.")
     return parser
@@ -759,10 +800,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.print_release:
+            if args.check_abi or args.uimage or args.out_symvers or args.out_manifest:
+                raise SymversError("--print-release cannot run with extraction or ABI checks")
+            print(stock_abi(args.board).release)
+            return 0
         if args.check_abi:
             if not args.symvers:
                 raise SymversError("--check-abi requires --symvers")
-            check_module_abi(Path(args.check_abi), Path(args.symvers))
+            check_module_abi(Path(args.check_abi), Path(args.symvers), stock_abi(args.board))
             print(f"ABI OK: {args.check_abi}")
             return 0
 

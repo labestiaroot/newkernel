@@ -1,0 +1,28 @@
+Subject: mm: collect 15 pages per batch, not 31
+
+The kernel collects pages in batches before it moves them between lists,
+removes them from a file's page cache or frees them. It then holds a lock for
+the batch, mostly with interrupts off.
+
+Mainline commit 9cecde80aae0 ("mm: increase folio batch size") raised the size
+from 15 to 31, because freeing pages in batches of 15 was slower on a server
+with 104 threads. This is a system with four cores where audio waits for the
+lock holder. Go back to 15.
+
+---
+--- a/include/linux/pagevec.h
++++ b/include/linux/pagevec.h
+@@ -11,8 +11,11 @@
+ 
+ #include <linux/types.h>
+ 
+-/* 31 pointers + header align the folio_batch structure to a power of two */
+-#define PAGEVEC_SIZE	31
++/*
++ * 15 pointers + header align the folio_batch structure to a power of two.
++ * Interrupts are off while a batch moves between lists: keep it short.
++ */
++#define PAGEVEC_SIZE	15
+ 
+ struct folio;
+ 
