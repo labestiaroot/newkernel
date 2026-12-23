@@ -303,15 +303,16 @@ int main(void)
 	CHECK(sdma_int_handler(0, &engine) == IRQ_HANDLED && !started && !periods[7]);
 
 	/* A cyclic channel that is not an SSI goes to the thread with ssi_direct_irq. */
-	setup("deferred channel ran dry", 2);
+	setup("two deferred channels ran dry", 2);
 	engine.direct_ssi = true;
-	engine.channel[7].peripheral_type = 9;
-	CHECK(sdma_int_handler(0, &engine) == IRQ_WAKE_THREAD && checks == 1 && !periods[7]);
+	engine.channel[3].peripheral_type = engine.channel[7].peripheral_type = 9;
+	CHECK(sdma_int_handler(0, &engine) == IRQ_WAKE_THREAD && checks == 1 && !periods[3] && !periods[7]);
+	stop(3);
 	stop(7);
 	checks = 0;
 	CHECK(sdma_deferred_handler(0, &engine) == IRQ_HANDLED);
 	served(2);
-	CHECK(started == BIT(7) && engine.cyclic_restarts == 1);
+	CHECK(started == (BIT(3) | BIT(7)) && engine.cyclic_restarts == 2);
 	printf("SDMA read counts and restarts passed\n");
 	return 0;
 }
