@@ -6,6 +6,7 @@ logs every step, register write and refusal, so each case states the exact order
 """
 from __future__ import annotations
 
+import re
 import shutil
 import tempfile
 import unittest
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import test_wave2_loader as wave2
 
-EBUSY, EINVAL, ENODEV, ENOMEM, EPERM, ESRCH = 16, 22, 19, 12, 1, 3
+EBUSY, EINVAL, ENODEV, ENOENT, ENOMEM, EPERM, ESRCH = 16, 22, 19, 2, 12, 1, 3
 REACHED_JUMP = 0x7FFF
 
 HEADERS = dict(wave2.LOADER_MOCK_HEADERS)
@@ -44,7 +45,20 @@ HEADERS["linux/kernel.h"] = HEADERS["linux/kernel.h"].replace(
 HEADERS.update({
     "linux/utsname.h": "struct new_utsname { char release[65]; };\nstruct new_utsname *utsname(void);\n",
     "generated/utsrelease.h": '#define UTS_RELEASE "3.0.101-mock"\n',
+    # Allocations can be counted and made to fail, and user writes are copied.
+    "linux/vmalloc.h": "#include <stddef.h>\nvoid *vmalloc(size_t s);\nvoid vfree(const void *p);\n",
+    "linux/uaccess.h": "#include <string.h>\n" + wave2.LOADER_MOCK_HEADERS["linux/uaccess.h"].replace(
+        "(void)t; (void)f; (void)n; return 0UL;", "memcpy(t, f, n); return 0UL;"),
 })
+_FS = wave2.LOADER_MOCK_HEADERS["linux/fs.h"]
+for _name, _declared in (
+    ("filp_open", "struct file *filp_open(const char *p, int f, int m);"),
+    ("i_size_read", "loff_t i_size_read(const struct inode *i);"),
+    ("vfs_read", "ssize_t vfs_read(struct file *f, char *b, size_t c, loff_t *p);"),
+):
+    _FS, _found = re.subn(rf"static inline [^\n]*\b{_name}\([^\n]*", _declared, _FS)
+    assert _found == 1, _name
+HEADERS["linux/fs.h"] = _FS
 
 HARNESS_C = r"""
 #include <setjmp.h>
@@ -53,6 +67,7 @@ HARNESS_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 extern const unsigned char sp16_kexec_trampoline_start[];
 extern const unsigned char sp16_kexec_trampoline_end[];
@@ -496,13 +511,55 @@ unsigned long kallsyms_lookup_name(const char *n)
     return strcmp(n, "v7_flush_kern_cache_all") == 0 ? (unsigned long)mock_flush : 0UL;
 }
 
-static int pages;
+static int pages, heaps;
+/* Only what the handoff itself allocates is counted. */
+static int counting, page_calls, heap_calls;
+
+/* A page whose physical address lies where the new kernel will be written. */
+#define IN_THE_WAY (0x12000000UL + SP16_STOCK_PAGE_OFFSET - SP16_STOCK_PHYS_OFFSET)
+
+static void *in_the_way(const void *content)
+{
+    void *p = mmap((void *)IN_THE_WAY, PAGE_SIZE, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+
+    if (p != (void *)IN_THE_WAY)
+        exit(3);
+    if (content)
+        memcpy(p, content, PAGE_SIZE);
+    return p;
+}
+
+void *vmalloc(size_t s)
+{
+    void *p;
+
+    if (counting && ++heap_calls == fault_value("vmalloc-fails"))
+        return NULL;
+    p = malloc(s);
+    heaps += p != NULL;
+    return p;
+}
+
+void vfree(const void *p)
+{
+    heaps -= p != NULL;
+    free((void *)p);
+}
 
 unsigned long mock_get_free_pages(unsigned int g, unsigned int o)
 {
-    void *p = aligned_alloc(PAGE_SIZE, (size_t)PAGE_SIZE << o);
+    void *p;
 
     (void)g;
+    page_calls += counting;
+    if (counting && page_calls == fault_value("alloc-fails"))
+        return 0UL;
+    if (counting && page_calls == fault_value("alloc-in-the-way")) {
+        pages++;
+        return (unsigned long)in_the_way(NULL);
+    }
+    p = aligned_alloc(PAGE_SIZE, (size_t)PAGE_SIZE << o);
     if (!p)
         return 0UL;
     memset(p, 0, (size_t)PAGE_SIZE << o);
@@ -514,7 +571,8 @@ void mock_free_pages(unsigned long va, unsigned int o)
 {
     (void)o;
     pages--;
-    free((void *)va);
+    if (va != IN_THE_WAY)
+        free((void *)va);
 }
 
 static void put_le32(uint8_t *p, uint32_t v)
@@ -526,6 +584,67 @@ static void put_le32(uint8_t *p, uint32_t v)
 }
 
 /*ZIMAGE_HEADER*/
+
+static uint8_t file_bytes[4096];
+static struct inode file_inode = { 1U };
+static struct dentry file_dentry = { &file_inode };
+/* The loader only reads an image from tmpfs. */
+static struct super_block tmpfs = { TMPFS_MAGIC };
+static struct vfsmount tmpfs_mount = { &tmpfs };
+static struct file the_file = { { &file_dentry, &tmpfs_mount }, NULL };
+
+struct file *filp_open(const char *p, int f, int m)
+{
+    (void)p; (void)f; (void)m;
+    return fault("readable-image") ? &the_file : NULL;
+}
+
+loff_t i_size_read(const struct inode *i) { (void)i; return sizeof(file_bytes); }
+
+ssize_t vfs_read(struct file *f, char *b, size_t c, loff_t *p)
+{
+    (void)f;
+    memcpy(b, file_bytes + *p, c);
+    *p += (loff_t)c;
+    return (ssize_t)c;
+}
+
+/* A staged page is moved to where it has to be moved away again. */
+static void stage_in_the_way(struct sp16_payload_buf *buf)
+{
+    void *moved = in_the_way(buf->pages[0]);
+
+    free(buf->pages[0]);
+    buf->pages[0] = moved;
+}
+
+static void put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = v >> 24;
+    p[1] = (v >> 16) & 0xffU;
+    p[2] = (v >> 8) & 0xffU;
+    p[3] = v & 0xffU;
+}
+
+/* The smallest tree. The unpatchable one says its structure runs into its strings. */
+static int stage_dtb(int unpatchable)
+{
+    static uint8_t tree[76];
+
+    put_be32(tree, SP16_FDT_MAGIC);
+    put_be32(tree + 4, sizeof(tree));
+    put_be32(tree + 8, 56U);
+    put_be32(tree + 12, 72U);
+    put_be32(tree + 16, 40U);
+    put_be32(tree + 20, 17U);
+    put_be32(tree + 24, 16U);
+    put_be32(tree + 32, 4U);
+    put_be32(tree + 36, unpatchable ? 20U : 16U);
+    put_be32(tree + 56, 1U);
+    put_be32(tree + 64, 2U);
+    put_be32(tree + 68, 9U);
+    return sp16_pack_buffer_pages(&g_state.dtb, tree, sizeof(tree));
+}
 
 /* Releasing with nothing held, and only once for one hold. */
 static int nand_hold_twice(void)
@@ -570,7 +689,9 @@ static int arm_helper(void)
 int main(int argc, char **argv)
 {
     static uint8_t image[4096];
-    int rc, staged, loaded, leaked;
+    static uint8_t initrd[4096];
+    int rc, staged, staged_heaps, loaded, leaked;
+    loff_t at = 0;
 
     faults = argv + 1;
     fault_count = argc - 1;
@@ -590,6 +711,18 @@ int main(int argc, char **argv)
     if (fault("no-screen"))
         num_registered_fb = 0;
 
+    if (fault("bad-option"))
+        wdt_timeout_sec = 9U;
+    if (fault("image-path") || fault("readable-image"))
+        image_path = "/tmp/zImage";
+    if (fault("readable-image")) {
+        make_zimage_header(file_bytes, 0x00800000U, 0x00100000U, 0x8000U);
+        running_unit();
+        if (setjmp(out) == 1) {
+            printf("\nJUMPED%s\n", events);
+            return 0;
+        }
+    }
     loaded = sp16_kexec_ram_init();
     if (fault("init-only")) {
         printf("INIT %d %d%s\n", loaded, mapped, events);
@@ -612,12 +745,24 @@ int main(int argc, char **argv)
     make_zimage_header(image, 0x00800000U, 0x00100000U, 0x8000U);
     if (sp16_pack_buffer_pages(&g_state.image, image, sizeof(image)) != 0)
         return 2;
+    if ((fault("dtb") || fault("dtb-unpatchable")) && stage_dtb(fault("dtb-unpatchable")) != 0)
+        return 2;
+    if (fault("initrd") && sp16_pack_buffer_pages(&g_state.initrd, initrd, sizeof(initrd)) != 0)
+        return 2;
+    if (fault("image-in-the-way"))
+        stage_in_the_way(&g_state.image);
+    if (fault("initrd-in-the-way"))
+        stage_in_the_way(&g_state.initrd);
     running_unit();
     staged = pages;
+    staged_heaps = heaps;
+    counting = 1;
 
     switch (setjmp(out)) {
     case 0:
-        rc = sp16_kexec_execute_handoff();
+        /* The boot trigger is one of the loader's own two callers. */
+        rc = fault("boot") ? (int)sp16_proc_boot_write(NULL, "1", 1, &at)
+                           : sp16_kexec_execute_handoff();
         break;
     case 1:
         rc = 0x7FFF;
@@ -626,7 +771,7 @@ int main(int argc, char **argv)
         rc = -9999; /* a poll that never gives up */
         break;
     }
-    leaked = rc == 0x7FFF ? 0 : pages - staged;
+    leaked = rc == 0x7FFF ? 0 : (pages - staged) + (heaps - staged_heaps);
     /* Only a handoff that reached the jump keeps the flash and its clock. */
     if (held_refs() != (rc == 0x7FFF ? 1 : 0) || apbh_clocked != (rc == 0x7FFF ? 1 : 0))
         event("FLASH_HOLD_WRONG");
@@ -681,6 +826,10 @@ class Outcome:
         self.events = fields[5:]
         self.log = [line[4:] for line in lines if line.startswith("LOG ")]
         self.writes = [tuple(line.split()[1:]) for line in lines if line.startswith("W ")]
+
+
+def refused_steps(log: list[str]) -> list[str]:
+    return [line for line in log if line.startswith("kexec_ram: refused while")]
 
 
 def build(sandbox: Path, name: str, defines: list[str]) -> Path:
@@ -813,10 +962,53 @@ class HandoffCases:
     def test_a_second_cpu_refuses_before_anything_is_touched(self) -> None:
         self.assert_refused(("two-cpus",), -EBUSY, ["refused"], "2 CPUs online")
 
+    def assert_step_logged(self, faults: tuple[str, ...], step: str, rc: int) -> Outcome:
+        """A refused boot trigger names the step and the error in one line."""
+        outcome = self.handoff("boot", *faults)
+        self.assertEqual(outcome.rc, rc, outcome.log)
+        self.assertEqual(refused_steps(outcome.log), [f"kexec_ram: refused while {step} ({rc})"], outcome.log)
+        return outcome
+
     def test_a_framebuffer_that_cannot_be_held_refuses(self) -> None:
-        self.assert_refused(("fb-lock-fails-1",), -EBUSY, ["fb_lock", "refused"], "framebuffer unavailable")
-        self.assert_refused(("fb-lock-fails-2",), -EBUSY, SCREEN + ["refused"], "framebuffer unavailable")
-        self.assert_refused(("screen-moved",), -EBUSY, SCREEN + ["refused", "fb_unlock"], "framebuffer changed")
+        for fault, step in (("fb-lock-fails-1", "locking the framebuffer"),
+                            ("fb-lock-fails-2", "locking the framebuffer"),
+                            ("screen-moved", "checking the framebuffer again")):
+            with self.subTest(fault):
+                self.assert_step_logged((ARM, fault), step, -EBUSY)
+
+    def test_every_allocation_that_fails_names_its_step(self) -> None:
+        # The harness fails the Nth allocation the handoff makes itself.
+        for faults, step in (
+            (("dtb", "vmalloc-fails-1"), "allocating the DTB copy"),
+            (("dtb", "vmalloc-fails-2"), "storing the patched DTB"),
+            (("dtb", "alloc-fails-1"), "storing the patched DTB"),
+            (("image-in-the-way", "alloc-fails-1"), "moving the image pages"),
+            (("dtb", "image-in-the-way", "alloc-fails-2"), "moving the image pages"),
+            (("dtb", "alloc-in-the-way-1", "alloc-fails-2"), "moving the DTB pages"),
+            (("dtb", "initrd", "initrd-in-the-way", "alloc-fails-2"), "moving the initrd pages"),
+            (("initrd", "initrd-in-the-way", "alloc-fails-1"), "moving the initrd pages"),
+            (("alloc-fails-1",), "allocating the trampoline page"),
+            (("alloc-fails-2",), "allocating the arguments page"),
+            (("alloc-fails-3",), "allocating the chunk list"),
+            (("dtb", "alloc-fails-2"), "allocating the trampoline page"),
+            (("dtb", "alloc-fails-3"), "allocating the arguments page"),
+            (("dtb", "alloc-fails-4"), "allocating the chunk list"),
+        ):
+            with self.subTest(faults=faults):
+                self.assert_step_logged(faults, step, -ENOMEM)
+
+    def test_a_dtb_that_cannot_be_patched_names_its_step(self) -> None:
+        self.assert_step_logged(("dtb-unpatchable",), "patching the DTB", -EINVAL)
+
+    def test_a_refused_option_at_the_trigger_names_its_step(self) -> None:
+        self.assert_step_logged(("timeout-9",), "checking the image and layout", -EINVAL)
+
+    def test_a_handoff_that_reaches_the_jump_logs_no_refusal(self) -> None:
+        for faults in ((), ("dtb", "initrd"), ("image-in-the-way",)):
+            with self.subTest(faults=faults):
+                outcome = self.handoff("boot", ARM, *faults)
+                self.assertEqual(outcome.rc, REACHED_JUMP, outcome.log)
+                self.assertEqual([line for line in outcome.log if "refused" in line], [], outcome.log)
 
     def test_without_a_screen_the_handoff_goes_on(self) -> None:
         self.assert_jumps(("no-screen",), jump()[len(SCREEN):])
@@ -944,6 +1136,22 @@ class HandoffCases:
 
 
 class TestLoaderHandoffSp16(HandoffCases, unittest.TestCase):
+    def test_an_image_given_to_the_module_boots_without_a_refusal(self) -> None:
+        lines = self.run_harness("readable-image").splitlines()
+        self.assertEqual(lines[-1].split()[0], "JUMPED", lines)
+        self.assertEqual([line for line in lines if "refused" in line], [], lines)
+
+    def test_a_refusal_while_loading_the_module_names_its_step(self) -> None:
+        # The image cannot be opened, so the read fails with what open returned.
+        for fault, step, rc in (("bad-option", "checking the module options", -EINVAL),
+                                ("image-path", "reading the kernel image", -ENOENT)):
+            with self.subTest(fault):
+                lines = self.run_harness("init-only", fault).splitlines()
+                status = lines[-1].split()
+                self.assertEqual((status[0], int(status[1]), int(status[2])), ("INIT", rc, 0))
+                log = [line[4:] for line in lines if line.startswith("LOG ")]
+                self.assertEqual(refused_steps(log), [f"kexec_ram: refused while {step} ({rc})"], log)
+
     def test_the_djs_build_writes_the_same_registers_in_the_same_order(self) -> None:
         djs = build(self.sandbox, "loader_djs", ["-DSP16_DJS1000"])
         for faults in ((), (ARM, "probe"), ("gates-off",), ("usb-stuck",), ("no-screen",), ("no-ccm",)):

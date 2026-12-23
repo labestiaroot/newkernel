@@ -34,12 +34,12 @@ In GitHub Actions (see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 - [`test_wave9_boot_contract_init.py`](test_wave9_boot_contract_init.py) (13) — Wave 9 boot contract and init script tests.
 - [`test_djs_launch.py`](test_djs_launch.py) (92) — The launcher run for a DJS-1000 with fake commands, under `sh` and BusyBox ash: the launch guard, the order of the shared steps, the storage, swap, raw flash and process checks, the backing files of the system images, the UBI device count handed to the loader, and every refusal. Linux or WSL.
 - [`test_panel_mute.py`](test_panel_mute.py) (8) — The panel mute helper compiled for the host against a scripted panel driver. Linux or WSL.
-- [`test_loader_handoff.py`](test_loader_handoff.py) (58) — The shutdown in the RAM loader that both units share, built for the SP-16 and for the DJS-1000 and run against stand-ins for the stock kernel: the order of the steps, every refusal and what it gives back, the hold on the flash and the controllers that are stopped. Both builds make the same register writes, and the DJS module refuses to load. Linux or WSL.
+- [`test_loader_handoff.py`](test_loader_handoff.py) (68) — The shutdown in the RAM loader that both units share, built for the SP-16 and for the DJS-1000 and run against stand-ins for the stock kernel: the order of the steps, every refusal, what it gives back and the step its log line names, the hold on the flash and the controllers that are stopped. Both builds make the same register writes, and the DJS module refuses to load. Linux or WSL.
 - [`test_djs_layout.py`](test_djs_layout.py) (15) — The DJS-1000 memory, shutdown and bundle checks run on synthetic captures.
 - [`test_djs_qemu.py`](test_djs_qemu.py) (5) — The DJS QEMU launcher with a simulated console.
 - The remaining `test_*.py` files hold audio route, board, kernel config, thermal and timer checks (44).
 
-**Total:** 382 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
+**Total:** 393 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
 
 ## Sandbox Isolation & Clean-Room Rules
 
