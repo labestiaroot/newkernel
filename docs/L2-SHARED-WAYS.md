@@ -50,8 +50,9 @@ Stop the audio application, then run this program with the value at 0, 8 and 4:
 arm-linux-gnueabihf-gcc -static -O2 -mcpu=cortex-a9 -o l2-share tests/l2-share.c
 ```
 
-It reads 384 KB on CPU 1 every period, first alone and then while CPU 0 copies
-pictures.
+It reads 192 KB on CPU 1 every period, first alone and then while CPU 0 copies
+pictures. `l2-share 192 10 2` lets CPU 2 copy instead. Try each CPU once: a
+register that belongs to another CPU shows up as a limit that changes nothing.
 
 * At 0, "copying" is much slower than "alone" if the CPUs evict each other.
 * At 8 and 4, "copying" should move back towards "alone". If it does not change

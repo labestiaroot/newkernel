@@ -3,12 +3,16 @@
  * Measure how much an ordinary task on another CPU slows down a real-time task
  * through the shared L2 cache. Run on a unit, with no audio application:
  *
- *   l2-share [KB] [seconds]
+ *   l2-share [KB] [seconds] [copying CPU]
  *
- * Every 1.45 ms a FIFO task on CPU 1 reads KB (default 384) of its own data
+ * Every 1.45 ms a FIFO task on CPU 1 reads KB (default 192) of its own data
  * once, in a fixed random order, as an audio period reads its voices and
- * tables. It does so alone, and then while an ordinary task on CPU 0 copies
- * 768 KB pictures without a pause.
+ * tables. It does so alone, and then while an ordinary task on another CPU
+ * (default 0) copies 768 KB pictures without a pause. If CPU 1 copies, CPU 2
+ * reads.
+ *
+ * Reading more than about 256 KB from memory takes longer than the 1.45 ms.
+ * The line then says how many passes were late. Compare only the medians.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -92,6 +96,7 @@ static int compare(const void *a, const void *b)
 
 static void measure(const char *name, void **at, size_t lines, unsigned int periods)
 {
+	unsigned int late = 0;
 	long long next = now();
 
 	for (unsigned int i = 0; i < periods; i++) {
@@ -107,14 +112,15 @@ static void measure(const char *name, void **at, size_t lines, unsigned int peri
 		for (size_t n = 0; n < lines; n++)
 			at = *(void ** volatile *)at;
 		took[i] = now() - start;
+		late += took[i] > PERIOD_NS;
 	}
 	qsort(took, periods, sizeof(took[0]), compare);
-	printf("%-8s median %7.1f  p99 %7.1f  worst %7.1f us, %5.1f ns a read\n", name,
+	printf("%-8s median %7.1f  p99 %7.1f  worst %7.1f us, %5.1f ns a read, %u late\n", name,
 	       took[periods / 2] / 1e3, took[periods * 99ULL / 100] / 1e3, took[periods - 1] / 1e3,
-	       (double)took[periods / 2] / lines);
+	       (double)took[periods / 2] / lines, late);
 }
 
-static pid_t copy_pictures(void)
+static pid_t copy_pictures(int cpu)
 {
 	pid_t parent = getpid(), child = fork();
 	char *from, *to;
@@ -124,7 +130,7 @@ static pid_t copy_pictures(void)
 	prctl(PR_SET_PDEATHSIG, SIGKILL);
 	if (getppid() != parent)
 		_exit(1);
-	pin(0);
+	pin(cpu);
 	from = memory(PICTURE);
 	to = memory(PICTURE);
 	for (;;) {
@@ -135,26 +141,28 @@ static pid_t copy_pictures(void)
 
 int main(int argc, char **argv)
 {
-	unsigned int kb = argc > 1 ? strtoul(argv[1], NULL, 0) : 384;
+	unsigned int kb = argc > 1 ? strtoul(argv[1], NULL, 0) : 192;
 	unsigned int seconds = argc > 2 ? strtoul(argv[2], NULL, 0) : 10;
+	unsigned int copier = argc > 3 ? strtoul(argv[3], NULL, 0) : 0;
+	unsigned int reader = copier == 1 ? 2 : 1;
 	unsigned int periods = seconds * (1000000000LL / PERIOD_NS);
 	struct sched_param fifo = { .sched_priority = 80 };
 	size_t lines = kb * 1024UL / LINE;
 	pid_t other;
 	void **at;
 
-	if (kb < 1 || kb > 4096 || !periods || periods > MAX_PERIODS) {
-		fprintf(stderr, "usage: l2-share [KB, 1-4096] [seconds, 1-%lld]\n",
+	if (kb < 1 || kb > 4096 || !periods || periods > MAX_PERIODS || copier > 3) {
+		fprintf(stderr, "usage: l2-share [KB, 1-4096] [seconds, 1-%lld] [copying CPU, 0-3]\n",
 			MAX_PERIODS / (1000000000LL / PERIOD_NS));
 		return 2;
 	}
-	other = copy_pictures();
+	other = copy_pictures(copier);
 	if (other < 0) {
 		perror("fork");
 		return 1;
 	}
 	kill(other, SIGSTOP);
-	pin(1);
+	pin(reader);
 	at = walk(lines);
 	if (mlockall(MCL_CURRENT))
 		perror("mlockall");
@@ -163,7 +171,7 @@ int main(int argc, char **argv)
 		kill(other, SIGKILL);
 		return 1;
 	}
-	printf("%u KB every 1.45 ms on CPU 1\n", kb);
+	printf("%u KB every 1.45 ms on CPU %u, copying on CPU %u\n", kb, reader, copier);
 	measure("alone", at, lines, periods);
 	kill(other, SIGCONT);
 	usleep(200000);
