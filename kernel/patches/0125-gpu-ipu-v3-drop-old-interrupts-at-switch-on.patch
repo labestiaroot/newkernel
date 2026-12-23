@@ -1,0 +1,63 @@
+From: sp16 <sp16@localhost>
+Subject: gpu: ipu-v3: drop old interrupts at switch-on
+
+About five seconds after the last flip, DRM switches the end-of-frame
+interrupt off. The next flip switches it on again and meets two old
+events:
+
+- Linux switches an interrupt off lazily. The next one still arrives, is
+  masked and kept as pending. enable_irq() then sends it again, because
+  the IPU's interrupts are not marked as level interrupts.
+- The status bit in the IPU is set at every frame, also while the
+  interrupt is off.
+
+So the first flip after a rest is reported as done at once, with the old
+picture still on the panel, and the frame counter runs ahead. The program
+may then draw into the picture that is being shown.
+
+Clear the status bit before an interrupt is switched on, and mark the
+interrupts as level interrupts, so that none is sent again.
+
+This holds for all interrupts of the IPU: an event that comes while its
+interrupt is off is dropped. The image converter could miss one if the
+system is suspended during a conversion. The SP-16 kernel has no user of
+the converter.
+
+---
+diff --git a/drivers/gpu/ipu-v3/ipu-common.c b/drivers/gpu/ipu-v3/ipu-common.c
+--- a/drivers/gpu/ipu-v3/ipu-common.c
++++ b/drivers/gpu/ipu-v3/ipu-common.c
+@@ -1197,6 +1197,16 @@ err_register:
+ }
+ 
+ 
++/*
++ * A status bit is set by its event even while the interrupt is off. Clear it
++ * before the interrupt is switched on, or an old event counts as a new one.
++ */
++static void ipu_irq_enable(struct irq_data *d)
++{
++	irq_gc_ack_set_bit(d);
++	irq_gc_mask_set_bit(d);
++}
++
+ static int ipu_irq_init(struct ipu_soc *ipu)
+ {
+ 	struct irq_chip_generic *gc;
+@@ -1221,7 +1231,7 @@ static int ipu_irq_init(struct ipu_soc *ipu)
+ 	}
+ 
+ 	ret = irq_alloc_domain_generic_chips(ipu->domain, 32, 1, "IPU",
+-					     handle_level_irq, 0, 0, 0);
++					     handle_level_irq, 0, IRQ_LEVEL, 0);
+ 	if (ret < 0) {
+ 		dev_err(ipu->dev, "failed to alloc generic irq chips\n");
+ 		irq_domain_remove(ipu->domain);
+@@ -1242,6 +1252,7 @@ static int ipu_irq_init(struct ipu_soc *ipu)
+ 		ct->chip.irq_ack = irq_gc_ack_set_bit;
+ 		ct->chip.irq_mask = irq_gc_mask_clr_bit;
+ 		ct->chip.irq_unmask = irq_gc_mask_set_bit;
++		ct->chip.irq_enable = ipu_irq_enable;
+ 		ct->regs.ack = IPU_INT_STAT(i / 32);
+ 		ct->regs.mask = IPU_INT_CTRL(i / 32);
+ 	}
