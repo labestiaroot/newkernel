@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Model for tests/ipu-planes.py: one screen, its two planes and their users. */
 #include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -15,6 +16,7 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int64_t s64;
 typedef int32_t s32;
 typedef int64_t ktime_t;
 typedef int irqreturn_t;
@@ -68,6 +70,8 @@ static unsigned int seed_now;
 #define DRM_TIMESTAMP_MAXRETRIES 3
 #define DRIVER_MODESET 1
 #define DRIVER_ATOMIC 2
+#define min(a, b) ({ __typeof__(a) a_ = (a), b_ = (b); a_ < b_ ? a_ : b_; })
+#define DIV_ROUND_CLOSEST(a, b) (((a) + (b) / 2) / (b))
 #define DIV_ROUND_CLOSEST_ULL(a, b) (((a) + (b) / 2) / (b))
 
 static ktime_t time_now;	/* ns */
@@ -75,6 +79,9 @@ static ktime_t time_now;	/* ns */
 #define ktime_get() (time_now)
 #define ktime_to_ns(t) (t)
 #define ktime_sub(a, b) ((a) - (b))
+#define ktime_add_ns(t, ns) ((t) + (ns))
+#define ktime_us_delta(a, b) (((a) - (b)) / 1000)
+static void usleep_range(unsigned long least, unsigned long most);
 struct timespec64 { int64_t tv_sec; long tv_nsec; };
 static struct timespec64 ktime_to_timespec64(ktime_t t)
 {
@@ -137,7 +144,7 @@ struct kthread_worker;
 /* The display objects */
 struct device { struct device *parent; void *data, *of_node; };
 static void *dev_get_drvdata(struct device *d) { return d->data; }
-struct drm_display_mode { int crtc_clock; };
+struct drm_display_mode { int crtc_clock, crtc_vdisplay, crtc_vtotal; };
 struct drm_file;
 struct drm_pending_event { struct drm_event *event; struct drm_file *file_priv; struct list_head link; };
 struct drm_rect { int x1, y1, x2, y2; };
@@ -170,11 +177,12 @@ struct drm_framebuffer {
 };
 #define drm_fb_dma_get_gem_obj(fb, plane) (&(fb)->obj[plane])
 struct drm_property { int unused; };
-struct drm_property_blob { void *data; };
+struct drm_property_blob { size_t length; void *data; };
+enum { DRM_COLOR_LUT_EQUAL_CHANNELS = 1, DRM_COLOR_LUT_NON_DECREASING = 2 };
 struct drm_crtc_state {
 	struct drm_crtc *crtc;
 	bool enable, active, mode_changed, active_changed, connectors_changed, color_mgmt_changed;
-	struct drm_property_blob *ctm;
+	struct drm_property_blob *ctm, *gamma_lut;
 	u32 plane_mask;
 	struct drm_pending_vblank_event *event;
 };
@@ -270,9 +278,14 @@ enum { IPUV3_CHANNEL_MEM_BG_SYNC = 23, IPUV3_CHANNEL_MEM_FG_SYNC = 27, IPUV3_CHA
 enum { IPU_DP_FLOW_SYNC_BG = 0, IPU_DP_FLOW_SYNC_FG = 1 };
 static struct ipu_soc ipu;
 static u32 dp_registers[0x200];
+static u32 dp_taken[0x200];	/* as the panel's frame has them */
 static bool controller, screen, blender;
 static bool dp_open;		/* written, and not yet handed over to the next frame */
 static bool dp_asked;		/* the next frame takes the registers over, as they are then */
+static bool dp_waiting;		/* and has not started yet */
+static bool dp_repeats;		/* every frame after that takes them over too: NXP's manual leaves that open */
+static ktime_t starts;		/* the next frame, while the panel is between two; or 0 */
+#define BLANK (45 * 31744)		/* ns from the end of a picture to that */
 static void check_within_commit(void);
 
 static u32 readl(void *address) { return *(u32 *)address; }
@@ -290,7 +303,6 @@ static void *devm_kzalloc(struct device *d, size_t size, int flags)
 	return memset(pool, 0, size);
 }
 #define devm_ioremap(dev, base, size) ((void *)dp_registers)
-static void ipu_srm_dp_update(struct ipu_soc *ipu, bool sync);
 #define IPU_CONF_DP_EN 0
 #define ipu_module_enable(ipu, bit) ((void)(blender = true))
 #define ipu_module_disable(ipu, bit) ((void)(blender = false))
@@ -371,6 +383,7 @@ static int irq_sw_resend(struct irq_desc *desc) { desc->resend = true; return 0;
 #define for_each_set_bit(bit, bits, size) for (bit = 0; bit < (size); bit++) if (*(bits) & BIT(bit))
 #include "irq.h"
 
+static void hand_over(u32 mode);
 static u32 ipu_cm_read(struct ipu_soc *ipu, unsigned int reg) { return cm_registers[reg / 4]; }
 static void ipu_cm_write(struct ipu_soc *ipu, u32 value, unsigned int reg)
 {
@@ -378,8 +391,26 @@ static void ipu_cm_write(struct ipu_soc *ipu, u32 value, unsigned int reg)
 		cm_registers[reg / 4] &= ~value;
 	else
 		cm_registers[reg / 4] = value;
+	if (reg == IPU_SRM_PRI2)
+		hand_over(value);
 }
 #include "chip.h"
+
+/* Only the blender's part of the register for all that is taken over from memory */
+static void hand_over(u32 mode)
+{
+	CHECK(!(mode & ~DP_S_SRM_MODE_MASK));
+	if (!mode && dp_waiting && screen)
+		FAIL("a change that waits for the next frame is held back");
+	dp_asked = dp_waiting = mode == DP_S_SRM_MODE_NEXT_FRAME;
+	if (mode)
+		dp_open = false;
+	if (mode == DP_S_SRM_MODE_NOW) {
+		CHECK(!screen);
+		memcpy(dp_taken, dp_registers, sizeof(dp_taken));
+	}
+	check_within_commit();
+}
 
 /* Whatever waits, as soon as the processor takes interrupts */
 static void interrupts(void)
@@ -457,11 +488,11 @@ static void ipu_idmac_enable_channel(struct ipuv3_channel *ch)
 	ch->fresh[0] = ch->fresh[1] = false;
 }
 static struct ipu_plane planes[2];
-static bool overlay_seen;	/* in the frame that is on the panel */
+static bool blends_overlay(void);
 static void ipu_idmac_disable_channel(struct ipuv3_channel *ch)
 {
-	if (screen && overlay_seen && ch == planes[1].ipu_ch)
-		FAIL("the overlay is switched off before a frame without it has started");
+	if (screen && ch == planes[1].ipu_ch && blends_overlay())
+		FAIL("the overlay is switched off, and the blender still wants it");
 	if (screen && !ch->idle && (ch == planes[0].ipu_ch || ch == planes[1].ipu_ch))
 		FAIL("channel %d is switched off in the middle of a frame", ch->num);
 	ch->enabled = ch->idle = false;
@@ -665,6 +696,8 @@ static void check_pixels(struct ipuv3_channel *ch, const struct drm_plane_state 
 	FAIL("no layout for the offered format %.4s", (char *)&format->format);
 }
 
+static const u32 *seen = dp_registers;	/* or what the panel has: the registers to check */
+
 /* The nine factors that turn Y, U and V into R, G and B, in 128ths, and what is added to each colour, in halves */
 static void check_matrix(enum drm_color_encoding encoding)
 {
@@ -674,7 +707,7 @@ static void check_matrix(enum drm_color_encoding encoding)
 	};
 
 	for (int i = 0; i < 9; i++) {
-		u32 pair = dp_registers[(i < 8 ? DP_CSC_A_0 + i / 2 * 4 : DP_CSC_0) / 4];
+		u32 pair = seen[(i < 8 ? DP_CSC_A_0 + i / 2 * 4 : DP_CSC_0) / 4];
 		int value = pair >> (i & 1 && i < 8 ? 16 : 0) & 0x3ff;
 		double factor = (value & 0x200 ? value - 0x400 : value) / 128.0;
 
@@ -682,7 +715,7 @@ static void check_matrix(enum drm_color_encoding encoding)
 			FAIL("video in %s uses %.3f for factor %d", encoding ? "BT.709" : "BT.601", factor, i);
 	}
 	for (int i = 0; i < 3; i++) {
-		u32 half = dp_registers[(i ? DP_CSC_1 : DP_CSC_0) / 4] >> (i == 1 ? 0 : 16);
+		u32 half = seen[(i ? DP_CSC_1 : DP_CSC_0) / 4] >> (i == 1 ? 0 : 16);
 		const double *w = &wanted[encoding][i * 3];
 		double sum = ((half & 0x2000) ? (int)(half & 0x3fff) - 0x4000 : (int)(half & 0x3fff)) / 2.0;
 		double sum_wanted = -16 * w[0] - 128 * (w[1] + w[2]);
@@ -740,12 +773,12 @@ static u32 unpacked(u32 rgb, const struct drm_format_info *format)
 /* The blender takes its alpha from the picture in front, or a fixed one; one colour of it can be left out */
 static const char *check_blend(const struct drm_format_info *front, bool below, u32 wanted_key)
 {
-	u32 conf = dp_registers[DP_COM_CONF / 4], alpha = dp_registers[DP_GRAPH_WIND_CTRL / 4] >> 24;
+	u32 conf = seen[DP_COM_CONF / 4], alpha = seen[DP_GRAPH_WIND_CTRL / 4] >> 24;
 	bool overlay_leads = conf & DP_COM_CONF_GWSEL, fixed = conf & DP_COM_CONF_GWAM;
 
 	if (!(conf & DP_COM_CONF_GWCKE) != !(wanted_key >> 24))
 		return wanted_key >> 24 ? "the key is off" : "a key is on that nobody asked for";
-	if (wanted_key >> 24 && (dp_registers[DP_GRAPH_WIND_CTRL / 4] & 0xffffff) != unpacked(wanted_key, front))
+	if (wanted_key >> 24 && (seen[DP_GRAPH_WIND_CTRL / 4] & 0xffffff) != unpacked(wanted_key, front))
 		return "the key is another colour";
 	if (front->has_alpha)
 		return fixed || overlay_leads == below ? "the picture in front is opaque" : NULL;
@@ -756,18 +789,55 @@ static const char *check_blend(const struct drm_format_info *front, bool below, 
  * The blender's registers go to the panel at the start of the next frame, and
  * that can be within a commit. It then has to show the old or the new order.
  */
-static struct { const struct drm_format_info *front; bool below; u32 key; const struct tint *tint; } order[2];
+static struct { const struct drm_format_info *front; bool below; u32 key; const struct tint *tint; const struct curve *curve; } order[2];
 static bool in_commit, video_below;
 
+static struct tint tints[2], tint;	/* of the last commits, and for the next one */
+static u32 keys[2];			/* for the next commit */
+
 /* Without video, the converter is off or has a whole matrix, for all that is on the panel */
+/*
+ * What the panel gets for each level: NXP's manual, 37.4.9.6. It counts from 0 to 383, or its 16 lines
+ * would not do. The sentence there that makes that up to 511 is at odds with its own tables.
+ */
+static int bent(const u32 *registers, int level)
+{
+	int in = level + level / 2 + level / 128;
+	int line = in < 32 ? (in > 1) + (in > 3) + (in > 7) + (in > 15) : 4 + in / 32;
+	int constant = registers[line / 2] >> line % 2 * 16 & 0xffff, slope = registers[8 + line / 4] >> line % 4 * 8 & 255;
+
+	CHECK(!(constant & ~0x1ff));
+	return (constant & 0x100 && in < 32 ? constant - 512 : constant) + ((((in & 31) * slope >> 4) + 1) >> 1);
+}
+
+struct curve { bool on; struct drm_color_lut lut[256]; };
+static struct curve curves[2], curve;	/* of the last commits, and for the next one */
+static int wanted_level(const struct curve *curve, int level) { return (curve->lut[level].green + 128) / 257; }
+
+/* At the start of a line and at both ends of the table */
+static bool curve_fits(const struct curve *curve)
+{
+	static const u8 level[] = { 0, 128, 255 };
+
+	if (!curve->on != !(seen[DP_COM_CONF / 4] & BIT(12)))
+		return false;
+	for (int i = 0; curve->on && i < 3; i++) {
+		int off = bent(&seen[0x14 / 4], level[i]) - wanted_level(curve, level[i]);
+
+		if (off < -1 || off > 1)
+			return false;
+	}
+	return true;
+}
+
 static bool tint_fits(const struct tint *tint)
 {
-	u32 conf = dp_registers[DP_COM_CONF / 4], place = conf & DP_COM_CONF_CSC_DEF_MASK;
+	u32 conf = seen[DP_COM_CONF / 4], place = conf & DP_COM_CONF_CSC_DEF_MASK;
 
 	if (!tint->on)
 		return !place || (place == DP_COM_CONF_CSC_DEF_FG && !(conf & DP_COM_CONF_FG_EN));
 	return (place == DP_COM_CONF_CSC_DEF_BOTH || (place == DP_COM_CONF_CSC_DEF_BG && !(conf & DP_COM_CONF_FG_EN))) &&
-	       matrix_fits(&dp_registers[DP_CSC_A_0 / 4], tint);
+	       matrix_fits(&seen[DP_CSC_A_0 / 4], tint);
 }
 
 static void check_within_commit(void)
@@ -780,6 +850,8 @@ static void check_within_commit(void)
 	if (!video_below && !(overlay && planes[1].dp->in_cs == IPUV3_COLORSPACE_YUV) &&
 	    !tint_fits(order[0].tint) && !tint_fits(order[1].tint))
 		FAIL("if a frame starts within the commit, its colours are neither the old nor the new ones");
+	if (!curve_fits(order[0].curve) && !curve_fits(order[1].curve))
+		FAIL("if a frame starts within the commit, its curve is neither the old nor the new one");
 	if (!overlay)
 		return;
 	for (int k = 0; k < 2; k++) {
@@ -791,27 +863,50 @@ static void check_within_commit(void)
 	}
 	FAIL("if a frame starts within the commit, %s", fault ?: "an overlay comes from nowhere");
 }
-static void ipu_srm_dp_update(struct ipu_soc *i, bool sync)
-{
-	CHECK(sync || !in_commit || !screen);
-	dp_open = false;
-	dp_asked = true;
-	check_within_commit();
-}
 
-static struct tint tints[2], tint;	/* of the last commits, and for the next one */
-static u32 keys[2];			/* for the next commit */
+static unsigned int set_up;	/* the last commit that is through with the registers */
+static bool set_up_late;	/* that was between two frames, when it may be too late for its pictures */
+static bool blind;		/* and nobody knew, because the interrupt had been off for long */
 
-/* What the panel gets from now on, against what the last commit asked for */
-static void look(void)
+/* What the panel gets from now on, against what a commit asked for */
+static void look_at_blender(unsigned int commit)
 {
-	u32 conf = dp_registers[DP_COM_CONF / 4], place = conf & DP_COM_CONF_CSC_DEF_MASK;
-	const struct drm_plane_state *base = planes[0].base.state, *overlay = planes[1].base.state;
+	u32 conf = dp_taken[DP_COM_CONF / 4], place = conf & DP_COM_CONF_CSC_DEF_MASK;
+	const struct drm_plane_state *base = &plane_states[0][commit & 1].base, *overlay = &plane_states[1][commit & 1].base;
 	bool video[2] = { base->fb && base->fb->format->is_yuv, overlay->fb && overlay->fb->format->is_yuv };
 	const char *fault;
 
+	CHECK(blender && !dp_open);
+	CHECK(!!(conf & DP_COM_CONF_FG_EN) == !!overlay->fb);
+	if (overlay->fb)
+		CHECK(dp_taken[DP_FG_POS / 4] == (overlay->dst.x1 << 16 | overlay->dst.y1));
+	/* There is one converter. Two videos share it, with the encoding of the primary plane. */
+	if (video[0] || video[1]) {
+		CHECK(place == (video[0] && video[1] ? DP_COM_CONF_CSC_DEF_BOTH : video[0] ? DP_COM_CONF_CSC_DEF_BG :
+				DP_COM_CONF_CSC_DEF_FG));
+		check_matrix(video[0] ? base->color_encoding : overlay->color_encoding);
+	} else if (!tint_fits(&tints[commit & 1])) {
+		FAIL("the panel's colours are not the ones of the matrix");
+	}
+	if (!curve_fits(&curves[commit & 1]))
+		FAIL("the panel's curve is not the one of the table");
+	/* Without an overlay nothing is blended */
+	CHECK(overlay->fb || !(conf & DP_COM_CONF_GWCKE));
+	fault = !overlay->fb ? NULL :
+		check_blend(base->normalized_zpos ? base->fb->format : overlay->fb->format, base->normalized_zpos,
+			    plane_states[!base->normalized_zpos][commit & 1].colorkey);
+	if (fault)
+		FAIL("%s", fault);
+}
+
+static void look(void)
+{
+	bool behind = false;
+
+	seen = dp_taken;
 	for (int i = 0; i < 2; i++) {
-		const struct drm_plane_state *state = planes[i].base.state;
+		const struct drm_plane_state *state = &plane_states[i][set_up & 1].base;
+		const struct drm_plane_state *before = &plane_states[i][!(set_up & 1)].base;
 		struct ipuv3_channel *ch = &channels[i], *alpha = &channels[i + 2];
 		const struct drm_framebuffer *fb = state->fb;
 
@@ -821,6 +916,12 @@ static void look(void)
 		CHECK(alpha->enabled == (ch->enabled && ch->separate));
 		if (!fb)
 			continue;
+		if (set_up_late && before->fb && ch->buffer[ch->current] != start_of(state, 0) &&
+		    ch->buffer[ch->current] == start_of(before, 0)) {
+			state = before;
+			fb = state->fb;
+			behind = true;
+		}
 		check_pixels(ch, state);
 		CHECK(ch->separate == (fb->format->num_planes == 2 && !fb->format->is_yuv));
 		if (ch->separate) {
@@ -832,28 +933,62 @@ static void look(void)
 				     start_of(state, 1));
 		}
 	}
-	if (!planes[0].dp)
-		return;
-
-	CHECK(blender && !dp_open);
-	CHECK(!!(conf & DP_COM_CONF_FG_EN) == !!overlay->fb);
-	if (overlay->fb)
-		CHECK(dp_registers[DP_FG_POS / 4] == (overlay->dst.x1 << 16 | overlay->dst.y1));
-	/* There is one converter. Two videos share it, with the encoding of the primary plane. */
-	if (video[0] || video[1]) {
-		CHECK(place == (video[0] && video[1] ? DP_COM_CONF_CSC_DEF_BOTH : video[0] ? DP_COM_CONF_CSC_DEF_BG :
-				DP_COM_CONF_CSC_DEF_FG));
-		check_matrix(video[0] ? base->color_encoding : overlay->color_encoding);
-	} else if (!tint_fits(&tints[commits & 1])) {
-		FAIL("the panel's colours are not the ones of the matrix");
+	if (planes[0].dp) {
+		look_at_blender(set_up);
+		/* Pictures and blender change together, or not at all */
+		if (behind && !blind)
+			look_at_blender(set_up - 1);
 	}
-	/* Without an overlay nothing is blended */
-	CHECK(overlay->fb || !(conf & DP_COM_CONF_GWCKE));
-	fault = !overlay->fb ? NULL :
-		check_blend(base->normalized_zpos ? base->fb->format : overlay->fb->format, base->normalized_zpos,
-			    plane_states[!base->normalized_zpos][commits & 1].colorkey);
-	if (fault)
-		FAIL("%s", fault);
+	set_up_late = false;
+	seen = dp_registers;
+}
+
+/* The channels turn to the next picture when one has ended, or when the next frame starts. That isn't known. */
+static bool turn_at_start;
+static void turn(void)
+{
+	for (int i = 0; i < 4; i++) {
+		struct ipuv3_channel *ch = &channels[i];
+
+		if (ch->enabled && ch->ready[!ch->current]) {
+			ch->current = !ch->current;
+			ch->ready[ch->current] = false;
+		}
+	}
+}
+
+/* In this frame, or in the next one if that is about to start */
+static bool blends_overlay(void)
+{
+	return (starts && dp_asked ? dp_registers : dp_taken)[DP_COM_CONF / 4] & DP_COM_CONF_FG_EN;
+}
+
+/* Time goes by, and the next frame may start in it */
+static void pass(ktime_t ns)
+{
+	ktime_t then = time_now + ns;
+
+	if (starts && starts <= then) {
+		time_now = starts;
+		starts = 0;
+		if (dp_asked)
+			memcpy(dp_taken, dp_registers, sizeof(dp_taken));
+		dp_waiting = false;
+		dp_asked &= dp_repeats;
+		if (turn_at_start)
+			turn();
+		for (int i = 0; i < 4; i++)
+			channels[i].idle = false;
+		look();
+	}
+	time_now = then;
+}
+static unsigned int sleeps;
+static void usleep_range(unsigned long least, unsigned long most)
+{
+	sleeps++;
+	CHECK(!locks && least <= most);
+	pass(least * 1000 + rnd((most - least) * 1000 + 1));
 }
 
 static void handle_irq_event(struct irq_desc *desc)
@@ -864,13 +999,16 @@ static void handle_irq_event(struct irq_desc *desc)
 	raw_spin_lock(&desc->lock);
 }
 
-/* One frame: the end of the old picture, then the start of the next */
+/* Up to the end of the next picture. After it the panel is between two frames for a while. */
+#define PERIOD 16806723
+static ktime_t ended;
 static void frame(void)
 {
 	u64 count = vblank.count.counter;
 	bool counts = screen && !end_of_frame.depth;
 
-	time_now += 16806723;
+	pass(ended + PERIOD - time_now);
+	ended = time_now;
 	if (counts)
 		last_frame = time_now;
 	if (screen)
@@ -878,18 +1016,9 @@ static void frame(void)
 	interrupts();
 	CHECK(vblank.count.counter == count + counts);
 	if (screen) {
-		for (int i = 0; i < 4; i++) {
-			struct ipuv3_channel *ch = &channels[i];
-
-			if (ch->enabled && ch->ready[!ch->current]) {
-				ch->current = !ch->current;
-				ch->ready[ch->current] = false;
-			}
-			ch->idle = false;
-		}
-		dp_asked = false;
-		overlay_seen = planes[1].base.state->fb;
-		look();
+		if (!turn_at_start)
+			turn();
+		starts = time_now + BLANK;
 	}
 	if (vblank.disable_timer.armed && jiffies >= vblank.disable_timer.expires) {
 		vblank.disable_timer.armed = false;
@@ -901,6 +1030,8 @@ static void drm_atomic_helper_commit_modeset_disables(struct drm_device *d, stru
 {
 	if (state->old_crtc_state->active && drm_atomic_crtc_needs_modeset(state->new_crtc_state))
 		ipu_crtc_atomic_disable(&crtc.base, state);
+	if (!screen)
+		starts = 0;
 }
 
 static void drm_atomic_helper_commit_planes(struct drm_device *d, struct drm_atomic_state *state, int flags)
@@ -922,12 +1053,16 @@ static void drm_atomic_helper_commit_planes(struct drm_device *d, struct drm_ato
 			ipu_plane_atomic_disable(plane, state);
 	}
 	ipu_crtc_atomic_flush(&crtc.base, state);
+	set_up = commits;
+	set_up_late = !modeset && starts;
 }
 
 static void drm_atomic_helper_commit_modeset_enables(struct drm_device *d, struct drm_atomic_state *state)
 {
 	if (state->new_crtc_state->active && drm_atomic_crtc_needs_modeset(state->new_crtc_state))
 		ipu_crtc_atomic_enable(&crtc.base, state);
+	if (screen && drm_atomic_crtc_needs_modeset(state->new_crtc_state))
+		starts = time_now + BLANK;
 }
 
 static u64 count_before;
@@ -998,13 +1133,17 @@ static bool tints_nothing(const struct tint *t)
 /* One commit, as drm_atomic_commit() with the driver's own checks and tail; false if they refuse it */
 static bool commit(bool active, u32 primary, u32 overlay)
 {
-	static struct drm_property_blob blobs[2];
+	u32 pause = rnd(3);
+	static struct drm_property_blob blobs[2], tables[2];
 	struct drm_atomic_state state = { .dev = &drm };
 	bool wrong = false, refused = false;
 	struct drm_crtc_state *old = crtc.base.state, *new = &crtc_states[++commits & 1];
 	u32 wanted[2] = { primary, overlay };
 	bool all = false, both;
 
+	blind = vblank.time != ended;
+	/* At once after the last one, a bit later but before the next frame, or while it is on */
+	pass(pause == 0 ? 0 : pause == 1 ? rnd(BLANK) : BLANK + 1000000);
 	*new = (struct drm_crtc_state){ .crtc = &crtc.base, .enable = true, .active = active };
 	new->mode_changed = mode_change || !old->enable;
 	new->connectors_changed = connector_change;
@@ -1014,6 +1153,10 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	new->ctm = tint.on ? &blobs[commits & 1] : NULL;
 	new->color_mgmt_changed = tint.on != tints[!(commits & 1)].on ||
 				  memcmp(&tint.ctm, &tints[!(commits & 1)].ctm, sizeof(tint.ctm));
+	curves[commits & 1] = curve;
+	tables[commits & 1] = (struct drm_property_blob){ sizeof(curve.lut), &curves[commits & 1].lut };
+	new->gamma_lut = curve.on ? &tables[commits & 1] : NULL;
+	new->color_mgmt_changed |= memcmp(&curve, &curves[!(commits & 1)], sizeof(curve)) != 0;
 	state.old_crtc_state = old;
 	state.new_crtc_state = new;
 	for (int i = 0; i < 2; i++) {
@@ -1047,7 +1190,6 @@ static bool commit(bool active, u32 primary, u32 overlay)
 		}
 		if (to->fb) {
 			new->plane_mask |= BIT(i);
-			wrong |= keys[i] >> 24 && (to->fb->format->has_alpha || to->fb->format->is_yuv);
 			wrong |= tint.on && !tints_nothing(&tint) && to->fb->format->is_yuv;
 		}
 		new_plane_states[i] = to;
@@ -1060,6 +1202,8 @@ static bool commit(bool active, u32 primary, u32 overlay)
 
 		to->normalized_zpos = new->plane_mask == 3 ? i ^ under : 0;
 		both |= to->normalized_zpos != state.planes[i].old_state->normalized_zpos;
+		/* only the plane in front uses its key */
+		wrong |= to->normalized_zpos && keys[i] >> 24 && (to->fb->format->has_alpha || to->fb->format->is_yuv);
 	}
 	wrong |= tint.on && !in_range(&tint);
 	for (int i = 0; i < 2; i++) {
@@ -1071,6 +1215,7 @@ static bool commit(bool active, u32 primary, u32 overlay)
 		FAIL("a commit is %s", refused ? "refused for no reason" : "accepted that can't be shown");
 	if (refused) {	/* and all stays as it was */
 		tint = tints[!(commits & 1)];
+		curve = curves[!(commits & 1)];
 		for (int i = 0; i < 2; i++)
 			keys[i] = to_ipu_plane_state(planes[i].base.state)->colorkey;
 		mode_change = connector_change = false;
@@ -1098,6 +1243,7 @@ static bool commit(bool active, u32 primary, u32 overlay)
 		order[k].front = !over->fb ? NULL : order[k].below ? base->fb->format : over->fb->format;
 		order[k].key = to_ipu_plane_state(order[k].below ? base : over)->colorkey;
 		order[k].tint = &tints[(commits & 1) ^ !k];
+		order[k].curve = &curves[(commits & 1) ^ !k];
 	}
 	video_below = state.planes[0].new_state->fb && state.planes[0].new_state->fb->format->is_yuv;
 	in_commit = !all;
@@ -1119,16 +1265,20 @@ static void start(void)
 	memset(crtc_states, 0, sizeof(crtc_states));
 	memset(tints, 0, sizeof(tints));
 	memset(&tint, 0, sizeof(tint));
+	memset(curves, 0, sizeof(curves));
+	memset(&curve, 0, sizeof(curve));
 	memset(keys, 0, sizeof(keys));
-	vblank = (struct drm_vblank_crtc){ .dev = &drm };
+	vblank = (struct drm_vblank_crtc){ .dev = &drm, .linedur_ns = 31744,
+					   .hwmode = { .crtc_vdisplay = 480, .crtc_vtotal = 525 } };
 	INIT_LIST_HEAD(&vblank.pending_work);
 	INIT_LIST_HEAD(&drm.vblank_event_list);
-	time_now = 5000000000;
-	last_frame = 0;
+	memset(dp_taken, 0, sizeof(dp_taken));
+	time_now = ended = 5000000000;
+	last_frame = starts = 0;
 	commits = next_address = from_x = from_y = 0;
 	to_x = 40;
 	to_y = 60;
-	controller = screen = waiting = mode_change = connector_change = under = dp_open = dp_asked = overlay_seen = false;
+	controller = screen = waiting = mode_change = connector_change = under = dp_open = dp_asked = dp_waiting = set_up_late = false;
 	encoding[0] = encoding[1] = DRM_COLOR_YCBCR_BT601;
 	ipu.dev = &dev;
 	CHECK(!ipu_dp_init(&ipu, &dev, 0));
@@ -1159,12 +1309,14 @@ static void start(void)
 
 static void flips(void)
 {
-	commit(true, DRM_FORMAT_RGB565, OFF);
+	commit(true, DRM_FORMAT_RGB565, seed_now & 1 ? OFF : DRM_FORMAT_ARGB8888);
+	sleeps = 0;
 	for (int i = 0; i < 300; i++) {
 		u64 count = vblank.count.counter;
 
-		commit(true, DRM_FORMAT_RGB565, SAME);
+		commit(true, DRM_FORMAT_RGB565, i % 3 ? SAME : seed_now & 1 ? OFF : DRM_FORMAT_ARGB8888);
 		CHECK(vblank.count.counter == count + 1);
+		CHECK(!sleeps);		/* new pictures alone wait for nothing */
 		if (i % 7 == 0)
 			frame();
 	}
@@ -1255,6 +1407,17 @@ static void blends(void)
 			commit(true, SAME, OFF);
 			commit(true, back, SAME);
 		}
+	}
+}
+
+/* The overlay goes sideways, down, and both */
+static void moves(void)
+{
+	commit(true, DRM_FORMAT_RGB565, DRM_FORMAT_RGB565);
+	for (int i = 0; i < 120; i++) {
+		to_x += i % 3 != 1;
+		to_y += i % 3 != 0;
+		commit(true, DRM_FORMAT_RGB565, DRM_FORMAT_RGB565);
 	}
 }
 
@@ -1350,7 +1513,7 @@ static void matrices(void)
 		if (!tint.on)
 			CHECK(!registers[0] && ret == 1);	/* all zero: a black screen */
 		else if (!in_range(&tint))
-			CHECK(ret == -ERANGE);
+			CHECK(ret == -EINVAL);
 		else
 			CHECK(ret == !tints_nothing(&tint) && matrix_fits(registers, &tint));
 	}
@@ -1390,6 +1553,85 @@ static void tinting(void)
 	CHECK(commit(true, DRM_FORMAT_RGB565, SAME));
 }
 
+static void set_level(int i, double level)
+{
+	curve.lut[i].red = curve.lut[i].green = curve.lut[i].blue = level * 65535 + 0.5;
+}
+
+/* Brighter or darker in the middle, with more or less contrast */
+static void set_curve(double gamma, double low, double high)
+{
+	memset(&curve, 0, sizeof(curve));
+	curve.on = true;
+	for (int i = 0; i < 256; i++)
+		set_level(i, low + (high - low) * pow(i / 255.0, 1 / gamma));
+}
+
+/* From a user's table to the registers, and the curves with one plane or two, with video and with the screen off */
+static void bending(void)
+{
+	static const u32 formats[] = { DRM_FORMAT_RGB565, DRM_FORMAT_NV12, OFF };
+	struct drm_crtc_state state = { .active = false };
+	struct drm_property_blob blob = { sizeof(curve.lut), curve.lut };
+	struct drm_atomic_state one = { .new_crtc_state = &state };
+	u32 registers[12];
+
+	for (int i = 0; i < 4000; i++) {
+		double gamma = 0.4 + i % 14 / 10.0, low = i / 14 % 5 / 20.0, high = 1 - i / 70 % 5 / 20.0;
+		int last = 0, most = 0;
+
+		set_curve(gamma, low, high);
+		if (i >= 1000) {	/* any table that doesn't fall */
+			u32 sum = rnd(3) ? 0 : rnd(20000);
+
+			for (int k = 0; k < 256; k++) {
+				sum = min(sum + rnd(rnd(8) ? 200 : rnd(6) ? 1500 : 65536), 65535u);
+				set_level(k, sum / 65535.0);
+			}
+		}
+		memset(registers, 0xa5, sizeof(registers));
+		ipu_dp_lut_to_gamma(curve.lut, registers);
+		for (int k = 0; k < 256; k++) {
+			int now = bent(registers, k), off = abs(now - wanted_level(&curve, k));
+
+			CHECK(now >= last && now <= 255);
+			last = now;
+			most = off > most ? off : most;
+			/* where a line starts, whatever comes before: 32, 64 and so on of 383 */
+			if (k >= 128 && !((k + k / 2 + 1) % 32))
+				CHECK(off <= 1 + (wanted_level(&curve, min(k + 1, 255)) - wanted_level(&curve, k - 1)));
+		}
+		CHECK(!(abs(bent(registers, 0) - wanted_level(&curve, 0)) > 0));
+		if (i < 1000) {
+			CHECK(most <= (gamma <= 1.01 && gamma >= 0.99 ? 1 : gamma < 1 ? 2 : 4));
+			CHECK(bent(registers, 255) == wanted_level(&curve, 255));
+		}
+		state.gamma_lut = &blob;
+		CHECK(!ipu_crtc_atomic_check(&crtc.base, &one));
+		if (i % 4 == 1)
+			blob.length -= sizeof(curve.lut[0]);
+		else if (i % 4 == 2)
+			curve.lut[rnd(256)].blue ^= 1 + rnd(65535);
+		else if (i % 4 == 3)
+			set_level(255, 0), curve.lut[254].red = curve.lut[254].green = curve.lut[254].blue = 1;
+		CHECK(ipu_crtc_atomic_check(&crtc.base, &one) == (i % 4 ? -EINVAL : 0));
+		blob.length = sizeof(curve.lut);
+	}
+	memset(&curve, 0, sizeof(curve));
+	commit(true, DRM_FORMAT_RGB565, OFF);
+	for (int i = 0; i < 108; i++) {
+		if (i % 4)
+			set_curve(0.6 + i % 7 / 5.0, i % 3 / 10.0, 1 - i % 5 / 10.0);
+		else
+			memset(&curve, 0, sizeof(curve));
+		if (i % 5 == 1)
+			set_tint(1, 0.8, 0.5);
+		else if (i % 5 == 2)
+			memset(&tint, 0, sizeof(tint));
+		commit(i % 9 != 8, SAME, formats[i / 3 % 3]);
+	}
+}
+
 /* One colour of the picture in front is left out */
 static void keying(void)
 {
@@ -1413,10 +1655,15 @@ static void keying(void)
 			commit(true, SAME, OFF);
 			commit(true, SAME, SAME);
 		}
+		/* Behind, the key does nothing, and an old one is no reason to refuse a picture */
 		keys[1] = BIT(24);
-		CHECK(!commit(true, SAME, DRM_FORMAT_ARGB8888));
+		CHECK(commit(true, SAME, DRM_FORMAT_ARGB8888) == under);
 		keys[1] = BIT(24);
-		CHECK(!commit(true, SAME, DRM_FORMAT_NV12));
+		CHECK(commit(true, SAME, DRM_FORMAT_NV12) == under);
+		keys[0] = BIT(24);
+		keys[1] = 0;
+		CHECK(commit(true, DRM_FORMAT_ARGB8888, OFF));
+		CHECK(commit(true, SAME, plain[i / 8 % 4]) == !under);
 		keys[0] = keys[1] = 0;
 		commit(true, SAME, SAME);
 	}
@@ -1444,6 +1691,12 @@ static void anything(void)
 		encoding[0] ^= !rnd(10);
 		if (seed_now & 1 && !rnd(4))
 			any_tint();
+		if (seed_now & 16 && !rnd(4)) {
+			if (rnd(3))
+				set_curve(0.5 + rnd(20) / 10.0, rnd(5) / 20.0, 1 - rnd(5) / 20.0);
+			else
+				memset(&curve, 0, sizeof(curve));
+		}
 		if (seed_now & 2 && !rnd(4))
 			keys[rnd(2)] = rnd(3) ? BIT(24) | rnd(1 << 24) : 0;
 		switch (rnd(9)) {
@@ -1483,10 +1736,10 @@ int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } cases[] = {
 		{ "flips", flips }, { "ask", asks }, { "restart", restarts }, { "rest", rests },
-		{ "alpha", alphas },		{ "blend", blends }, { "colour", colours }, { "formats", every_format },
-		{ "matrix", matrices },		{ "tint", tinting }, { "key", keying },
+		{ "alpha", alphas },		{ "blend", blends }, { "move", moves }, { "colour", colours }, { "formats", every_format },
+		{ "matrix", matrices },		{ "tint", tinting }, { "curve", bending }, { "key", keying },
 	};
-	unsigned int runs;
+	unsigned int runs, last;
 
 	CHECK(argc == 3);
 	test_case = argv[1];
@@ -1494,8 +1747,11 @@ int main(int argc, char **argv)
 	if (!strcmp(test_case, "random")) {
 		for (seed_now = 1; seed_now <= runs; seed_now++) {
 			lottery = seed_now * 2654435761u;
+			turn_at_start = seed_now & 4;
+			dp_repeats = seed_now & 8;
 			start();
 			anything();
+			frame();
 		}
 		printf("random: ok, %u sequences\n", runs);
 		return 0;
@@ -1503,9 +1759,16 @@ int main(int argc, char **argv)
 	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
 		if (strcmp(test_case, cases[i].name))
 			continue;
-		start();
-		cases[i].run();
-		printf("%s: ok, %u commits\n", test_case, commits);
+		for (seed_now = last = 0; seed_now < 4; seed_now++) {
+			lottery = seed_now + 1;
+			turn_at_start = seed_now & 1;
+			dp_repeats = seed_now & 2;
+			start();
+			cases[i].run();
+			frame();
+			last = commits;
+		}
+		printf("%s: ok, four times %u commits\n", test_case, last);
 		return 0;
 	}
 	FAIL("no such case");

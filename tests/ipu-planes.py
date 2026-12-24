@@ -36,6 +36,7 @@ VBLANK = (
     "static bool\ndrm_crtc_get_last_vbltimestamp(",
     "static bool\ndrm_get_last_vbltimestamp(struct drm_device *dev, unsigned int pipe,\n\t\t\t  ktime_t *tvblank, bool in_vblank_irq)\n{",
     "static u64 drm_vblank_count_and_time(",
+    "u64 drm_crtc_vblank_count_and_time(",
     "static void send_vblank_event(",
     "void drm_crtc_send_vblank_event(",
     "static int __enable_vblank(",
@@ -73,6 +74,7 @@ PLANE = (
     "static int ipu_chan_assign_axi_id(",
     "static void ipu_calculate_bursts(",
     "static void ipu_plane_atomic_update(",
+    "bool ipu_plane_blends_alike(",
     "bool ipu_plane_atomic_update_pending(",
 )
 CRTC = (
@@ -85,7 +87,9 @@ CRTC = (
     "static void ipu_disable_vblank(",
     "static irqreturn_t ipu_irq_handler(",
     "static int ipu_crtc_atomic_check(",
-    "static void ipu_crtc_set_matrix(",
+    "static void ipu_crtc_set_colours(",
+    "static bool ipu_crtc_blends_alike(",
+    "static void ipu_crtc_hold_blender(",
     "static void ipu_crtc_atomic_begin(",
     "static void ipu_crtc_atomic_flush(",
 )
@@ -99,8 +103,8 @@ CHIP = (
     "void irq_enable(",
     "void handle_level_irq(",
 )
-CASES = ("flips", "ask", "restart", "rest", "alpha", "blend", "colour", "formats", "matrix", "tint",
-         "key", "random")
+CASES = ("flips", "ask", "restart", "rest", "alpha", "blend", "move", "colour", "formats", "matrix", "tint",
+         "curve", "key", "random")
 
 
 def piece(path, first, last=None):
@@ -141,6 +145,8 @@ def main():
         (root / "layer.h").write_text(
             piece(gpu / "drm/drm_fourcc.c", "const struct drm_format_info *__drm_format_info(") +
             piece(gpu / "drm/drm_fourcc.c", "const struct drm_format_info *drm_format_info(") +
+            piece(headers / "drm/drm_color_mgmt.h", "static inline int drm_color_lut_size(") +
+            piece(gpu / "drm/drm_color_mgmt.c", "int drm_color_lut_check(") +
             piece(gpu / "drm/drm_internal.h", "static inline bool drm_vblank_passed(") +
             "".join(piece(gpu / "drm/drm_vblank.c", name) for name in VBLANK) +
             piece(cpmem, "#define IPU_CPMEM_WORD(", "IPU_FIELD_DEC_SEL2\tIPU_CPMEM_WORD(1, 150, 1)") +
@@ -153,13 +159,16 @@ def main():
         generic = linux / "kernel/irq/generic-chip.c"
         (root / "irq.h").write_text(
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_CTRL(", "\n") +
-            piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_STAT(", "\n"))
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_STAT(", "\n") +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_SRM_PRI2", "\n") +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_MODE_MASK", "DP_S_SRM_MODE_NOW\t\t(0x3 << 3)\n"[:-1]) +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_MODE_NEXT_FRAME", "\n"))
         (root / "chip.h").write_text(
             "".join(piece(generic, f"void irq_gc_{name}(") for name in ("ack_set_bit", "mask_set_bit", "mask_clr_bit")) +
             "".join(piece(linux / "kernel/irq/chip.c", name) for name in CHIP) +
             piece(linux / "kernel/irq/resend.c", "int check_irq_resend(") +
             "".join(piece(common, name) for name in
-                    ("static void ipu_irq_handle(", "static void ipu_irq_enable(", "static int ipu_irq_init(")
+                    ("void ipu_srm_dp_update(", "void ipu_srm_dp_hold(", "static void ipu_irq_handle(", "static void ipu_irq_enable(", "static int ipu_irq_init(")
                     if name in common.read_text()))
         (root / "driver.h").write_text(
             piece(driver / "ipuv3-plane.c", "#define IPU_COLORKEY_ON", "\n") +
@@ -173,7 +182,7 @@ def main():
                         "-Wno-unused-function", "-Wno-sign-compare", "-Wno-missing-field-initializers",
                         "-Wno-unused-const-variable", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         "-I", root, "-I", linux / "include/uapi/drm",
-                        Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
+                        Path(__file__).resolve().with_suffix(".c"), "-o", "check", "-lm"], cwd=root, check=True)
         for case in args.case or CASES:
             if subprocess.run(["./check", case, str(args.runs)], cwd=root, timeout=120).returncode:
                 failed.append(case)
