@@ -65,7 +65,7 @@ python3 tools/sp16-dt-driver-check.py --ksrc <linux-6.12.120> --dtb out/imx6q-to
 - **Other:**
   - VT and console translations, so there is no `/dev/tty0`;
   - the LED class and the power-supply class;
-  - `IO_URING`, `SECCOMP`, `CGROUPS` and `UPROBES`;
+  - `IO_URING`, `SECCOMP` and `UPROBES` (`CGROUPS` is off in the full image too);
   - `CPU_THERMAL`, which does nothing without cpufreq;
   - `COMPACTION` (CMA still migrates pages) and `PSTORE_COMPRESS` (ramoops records are stored uncompressed);
   - `RPS`, `BQL`, `NET_FLOW_LIMIT`, `SMP_ON_UP`, `TASKS_TRACE_RCU` and `LOCALVERSION_AUTO`.
@@ -73,7 +73,7 @@ python3 tools/sp16-dt-driver-check.py --ksrc <linux-6.12.120> --dtb out/imx6q-to
 
 **App maintainers, please check the "out" list against your app.** The userspace set was validated with one app on hardware. The items most likely to matter to an app:
 - `/dev/tty0` (VT);
-- `SECCOMP`, `CGROUPS` and `IO_URING`;
+- `SECCOMP` and `IO_URING`, and `CGROUPS`, which the full image lacks too;
 - `PTP_1588_CLOCK`, for AES67 or PTP work;
 - ext4 or FUSE on external media;
 - `HW_RANDOM`: without it, the time to `crng init done` and to the first SSH login may differ.
