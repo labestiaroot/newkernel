@@ -1,0 +1,47 @@
+Subject: mm: unmap changed pages of shared mappings 64 at a time
+
+When a mapping goes away, changed pages of a shared file stay counted as mapped until
+the TLB is flushed. The kernel then corrects up to 512 of them in one go, with the
+page table locked. No other thread runs on this CPU meanwhile. In QEMU that took
+43,000 instructions.
+
+Take at most 64 of them per turn. munmap() flushes each page from the TLB on its own up
+to 512 pages (patch 0115), so that costs no more flushes. When a process ends, each turn
+flushes all of its entries: eight times instead of once for 512 changed pages.
+
+---
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -1578,6 +1578,12 @@ static inline int zap_present_ptes(struct mmu_gather *
+ 			       details, rss, force_flush, force_break);
+ 	return 1;
+ }
++
++/*
++ * Changed pages of a shared mapping stay counted as mapped until the TLB is flushed.
++ * That is caught up below with the page table locked, so take at most this many.
++ */
++#define ZAP_DIRTY_PAGES	64
+ 
+ static unsigned long zap_pte_range(struct mmu_gather *tlb,
+ 				struct vm_area_struct *vma, pmd_t *pmd,
+@@ -1591,7 +1597,7 @@ static unsigned long zap_pte_range(struct mmu_gather *
+ 	pte_t *start_pte;
+ 	pte_t *pte;
+ 	swp_entry_t entry;
+-	int nr;
++	int nr, dirty = 0;
+ 
+ 	tlb_change_page_size(tlb, PAGE_SIZE);
+ 	init_rss_vec(rss);
+@@ -1619,7 +1625,9 @@ static unsigned long zap_pte_range(struct mmu_gather *
+ 			nr = zap_present_ptes(tlb, vma, pte, ptent, max_nr,
+ 					      addr, details, rss, &force_flush,
+ 					      &force_break);
+-			if (unlikely(force_break)) {
++			if (force_flush)
++				dirty += nr;
++			if (unlikely(force_break || dirty >= ZAP_DIRTY_PAGES)) {
+ 				addr += nr * PAGE_SIZE;
+ 				break;
+ 			}

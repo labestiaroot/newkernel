@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Keep the boot picture until the init draws (opt-in, `kernel/patches/0090`-`0092`, `initramfs/`):** with `imx_ipu_v3.boot_display_hold_ms=N` on the command line, the display the previous kernel left running stays on until the init's first frame (or N ms). `sp16-splash --release` and `sp16-app-init.sh` end the hold. Default 0: nothing changes. On an SP-16 (2026-12-20, min config, on the main of that day) there was no black gap and the init's splash was on at 0.68 s instead of 1.85 s; a short colour flash and a backlight jump remained.
 
 ### Changed
+- An app that hands memory back with `madvise(MADV_FREE)` no longer holds up audio while the kernel marks the pages (patch `0139`).
+- Unmapping a shared file with many changed pages works 64 pages at a time. Audio can run in between (patch `0140`).
 - The kernel hands out and takes back memory in batches of 15 pages instead of up to 2016. Loading files and freeing memory keep interrupts off for much shorter stretches (patch `0116`).
 - The SP-16 kernel no longer prints to the serial port on its own, because each line held up audio for several milliseconds. `dmesg` and ramoops keep every kernel message. For a serial console, boot with `console=ttymxc0,115200`, and add `earlycon=ec_imx6q,0x02020000` for the first half second.
 - Kernel messages no longer go to a text screen that nobody can see. Without a `console=` option the kernel now prints nowhere, and neither does the trimmed `min` config. `dmesg` and ramoops keep every message, and a console named on the command line works as before (patch `0117`).
