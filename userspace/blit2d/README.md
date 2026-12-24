@@ -46,7 +46,7 @@ arm-linux-gnueabihf-gcc -static -O2 -mcpu=cortex-a9 -D__user= -I HEADERS -o blit
 
 | Command | Shows |
 | :--- | :--- |
-| `blit-check check` | How this core colours a mask (next section), then every pixel of nine kinds of drawing, at 16 and 32 bit and with alpha, against the CPU's own result |
+| `blit-check check` | How this core colours a mask (next section), then every pixel of ten kinds of drawing, at 16 and 32 bit and with alpha, against the CPU's own result |
 | `blit-check time` | CPU time per frame and when the picture is ready, for the test interface at 60 frames a second. The CPU draws the same for comparison |
 | `blit-check speed` | Pixels per second for fills, copies and blending |
 | `blit-check scale` | Where the scaler starts in the first pixel. The register list does not say, so the library offers both |

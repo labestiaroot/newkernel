@@ -459,7 +459,7 @@ void blit_scale(struct blit *b, const struct blit_picture *from, int sx, int sy,
 
 void blit_begin(struct blit *b, const struct blit_picture *to)
 {
-	b->error = b->open || to->format == BLIT_A8 ? -EINVAL : 0;
+	b->error = b->open || !to->handle || to->format == BLIT_A8 ? -EINVAL : 0;
 	b->open = 1;
 	b->to = *to;
 	b->written = 0;

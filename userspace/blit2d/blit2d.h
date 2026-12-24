@@ -37,7 +37,8 @@ struct blit *blit_open(void);	/* NULL and errno if there is no 2D core */
 void blit_close(struct blit *b);
 
 int blit_make(struct blit *b, struct blit_picture *p, int width, int height, enum blit_format format);
-/* A buffer of another driver, such as one that the display shows. Width and stride must be multiples of 8 pixels. */
+/* A buffer of another driver, such as one that the display shows. Width and stride must be multiples of 8 pixels.
+ * Import it once: a second picture of it has the same handle, and blit_free() of one takes it from both. */
 int blit_import(struct blit *b, struct blit_picture *p, int dmabuf, int width, int height, uint32_t stride, enum blit_format format);
 void blit_free(struct blit *b, struct blit_picture *p);	/* also in the middle of a frame, if it is not the target */
 
@@ -64,7 +65,7 @@ void blit_scale(struct blit *b, const struct blit_picture *from, int sx, int sy,
 int blit_end(struct blit *b);			/* hands the frame to the core. 0 or a negative errno */
 /*
  * For the last frame that was handed over. 0 or a negative errno. -EIO: the core hung, and a part of a frame since the last
- * call is missing. Only this function sees that.
+ * call is missing. Only this function sees that, and only for the last 1,000 jobs.
  */
 int blit_wait(struct blit *b, int ms);
 

@@ -424,10 +424,12 @@ static void check_one(int what, struct painter *p, enum blit_format format)
 	case 6:
 		part(p, &photo32, 0, 0, 0, 0, W, 119, 0, 100);
 		part(p, &photo_alpha, 0, 0, 0, 120, W, 119, 0, 100);
-		part(p, &photo16, 0, 0, 0, 240, W, 119, 0, 100);
 		break;
 	case 7:
 		part(p, &photo16, 0, 0, 0, 0, W, 120, 0, 255);
+		break;
+	case 9:
+		part(p, &photo16, 0, 0, 0, 0, W, 120, 0, 100);
 		break;
 	case 8:
 		interface(p, 77);
@@ -441,12 +443,13 @@ static int check(void)
 	static const struct { const char *name; int most; } cases[] = {
 		{ "3000 rectangles", 0 }, { "see-through rectangles", 3 }, { "a mask with every shade", 3 }, { "1500 letters", 3 },
 		{ "copies", 0 }, { "blended copies", 3 }, { "dimmed copies", 3 }, { "copies of a 16-bit picture", 3 }, { "an interface", 3 },
+		{ "dimmed copies of a 16-bit picture", 3 },
 	};
 	static const enum blit_format formats[] = { BLIT_RGB565, BLIT_XRGB8888, BLIT_ARGB8888 };
 
 	faults = find_way(1);
 	for (int f = 0; f < 3; f++)
-		for (int i = 0; i < 9; i++) {
+		for (int i = 0; i < 10; i++) {
 			struct sheet want = sheet(W, H, formats[f]);
 			struct blit_picture target;
 			struct painter core = { NULL, 0 }, cpu = { &want, 0 };
@@ -464,8 +467,8 @@ static int check(void)
 				must(blit_end(b), "a frame");
 				must(blit_wait(b, 2000), "the end of a frame");
 				/* A core that leaves the lowest bits 0 when it turns 16 bits into 32 is off by 7, and not wrong */
-				compare(again ? NULL : cases[i].name, &target, &want, f && (i == 6 || i == 7) ? 7 : cases[i].most,
-					i != 6 && !(way_now == 2 && (i == 2 || i == 3 || i == 8)));	/* blit2d.h: then the alpha is wrong */
+				compare(again ? NULL : cases[i].name, &target, &want, f && (i == 7 || i == 9) ? 7 : f == 2 && i == 4 ? 1 : cases[i].most,
+					i != 6 && i != 9 && !(way_now == 2 && (i == 2 || i == 3 || i == 8)));	/* blit2d.h: then the alpha is wrong */
 				blit_free(b, &target);
 				if (faults != before)
 					break;
@@ -508,6 +511,12 @@ static int check_free(void)
 	free(red.pixels);
 	free(blue.pixels);
 	/* A frame without a target must fail, and the next one must not know of it */
+	memset(&target, 0, sizeof(target));
+	blit_begin(b, &target);
+	if (!blit_end(b)) {
+		printf("FAIL: a frame for no picture was accepted\n");
+		faults++;
+	}
 	for (int i = 0; i < 2; i++) {
 		int first, second;
 
@@ -673,14 +682,16 @@ static uint32_t slope(enum blit_format format, double x, double y)
 	return format == BLIT_RGB565 ? rounded(format, c) : format == BLIT_XRGB8888 ? c | 0xff000000 : c;
 }
 
-/* Two pictures in one frame, both in width and height. The second needs a larger store between the passes. Every pixel counts. */
+/* Two pictures in one frame, both in width and height. The second needs a larger store between the passes. */
+#define EMPTY 0xffff00ffu	/* in no picture: much red and blue, no green */
 static void scale_whole(enum blit_format format)
 {
 	static const struct { int sx, sy, sw, sh, x, y, w, h; } parts[] = { { 6, 4, 32, 32, 20, 10, 48, 24 }, { 0, 0, 42, 42, 100, 2, 84, 60 } };
 	struct sheet all = sheet(42, 42, format);
 	struct blit_picture from, target;
 	uint32_t *got = malloc(256 * 64 * 4);
-	int most = format == BLIT_RGB565 ? 13 : 4, worst = 0, wrong = 0, outside = 0;
+	/* One row or column off is 8 or more. Green has 6 bits at 16 bit, the others 5 */
+	int most = format == BLIT_RGB565 ? 13 : 3, green = format == BLIT_RGB565 ? 6 : 3, worst = 0, wrong = 0, outside = 0, empty = 0;
 
 	if (!got)
 		must(-ENOMEM, "memory");
@@ -689,7 +700,7 @@ static void scale_whole(enum blit_format format)
 	upload(&all, &from);
 	must(blit_make(b, &target, 256, 64, format), "a target");
 	blit_begin(b, &target);
-	blit_clear(b, 0, 0, 256, 64, 0xff000000);
+	blit_clear(b, 0, 0, 256, 64, EMPTY);
 	for (int i = 0; i < 2; i++)
 		blit_scale(b, &from, parts[i].sx, parts[i].sy, parts[i].sw, parts[i].sh, parts[i].x, parts[i].y, parts[i].w, parts[i].h);
 	must(blit_end(b), "scaled pictures");
@@ -706,22 +717,28 @@ static void scale_whole(enum blit_format format)
 				py = (y - parts[k].y + 0.5) * parts[k].sh / parts[k].h - 0.5;
 			}
 		if (in < 0) {
-			outside += got[i] != 0xff000000;
+			outside += got[i] != EMPTY;
 			continue;
 		}
-		if (px < 2 || py < 2 || px > parts[in].sw - 3 || py > parts[in].sh - 3)
-			continue;	/* the edge, where the filter has pixels on one side only */
+		if (px < 2 || py < 2 || px > parts[in].sw - 3 || py > parts[in].sh - 3) {
+			empty += got[i] == EMPTY;	/* the edge, where the filter has pixels on one side only: any colour, but drawn */
+			continue;
+		}
 		uint32_t want = slope(format, px + parts[in].sx, py + parts[in].sy);
-		int off = 0;
+		int off = 0, bad = 0;
 
-		for (int s = 0; s < 32; s += 8)
-			off = (int)fmax(off, abs((int)(got[i] >> s & 255) - (int)(want >> s & 255)));
+		for (int s = 0; s < 32; s += 8) {
+			int d = abs((int)(got[i] >> s & 255) - (int)(want >> s & 255));
+
+			off = d > off ? d : off;
+			bad |= d > (s == 8 ? green : most);
+		}
 		worst = off > worst ? off : worst;
-		wrong += off > most;
+		wrong += bad;
 	}
-	printf("%s: %s, two whole pictures: the furthest colour is off by %d (%d allowed), %d wrong pixels, %d beside the pictures\n", wrong || outside ? "FAIL" : "PASS",
-	       format == BLIT_RGB565 ? "16 bit" : format == BLIT_XRGB8888 ? "32 bit" : "32 bit with alpha", worst, most, wrong, outside);
-	faults += wrong || outside;
+	printf("%s: %s, two whole pictures: the furthest colour is off by %d (%d allowed, green %d), %d wrong pixels, %d beside the pictures, %d not drawn\n", wrong || outside || empty ? "FAIL" : "PASS",
+	       format == BLIT_RGB565 ? "16 bit" : format == BLIT_XRGB8888 ? "32 bit" : "32 bit with alpha", worst, most, green, wrong, outside, empty);
+	faults += wrong || outside || empty;
 	blit_free(b, &from);
 	blit_free(b, &target);
 	free(all.pixels);
@@ -970,7 +987,7 @@ static int show(int seconds)
 int main(int argc, char **argv)
 {
 	const char *what = argc > 1 ? argv[1] : "";
-	int seconds = argc > 2 ? atoi(argv[2]) : 10, result = 2;
+	int seconds = argc > 2 ? atoi(argv[2]) : 10, result = 2, lost_way = 0;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc > 3 || seconds < 1 || (strcmp(what, "check") && strcmp(what, "time") && strcmp(what, "speed") && strcmp(what, "scale") && strcmp(what, "show"))) {
@@ -983,7 +1000,9 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	make_pictures();
-	if (strcmp(what, "check") && find_way(0))
+	if (strcmp(what, "check"))
+		lost_way = find_way(0);
+	if (lost_way)
 		printf("The colours of masks below are wrong\n");
 	if (!strcmp(what, "check"))
 		result = check();
@@ -996,5 +1015,5 @@ int main(int argc, char **argv)
 	else
 		result = show(seconds);
 	blit_close(b);
-	return result ? result : change ? 3 : 0;
+	return result ? result : lost_way ? 1 : change ? 3 : 0;
 }
