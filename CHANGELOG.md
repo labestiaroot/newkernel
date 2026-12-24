@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - The SPI driver no longer drains the buffers of the L2 cache for every word it sends. A panel exchange did that 39 times and now does it 7 times (patch `0159`).
+- The kernel prepares for four chip selects per SPI device instead of 16, as mainline does again. It goes through all of them several times for each message (patch `0160`).
 - An interrupt with a threaded handler no longer reads the power controller (GPC) twice over the slow peripheral bus. The kernel keeps the interrupt masks in memory. Two processors that change masks or wake-up interrupts at once no longer lose one of the changes (patch `0155`).
 - A thread switch calls the code for the NEON registers directly. It used to walk a list of listeners each time, although only this code looks at a switch (patch `0153`).
 - The functions of the scheduler, timers, futexes, interrupts and locks start on a cache line of their own. A thread that sleeps and wakes three others touches about 5 % less kernel code in the cache (patch `0149`).
