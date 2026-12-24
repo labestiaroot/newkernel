@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - A thread switch calls the code for the NEON registers directly. It used to walk a list of listeners each time, although only this code looks at a switch (patch `0153`).
+- The functions of the scheduler, timers, futexes, interrupts and locks start on a cache line of their own. A thread that sleeps and wakes three others touches about 5 % less kernel code in the cache (patch `0149`).
+- The full kernel leaves out control groups, as the trimmed `min` config and the stock kernel do. No controller was built in, so they could not limit anything, only freeze, kill or count a group. `clone3` now ignores `CLONE_INTO_CGROUP` without an error. The image is 35 KB smaller, and the scheduler no longer looks up the group of a thread each time it counts its CPU time.
 - The full kernel leaves out `io_uring` and probes in programs (`uprobes`), as the trimmed `min` config does. Neither this repository nor DriftOS uses them. The image is about 0.13 MB smaller.
 - The kernel is laid out for the Cortex-A9's cache lines of 32 bytes instead of 64. Small allocations take less memory, and copying a page prefetches every line. The kernel reports a CPU with longer lines when it starts (patch `0147`).
 - A thread that finds its NEON registers still in the CPU no longer traps into the kernel to use them. An audio thread with a CPU to itself did that after every sleep (patch `0148`). `tests/qemu-vfp-switch.py` checks that threads keep their registers.
