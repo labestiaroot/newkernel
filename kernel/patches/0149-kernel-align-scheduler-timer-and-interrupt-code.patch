@@ -1,12 +1,13 @@
-Subject: kernel: start the functions of every audio period on a cache line of their own
+Subject: kernel: start scheduler, timer, futex, interrupt and lock functions on a cache line
 
-About 200 kernel functions run in every audio period: the scheduler, timers,
-futexes, interrupts and locks. The compiler starts each at any multiple of 4
-bytes. So a short function often reaches into a second cache line, which it
-shares with code that does not run.
+A thread that sleeps and wakes others in every audio period runs about 200 kernel
+functions, most of them in the scheduler, timers, futexes, interrupts and locks.
+The compiler starts each at any multiple of 4 bytes. So a short function often
+reaches into a second cache line, which it shares with code that does not run.
 
-Start the functions of those files on a line of the Cortex-A9, 32 bytes. That
-costs about 40 KB of padding in the code.
+Start the C functions of those files on a line of the Cortex-A9, 32 bytes. That
+costs about 40 KB of padding in the code. Assembly code and the sound drivers are
+left as they are.
 
 ---
 --- a/arch/arm/kernel/Makefile
@@ -15,7 +16,7 @@ costs about 40 KB of padding in the code.
  
  CFLAGS_REMOVE_return_address.o = -pg
  
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +CFLAGS_smp.o += -falign-functions=32
 +CFLAGS_smp_twd.o += -falign-functions=32
 +
@@ -28,7 +29,7 @@ costs about 40 KB of padding in the code.
  # ccflags-y := -DDEBUG
  # asflags-y := -DDEBUG
  
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +CFLAGS_vfpmodule.o += -falign-functions=32
 +
  obj-y		+= vfpmodule.o vfphw.o vfpsingle.o vfpdouble.o
@@ -36,7 +37,7 @@ costs about 40 KB of padding in the code.
 +++ b/drivers/irqchip/Makefile
 @@ -1,4 +1,7 @@
  # SPDX-License-Identifier: GPL-2.0
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +CFLAGS_irq-gic.o += -falign-functions=32
 +
  obj-$(CONFIG_IRQCHIP)			+= irqchip.o
@@ -48,7 +49,7 @@ costs about 40 KB of padding in the code.
  obj-$(CONFIG_MULTIUSER) += groups.o
  obj-$(CONFIG_VHOST_TASK) += vhost_task.o
  
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +CFLAGS_context_tracking.o += -falign-functions=32
 +CFLAGS_irq_work.o += -falign-functions=32
 +CFLAGS_notifier.o += -falign-functions=32
@@ -63,7 +64,7 @@ costs about 40 KB of padding in the code.
 @@ -1,3 +1,6 @@
  # SPDX-License-Identifier: GPL-2.0
  
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +ccflags-y += -falign-functions=32
 +
  obj-y += core.o syscalls.o pi.o requeue.o waitwake.o
@@ -72,7 +73,7 @@ costs about 40 KB of padding in the code.
 @@ -1,5 +1,8 @@
  # SPDX-License-Identifier: GPL-2.0
  
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +ccflags-y += -falign-functions=32
 +
  obj-y := irqdesc.o handle.o manage.o spurious.o resend.o chip.o dummychip.o devres.o kexec.o
@@ -84,7 +85,7 @@ costs about 40 KB of padding in the code.
  # and is generally not a function of system call inputs.
  KCOV_INSTRUMENT		:= n
  
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +ccflags-y += -falign-functions=32
 +
  obj-y += mutex.o semaphore.o rwsem.o percpu-rwsem.o
@@ -94,7 +95,7 @@ costs about 40 KB of padding in the code.
 +++ b/kernel/rcu/Makefile
 @@ -1,4 +1,7 @@
  # SPDX-License-Identifier: GPL-2.0
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +ccflags-y += -falign-functions=32
 +
  # Any varying coverage in these files is non-deterministic
@@ -105,8 +106,8 @@ costs about 40 KB of padding in the code.
 @@ -1,5 +1,9 @@
  # SPDX-License-Identifier: GPL-2.0
  
-+# These functions run in every audio period. Each starts on a cache line of its
-+# own, so that a short one does not reach into a second line.
++# Much of the scheduler, timer, futex, interrupt and lock code runs in every audio
++# period. Start each function on a cache line, so that a short one needs only one.
 +ccflags-y += -falign-functions=32
 +
  # The compilers are complaining about unused variables inside an if(0) scope
@@ -116,7 +117,7 @@ costs about 40 KB of padding in the code.
 +++ b/kernel/time/Makefile
 @@ -1,4 +1,7 @@
  # SPDX-License-Identifier: GPL-2.0
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +ccflags-y += -falign-functions=32
 +
  obj-y += time.o timer.o hrtimer.o
@@ -128,7 +129,7 @@ costs about 40 KB of padding in the code.
  KCOV_INSTRUMENT_fault-inject.o := n
  KCOV_INSTRUMENT_find_bit.o := n
  
-+# These run in every audio period, see kernel/sched/Makefile.
++# Functions start on a cache line, see kernel/sched/Makefile.
 +CFLAGS_find_bit.o += -falign-functions=32
 +CFLAGS_llist.o += -falign-functions=32
 +CFLAGS_plist.o += -falign-functions=32
