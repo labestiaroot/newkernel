@@ -1,0 +1,25 @@
+Subject: net: fec: stop the controller when opening the interface fails
+
+fec_enet_open() starts the controller with fec_restart() and only then connects
+to the PHY. When that fails, it frees the receive buffers but leaves the
+controller running. A packet that arrives before the clocks stop, or after the
+next attempt has started them again, is written to memory that may belong to
+someone else by then.
+
+Stop the controller first, as fec_enet_close() does.
+
+Reported by Kegl Rohit to netdev in December 2021 for an i.MX28 board, with the
+same change. Not in mainline.
+
+---
+--- a/drivers/net/ethernet/freescale/fec_main.c
++++ b/drivers/net/ethernet/freescale/fec_main.c
+@@ -3604,6 +3604,8 @@
+ 	return 0;
+ 
+ err_enet_mii_probe:
++	/* It receives since fec_restart(), and would write to freed memory. */
++	fec_stop(ndev);
+ 	fec_enet_free_buffers(ndev);
+ err_enet_alloc:
+ 	fec_enet_clk_enable(ndev, false);

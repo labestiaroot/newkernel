@@ -1,0 +1,143 @@
+Subject: fat: skip other names without converting them
+
+To find a file, the driver reads its directory from the start, and converts the
+short and the long name of each entry to the character set of the mount before it
+compares them. That makes the first look at a file in a large folder slow.
+
+Most entries can be ruled out by comparing their ASCII letters and digits as they
+are on disk. Do that first, and convert only the names that may match. Names that
+are not plain ASCII, and mounts with utf8 or uni_xlate, work as before.
+
+---
+--- a/fs/fat/dir.c
++++ b/fs/fat/dir.c
+@@ -495,6 +495,110 @@ static int fat_parse_short(struct super_block *sb,
+ }
+ 
+ /*
++ * The next functions tell for sure when a name on disk is not NAME, without
++ * converting it. Each character on disk must become one character, or several
++ * that are not all ASCII, and a letter or digit must become itself or '?'. All
++ * tables do that, but the options uni_xlate and utf8 do not. NAME must be ASCII
++ * without '?'.
++ */
++static inline bool fat_ascii_alnum(unsigned int c)
++{
++	return c < 0x80 && ((c | 0x20) - 'a' < 26 || c - '0' < 10);
++}
++
++static bool fat_short_differs(struct msdos_sb_info *sbi,
++			      const struct msdos_dir_entry *de,
++			      const unsigned char *name, int len)
++{
++	struct nls_table *nls = sbi->nls_io;
++	unsigned char c, want;
++	int i;
++
++	for (i = 0; i < 8 && fat_ascii_alnum(de->name[i]); i++) {
++		if (i >= len)
++			return true;
++		/* The name may be shown in lower case. */
++		c = de->name[i];
++		want = nls_tolower(nls, name[i]);
++		if (nls_tolower(nls, c) != want &&
++		    nls_tolower(nls, nls_tolower(sbi->nls_disk, c)) != want)
++			return true;
++	}
++	return false;
++}
++
++static bool fat_slot_differs(struct nls_table *nls,
++			     const struct msdos_dir_slot *ds, int slot,
++			     const unsigned char *name, int len)
++{
++	int i, pos = slot * 13;
++
++	for (i = 0; i < 13 && pos <= len; i++, pos++) {
++		const __u8 *p = i < 5 ? ds->name0_4 + 2 * i :
++				i < 11 ? ds->name5_10 + 2 * (i - 5) :
++					 ds->name11_12 + 2 * (i - 11);
++		unsigned int c = p[0] | p[1] << 8;
++
++		if (pos == len)
++			return c != 0;
++		if (!c || (fat_ascii_alnum(c) &&
++			   nls_tolower(nls, c) != nls_tolower(nls, name[pos])))
++			return true;
++	}
++	return false;
++}
++
++/*
++ * Step over the entries that are not NAME for sure. Stop at the first slot of one
++ * that may be, or that looks odd. Return -1 at the end of the directory.
++ */
++static int fat_skip_others(struct inode *dir, loff_t *pos,
++			   struct buffer_head **bh, struct msdos_dir_entry **de,
++			   const unsigned char *name, int len)
++{
++	struct msdos_sb_info *sbi = MSDOS_SB(dir->i_sb);
++
++	do {
++		const struct msdos_dir_slot *ds = (void *)*de;
++		loff_t start = *pos - sizeof(**de);
++		int slot, slots = ds->id & ~0x40;
++		bool differs = slots * 13 < len;
++
++		if (ds->id == DELETED_FLAG)
++			continue;
++		if (ds->attr != ATTR_EXT) {
++			if (fat_short_differs(sbi, *de, name, len))
++				continue;
++			return 0;
++		}
++		if (!(ds->id & 0x40) || slots > 20 || !slots)
++			continue;
++
++		for (slot = slots - 1; slot >= 0; slot--) {
++			if (!differs)
++				differs = fat_slot_differs(sbi->nls_io, ds,
++							   slot, name, len);
++			if (fat_get_entry_eod(dir, pos, bh, de) < 0)
++				return -1;
++			ds = (void *)*de;
++			if (ds->attr != ATTR_EXT || ds->id != slot)
++				break;
++		}
++		if (differs && (*de)->attr != ATTR_EXT &&
++		    fat_short_differs(sbi, *de, name, len))
++			continue;
++
++		/* Go back, for the caller to look at all of it. */
++		brelse(*bh);
++		*bh = NULL;
++		*pos = start;
++		return fat_get_entry_eod(dir, pos, bh, de);
++	} while (fat_get_entry_eod(dir, pos, bh, de) == 0);
++
++	return -1;
++}
++
++/*
+  * Return values: negative -> error/not found, 0 -> found.
+  */
+ int fat_search_long(struct inode *inode, const unsigned char *name,
+@@ -509,11 +613,18 @@ int fat_search_long(struct inode *inode, const unsigne
+ 	unsigned char bufname[FAT_MAX_SHORT_SIZE];
+ 	loff_t cpos = 0;
+ 	int err, len;
++	bool ascii = !sbi->options.unicode_xlate && !sbi->options.utf8;
+ 
++	for (len = 0; len < name_len; len++)
++		ascii &= name[len] < 0x80 && name[len] != '?';
++
+ 	err = -ENOENT;
+ 	while (1) {
+ 		if (fat_get_entry_eod(inode, &cpos, &bh, &de) == -1)
+ 			goto end_of_dir;
++		if (ascii && fat_skip_others(inode, &cpos, &bh, &de, name,
++					     name_len) < 0)
++			goto end_of_dir;
+ parse_record:
+ 		nr_slots = 0;
+ 		if (de->name[0] == DELETED_FLAG)

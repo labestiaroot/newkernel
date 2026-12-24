@@ -111,8 +111,19 @@ class TestNoFullDynticks(unittest.TestCase):
         self.assertEqual(cfg.get("CONFIG_ARCH_FORCE_MAX_ORDER"), "10")
         # the page allocator keeps interrupts off for one batch: never scale it up
         self.assertEqual(cfg.get("CONFIG_PCP_BATCH_SCALE_MAX"), "0")
+        # one free must not give back a CPU's whole stock of slab pages
+        self.assertIsNone(cfg.get("CONFIG_SLUB_CPU_PARTIAL"))
         # kernel messages go to dmesg and pstore only, unless a console is named
         self.assertEqual(cfg.get("CONFIG_NULL_TTY_DEFAULT_CONSOLE"), "y")
+        # No module is shipped, so module support is off. Kconfig then builds in what the
+        # board default asks for as a module, unless the fragment switches it off.
+        self.assertIsNone(cfg.get("CONFIG_MODULES"))
+        linux = find_linux_src()
+        assert linux is not None
+        default = parse_config((linux / "arch/arm/configs/imx_v6_v7_defconfig").read_text(encoding="utf-8"))
+        frag = parse_config(CONFIG_PATH.read_text(encoding="utf-8"))
+        self.assertEqual([k for k, v in default.items()
+                          if v == "m" and cfg.get(k) == "y" and frag.get(k) != "y"], [])
 
 
 if __name__ == "__main__":

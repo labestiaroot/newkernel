@@ -1,0 +1,33 @@
+Subject: dma: contiguous: align the reserve to what ARM can map
+
+dma_contiguous_remap() clears the old mapping of the reserve in steps of
+PMD_SIZE, 2 MB. An area that starts or ends at an odd megabyte loses the mapping
+of the normal memory before it, and its own last megabyte keeps the old one.
+The kernel then stops before it prints anything about it.
+
+Until now page blocks of 4 MB kept the area aligned. With smaller ones it lands
+at 0x4bf00000 on the SP-16, right below the memory kept for ramoops. Ask for the
+alignment explicitly.
+
+---
+--- a/kernel/dma/contiguous.c
++++ b/kernel/dma/contiguous.c
+@@ -41,6 +41,7 @@
+ 
+ #include <linux/memblock.h>
+ #include <linux/err.h>
++#include <linux/pgtable.h>
+ #include <linux/sizes.h>
+ #include <linux/dma-map-ops.h>
+ #include <linux/cma.h>
+@@ -276,7 +277,9 @@
+ {
+ 	int ret;
+ 
+-	ret = cma_declare_contiguous(base, size, limit, 0, 0, fixed,
++	/* 32-bit ARM maps this area again in steps of PMD_SIZE, see dma_contiguous_remap(). */
++	ret = cma_declare_contiguous(base, size, limit,
++					IS_ENABLED(CONFIG_ARM) ? PMD_SIZE : 0, 0, fixed,
+ 					"reserved", res_cma);
+ 	if (ret)
+ 		return ret;
