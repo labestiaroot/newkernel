@@ -31,7 +31,7 @@ struct stream {
 	int fd;
 	const volatile struct snd_pcm_mmap_status *status;
 	const volatile struct snd_pcm_mmap_control *control;
-	const volatile unsigned long *status64;	/* state, padding, hw_ptr, times */
+	const volatile unsigned long *status64;	/* 0 state, 2 hw_ptr, 4 time, 10 time of the audio */
 };
 
 static int verified, compared, moved, seen[16];
@@ -50,13 +50,35 @@ static int64_t ns(struct timespec t)
 	return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
+static void map_pages(struct stream *s)
+{
+	int zero = open("/dev/zero", O_RDONLY | O_CLOEXEC);
+	void *p;
+
+	/* One page, read only, whatever the caller asks for. */
+	CHECK(zero >= 0);
+	CHECK(mmap64(NULL, 2 * PAGE, PROT_READ, MAP_SHARED, s->fd, STATUS_OLD) == MAP_FAILED);
+	p = mmap64(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, STATUS_OLD);
+	CHECK(p != MAP_FAILED && read(zero, p, 4) == -1 && errno == EFAULT && munmap(p, PAGE) == 0);
+	p = mmap64(NULL, PAGE, PROT_READ, MAP_SHARED, s->fd, STATUS_OLD);
+	CHECK(p != MAP_FAILED);
+	CHECK(mprotect(p, PAGE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+	s->status = p;
+	p = mmap64(NULL, PAGE, PROT_READ, MAP_SHARED, s->fd, STATUS_NEW);
+	CHECK(p != MAP_FAILED);
+	s->status64 = p;
+	p = mmap64(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, CONTROL_OLD);
+	CHECK(p != MAP_FAILED);
+	s->control = p;
+	close(zero);
+}
+
 static struct stream open_stream(const char *name)
 {
 	struct stream s = { .name = name };
 	char link[32], path[64], extra;
 	ssize_t n = readlink("/proc/asound/Dummy", link, sizeof(link) - 1);
 	int card;
-	void *p;
 
 	if (n <= 0)
 		fputs("PAGE_FAIL missing Dummy card (requires CONFIG_SND_DUMMY=y)\n", stderr);
@@ -66,20 +88,6 @@ static struct stream open_stream(const char *name)
 	snprintf(path, sizeof(path), "/dev/snd/pcmC%dD0%s", card, name);
 	s.fd = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
 	CHECK(s.fd >= 0);
-
-	/* One page, read only, whatever the caller asks for. */
-	CHECK(mmap64(NULL, 2 * PAGE, PROT_READ, MAP_SHARED, s.fd, STATUS_OLD) == MAP_FAILED);
-	p = mmap64(NULL, PAGE, PROT_READ, MAP_SHARED, s.fd, STATUS_OLD);
-	CHECK(p != MAP_FAILED);
-	CHECK(mprotect(p, PAGE, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
-	s.status = p;
-	p = mmap64(NULL, PAGE, PROT_READ, MAP_SHARED, s.fd, STATUS_NEW);
-	CHECK(p != MAP_FAILED);
-	s.status64 = p;
-	p = mmap64(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, s.fd, CONTROL_OLD);
-	CHECK(p != MAP_FAILED);
-	s.control = p;
-	CHECK(s.status->state == SNDRV_PCM_STATE_OPEN);
 	return s;
 }
 
@@ -134,7 +142,11 @@ static snd_pcm_state_t compare(struct stream *s)
 		if (state == SNDRV_PCM_STATE_RUNNING && pos == pos2)
 			CHECK(ns(t2) > 0 && ns(t) <= ns(k.tstamp) && ns(k.tstamp) <= ns(t2));
 		if (state != SNDRV_PCM_STATE_RUNNING && state != SNDRV_PCM_STATE_DRAINING)
-			CHECK((snd_pcm_state_t)s->status64[0] == state && s->status64[2] == pos2);
+			CHECK((snd_pcm_state_t)s->status64[0] == state && s->status64[2] == pos2 &&
+			      (long)s->status64[4] == s->status->tstamp.tv_sec &&
+			      (long)s->status64[6] == s->status->tstamp.tv_nsec &&
+			      (long)s->status64[10] == s->status->audio_tstamp.tv_sec &&
+			      (long)s->status64[12] == s->status->audio_tstamp.tv_nsec);
 		moved += pos != pos2;
 		seen[state]++;
 		compared++;
@@ -157,9 +169,16 @@ static void transfer(struct stream *s, int play)
 	CHECK(ret == 0 || errno == EAGAIN);
 }
 
-static void exercise(struct stream *s, int play)
+static void exercise(struct stream *s, int play, int late)
 {
+	/* A page that is mapped late has to start with the present state. */
+	if (!late) {
+		map_pages(s);
+		CHECK(s->status->state == SNDRV_PCM_STATE_OPEN);
+	}
 	configure(s->fd);
+	if (late)
+		map_pages(s);
 	CHECK(compare(s) == SNDRV_PCM_STATE_SETUP);
 	CHECK(s->control->avail_min == 3 * PERIOD);
 	CHECK(ioctl(s->fd, SNDRV_PCM_IOCTL_PREPARE) == 0);
@@ -223,8 +242,8 @@ int main(int argc, char **argv)
 	for (int round = 0; round < 3; round++) {
 		struct stream play = open_stream("p"), capture = open_stream("c");
 
-		exercise(&play, 1);
-		exercise(&capture, 0);
+		exercise(&play, 1, round == 1);
+		exercise(&capture, 0, round == 1);
 	}
 	printf("PAGE_OK compared=%d moved=%d prepared=%d running=%d xrun=%d\n", compared, moved,
 	       seen[SNDRV_PCM_STATE_PREPARED], seen[SNDRV_PCM_STATE_RUNNING], seen[SNDRV_PCM_STATE_XRUN]);
