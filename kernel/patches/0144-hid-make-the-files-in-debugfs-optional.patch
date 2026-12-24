@@ -1,0 +1,49 @@
+Subject: HID: make the files in debugfs optional
+
+With debugfs, the kernel always builds in the files that describe each HID device,
+and with them a table with a name for every usage, about 100 KB. Give them an option
+of their own, so a kernel can have debugfs without them.
+
+---
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -33,6 +33,17 @@
+ 
+ if HID
+ 
++config HID_DEBUG
++	bool "HID files in debugfs"
++	depends on DEBUG_FS
++	default y
++	help
++	  Shows the report descriptors and the events of each HID device in
++	  debugfs, with a name for every usage. The names take about 100 KB
++	  of memory all the time. HID devices work the same without this.
++
++	  If unsure, say Y.
++
+ config HID_BATTERY_STRENGTH
+ 	bool "Battery level reporting for HID devices"
+ 	select POWER_SUPPLY
+--- a/drivers/hid/Makefile
++++ b/drivers/hid/Makefile
+@@ -3,7 +3,7 @@
+ # Makefile for the HID driver
+ #
+ hid-y			:= hid-core.o hid-input.o hid-quirks.o
+-hid-$(CONFIG_DEBUG_FS)		+= hid-debug.o
++hid-$(CONFIG_HID_DEBUG)		+= hid-debug.o
+ 
+ obj-$(CONFIG_HID_BPF)		+= bpf/
+ 
+--- a/include/linux/hid-debug.h
++++ b/include/linux/hid-debug.h
+@@ -9,7 +9,7 @@
+ /*
+  */
+ 
+-#ifdef CONFIG_DEBUG_FS
++#ifdef CONFIG_HID_DEBUG
+ 
+ #include <linux/kfifo.h>
+ 

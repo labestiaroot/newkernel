@@ -124,6 +124,9 @@ class TestNoFullDynticks(unittest.TestCase):
         frag = parse_config(CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertEqual([k for k, v in default.items()
                           if v == "m" and cfg.get(k) == "y" and frag.get(k) != "y"], [])
+        # Kconfig drops a line without a word when another option wants it otherwise. Then a
+        # part that is switched off here is back in memory.
+        self.assertEqual([k for k, v in frag.items() if cfg.get(k) != v], [])
 
 
 if __name__ == "__main__":
