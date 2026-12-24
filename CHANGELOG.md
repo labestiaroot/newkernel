@@ -67,7 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Keep the boot picture until the init draws (opt-in, `kernel/patches/0090`-`0092`, `initramfs/`):** with `imx_ipu_v3.boot_display_hold_ms=N` on the command line, the display the previous kernel left running stays on until the init's first frame (or N ms). `sp16-splash --release` and `sp16-app-init.sh` end the hold. Default 0: nothing changes. On an SP-16 (2026-12-20, min config, on the main of that day) there was no black gap and the init's splash was on at 0.68 s instead of 1.85 s; a short colour flash and a backlight jump remained.
 
 ### Changed
-- The SPI driver no longer drains the buffers of the L2 cache for every word it sends. A panel exchange did that about 40 times and now does it 8 times (patch `0159`).
+- The SPI driver no longer drains the buffers of the L2 cache for every word it sends. A panel exchange did that 39 times and now does it 7 times (patch `0159`).
 - An interrupt with a threaded handler no longer reads the power controller (GPC) twice over the slow peripheral bus. The kernel keeps the interrupt masks in memory. Two processors that change masks or wake-up interrupts at once no longer lose one of the changes (patch `0155`).
 - A thread switch calls the code for the NEON registers directly. It used to walk a list of listeners each time, although only this code looks at a switch (patch `0153`).
 - The functions of the scheduler, timers, futexes, interrupts and locks start on a cache line of their own. A thread that sleeps and wakes three others touches about 5 % less kernel code in the cache (patch `0149`).

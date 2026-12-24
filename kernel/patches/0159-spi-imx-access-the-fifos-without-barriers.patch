@@ -4,8 +4,8 @@ readl() and writel() order a device access against normal memory. On this
 processor, each writel() also drains the buffers of the L2 cache. The driver used
 them for every word in the FIFOs and for every look at the status register.
 
-Accesses to one device stay in order without barriers, and in PIO nothing else
-reads the data from memory. Use the relaxed forms for the FIFOs and the status.
+Accesses to one device stay in order without barriers, and in PIO no DMA depends
+on the order of the data in memory. Use the relaxed forms for the FIFOs and the status.
 The register writes that start a transfer or change the interrupts keep theirs.
 
 ---
@@ -17,8 +17,8 @@ The register writes that start a transfer or change the interrupts keep theirs.
  
 +/*
 + * The FIFOs are read and written without barriers. Accesses to one device stay
-+ * in order, and nothing else reads the data from memory. A barrier would also
-+ * drain the L2 cache for each word.
++ * in order, and no DMA depends on the order of this data in memory. writel()
++ * would also drain the buffers of the L2 cache for each word.
 + */
  #define MXC_SPI_BUF_RX(type)						\
  static void spi_imx_buf_rx_##type(struct spi_imx_data *spi_imx)		\
