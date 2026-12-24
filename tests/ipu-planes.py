@@ -75,6 +75,7 @@ PLANE = (
     "static void ipu_calculate_bursts(",
     "static void ipu_plane_atomic_update(",
     "bool ipu_plane_blends_alike(",
+    "bool ipu_plane_turns(",
     "bool ipu_plane_atomic_update_pending(",
 )
 CRTC = (
@@ -88,7 +89,6 @@ CRTC = (
     "static irqreturn_t ipu_irq_handler(",
     "static int ipu_crtc_atomic_check(",
     "static void ipu_crtc_set_colours(",
-    "static bool ipu_crtc_blends_alike(",
     "static void ipu_crtc_hold_blender(",
     "static void ipu_crtc_atomic_begin(",
     "static void ipu_crtc_atomic_flush(",
@@ -161,6 +161,8 @@ def main():
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_CTRL(", "\n") +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_STAT(", "\n") +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_SRM_PRI2", "\n") +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_SRM_STAT", "\n") +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_STAT", "\n") +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_MODE_MASK", "DP_S_SRM_MODE_NOW\t\t(0x3 << 3)\n"[:-1]) +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_MODE_NEXT_FRAME", "\n"))
         (root / "chip.h").write_text(
