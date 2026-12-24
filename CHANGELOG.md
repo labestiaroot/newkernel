@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- The display offers a colour matrix for the whole screen (`CTM`: dimming, white point, red or grey picture) and a colour key for its planes (`colorkey`: one colour is see-through). Both cost no CPU or GPU time. Checked on a host model, not on a unit (patches `0142`, `0143`).
 - DJS-1000 exit codes, supported firmware and the checks that need a unit (`docs/01-bringup/DJS1000-DIAGNOSTIC.md`).
 - A second DJS-1000 device tree enables the screen, the touch strip, audio, Ethernet, USB and DIN MIDI.
 - `launch-kernel.sh --app ID` starts an app on Linux 6.12 on either unit. The DJS-1000 starts apps the way the SP-16 does, with the second device tree. DJS launch stays disabled.

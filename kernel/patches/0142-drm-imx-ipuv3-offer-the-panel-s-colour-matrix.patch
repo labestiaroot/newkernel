@@ -1,0 +1,289 @@
+Subject: drm/imx/ipuv3: offer the panel's colour matrix
+
+The display processor can put every pixel through a 3x3 matrix on its way
+to the panel, after the planes are combined. The driver uses it only to
+turn video into RGB. The vendor kernel does the same.
+
+Offer it as the CTM property of the CRTC. A screen can then be dimmed
+below the lowest step of the backlight, or get another white point, red
+light only or greys only. The picture stays as it was drawn, and neither
+the CPU nor the GPU has to touch a pixel.
+
+There is one converter. A commit with a matrix and a plane that shows
+video is refused. When a video overlay goes in the same commit that brings
+a matrix, the matrix takes over with the frame that no longer shows it.
+A factor has ten bits: steps of 1/256 up to 1.99, or steps of 1/128 up to
+3.99 for a colour that needs more. A matrix with larger factors is
+refused. One that changes nothing leaves the converter off, as before.
+
+The number format follows from the video matrices in this driver, whose
+effect is known. How the result of a matrix looks on a panel is not
+measured yet.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+@@ -18,6 +18,7 @@
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
++#include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_probe_helper.h>
+@@ -231,13 +232,44 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc,
+ 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
+ 									  crtc);
+ 	u32 primary_plane_mask = drm_plane_mask(crtc->primary);
++	const struct drm_plane_state *plane_state;
++	struct drm_plane *plane;
++	u32 matrix[6];
++	int ret;
+ 
+ 	if (crtc_state->active && (primary_plane_mask & crtc_state->plane_mask) == 0)
+ 		return -EINVAL;
+ 
++	if (!crtc_state->ctm)
++		return 0;
++
++	ret = ipu_dp_ctm_to_matrix(crtc_state->ctm->data, matrix);
++	if (ret <= 0)
++		return ret;
++
++	/* The only converter is busy as long as a plane shows video. */
++	drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, crtc_state) {
++		if (plane_state->fb && plane_state->fb->format->is_yuv)
++			return -EINVAL;
++	}
++
+ 	return 0;
+ }
+ 
++static void ipu_crtc_set_matrix(struct ipu_crtc *ipu_crtc)
++{
++	struct drm_property_blob *ctm = ipu_crtc->base.state->ctm;
++	u32 matrix[6];
++
++	if (!ipu_crtc->plane[0]->dp)
++		return;
++
++	if (ctm && ipu_dp_ctm_to_matrix(ctm->data, matrix) > 0)
++		ipu_dp_set_matrix(ipu_crtc->plane[0]->dp, matrix);
++	else
++		ipu_dp_set_matrix(ipu_crtc->plane[0]->dp, NULL);
++}
++
+ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
+ 				  struct drm_atomic_state *state)
+ {
+@@ -248,6 +280,15 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
+ 	 */
+ 	if (drm_atomic_crtc_needs_modeset(crtc->state))
+ 		drm_crtc_vblank_on(crtc);
++
++	/*
++	 * Before the planes: no other change is on its way to the next frame
++	 * yet, so the panel never gets half of a new matrix. The planes hand it
++	 * over: every commit has all of them, see ipu_planes_assign_pre().
++	 */
++	if (crtc->state->color_mgmt_changed ||
++	    drm_atomic_crtc_needs_modeset(crtc->state))
++		ipu_crtc_set_matrix(to_ipu_crtc(crtc));
+ }
+ 
+ static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -397,6 +438,8 @@ static int ipu_drm_bind(struct device *dev, struct device *master, void *data)
+ 	crtc = &ipu_crtc->base;
+ 	crtc->port = pdata->of_node;
+ 	drm_crtc_helper_add(crtc, &ipu_helper_funcs);
++	if (dp >= 0)
++		drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
+ 
+ 	ret = ipu_get_resources(drm, ipu_crtc, pdata);
+ 	if (ret) {
+diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
+--- a/drivers/gpu/ipu-v3/ipu-dp.c
++++ b/drivers/gpu/ipu-v3/ipu-dp.c
+@@ -57,6 +57,8 @@ struct ipu_flow {
+ 	enum ipu_color_space out_cs;
+ 	void __iomem *base;
+ 	struct ipu_dp_priv *priv;
++	bool has_matrix;
++	u32 matrix[6];
+ };
+ 
+ struct ipu_dp_priv {
+@@ -131,11 +133,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+ 		u32 place)
+ {
+ 	u32 reg;
++	int i;
+ 
+ 	reg = readl(flow->base + DP_COM_CONF);
+ 	reg &= ~DP_COM_CONF_CSC_DEF_MASK;
+ 
+ 	if (in == out) {
++		if (flow->has_matrix && in == IPUV3_COLORSPACE_RGB) {
++			for (i = 0; i < ARRAY_SIZE(flow->matrix); i++)
++				writel(flow->matrix[i],
++				       flow->base + DP_CSC_A_0 + i * 4);
++			reg |= place;
++		}
+ 		writel(reg, flow->base + DP_COM_CONF);
+ 		return;
+ 	}
+@@ -176,24 +185,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+ 	writel(reg, flow->base + DP_COM_CONF);
+ }
+ 
+-int ipu_dp_setup_channel(struct ipu_dp *dp,
+-		enum drm_color_encoding ycbcr_enc,
+-		enum drm_color_range range,
+-		enum ipu_color_space in,
+-		enum ipu_color_space out)
++static void ipu_dp_csc_setup(struct ipu_flow *flow)
+ {
+-	struct ipu_flow *flow = to_flow(dp);
+-	struct ipu_dp_priv *priv = flow->priv;
+-
+-	mutex_lock(&priv->mutex);
+-
+-	dp->in_cs = in;
+-	dp->ycbcr_enc = ycbcr_enc;
+-	dp->range = range;
+-
+-	if (!dp->foreground)
+-		flow->out_cs = out;
+-
+ 	if (flow->foreground.in_cs == flow->background.in_cs) {
+ 		/*
+ 		 * foreground and background are of same colorspace, put
+@@ -221,6 +214,27 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+ 					flow->foreground.in_cs,
+ 					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
+ 	}
++}
++
++int ipu_dp_setup_channel(struct ipu_dp *dp,
++		enum drm_color_encoding ycbcr_enc,
++		enum drm_color_range range,
++		enum ipu_color_space in,
++		enum ipu_color_space out)
++{
++	struct ipu_flow *flow = to_flow(dp);
++	struct ipu_dp_priv *priv = flow->priv;
++
++	mutex_lock(&priv->mutex);
++
++	dp->in_cs = in;
++	dp->ycbcr_enc = ycbcr_enc;
++	dp->range = range;
++
++	if (!dp->foreground)
++		flow->out_cs = out;
++
++	ipu_dp_csc_setup(flow);
+ 
+ 	ipu_srm_dp_update(priv->ipu, true);
+ 
+@@ -230,6 +244,76 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+ }
+ EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
+ 
++/*
++ * A colour matrix as the converter takes it: three factors of ten bits and a
++ * scale for each of red, green and blue, with nothing added. Returns 1, or 0
++ * for a matrix that leaves the colours as they are, or -ERANGE for one with a
++ * factor below -4 or above 3.99.
++ */
++int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *ctm, u32 matrix[6])
++{
++	u32 factor[9], scale[3];
++	int row, col;
++
++	for (row = 0; row < 3; row++) {
++		/* 256ths, or 128ths if ten bits are not enough for that */
++		for (scale[row] = 2; scale[row]; scale[row]--) {
++			for (col = 0; col < 3; col++) {
++				u64 in = ctm->matrix[row * 3 + col];
++				bool minus = in >> 63;
++				u64 size = in & ~BIT_ULL(63);
++
++				size += BIT_ULL(25 - scale[row]);
++				size >>= 26 - scale[row];
++				if (size > (minus ? 512 : 511))
++					break;
++				factor[row * 3 + col] =
++					(minus ? -(u32)size : (u32)size) & 0x3ff;
++			}
++			if (col == 3)
++				break;
++		}
++		if (!scale[row])
++			return -ERANGE;
++	}
++
++	matrix[0] = factor[0] | factor[1] << 16;
++	matrix[1] = factor[2] | factor[3] << 16;
++	matrix[2] = factor[4] | factor[5] << 16;
++	matrix[3] = factor[6] | factor[7] << 16;
++	matrix[4] = factor[8] | scale[0] << 30;
++	matrix[5] = scale[1] << 14 | scale[2] << 30;
++
++	/* The ones have to be 256ths: a two is 256 as well, but in 128ths. */
++	return matrix[0] != 256 || matrix[1] || matrix[2] != 256 || matrix[3] ||
++	       matrix[4] != (256 | 2U << 30) || matrix[5] != (2 << 14 | 2U << 30);
++}
++EXPORT_SYMBOL_GPL(ipu_dp_ctm_to_matrix);
++
++/*
++ * Apply a matrix to what the panel gets, or none with NULL. There is only one
++ * converter: while a plane needs it for video, the matrix waits for that plane
++ * to go. Before the planes are set up it waits for them. It goes to the panel
++ * with the next change of a plane.
++ */
++void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix)
++{
++	struct ipu_flow *flow = to_flow(dp);
++	struct ipu_dp_priv *priv = flow->priv;
++
++	mutex_lock(&priv->mutex);
++
++	flow->has_matrix = matrix;
++	if (matrix)
++		memcpy(flow->matrix, matrix, sizeof(flow->matrix));
++
++	if (flow->background.in_cs != IPUV3_COLORSPACE_UNKNOWN)
++		ipu_dp_csc_setup(flow);
++
++	mutex_unlock(&priv->mutex);
++}
++EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
++
+ int ipu_dp_enable(struct ipu_soc *ipu)
+ {
+ 	struct ipu_dp_priv *priv = ipu->dp_priv;
+@@ -292,6 +376,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
+ 	reg &= ~DP_COM_CONF_FG_EN;
+ 	writel(reg, flow->base + DP_COM_CONF);
+ 
++	/* A matrix can have waited for this plane's video to go. */
++	if (flow->has_matrix && csc == DP_COM_CONF_CSC_DEF_FG)
++		ipu_dp_csc_setup(flow);
++
+ 	writel(0, flow->base + DP_FG_POS);
+ 	ipu_srm_dp_update(priv->ipu, sync);
+ 
+diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
+--- a/include/video/imx-ipu-v3.h
++++ b/include/video/imx-ipu-v3.h
+@@ -333,6 +333,8 @@ void ipu_dp_disable(struct ipu_soc *ipu);
+ int ipu_dp_setup_channel(struct ipu_dp *dp,
+ 		enum drm_color_encoding ycbcr_enc, enum drm_color_range range,
+ 		enum ipu_color_space in, enum ipu_color_space out);
++int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *ctm, u32 matrix[6]);
++void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix);
+ int ipu_dp_set_window_pos(struct ipu_dp *, u16 x_pos, u16 y_pos);
+ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable, u8 alpha,
+ 		bool bg_chan);
