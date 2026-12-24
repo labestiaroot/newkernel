@@ -1,0 +1,63 @@
+Subject: ARM: vfp: do not trap when a thread's registers are still in the CPU
+
+Every thread switch disables VFP and NEON. The first such instruction of the
+next thread then traps, and the trap restores the registers or, if they are
+still in the CPU, only enables the unit again.
+
+A sound thread that shares its CPU with nobody but the idle thread always
+finds its registers there. It pays for the trap after every sleep.
+
+Enable the unit in the switch in that case. Nothing changes for a thread
+whose registers are not in this CPU.
+
+A thread that has used the unit then keeps access after a switch, so leaving
+the CPU saves its registers again even if it did not touch them meanwhile.
+
+---
+--- a/arch/arm/vfp/vfpmodule.c
++++ b/arch/arm/vfp/vfpmodule.c
+@@ -61,11 +61,14 @@
+  */
+ static bool vfp_state_in_hw(unsigned int cpu, struct thread_info *thread)
+ {
++	/* Asked at every thread switch, so look at the thread's memory last. */
++	if (vfp_current_hw_state[cpu] != &thread->vfpstate)
++		return false;
+ #ifdef CONFIG_SMP
+ 	if (thread->vfpstate.hard.cpu != cpu)
+ 		return false;
+ #endif
+-	return vfp_current_hw_state[cpu] == &thread->vfpstate;
++	return true;
+ }
+ 
+ /*
+@@ -180,9 +183,26 @@
+ 			vfp_save_state(vfp_current_hw_state[cpu], fpexc);
+ #endif
+ 
++#ifdef CONFIG_SMP
+ 		/*
+-		 * Always disable VFP so we can lazily save/restore the
+-		 * old state.
++		 * The next thread's registers may still be here, because only
++		 * threads that do not use them ran since it left this CPU. Then
++		 * give it access now. Otherwise its first VFP or NEON
++		 * instruction would trap just to do that. A pending exception
++		 * is left to that trap.
++		 */
++		if (vfp_state_in_hw(cpu, thread)) {
++			u32 next = thread->vfpstate.hard.fpexc;
++
++			if ((next & (FPEXC_EN | FPEXC_EX)) == FPEXC_EN) {
++				fmxr(FPEXC, next);
++				break;
++			}
++		}
++#endif
++
++		/*
++		 * Disable VFP so we can lazily restore the next thread's state.
+ 		 */
+ 		fmxr(FPEXC, fpexc & ~FPEXC_EN);
+ 		break;
