@@ -15,8 +15,6 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
-typedef uint32_t __u32;
-typedef uint64_t __u64;
 typedef int32_t s32;
 typedef int64_t ktime_t;
 typedef int irqreturn_t;
@@ -231,7 +229,7 @@ static struct drm_crtc *the_crtc;
 #define drm_atomic_crtc_state_for_each_plane(plane, state) \
 	for (int p_ = 0; p_ < 2; p_++) if ((state)->plane_mask & BIT(p_) && ((plane) = &planes[p_].base))
 #define drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state) \
-	for (int p_ = 0; p_ < 2; p_++) if ((state)->plane_mask & BIT(p_) && ((plane) = &planes[p_].base, \
+	for (int p_ = 0; p_ < 2; p_++) if ((state)->plane_mask & BIT(p_) && ((plane) = &planes[p_].base, (void)(plane), \
 		(plane_state) = new_plane_states[p_]))
 static const struct drm_plane_state *new_plane_states[2];
 static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s)
