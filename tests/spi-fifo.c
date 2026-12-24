@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint8_t u8;
@@ -28,7 +29,7 @@ static void swab32s(u32 *v) { *v = __builtin_bswap32(*v); }
 static void swahw32s(u32 *v) { *v = *v << 16 | *v >> 16; }
 static unsigned long msecs_to_jiffies(unsigned long ms) { return ms / 4; }
 
-struct completion { bool done; };
+struct completion { unsigned int done; };
 struct device { int unused; };
 struct spi_controller { void *dummy_tx, *data; };
 struct spi_device { struct spi_controller *controller; struct device dev; u32 mode, max_speed_hz; };
@@ -58,12 +59,15 @@ static unsigned int ntx, nrx, bits, burst;	/* burst: bits still to come in this 
 static int64_t now, word_end, gap;	/* gap: extra time that each word takes */
 static u32 clock_hz;
 static bool stuck, in_irq, early;	/* early: one "TX FIFO empty" interrupt that comes too soon */
+static bool held, hung, in_thread;	/* held: the controller stopped in the middle of a word */
+static int words_left = -1;		/* it stops after so many words */
 static int irqs, irq_reads, polls;	/* polls: looks for data in vain */
+static int64_t poll_start, longest_poll;
 static const char *fault;
 
 static void start_word(int64_t at)
 {
-	if (!ntx || word_end)
+	if (!ntx || word_end || stuck)
 		return;
 	if (!burst)
 		burst = (ctrl >> MX51_ECSPI_CTRL_BL_OFFSET & 0xfff) + 1;
@@ -71,6 +75,11 @@ static void start_word(int64_t at)
 	burst -= bits;
 	word = txf[0];
 	memmove(txf, txf + 1, --ntx * 4);
+	if (!words_left) {
+		stuck = held = hung = true;
+		return;
+	}
+	words_left -= words_left > 0;
 	word_end = at + bits * 1000000000LL / clock_hz + gap;
 }
 
@@ -91,14 +100,23 @@ static void run_until(int64_t t)
 
 static u32 status(void) { return (!ntx ? MX51_ECSPI_INT_TEEN : 0) | (nrx ? MX51_ECSPI_STAT_RR : 0); }
 
-static u32 readl(const void *a)
+static u32 read_register(const void *a)
 {
 	unsigned int r = (const char *)a - regs;
 	u32 v;
 
 	run_until(now + 150);
 	if (r == MX51_ECSPI_STAT) {
-		polls += !in_irq && !nrx;
+		if (!in_irq && !in_thread) {
+			polls += !nrx;
+			poll_start = nrx ? 0 : poll_start ? poll_start : now;
+			if (poll_start && now - poll_start > longest_poll)
+				longest_poll = now - poll_start;
+			if (longest_poll > 1000000000) {
+				fprintf(stderr, "SPI_FAIL the caller polls without end\n");
+				exit(1);
+			}
+		}
 		return status();
 	}
 	if (r == MX51_ECSPI_CTRL)
@@ -115,7 +133,7 @@ static u32 readl(const void *a)
 	return v;
 }
 
-static void writel(u32 v, void *a)
+static void write_register(u32 v, void *a)
 {
 	unsigned int r = (char *)a - regs;
 
@@ -127,11 +145,30 @@ static void writel(u32 v, void *a)
 			txf[ntx++] = v;
 	} else if (r == MX51_ECSPI_CTRL) {
 		ctrl = v & ~MX51_ECSPI_CTRL_XCH;
-		if (v & MX51_ECSPI_CTRL_XCH && !stuck)
+		if (v & MX51_ECSPI_CTRL_XCH)
 			start_word(now);
 	} else if (r == MX51_ECSPI_INT) {
 		intr = v;
 	}
+}
+
+/* In the mixed run, an interrupt can come before and after each access. */
+static void maybe_interrupt(void);
+static u32 readl(const void *a)
+{
+	u32 v;
+
+	maybe_interrupt();
+	v = read_register(a);
+	maybe_interrupt();
+	return v;
+}
+
+static void writel(u32 v, void *a)
+{
+	maybe_interrupt();
+	write_register(v, a);
+	maybe_interrupt();
 }
 #define readl_relaxed readl
 #define writel_relaxed writel
@@ -142,30 +179,57 @@ static ktime_t ktime_get(void) { run_until(now + 200); return now; }
 static unsigned int polling_limit_us = 30;
 static int64_t wake_ns;
 
-static void complete(struct completion *c) { c->done = true; }
-static void reinit_completion(struct completion *c) { c->done = false; }
-static irqreturn_t interrupt(struct spi_imx_data *d);
+static void complete(struct completion *c)
+{
+	if (intr)
+		fault = "the caller is woken before the interrupt is off";
+	c->done++;
+}
+static void reinit_completion(struct completion *c) { c->done = 0; }
 static struct spi_imx_data d;
+static bool mixed, thread_due, transferring, revives;
+
+static uint32_t random_state = 1;
+static uint32_t rnd(uint32_t n)
+{
+	random_state ^= random_state << 13;
+	random_state ^= random_state >> 17;
+	random_state ^= random_state << 5;
+	return random_state % n;
+}
+
+/* Take the interrupt, or run its thread. now_or_later: not at once in the mixed run. */
+static bool serve(bool now_or_later);
 
 static unsigned long wait_for_completion_timeout(struct completion *c, unsigned long jiffies)
 {
+	poll_start = 0;
 	for (int i = 0; i < 100000; i++) {
 		if (c->done) {
-			c->done = false;
+			c->done--;
 			run_until(now + wake_ns);
 			return 1;
 		}
-		if (status() & intr || (early && intr & MX51_ECSPI_INT_TEEN)) {
-			early = false;
-			irqs++;
-			in_irq = true;
-			interrupt(&d);
-			in_irq = false;
-		} else if (word_end) {
+		if (serve(false))
+			continue;
+		if (word_end) {
 			run_until(word_end);
-		} else {
-			return 0;
+			continue;
 		}
+		if (stuck && revives && !d.count) {
+			/* The answer comes just after the driver has given up. Only with
+			 * all words handed over: a late thread sends the rest of a longer
+			 * transfer, as it did before.
+			 */
+			stuck = false;
+			words_left = -1;
+			word_end = held ? now : 0;
+			held = false;
+			start_word(now);
+			while (word_end)
+				run_until(word_end);
+		}
+		return 0;
 	}
 	fault = "an interrupt storm";
 	return 0;
@@ -173,15 +237,56 @@ static unsigned long wait_for_completion_timeout(struct completion *c, unsigned 
 
 #include "spi-under-test.h"
 
-static irqreturn_t interrupt(struct spi_imx_data *s)
+static bool serve(bool now_or_later)
 {
+	if (in_irq || in_thread)
+		return false;
+	if (thread_due) {
+		/* After a timeout the thread runs at once. The driver does not keep a
+		 * late one away while it empties the FIFO, neither before nor now.
+		 */
+		if (now_or_later && !hung && rnd(3))
+			return false;
+		if (mixed && !transferring)
+			fault = "the interrupt thread runs after the transfer";
+		thread_due = false;
+		run_until(now + wake_ns);
+		in_thread = true;
+		in_irq = !mixed;	/* its reads count as those of the interrupt */
+		spi_imx_isr(0, &d);
+		in_irq = in_thread = false;
+		return true;
+	}
+	if (!(status() & intr) && !(early && intr & MX51_ECSPI_INT_TEEN))
+		return false;
+	if (now_or_later && rnd(3))
+		return false;
+	early = false;
+	irqs++;
+	in_irq = true;
 	run_until(now + 1000);
 #if HARDIRQ
-	if (spi_imx_hardirq(0, s) != IRQ_WAKE_THREAD)
-		return IRQ_HANDLED;
+	thread_due = spi_imx_hardirq(0, &d) == IRQ_WAKE_THREAD;
+#else
+	thread_due = true;
 #endif
-	run_until(now + wake_ns);
-	return spi_imx_isr(0, s);
+	in_irq = false;
+	return true;
+}
+
+static void maybe_interrupt(void)
+{
+	if (!mixed || in_irq)
+		return;
+	if (!in_thread && !rnd(40)) {
+		int64_t before = now;
+
+		/* Something else runs in place of the caller. */
+		run_until(now + rnd(100000));
+		poll_start += poll_start ? now - before : 0;
+	}
+	while (serve(true))
+		;
 }
 
 static int prepare_transfer(struct spi_imx_data *s, struct spi_device *spi)
@@ -243,6 +348,76 @@ static void check(unsigned int len, unsigned int width, bool cs_word, u32 hz, in
 			len, width, cs_word ? " with CS_WORD" : "", hz, (long long)wake_ns, (long long)gap, polling_limit_us, why, irqs);
 }
 
+/* Transfers one after the other on the same state, as the SPI core sends them. */
+static void one_of_many(void)
+{
+	static const unsigned int lens[] = { 1, 2, 4, 5, 8, 33, 64, 100, 128, 252, 256, 257, 300, 512, 1000 };
+	static const u32 speeds[] = { 100000, 400000, 1500000, 20000000 };
+	static u8 sent[1100], answer[1100];
+	static struct spi_controller c = { .data = &d };
+	static struct spi_device spi = { .controller = &c };
+	unsigned int width = 8 << rnd(3), len = lens[rnd(15)] & ~(width / 8 - 1), null = rnd(5);
+	struct spi_transfer t = { .tx_buf = null == 1 ? NULL : sent, .rx_buf = null == 2 ? NULL : answer, .len = len,
+				  .speed_hz = speeds[rnd(4)], .bits_per_word = width };
+	bool dead = !rnd(20);
+	const char *why = NULL;
+	int64_t start;
+	int ret;
+
+	if (!len)
+		return;
+	for (unsigned int i = 0; i < sizeof(sent); i++)
+		sent[i] = rnd(256);
+	memset(answer, 0x5a, sizeof(answer));
+	spi.mode = rnd(2) ? SPI_CS_WORD : 0;
+	clock_hz = t.speed_hz;
+	polling_limit_us = rnd(4) ? 30 : 0;
+	gap = rnd(4) ? 0 : rnd(2) ? 2000 : 60000;
+	wake_ns = rnd(3) * 7000;
+	fault = NULL;
+	longest_poll = poll_start = 0;
+	spi_imx_setupxfer(&spi, &t);
+	while (mx51_ecspi_rx_available(&d))
+		readl(d.base + MXC_CSPIRXDATA);
+	/* A dead controller stops at once or after some words, and may answer too late. */
+	words_left = dead ? (int)rnd(40) : -1;
+	stuck = held = hung = false;
+	revives = rnd(2);
+	transferring = true;
+	start = now;
+	ret = spi_imx_pio_transfer(&spi, &t);
+	transferring = false;
+	if (ret && ret != -ETIMEDOUT)
+		why = "an unknown error";
+	else if (ret && !hung)
+		why = "the transfer failed";
+	else if (!ret && hung)
+		why = "a dead controller was not reported";
+	for (unsigned int i = 0; !ret && !why && null != 2 && i < len; i++) {
+		u8 word_part = null == 1 ? 0 : sent[i];
+
+		if (answer[i] != (u8)~word_part)
+			why = "wrong data";
+	}
+	if (!why && (answer[len] != 0x5a || (null == 2 && answer[0] != 0x5a)))
+		why = "data where none belongs";
+	if (!why && (nrx || intr))
+		why = "words in the RX FIFO, or an interrupt still enabled";
+	if (!why && longest_poll > polling_limit_us * 1000LL + 2000)
+		why = "the caller polled for too long";
+	if (fault)
+		why = fault;
+	if (ret) {	/* the SPI core disables the controller between messages */
+		ntx = burst = 0;
+		word_end = 0;
+	}
+	stuck = held = thread_due = false;
+	words_left = -1;
+	if (why && failed++ < 8)
+		fprintf(stderr, "SPI_FAIL mixed: %u bytes, %u bits%s, %u Hz, buffers %u, %lld ns: %s\n", len, width,
+			spi.mode ? " with CS_WORD" : "", clock_hz, null, (long long)(now - start), why);
+}
+
 int main(void)
 {
 	static const unsigned int lens[] = { 1, 2, 3, 4, 5, 8, 31, 32, 33, 64, 100, 128, 200, 252, 255, 256, 257, 300, 512, 513, 1000 };
@@ -282,6 +457,13 @@ int main(void)
 	stuck = true;
 	for (polling_limit_us = 0; polling_limit_us <= 30; polling_limit_us += 30)
 		check(128, 32, true, 1500000, -1), n++;
+	stuck = false;
+	mixed = true;
+	d = (struct spi_imx_data){ .base = regs, .devtype_data = &imx51 };
+	ntx = nrx = intr = burst = 0;
+	word_end = 0;
+	for (unsigned int i = 0; i < 200000; i++)
+		one_of_many(), n++;
 	printf("SPI_%s %d transfers, %d wrong\n", failed ? "FAIL" : "OK", n, failed);
 	return failed != 0;
 }

@@ -1,18 +1,20 @@
 Subject: spi: imx: let the caller read short transfers
 
-A PIO transfer that fits the 64 words of the FIFO takes two interrupts, one when
-the TX FIFO is empty and one for the last word. With threadirqs, each wakes the
-interrupt thread, and the second one wakes the caller. The thread reads all other
-words with interrupts disabled.
+A PIO transfer that fits the 64 words of the FIFO is read in the interrupt
+thread. "TX FIFO empty" wakes it, it reads what has arrived with interrupts
+disabled, and if the last word is still on the wire it waits for a second
+interrupt. Then it wakes the caller.
 
 Handle these transfers without the thread. The interrupt handler only wakes the
 caller, which reads the answer itself, with interrupts enabled. When the TX FIFO
-is empty the last word is still on the wire. The caller polls for it if a word
-takes no longer than polling_limit_us, and otherwise the thread does the work as
+is empty the last word is still on the wire. The caller polls for it if 32 bits
+take no longer than polling_limit_us, and otherwise the thread does the work as
 before. If the word does not come in that time, the caller sleeps until it does.
 
-A transfer of a single word needs no polling: the interrupt for the received word
-is the only one.
+A transfer of a single word needs no polling: the caller sleeps until the word
+has been received.
+
+After a timeout, switch the interrupt off. It could end the next transfer.
 
 ---
 --- a/drivers/spi/spi-imx.c
@@ -74,15 +76,16 @@ is the only one.
  static int spi_imx_pio_transfer(struct spi_device *spi,
  				struct spi_transfer *transfer)
  {
-@@ -1510,12 +1546,32 @@
+@@ -1510,14 +1546,37 @@
  
  	spi_imx_push(spi_imx);
  
 -	spi_imx->devtype_data->intctrl(spi_imx, MXC_INT_TE);
 +	/*
-+	 * With several words, "TX FIFO empty" comes one word early. The caller has
-+	 * read the others by then, and polls for the last one if a word of up to
-+	 * 32 bits is short. A single word is awaited with "receive ready".
++	 * With several words, "TX FIFO empty" comes while the last one is on the
++	 * wire. The caller then reads all of them, and polls for the last one if
++	 * 32 bits take no longer than polling_limit_us. A single word is awaited
++	 * with "receive ready".
 +	 */
 +	spi_imx->whole = !spi_imx->count && (spi_imx->txfifo == 1 ||
 +			 (u64)spi_imx->spi_bus_clk * polling_limit_us >= 32 * USEC_PER_SEC);
@@ -93,6 +96,7 @@ is the only one.
  
  	time_left = wait_for_completion_timeout(&spi_imx->xfer_done,
  						transfer_timeout);
+-	if (!time_left) {
 +	if (time_left && spi_imx->whole) {
 +		spi_imx_read_whole(spi_imx);
 +		if (!spi_imx->txfifo)
@@ -105,10 +109,14 @@ is the only one.
 +		time_left = wait_for_completion_timeout(&spi_imx->xfer_done,
 +							transfer_timeout);
 +	}
- 	if (!time_left) {
++	if (!time_left || spi_imx->txfifo) {
  		dev_err(&spi->dev, "I/O Error in PIO\n");
++		/* An interrupt that comes now must not end the next transfer */
++		spi_imx->devtype_data->intctrl(spi_imx, 0);
  		spi_imx->devtype_data->reset(spi_imx);
-@@ -1591,6 +1647,7 @@
+ 		return -ETIMEDOUT;
+ 	}
+@@ -1591,6 +1650,7 @@
  	spi_imx->count = transfer->len;
  	spi_imx->txfifo = 0;
  	spi_imx->remainder = 0;
@@ -116,7 +124,7 @@ is the only one.
  
  	reinit_completion(&spi_imx->xfer_done);
  	spi_imx->target_aborted = false;
-@@ -1806,8 +1863,9 @@
+@@ -1806,8 +1866,9 @@
  		goto out_controller_put;
  	}
  
