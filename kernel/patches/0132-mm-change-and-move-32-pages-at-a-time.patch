@@ -1,0 +1,44 @@
+Subject: mm: change and move 32 pages at a time
+
+mprotect() and mremap() hold the page table lock for 2 MB of memory, 512 pages,
+and no other thread runs on this CPU meanwhile. Take 32 pages per turn. The mmap
+lock stays held, and both already work in several turns above 2 MB.
+
+---
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -412,11 +412,18 @@ again:
+ 			/* fall through, the trans huge pmd just split */
+ 		}
+ 
+-		ret = change_pte_range(tlb, vma, pmd, addr, next, newprot,
+-				       cp_flags);
+-		if (ret < 0)
+-			goto again;
+-		pages += ret;
++		/* The lock keeps other threads off this CPU: 32 pages at a time. */
++		do {
++			unsigned long stop = min(next, (addr | (32 * PAGE_SIZE - 1)) + 1);
++
++			ret = change_pte_range(tlb, vma, pmd, addr, stop,
++					       newprot, cp_flags);
++			if (ret < 0)
++				goto again;
++			pages += ret;
++			addr = stop;
++			cond_resched();
++		} while (addr != next);
+ next:
+ 		cond_resched();
+ 	} while (pmd++, addr = next, addr != end);
+--- a/mm/mremap.c
++++ b/mm/mremap.c
+@@ -672,6 +672,8 @@ again:
+ 			continue;
+ 		if (pte_alloc(new_vma->vm_mm, new_pmd))
+ 			break;
++		/* The locks keep other threads off this CPU: 32 pages at a time. */
++		extent = min(extent, 32 * PAGE_SIZE);
+ 		if (move_ptes(vma, old_pmd, old_addr, old_addr + extent,
+ 			      new_vma, new_pmd, new_addr, need_rmap_locks) < 0)
+ 			goto again;
