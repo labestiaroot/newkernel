@@ -20,7 +20,7 @@ ENTRIES = (
     "static int\nfec_enet_txq_put_data_tso(", "static int\nfec_enet_txq_put_hdr_tso(",
     "static int fec_enet_txq_submit_tso(", "static netdev_tx_t\nfec_enet_start_xmit(",
     "static void fec_enet_bd_init(", "static void\nfec_enet_tx_queue(",
-    "static void fec_enet_free_queue(", "static int fec_enet_alloc_queue(",
+    "static void fec_enet_free_buffers(", "static void fec_enet_free_queue(", "static int fec_enet_alloc_queue(",
     "static int\nfec_enet_alloc_txq_buffers(",
 )
 

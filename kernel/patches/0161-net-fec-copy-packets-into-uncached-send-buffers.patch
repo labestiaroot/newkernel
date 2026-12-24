@@ -1,17 +1,18 @@
 Subject: net: fec: copy packets into uncached send buffers
 
-The controller reads only data that starts on a 16-byte boundary. Packets from
-the network stack do not, so the driver copies each one into the next of 1,024
+The controller gets only data that starts on a 16-byte boundary. A packet from
+the network stack usually does not, so the driver copies it into the next of 1,024
 buffers of 2 KB. These were cached: each packet took other lines from the caches,
 and every line was then flushed from L1 and L2, with one slow register write per
 line for L2.
 
 Use one uncached block, allocated once with the descriptor rings. The copy goes
-straight to memory and nothing has to be flushed.
+straight to memory and does not have to be flushed.
 
 The TSO functions had no barrier before they hand a descriptor to the controller.
 For the data, the flush did that job. Add the barrier that the other two
-functions have.
+functions have. Add the one after the last descriptor too: without it, another
+processor could take an unsent packet as sent.
 
 ---
 --- a/drivers/net/ethernet/freescale/fec.h
@@ -200,7 +201,17 @@ functions have.
  	bdp->cbd_sc = cpu_to_fec16(status);
  
  	return 0;
-@@ -926,12 +928,10 @@
+@@ -908,6 +910,9 @@
+ 	txq->tx_buf[index].buf_p = skb;
+ 
+ 	skb_tx_timestamp(skb);
++
++	/* Make sure the update to bdp is performed before txq->bd.cur. */
++	wmb();
+ 	txq->bd.cur = bdp;
+ 
+ 	/* Trigger transmission start */
+@@ -926,12 +931,10 @@
  
  	while (tmp_bdp != bdp) {
  		/* Unmap data buffers */
@@ -217,7 +228,7 @@ functions have.
  
  		/* Clear standard buffer descriptor fields */
  		tmp_bdp->cbd_sc = 0;
-@@ -1023,12 +1023,10 @@
+@@ -1023,12 +1026,10 @@
  			/* Initialize the BD for every fragment in the page. */
  			bdp->cbd_sc = cpu_to_fec16(0);
  			if (txq->tx_buf[i].type == FEC_TXBUF_T_SKB) {
@@ -234,7 +245,7 @@ functions have.
  				if (txq->tx_buf[i].buf_p)
  					dev_kfree_skb_any(txq->tx_buf[i].buf_p);
  			} else if (txq->tx_buf[i].type == FEC_TXBUF_T_XDP_NDO) {
-@@ -1494,12 +1492,10 @@
+@@ -1494,12 +1495,10 @@
  
  		if (txq->tx_buf[index].type == FEC_TXBUF_T_SKB) {
  			skb = txq->tx_buf[index].buf_p;
@@ -251,7 +262,7 @@ functions have.
  			bdp->cbd_bufaddr = cpu_to_fec32(0);
  			if (!skb)
  				goto tx_buf_done;
-@@ -3346,9 +3342,6 @@
+@@ -3346,9 +3345,6 @@
  	for (q = 0; q < fep->num_tx_queues; q++) {
  		txq = fep->tx_queue[q];
  		for (i = 0; i < txq->bd.ring_size; i++) {
@@ -261,7 +272,7 @@ functions have.
  			if (!txq->tx_buf[i].buf_p) {
  				txq->tx_buf[i].type = FEC_TXBUF_T_SKB;
  				continue;
-@@ -3376,13 +3369,17 @@
+@@ -3376,13 +3372,17 @@
  	int i;
  	struct fec_enet_priv_tx_q *txq;
  
@@ -283,7 +294,7 @@ functions have.
  
  	for (i = 0; i < fep->num_rx_queues; i++)
  		kfree(fep->rx_queue[i]);
-@@ -3418,6 +3415,14 @@
+@@ -3418,6 +3418,14 @@
  			ret = -ENOMEM;
  			goto alloc_failed;
  		}
@@ -298,7 +309,7 @@ functions have.
  	}
  
  	for (i = 0; i < fep->num_rx_queues; i++) {
-@@ -3498,10 +3503,6 @@
+@@ -3498,10 +3506,6 @@
  	txq = fep->tx_queue[queue];
  	bdp = txq->bd.base;
  	for (i = 0; i < txq->bd.ring_size; i++) {
@@ -309,7 +320,7 @@ functions have.
  		bdp->cbd_sc = cpu_to_fec16(0);
  		bdp->cbd_bufaddr = cpu_to_fec32(0);
  
-@@ -3518,10 +3519,6 @@
+@@ -3518,10 +3522,6 @@
  	bdp->cbd_sc |= cpu_to_fec16(BD_SC_WRAP);
  
  	return 0;

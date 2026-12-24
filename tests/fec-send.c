@@ -75,7 +75,14 @@ struct fec_enet_priv_tx_q {
 	char *tso_hdrs;
 	dma_addr_t tso_hdrs_dma;
 };
-struct fec_enet_priv_rx_q { struct bufdesc_prop bd; };
+struct page { void *pp; };
+struct fec_enet_priv_rx_q {
+	struct bufdesc_prop bd;
+	struct { struct page *page; } rx_skb_info[1];
+	void *page_pool;
+	unsigned int stats[1];
+	int xdp_rxq;
+};
 struct device { int id; };
 struct platform_device { struct device dev; };
 struct netdev_queue { bool stopped; };
@@ -96,7 +103,6 @@ struct net_device {
 	} stats;
 };
 struct xdp_frame { int id; };
-struct page { void *pp; };
 typedef struct { u8 *p; int len; } skb_frag_t;
 struct skb_shared_info { unsigned int nr_frags, gso_size, gso_segs, tx_flags; skb_frag_t frags[MAX_SKB_FRAGS]; };
 struct skb_shared_hwtstamps { int id; };
@@ -121,14 +127,17 @@ static int position;
 static struct { u8 *p; int len; bool live; } maps[4096];
 static struct { dma_addr_t start; int len; } pending[4096];
 static unsigned int pendings;
-static struct { u8 *data; int len; struct sk_buff *last_of; } expected[8192];
+static struct { u8 *data; int len; struct sk_buff *last_of; bool gso; } expected[8192];
 static unsigned int first_expected, last_expected;
 static u8 frame[70000];
 static int frame_length;
 
-#define BOUNCE 0x10000000u
+/* Mapped data lies below and above the uncached blocks. */
+#define LOW 0x08000000u
 #define HEADERS 0x20000000u
-#define MAPPED 0x40000000u
+#define BOUNCE 0x30000000u
+#define HIGH 0x40000000u
+#define map_index(a) (((a) - ((a) >= HIGH ? HIGH : LOW)) >> 16)
 #define BOUNCE_SIZE (TX_RING_SIZE * FEC_ENET_TX_FRSIZE)
 #define HEADERS_SIZE (TX_RING_SIZE * TSO_HEADER_SIZE)
 
@@ -157,7 +166,7 @@ static void see(void)
 			continue;
 		CHECK(d->cbd_bufaddr == s->cbd_bufaddr);
 		CHECK(d->cbd_datlen == s->cbd_datlen);
-		CHECK((ring[i].cbd_esc | BD_ENET_TX_INT) == (seen[i].cbd_esc | BD_ENET_TX_INT));
+		CHECK(ring[i].cbd_esc == seen[i].cbd_esc);
 		for (unsigned int j = 0; j < pendings; j++)
 			CHECK(!touches(d->cbd_bufaddr, d->cbd_datlen, pending[j].start, pending[j].len));
 	}
@@ -165,7 +174,7 @@ static void see(void)
 	for (unsigned int j = 0; j < pendings; j++) {
 		dma_addr_t a = pending[j].start;
 
-		if (a >= HEADERS)
+		if (a < BOUNCE)
 			memcpy(seen_headers + (a - HEADERS), q->tso_hdrs + (a - HEADERS), pending[j].len);
 		else
 			memcpy(seen_bounce + (a - BOUNCE), (u8 *)q->tx_bounce + (a - BOUNCE), pending[j].len);
@@ -182,20 +191,22 @@ static void controller(unsigned int count)
 		const u8 *data;
 
 		if (!(d->cbd_sc & BD_ENET_TX_READY)) {
+			/* Only a large TCP packet is handed over piece by piece. */
+			CHECK(!frame_length || expected[first_expected % 8192].gso);
 			active = false;
 			return;
 		}
-		if (a >= MAPPED) {
-			unsigned int i = (a - MAPPED) >> 16;
+		if (a >= HIGH || a < HEADERS) {
+			unsigned int i = map_index(a);
 
-			CHECK(i < 4096 && maps[i].live && d->cbd_datlen <= maps[i].len);
+			CHECK(a >= LOW && i < 4096 && maps[i].live && d->cbd_datlen <= maps[i].len);
 			CHECK(!(a & f->tx_align));
 			data = maps[i].p;
-		} else if (a >= HEADERS) {
+		} else if (a < BOUNCE) {
 			CHECK(a + d->cbd_datlen <= HEADERS + HEADERS_SIZE);
 			data = seen_headers + (a - HEADERS);
 		} else {
-			CHECK(a >= BOUNCE && a + d->cbd_datlen <= BOUNCE + BOUNCE_SIZE);
+			CHECK(a + d->cbd_datlen <= BOUNCE + BOUNCE_SIZE);
 			CHECK(!(a & f->tx_align));
 			data = seen_bounce + (a - BOUNCE);
 		}
@@ -274,14 +285,14 @@ static dma_addr_t dma_map_single(struct device *dev, void *p, int len, int direc
 	maps[i].len = len;
 	maps[i].live = true;
 	live_maps++;
-	return MAPPED + (i << 16) + ((uintptr_t)p & 15);
+	return (i & 1 ? LOW : HIGH) + (i << 16) + ((uintptr_t)p & 15);
 }
 
 static void dma_unmap_single(struct device *dev, dma_addr_t a, int len, int direction)
 {
-	unsigned int i = (a - MAPPED) >> 16;
+	unsigned int i = map_index(a);
 
-	CHECK(a >= MAPPED && i < 4096 && maps[i].live && maps[i].len == len);
+	CHECK((a >= HIGH || (a >= LOW && a < HEADERS)) && i < 4096 && maps[i].live && maps[i].len == len);
 	maps[i].live = false;
 	live_maps--;
 }
@@ -405,6 +416,12 @@ static void tso_build_data(struct sk_buff *skb, struct tso_t *tso, int size)
 #define fec_enet_clear_csum(s, n) 0
 #define tso_count_descs(s) ((s)->shared.gso_segs * 2 + (s)->shared.nr_frags)
 #define dev_kfree_skb_any(s) free_skb(s)
+#define dev_kfree_skb(s) free_skb(s)
+#define XDP_STATS_TOTAL 1
+#define xdp_rxq_info_is_reg(x) (*(x))
+#define xdp_rxq_info_unreg(x) (*(x) = 0)
+#define page_pool_put_full_page(pool, page, direct) ((void)(page))
+#define page_pool_destroy(pool) ((void)(pool))
 #define napi_consume_skb(s, budget) consume_skb(s)
 #define xdp_return_frame(x) ((void)(x))
 #define xdp_return_frame_rx_napi(x) ((void)(x))
@@ -463,6 +480,7 @@ static struct sk_buff *new_skb(bool gso)
 	if (!gso) {
 		expected[last_expected % 8192].data = all;
 		expected[last_expected % 8192].len = skb->len;
+		expected[last_expected % 8192].gso = false;
 		expected[last_expected++ % 8192].last_of = skb;
 	} else {
 		for (int done = 54; done < skb->len; segment++) {
@@ -474,6 +492,7 @@ static struct sk_buff *new_skb(bool gso)
 			done += size;
 			expected[last_expected % 8192].data = one;
 			expected[last_expected % 8192].len = 54 + size;
+			expected[last_expected % 8192].gso = true;
 			expected[last_expected++ % 8192].last_of = done == skb->len ? skb : NULL;
 		}
 		free(all);
@@ -567,6 +586,7 @@ static void send_many(unsigned int quirks, unsigned int count)
 				restart();
 			}
 			fail_map = 0;
+			CHECK(active || (failing && !live_skbs));	/* the controller was started */
 		}
 		if (rnd(2))
 			controller(rnd(300));
@@ -578,6 +598,15 @@ static void send_many(unsigned int quirks, unsigned int count)
 			restart();
 	}
 	drain();
+	/* Closed and opened again: the block stays, and nothing else is left. */
+	{
+		unsigned int allocations = live_allocations;
+
+		fec_enet_free_buffers(&net);
+		CHECK(live_allocations == allocations && f->tx_queue[0]->tx_bounce);
+		CHECK(!fec_enet_alloc_txq_buffers(&net, 0));
+		restart();
+	}
 	close_queue();
 }
 
@@ -612,7 +641,8 @@ int main(void)
 	}
 	f->num_rx_queues = 0;
 
-	send_many(FEC_QUIRK_ERR007885, 40000);
+	send_many(0, 40000);
+	send_many(FEC_QUIRK_ERR007885, 10000);
 	send_many(FEC_QUIRK_SWAP_FRAME, 10000);
 	free(seen_bounce);
 	free(seen_headers);
