@@ -10,6 +10,11 @@ Defines the minimal `musl` / BusyBox rootfs embedded directly inside `kernel/` `
 - **Network & SSH Telemetry (`eth0`):** Brings up `lo` and `LAN8720A-CP` `eth0` using configured `sp16_ip=` (`${SP16_IP}` or `169.254.16.16/16` fallback), waits up to `6 s` for carrier (`SP16_NET_CARRIER`), starts key-only Dropbear SSH (`-s -g -j -k`), and paints `/dev/fb0` Band `5` (`Green`, `0x07E0`).
 - **Safe Hardware Tooling:** Includes `sp16-fb-postcode`, `sp16-ramoops-probe`, `sp16-rt-tune`, and Wave 8 `sp16-dsf-probe` (`/usr/bin/sp16-dsf-probe`); enforces `ZERO-FLASH` and `INV-MS-WDG` / `H-05` / `INV-MS-BL` blacklists.
 
+## One program, seven names
+`/init`, `sp16-wdog`, `sp16-splash` and the diagnostic tools are one static program (`sp16-tools.c`) with a hard
+link for each name. Linked apart, each carried its own copy of the C library, and the start image stays in memory
+for as long as the kernel runs. A new C tool gets a line in `sp16-tools.c` and one in `build-initramfs.sh`.
+
 ## Starting an app (boot contract 0.2)
 When the stock-side boot menu starts a 6.12 app, the command line carries
 `sp16_app=<id> sp16_source=emmc|usb sp16_folder=<rel> sp16_contract=0.2`
