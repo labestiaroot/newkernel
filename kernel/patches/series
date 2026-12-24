@@ -143,3 +143,4 @@
 0155-arm-imx6-keep-gpc-interrupt-masks-in-memory.patch
 0154-alsa-pcm-map-status-page-with-32-bit-time-on-arm.patch
 0156-alsa-pcm-put-the-fields-of-every-period-together.patch
+0159-spi-imx-access-the-fifos-without-barriers.patch
