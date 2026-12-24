@@ -133,4 +133,5 @@
 0130-dma-contiguous-align-the-reserve-for-arm.patch
 0131-mm-mlock-let-other-threads-run.patch
 0132-mm-change-and-move-32-pages-at-a-time.patch
+0139-mm-madvise-let-other-threads-run-while-freeing.patch
 0140-mm-unmap-changed-shared-pages-in-turns.patch

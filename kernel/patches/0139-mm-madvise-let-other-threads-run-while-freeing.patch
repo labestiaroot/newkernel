@@ -1,0 +1,66 @@
+Subject: mm: let other threads run while MADV_FREE marks pages
+
+madvise(MADV_FREE) marks up to 512 pages as unneeded with the page table locked. No
+other thread runs on this CPU meanwhile. In QEMU that took up to 280,000
+instructions.
+
+Give up the lock when another thread waits, and go on at the same page. MADV_COLD
+and MADV_PAGEOUT already do that, in the function above this one.
+
+---
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -661,6 +661,7 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned
+ 	int nr_swap = 0;
+ 	unsigned long next;
+ 	int nr, max_nr;
++	bool moved;
+ 
+ 	next = pmd_addr_end(addr, end);
+ 	if (pmd_trans_huge(*pmd))
+@@ -668,9 +669,11 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned
+ 			return 0;
+ 
+ 	tlb_change_page_size(tlb, PAGE_SIZE);
++restart:
++	moved = false;
+ 	start_pte = pte = pte_offset_map_lock(mm, pmd, addr, &ptl);
+ 	if (!start_pte)
+-		return 0;
++		goto out;
+ 	flush_tlb_batched_pending(mm);
+ 	arch_enter_lazy_mmu_mode();
+ 	for (; addr != end; pte += nr, addr += PAGE_SIZE * nr) {
+@@ -679,6 +682,16 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned
+ 
+ 		if (pte_none(ptent))
+ 			continue;
++
++		/* The lock keeps other threads off this CPU. Let one in that waits. */
++		if (moved && need_resched()) {
++			arch_leave_lazy_mmu_mode();
++			pte_unmap_unlock(start_pte, ptl);
++			cond_resched();
++			goto restart;
++		}
++		moved = true;
++
+ 		/*
+ 		 * If the pte has swp_entry, just clear page table to
+ 		 * prevent swap-in which is more expensive rather than
+@@ -788,12 +801,13 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned
+ 		folio_mark_lazyfree(folio);
+ 	}
+ 
+-	if (nr_swap)
+-		add_mm_counter(mm, MM_SWAPENTS, nr_swap);
+ 	if (start_pte) {
+ 		arch_leave_lazy_mmu_mode();
+ 		pte_unmap_unlock(start_pte, ptl);
+ 	}
++out:
++	if (nr_swap)
++		add_mm_counter(mm, MM_SWAPENTS, nr_swap);
+ 	cond_resched();
+ 
+ 	return 0;
