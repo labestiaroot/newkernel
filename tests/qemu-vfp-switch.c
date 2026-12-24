@@ -6,6 +6,13 @@
  * makes one system call without touching them, and compares. Meanwhile threads move between CPUs, sleep,
  * wake each other, fork and get signals whose handler destroys the registers. The main thread reads and
  * replaces the registers of a stopped child as a debugger does.
+ *
+ * Then one thread does nothing but NEON instructions while another one moves it between two CPUs.
+ * The first instruction after a move traps, and the thread can be moved again before the kernel has
+ * handled the trap. A SIGILL means that the kernel took the instruction for an invalid one.
+ * A NEON instruction that really is invalid must still end in one SIGILL each time.
+ *
+ * Not covered: exec while the thread is moved, kernel code that uses NEON, suspend, CPUs that go offline.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -21,10 +28,13 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #define THREADS 12
 #define SECONDS 40
+#define PUSHED_SECONDS 15
+#define INVALID 200
 #define FPSCR_ROUNDING (3u << 22)
 #define GETVFPREGS 27
 #define SETVFPREGS 28
@@ -48,7 +58,7 @@ asm("	.text\n	.arm\n	.fpu neon\n	.align 2\n	.type hold, %function\nhold:\n"
 
 static volatile int stop;
 static int wrong, gate[THREADS];
-static unsigned long rounds, moves, signals, forks, debugger;
+static unsigned long rounds, moves, signals, forks, debugger, pushes, killed, refused;
 static pthread_t threads[THREADS];
 
 static uint32_t next(uint32_t *seed)
@@ -196,8 +206,90 @@ static void debug_child(uint32_t *seed)
 	debugger++;
 }
 
+/* VADD.I32 on q8 with an odd register number, which the architecture does not allow. */
+void invalid_neon(void);
+extern const char invalid_place[];
+asm("	.text\n	.arm\n	.align 2\n	.type invalid_neon, %function\ninvalid_neon:\n"
+    "invalid_place:\n	.inst 0xf26018e2\n	bx lr\n");
+
+/* Returning restarts a valid instruction, so every wrong SIGILL is counted. */
+static void illegal(int number, siginfo_t *info, void *context)
+{
+	ucontext_t *uc = context;
+
+	(void)number;
+	(void)info;
+	if (uc->uc_mcontext.arm_pc == (unsigned long)invalid_place) {
+		uc->uc_mcontext.arm_pc += 4;
+		refused++;
+	} else {
+		__sync_fetch_and_add(&killed, 1);
+	}
+}
+
+static void try_invalid(void)
+{
+	for (int i = 0; i < INVALID; i++) {
+		if (i & 1)
+			usleep(1000);
+		asm volatile(".fpu neon\n	vadd.i32 q8, q8, q9" : : : "d16", "d17");
+		if (i & 2)
+			usleep(1000);
+		invalid_neon();
+	}
+	if (refused != INVALID) {
+		wrong++;
+		printf("VFP_FAIL %d invalid instructions, %lu SIGILL\n", INVALID, refused);
+	}
+}
+
+static void *neon_only(void *argument)
+{
+	while (!stop)
+		asm volatile(".fpu neon\n	vadd.i32 q8, q8, q9" : : : "d16", "d17");
+	return argument;
+}
+
+static void spin(uint32_t rounds)
+{
+	while (rounds--)
+		asm volatile("");
+}
+
+static void push_around(uint32_t *seed)
+{
+	time_t end = time(NULL) + PUSHED_SECONDS;
+	pthread_t pushed;
+	cpu_set_t cpu[3];
+
+	for (int i = 0; i < 3; i++) {
+		CPU_ZERO(&cpu[i]);
+		CPU_SET(i, &cpu[i]);
+	}
+	stop = 0;
+	if (pthread_create(&pushed, NULL, neon_only, NULL)) {
+		wrong++;
+		return;
+	}
+	pthread_setaffinity_np(pthread_self(), sizeof(cpu[0]), &cpu[0]);
+	while (time(NULL) < end) {
+		pthread_setaffinity_np(pushed, sizeof(cpu[1]), &cpu[1]);
+		spin(2000 + next(seed) % 8192);
+		pthread_setaffinity_np(pushed, sizeof(cpu[2]), &cpu[2]);
+		spin(next(seed) & ((1u << (6 + next(seed) % 8)) - 1));
+		pushes++;
+	}
+	stop = 1;
+	pthread_join(pushed, NULL);
+	if (killed) {
+		wrong += killed;
+		printf("VFP_FAIL %lu of %lu pushes to another CPU ended in SIGILL\n", killed, pushes);
+	}
+}
+
 int main(void)
 {
+	struct sigaction invalid = { .sa_sigaction = illegal, .sa_flags = SA_SIGINFO };
 	struct sigaction action = { .sa_handler = handler, .sa_flags = SA_RESTART };
 	time_t end = time(NULL) + SECONDS;
 	uint32_t seed = 99;
@@ -208,6 +300,7 @@ int main(void)
 		return 1;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	sigaction(SIGUSR1, &action, NULL);
+	sigaction(SIGILL, &invalid, NULL);
 	for (int i = 0; i < THREADS; i++)
 		if (pthread_create(&threads[i], NULL, worker, &gate[i]))
 			return 1;
@@ -221,8 +314,10 @@ int main(void)
 	pthread_join(sender, NULL);
 	for (int i = 0; i < THREADS; i++)
 		pthread_join(threads[i], NULL);
-	printf("VFP_%s %s rounds=%lu moves=%lu signals=%lu forks=%lu debugger=%lu wrong=%d\n",
-	       wrong ? "FAIL" : "PASS", GUEST_TAG, rounds, moves, signals, forks, debugger, wrong);
+	try_invalid();
+	push_around(&seed);
+	printf("VFP_%s %s rounds=%lu moves=%lu signals=%lu forks=%lu debugger=%lu pushes=%lu wrong=%d\n",
+	       wrong ? "FAIL" : "PASS", GUEST_TAG, rounds, moves, signals, forks, debugger, pushes, wrong);
 	sync();
 	sleep(1);
 	reboot(RB_AUTOBOOT);

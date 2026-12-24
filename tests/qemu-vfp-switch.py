@@ -3,7 +3,7 @@
 """Opt-in QEMU check that threads keep their VFP and NEON registers.
 
 Run python3 tests/qemu-vfp-switch.py PATH/TO/zImage-sp16-dtb PATH/TO/board.dtb
-with qemu-system-arm, ARM hard-float GCC and cpio available. The guest takes 40 seconds.
+with qemu-system-arm, ARM hard-float GCC and cpio available. The guest takes a minute.
 Checks what the kernel saves and restores. No timing measurements.
 """
 import argparse
@@ -49,13 +49,14 @@ def check(kernel, dtb, root):
     if snapshot(root) != before:
         raise SystemExit("QEMU modified its sandbox")
     console = result.stdout.decode(errors="replace").splitlines()
-    passed = [re.fullmatch(rf"VFP_PASS {tag} rounds=(\d+) moves=(\d+) signals=(\d+) forks=(\d+) debugger=(\d+) wrong=0",
+    passed = [re.fullmatch(rf"VFP_PASS {tag} rounds=(\d+) moves=(\d+) signals=(\d+) forks=(\d+) "
+                           r"debugger=(\d+) pushes=(\d+) wrong=0",
                            line.strip()) for line in console]
     counts = [tuple(map(int, match.groups())) for match in passed if match]
     faults = re.compile(r"VFP_FAIL|Kernel panic|Internal error|BUG:")
     if result.returncode or any(map(faults.search, console)) or len(counts) != 1 or min(counts[0]) < 100:
         raise SystemExit("\n".join(console[-40:] + ["QEMU VFP register check failed"]))
-    print("rounds {}, moves {}, signals {}, forks {}, debugger {}, wrong 0".format(*counts[0]))
+    print("rounds {}, moves {}, signals {}, forks {}, debugger {}, pushes {}, wrong 0".format(*counts[0]))
 
 
 if __name__ == "__main__":

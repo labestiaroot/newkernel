@@ -10,10 +10,29 @@ finds its registers there. It pays for the trap after every sleep.
 Enable the unit in the switch in that case. Nothing changes for a thread
 whose registers are not in this CPU.
 
+Two places relied on the unit being off after a switch:
+
+- The trap handler can be preempted before it looks at the unit. If the thread
+  has moved back to the CPU with its registers by then, the unit is on, and the
+  handler would take the instruction for an invalid one. Remember that a switch
+  enabled the unit, and replay the instruction once.
+- exec could be preempted, and move, before it had disowned the old registers.
+  Do that without leaving the CPU.
+
 A thread that has used the unit then keeps access after a switch, so leaving
 the CPU saves its registers again even if it did not touch them meanwhile.
 
 ---
+--- a/arch/arm/include/asm/fpstate.h
++++ b/arch/arm/include/asm/fpstate.h
+@@ -39,6 +39,7 @@
+ 
+ #ifdef CONFIG_SMP
+ 	__u32 cpu;
++	__u32 on_at_switch;	/* a thread switch enabled VFP, not a trap */
+ #endif
+ };
+ 
 --- a/arch/arm/vfp/vfpmodule.c
 +++ b/arch/arm/vfp/vfpmodule.c
 @@ -61,11 +61,14 @@
@@ -32,7 +51,30 @@ the CPU saves its registers again even if it did not touch them meanwhile.
  }
  
  /*
-@@ -180,9 +183,26 @@
+@@ -99,12 +102,13 @@
+ 	 *
+ 	 * Do this first to ensure that preemption won't overwrite our
+ 	 * state saving should access to the VFP be enabled at this point.
++	 * Stay on this CPU to the end. Another one may still hold our old
++	 * registers, and a switch to it would enable VFP with them.
+ 	 */
+ 	cpu = get_cpu();
+ 	if (vfp_current_hw_state[cpu] == vfp)
+ 		vfp_current_hw_state[cpu] = NULL;
+ 	fmxr(FPEXC, fmrx(FPEXC) & ~FPEXC_EN);
+-	put_cpu();
+ 
+ 	memset(vfp, 0, sizeof(union vfp_state));
+ 
+@@ -113,6 +117,7 @@
+ #ifdef CONFIG_SMP
+ 	vfp->hard.cpu = NR_CPUS;
+ #endif
++	put_cpu();
+ }
+ 
+ static void vfp_thread_exit(struct thread_info *thread)
+@@ -180,9 +185,27 @@
  			vfp_save_state(vfp_current_hw_state[cpu], fpexc);
  #endif
  
@@ -50,6 +92,7 @@ the CPU saves its registers again even if it did not touch them meanwhile.
 +			u32 next = thread->vfpstate.hard.fpexc;
 +
 +			if ((next & (FPEXC_EN | FPEXC_EX)) == FPEXC_EN) {
++				thread->vfpstate.hard.on_at_switch = 1;
 +				fmxr(FPEXC, next);
 +				break;
 +			}
@@ -61,3 +104,21 @@ the CPU saves its registers again even if it did not touch them meanwhile.
  		 */
  		fmxr(FPEXC, fpexc & ~FPEXC_EN);
  		break;
+@@ -748,6 +771,17 @@
+ 		 * replay the instruction that trapped.
+ 		 */
+ 		fmxr(FPEXC, fpexc);
++#ifdef CONFIG_SMP
++	} else if (!(fpexc & FPEXC_EX) && ti->vfpstate.hard.on_at_switch) {
++		/*
++		 * VFP may have been off when the instruction trapped: we could
++		 * be preempted until here, and the switch back to us enabled
++		 * it. Replay the instruction once. If it traps again, the
++		 * instruction itself is the reason. FPEXC.DEX can be left over
++		 * from an earlier trap, so do not look at it.
++		 */
++		ti->vfpstate.hard.on_at_switch = 0;
++#endif
+ 	} else {
+ 		/* Check for synchronous or asynchronous exceptions */
+ 		if (!(fpexc & (FPEXC_EX | FPEXC_DEX))) {
