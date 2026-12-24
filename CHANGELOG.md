@@ -74,6 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Locking a large block of memory (`mlock`, `munlock`) lets audio run in between. It used to keep every other thread off its CPU for up to 512 pages at a time (patch `0131`).
 - The kernel moves and frees file and program pages in groups of 15 instead of 31, so each group holds up audio for half as long (patch `0119`).
 - Changing the protection of a large block of memory, or moving it to grow, now works on 32 pages at a time instead of 512, so audio waits for a shorter time (patch `0132`).
+- Each CPU no longer keeps a stock of partly used memory blocks for small objects. Emptying it gave back many pages at once and held up audio (`CONFIG_SLUB_CPU_PARTIAL` is off).
 - The kernel sorts memory in blocks of 64 pages instead of 1024. When memory is short it searches such blocks with interrupts off, and that now takes a small part of the time (patch `0127`, from mainline, `0130`, and `CONFIG_PAGE_BLOCK_MAX_ORDER=6`). It also no longer compacts memory ahead of time for huge pages, which it does not have (patch `0128`).
 - The random number generator uses the kernel's ARM code for its hash. It keeps interrupts off for about a quarter less time, and the image gets 5 KB smaller. The trimmed `min` config includes the crypto core for this (`CONFIG_CRYPTO`), and no longer tests the hash at every start.
 - When memory runs short, the kernel drops remembered file names and files. It now gives up a lock after each 128 of them instead of up to 1024, so audio waits for a shorter time (patch `0133`).
