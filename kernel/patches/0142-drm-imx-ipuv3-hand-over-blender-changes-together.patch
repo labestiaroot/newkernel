@@ -5,14 +5,14 @@ memory holds when it starts, if it was asked to. The driver asks after
 every single change. A frame that starts within a commit then gets the
 first changes only, such as a new alpha with the old plane in front.
 
-The pictures are not in step with that either. NXP's manual says that a
-channel turns to its next picture when it has read the last one to the
-end. A commit after that is too late for the next frame, but its changes
-of the blender are not: the overlay jumps to its new place with the old
-picture. This is no rare time for a commit. An app that waits for its flip
-gets the event at the end of the frame, 45 blank lines before the next one
-starts. And an overlay that ends in the middle of the screen has turned
-long before that.
+The pictures are not in step with that either. By NXP's manual, a channel
+turns to its next picture when it has read the last one to the end. It
+doesn't say what becomes of a picture that is ready later than that. If it
+is too late for the next frame, the changes of the blender still are not:
+the overlay jumps to its new place with the old picture. This is no rare
+time for a commit. An app that waits for its flip gets the event at the
+end of the frame, 45 blank lines before the next one starts. And an
+overlay that ends in the middle of the screen has turned long before that.
 
 Do what the manual asks for: switch the take-over off (mode 0) before the
 first change of a commit, when the processor is not at it, and ask for it
@@ -26,8 +26,11 @@ in the same commit up to its next start. The chip tells with a bit per
 channel. Only a commit that changes more than the pictures waits. All
 others go on as before.
 
-What remains is a commit that is under way when a channel comes to its
-end. That is a matter of microseconds.
+Two things remain. A commit can be under way when a channel comes to its
+end. That is a matter of microseconds, unless something interrupts it. And
+an overlay of a few lines or the size of a small cursor is in its FIFO at
+once, so nobody can wait for it to be read: its new place can be one frame
+ahead of its new picture. If only its place changes, it is not.
 
 ---
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
@@ -95,7 +98,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
-@@ -777,6 +777,28 @@ static const struct drm_plane_helper_funcs ipu_primary
+@@ -777,6 +777,44 @@ static const struct drm_plane_helper_funcs ipu_primary
  	.get_scanout_buffer = drm_fb_dma_get_scanout_buffer,
  };
  
@@ -112,13 +115,29 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
 +	       a->dst.x1 == b->dst.x1 && a->dst.y1 == b->dst.y1;
 +}
 +
-+/* Does the plane stay on, and turn to another picture? */
++/*
++ * Does the plane stay on, and turn to another picture that it reads for a
++ * while? Its FIFO takes up to 1024 pixels at once. What is left has to last
++ * for the 200 us between two looks of ipu_dp_hold(), or that waits in vain.
++ */
 +bool ipu_plane_turns(struct drm_plane_state *old_state,
 +		     struct drm_plane_state *new_state)
 +{
-+	return old_state->fb && new_state->fb &&
-+	       drm_plane_state_to_eba(old_state, 0) !=
-+	       drm_plane_state_to_eba(new_state, 0);
++	int width = drm_rect_width(&new_state->dst);
++	int height = drm_rect_height(&new_state->dst);
++	int i;
++
++	if (!old_state->fb || !new_state->fb ||
++	    width * height < 1024 + 8 * width)
++		return false;
++
++	/* The alpha can be a picture of its own. */
++	for (i = 0; i < new_state->fb->format->num_planes; i++)
++		if (drm_plane_state_to_eba(old_state, i) !=
++		    drm_plane_state_to_eba(new_state, i))
++			return true;
++
++	return false;
 +}
 +
  bool ipu_plane_atomic_update_pending(struct drm_plane *plane)
@@ -187,7 +206,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  };
  
  struct ipu_dp_priv {
-@@ -78,6 +80,58 @@ static inline struct ipu_flow *to_flow(struct ipu_dp *
+@@ -78,6 +80,59 @@ static inline struct ipu_flow *to_flow(struct ipu_dp *
  		return container_of(dp, struct ipu_flow, background);
  }
  
@@ -200,7 +219,8 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 + * while the channel reads, both come with the next frame for sure. So wait
 + * for that. If the overlay gets another picture too, its own channel counts,
 + * and that can take a frame. Otherwise it is the one of the picture below,
-+ * which only rests in the blank lines.
++ * which only rests in the blank lines. That is also so for an overlay of so
++ * few pixels that nobody would see it read.
 + */
 +void ipu_dp_hold(struct ipu_dp *dp, bool overlay)
 +{
@@ -246,7 +266,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable,
  		u8 alpha, bool bg_chan)
  {
-@@ -93,7 +147,6 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
+@@ -93,7 +148,6 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  			     flow->base + DP_GRAPH_WIND_CTRL);
  	}
  
@@ -254,7 +274,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	reg = readl(flow->base + DP_COM_CONF);
  	reg &= ~(DP_COM_CONF_GWSEL | DP_COM_CONF_GWAM);
  	if (!bg_chan)
-@@ -102,7 +155,7 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
+@@ -102,7 +156,7 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  		reg |= DP_COM_CONF_GWAM;
  	writel(reg, flow->base + DP_COM_CONF);
  
@@ -263,7 +283,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	mutex_unlock(&priv->mutex);
  
-@@ -113,11 +166,10 @@ int ipu_dp_set_window_pos(struct ipu_dp *dp, u16 x_pos
+@@ -113,11 +167,10 @@ int ipu_dp_set_window_pos(struct ipu_dp *dp, u16 x_pos
  int ipu_dp_set_window_pos(struct ipu_dp *dp, u16 x_pos, u16 y_pos)
  {
  	struct ipu_flow *flow = to_flow(dp);
@@ -276,7 +296,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	return 0;
  }
-@@ -222,7 +274,7 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -222,7 +275,7 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
  	}
  
@@ -285,7 +305,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	mutex_unlock(&priv->mutex);
  
-@@ -262,7 +314,7 @@ int ipu_dp_enable_channel(struct ipu_dp *dp)
+@@ -262,7 +315,7 @@ int ipu_dp_enable_channel(struct ipu_dp *dp)
  	reg |= DP_COM_CONF_FG_EN;
  	writel(reg, flow->base + DP_COM_CONF);
  
@@ -294,7 +314,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	mutex_unlock(&priv->mutex);
  
-@@ -293,7 +345,7 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
+@@ -293,7 +346,7 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
  	writel(reg, flow->base + DP_COM_CONF);
  
  	writel(0, flow->base + DP_FG_POS);

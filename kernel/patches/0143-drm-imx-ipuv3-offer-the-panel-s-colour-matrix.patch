@@ -118,7 +118,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  };
  
  struct ipu_dp_priv {
-@@ -183,11 +185,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -184,11 +186,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  		u32 place)
  {
  	u32 reg;
@@ -137,7 +137,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  		writel(reg, flow->base + DP_COM_CONF);
  		return;
  	}
-@@ -228,24 +237,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -229,24 +238,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  	writel(reg, flow->base + DP_COM_CONF);
  }
  
@@ -163,7 +163,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	if (flow->foreground.in_cs == flow->background.in_cs) {
  		/*
  		 * foreground and background are of same colorspace, put
-@@ -273,7 +266,28 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -274,7 +267,28 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  					flow->foreground.in_cs,
  					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
  	}
@@ -192,7 +192,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	ipu_dp_update(flow, true);
  
  	mutex_unlock(&priv->mutex);
-@@ -282,6 +296,77 @@ EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
+@@ -283,6 +297,77 @@ EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
  }
  EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
  
@@ -270,7 +270,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  int ipu_dp_enable(struct ipu_soc *ipu)
  {
  	struct ipu_dp_priv *priv = ipu->dp_priv;
-@@ -343,6 +428,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
+@@ -344,6 +429,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
  
  	reg &= ~DP_COM_CONF_FG_EN;
  	writel(reg, flow->base + DP_COM_CONF);

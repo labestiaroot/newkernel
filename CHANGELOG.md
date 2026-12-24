@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
-- The display offers a colour matrix for the whole screen (`CTM`: dimming, white point, red or grey picture), a gamma curve (`GAMMA_LUT`) and a colour key for its planes (`colorkey`: one colour is see-through). They cost no CPU or GPU time. All changes of one commit now reach the panel with the same frame. Checked on a host model, not on a unit (patches `0142`, `0143`, `0148`, `0149`).
+- The display offers a colour matrix for the whole screen (`CTM`: dimming, white point, red or grey picture), a gamma curve (`GAMMA_LUT`) and a colour key for its planes (`colorkey`: one colour is see-through). They cost no CPU or GPU time. If a commit changes more than the pictures, all of it now reaches the panel with the same frame. Only the picture of a tiny overlay can be one frame late. An overlay left or right of the screen is refused, as one above or below it was before. Checked on a host model, not on a unit (patches `0142`, `0143`, `0150` to `0152`).
 - DJS-1000 exit codes, supported firmware and the checks that need a unit (`docs/01-bringup/DJS1000-DIAGNOSTIC.md`).
 - A second DJS-1000 device tree enables the screen, the touch strip, audio, Ethernet, USB and DIN MIDI.
 - `launch-kernel.sh --app ID` starts an app on Linux 6.12 on either unit. The DJS-1000 starts apps the way the SP-16 does, with the second device tree. DJS launch stays disabled.

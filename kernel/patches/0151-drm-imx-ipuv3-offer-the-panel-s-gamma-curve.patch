@@ -100,7 +100,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  #define IPUV3_NUM_FLOWS		3
  
-@@ -370,6 +372,67 @@ EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
+@@ -371,6 +373,67 @@ EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
  	mutex_unlock(&priv->mutex);
  }
  EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
