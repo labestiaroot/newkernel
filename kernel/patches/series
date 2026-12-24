@@ -106,6 +106,7 @@
 0119-mm-collect-15-pages-per-batch.patch
 0136-fat-skip-other-names-without-converting-them.patch
 0137-fat-start-a-search-at-the-last-entry.patch
+0133-fs-shrink-caches-with-shorter-locks.patch
 
 # Address translation
 0115-arm-tlb-flush-large-ranges-at-once.patch
