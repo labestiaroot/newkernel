@@ -140,4 +140,5 @@
 0148-arm-vfp-no-trap-when-registers-are-still-loaded.patch
 0153-arm-call-vfp-directly-in-a-thread-switch.patch
 0149-kernel-align-scheduler-timer-and-interrupt-code.patch
+0155-arm-imx6-keep-gpc-interrupt-masks-in-memory.patch
 0154-alsa-pcm-map-status-page-with-32-bit-time-on-arm.patch
