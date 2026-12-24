@@ -1,0 +1,257 @@
+Subject: ALSA: pcm: let programs with 32-bit time map the status page on ARM
+
+alsa-lib reads the state and position of a stream from two pages that it shares
+with the kernel. ARM has never offered them. So alsa-lib asks with a system call,
+SYNC_PTR, for each snd_pcm_avail_update(), snd_pcm_state() and after each
+transfer.
+
+The pages need a data cache without aliases, which ARMv7 processors have. Offer
+them there, as x86 and PowerPC do. Drivers that ask for SYNC_PTR still get it.
+
+A program with 32-bit time, such as one with alsa-lib 1.0.25, expects 32-bit
+timestamps in the status page, while the kernel's own page has 64-bit ones. Give
+such a program a page of its own when it maps one, and copy the status there
+whenever it changes. The control page has the same layout for both.
+
+---
+--- a/include/sound/pcm.h
++++ b/include/sound/pcm.h
+@@ -361,6 +361,14 @@
+ }
+ 
+ 
++/*
++ * Programs with 32-bit time have another layout of the status page. A 32-bit
++ * ARM kernel keeps a page in that layout for them, once they have mapped it.
++ */
++#if defined(CONFIG_ARM) && defined(CONFIG_MMU)
++#define SND_PCM_OLD_STATUS_PAGE
++#endif
++
+ struct snd_pcm_runtime {
+ 	/* -- Status -- */
+ 	snd_pcm_state_t state;		/* stream state */
+@@ -413,6 +421,9 @@
+ 
+ 	/* -- mmap -- */
+ 	struct snd_pcm_mmap_status *status;
++#ifdef SND_PCM_OLD_STATUS_PAGE
++	struct __snd_pcm_mmap_status *old_status; /* see snd_pcm_mmap_old_status() */
++#endif
+ 	struct snd_pcm_mmap_control *control;
+ 
+ 	/* -- locking / scheduling -- */
+@@ -727,6 +738,30 @@
+ }
+ 
+ /**
++ * snd_pcm_copy_old_status - Update the status page of programs with 32-bit time
++ * @runtime: PCM runtime whose status has changed
++ *
++ * Call within the stream lock
++ */
++static inline void snd_pcm_copy_old_status(struct snd_pcm_runtime *runtime)
++{
++#ifdef SND_PCM_OLD_STATUS_PAGE
++	const struct snd_pcm_mmap_status *status = runtime->status;
++	struct __snd_pcm_mmap_status *old = runtime->old_status;
++
++	if (!old)
++		return;
++	WRITE_ONCE(old->tstamp.tv_sec, status->tstamp.tv_sec);
++	WRITE_ONCE(old->tstamp.tv_nsec, status->tstamp.tv_nsec);
++	WRITE_ONCE(old->audio_tstamp.tv_sec, status->audio_tstamp.tv_sec);
++	WRITE_ONCE(old->audio_tstamp.tv_nsec, status->audio_tstamp.tv_nsec);
++	WRITE_ONCE(old->suspended_state, status->suspended_state);
++	WRITE_ONCE(old->hw_ptr, status->hw_ptr);
++	WRITE_ONCE(old->state, status->state);
++#endif
++}
++
++/**
+  * __snd_pcm_set_state - Change the current PCM state
+  * @runtime: PCM runtime to set
+  * @state: the current state to set
+@@ -738,6 +773,7 @@
+ {
+ 	runtime->state = state;
+ 	runtime->status->state = state; /* copy for mmap */
++	snd_pcm_copy_old_status(runtime);
+ }
+ 
+ /**
+--- a/sound/core/pcm.c
++++ b/sound/core/pcm.c
+@@ -1029,6 +1029,9 @@
+ 		runtime->private_free(runtime);
+ 	free_pages_exact(runtime->status,
+ 		       PAGE_ALIGN(sizeof(struct snd_pcm_mmap_status)));
++#ifdef SND_PCM_OLD_STATUS_PAGE
++	free_page((unsigned long)runtime->old_status);
++#endif
+ 	free_pages_exact(runtime->control,
+ 		       PAGE_ALIGN(sizeof(struct snd_pcm_mmap_control)));
+ 	kfree(runtime->hw_constraints.rules);
+--- a/sound/core/pcm_lib.c
++++ b/sound/core/pcm_lib.c
+@@ -176,6 +176,7 @@
+ 		snd_pcm_gettime(runtime, &tstamp);
+ 		runtime->status->tstamp.tv_sec = tstamp.tv_sec;
+ 		runtime->status->tstamp.tv_nsec = tstamp.tv_nsec;
++		snd_pcm_copy_old_status(runtime);
+ 	}
+ 	snd_pcm_stop(substream, SNDRV_PCM_STATE_XRUN);
+ 	if (xrun_debug(substream, XRUN_DEBUG_BASIC)) {
+@@ -528,6 +529,7 @@
+ 	if (runtime->status->hw_ptr == new_hw_ptr) {
+ 		runtime->hw_ptr_jiffies = curr_jiffies;
+ 		update_audio_tstamp(substream, &curr_tstamp, &audio_tstamp);
++		snd_pcm_copy_old_status(runtime);
+ 		return 0;
+ 	}
+ 
+@@ -554,6 +556,7 @@
+ 	}
+ 
+ 	update_audio_tstamp(substream, &curr_tstamp, &audio_tstamp);
++	snd_pcm_copy_old_status(runtime);
+ 
+ 	return snd_pcm_update_state(substream, runtime);
+ }
+@@ -1851,6 +1854,7 @@
+ 		runtime->status->hw_ptr = 0;
+ 		runtime->hw_ptr_wrap = 0;
+ 	}
++	snd_pcm_copy_old_status(runtime);
+ 	return 0;
+ }
+ 
+--- a/sound/core/pcm_native.c
++++ b/sound/core/pcm_native.c
+@@ -1936,6 +1936,7 @@
+ 		runtime->status->hw_ptr % runtime->period_size;
+ 	runtime->silence_start = runtime->status->hw_ptr;
+ 	runtime->silence_filled = 0;
++	snd_pcm_copy_old_status(runtime); /* some drivers set hw_ptr themselves */
+ 	return 0;
+ }
+ 
+@@ -3720,7 +3721,17 @@
+  * Only on coherent architectures, we can mmap the status and the control records
+  * for effcient data transfer.  On others, we have to use HWSYNC ioctl...
+  */
+-#if defined(CONFIG_X86) || defined(CONFIG_PPC) || defined(CONFIG_ALPHA)
++#if defined(CONFIG_X86) || defined(CONFIG_PPC) || defined(CONFIG_ALPHA) || \
++    defined(SND_PCM_OLD_STATUS_PAGE)
++#ifdef SND_PCM_OLD_STATUS_PAGE
++#include <asm/cachetype.h>
++
++/* The two mappings of a record see the same data without cache aliases. */
++#define pcm_mmap_coherent()	(!cache_is_vivt() && !cache_is_vipt_aliasing())
++#else
++#define pcm_mmap_coherent()	true
++#endif
++
+ /*
+  * mmap status record
+  */
+@@ -3795,8 +3806,66 @@
+ 	return 0;
+ }
+ 
++#ifdef SND_PCM_OLD_STATUS_PAGE
++/* Both control records have the same layout, so programs can share the page. */
++static_assert(offsetof(struct __snd_pcm_mmap_control, appl_ptr) ==
++	      offsetof(struct snd_pcm_mmap_control, appl_ptr));
++static_assert(offsetof(struct __snd_pcm_mmap_control, avail_min) ==
++	      offsetof(struct snd_pcm_mmap_control, avail_min));
++
++/*
++ * mmap status record for programs with 32-bit time. The kernel's own record has
++ * 64-bit time, so copy it to a page of its own whenever it changes.
++ */
++static vm_fault_t snd_pcm_mmap_old_status_fault(struct vm_fault *vmf)
++{
++	struct snd_pcm_substream *substream = vmf->vma->vm_private_data;
++
++	if (substream == NULL)
++		return VM_FAULT_SIGBUS;
++	vmf->page = virt_to_page(substream->runtime->old_status);
++	get_page(vmf->page);
++	return 0;
++}
++
++static const struct vm_operations_struct snd_pcm_vm_ops_old_status = {
++	.fault =	snd_pcm_mmap_old_status_fault,
++};
++
++static int snd_pcm_mmap_old_status(struct snd_pcm_substream *substream,
++				   struct vm_area_struct *area)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	unsigned long page;
++
++	if (!(area->vm_flags & VM_READ))
++		return -EINVAL;
++	if (area->vm_end - area->vm_start != PAGE_SIZE)
++		return -EINVAL;
++	page = get_zeroed_page(GFP_KERNEL);
++	if (!page)
++		return -ENOMEM;
++	/* Filled under the lock, so that nobody can map an empty page. */
++	scoped_guard(pcm_stream_lock_irq, substream) {
++		if (!runtime->old_status) {
++			runtime->old_status = (void *)page;
++			page = 0;
++			snd_pcm_copy_old_status(runtime);
++		}
++	}
++	free_page(page);
++	area->vm_ops = &snd_pcm_vm_ops_old_status;
++	area->vm_private_data = substream;
++	vm_flags_mod(area, VM_DONTEXPAND | VM_DONTDUMP,
++		     VM_WRITE | VM_MAYWRITE);
++	return 0;
++}
++#endif
++
+ static bool pcm_status_mmap_allowed(struct snd_pcm_file *pcm_file)
+ {
++	if (!pcm_mmap_coherent())
++		return false;
+ 	/* If drivers require the explicit sync (typically for non-coherent
+ 	 * pages), we have to disable the mmap of status and control data
+ 	 * to enforce the control via SYNC_PTR ioctl.
+@@ -3815,6 +3884,8 @@
+ 
+ static bool pcm_control_mmap_allowed(struct snd_pcm_file *pcm_file)
+ {
++	if (!pcm_mmap_coherent())
++		return false;
+ 	if (pcm_file->no_compat_mmap)
+ 		return false;
+ 	/* see above */
+@@ -4023,15 +4094,22 @@
+ 	offset = area->vm_pgoff << PAGE_SHIFT;
+ 	switch (offset) {
+ 	case SNDRV_PCM_MMAP_OFFSET_STATUS_OLD:
++#ifdef SND_PCM_OLD_STATUS_PAGE
++		if (!pcm_status_mmap_allowed(pcm_file))
++			return -ENXIO;
++		return snd_pcm_mmap_old_status(substream, area);
++#else
+ 		if (pcm_file->no_compat_mmap || !IS_ENABLED(CONFIG_64BIT))
+ 			return -ENXIO;
+ 		fallthrough;
++#endif
+ 	case SNDRV_PCM_MMAP_OFFSET_STATUS_NEW:
+ 		if (!pcm_status_mmap_allowed(pcm_file))
+ 			return -ENXIO;
+ 		return snd_pcm_mmap_status(substream, file, area);
+ 	case SNDRV_PCM_MMAP_OFFSET_CONTROL_OLD:
+-		if (pcm_file->no_compat_mmap || !IS_ENABLED(CONFIG_64BIT))
++		if (pcm_file->no_compat_mmap ||
++		    !(IS_ENABLED(CONFIG_64BIT) || IS_ENABLED(CONFIG_ARM)))
+ 			return -ENXIO;
+ 		fallthrough;
+ 	case SNDRV_PCM_MMAP_OFFSET_CONTROL_NEW:
