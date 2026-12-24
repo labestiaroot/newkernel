@@ -38,6 +38,7 @@
 | `initramfs/` | Minimal `musl`/BusyBox `/init`, `eth0` (`LAN8720A` `${SP16_IP}`), Dropbear SSH, `fb0` band `4/5` writer, `ramoops` reader | `coreDirs` (Production) | [`initramfs/README.md`](../initramfs/README.md) |
 | `bootmenu-app/` | `bootmenu 1.3.0` folder app (`app.ini`, `launch-kernel.sh` preflight, `panel-mute/` helper, `hw-check/` guided hardware check app, `128 MiB` `tmpfs` staging, RO remount, `TX[102]=1` mute) | `coreDirs` (Production) | [`bootmenu-app/README.md`](../bootmenu-app/README.md) |
 | `tools/` | Build orchestration, clean-room BYO-UPD staging helpers, `fb0` image/postcode tools, QEMU launch helpers | `coreDirs` (Production) | [`tools/AGENTS.md`](../tools/AGENTS.md) |
+| `userspace/` | Libraries and small programs for apps on 6.12, not part of the image: `blit2d` (drawing with the GC320) and `screen-color` | Contributor code | [`userspace/README.md`](../userspace/README.md) |
 | `toolchain/` | Pinned Docker/cross-toolchain specs (`armel softfp` for `3.0.101` `kexec_ram.ko`; `armhf`/`musl` for `6.12 LTS` & `initramfs`) | `coreDirs` (Production) | [`toolchain/README.md`](../toolchain/README.md) |
 | `fixtures/` | Synthetic non-proprietary test fixtures (synthetic FDT blobs, mock `/proc/kallsyms` & ELF headers, test configs) | `dataDirs` (Fixtures) | Read-only during `tests/` runs |
 | `tests/` | Forensic QA suites (`sh tests/run-all.sh`): ABI negative fuzzing, `Module.symvers` tests, `fb0` pixel tests, QEMU boot tests | `testDirs` (QA Only — SoD) | `.agents/rules/tests-forensic-sod.md` |
