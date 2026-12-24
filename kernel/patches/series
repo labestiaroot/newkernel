@@ -137,3 +137,4 @@
 0140-mm-unmap-changed-shared-pages-in-turns.patch
 0144-hid-make-the-files-in-debugfs-optional.patch
 0147-arm-allow-32-byte-cache-lines-on-armv7.patch
+0148-arm-vfp-no-trap-when-registers-are-still-loaded.patch

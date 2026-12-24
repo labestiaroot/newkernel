@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - The kernel is laid out for the Cortex-A9's cache lines of 32 bytes instead of 64. Small allocations take less memory, and copying a page prefetches every line. The kernel reports a CPU with longer lines when it starts (patch `0147`).
+- A thread that finds its NEON registers still in the CPU no longer traps into the kernel to use them. An audio thread with a CPU to itself did that after every sleep (patch `0148`). `tests/qemu-vfp-switch.py` checks that threads keep their registers.
 - An app that hands memory back with `madvise(MADV_FREE)` no longer holds up audio while the kernel marks the pages (patch `0139`).
 - Unmapping a shared file with many changed pages works 64 pages at a time. Audio can run in between (patch `0140`).
 - PID 1 and the tools of the start image are one program with several names, instead of seven that each carried their own C library. The start image takes 2.9 MB less memory, and the kernel image is 1.6 MB smaller.
