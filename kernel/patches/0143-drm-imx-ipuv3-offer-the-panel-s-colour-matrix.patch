@@ -26,7 +26,7 @@ on a panel is not measured yet.
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
-@@ -19,6 +19,7 @@
+@@ -18,6 +18,7 @@
  
  #include <drm/drm_atomic.h>
  #include <drm/drm_atomic_helper.h>
@@ -34,7 +34,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  #include <drm/drm_gem_dma_helper.h>
  #include <drm/drm_managed.h>
  #include <drm/drm_probe_helper.h>
-@@ -232,13 +233,41 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
+@@ -231,13 +232,41 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
  	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
  									  crtc);
  	u32 primary_plane_mask = drm_plane_mask(crtc->primary);
@@ -73,27 +73,31 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 +		ipu_dp_set_matrix(ipu_crtc->plane[0]->dp, NULL);
 +}
 +
- static bool ipu_crtc_blends_alike(struct drm_crtc *crtc,
+ /* If a commit changes more than the pictures, all of it has to come at once */
+ static void ipu_crtc_hold_blender(struct ipu_crtc *ipu_crtc,
  				  struct drm_atomic_state *state)
- {
-@@ -292,8 +321,15 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
- 	if (drm_atomic_crtc_needs_modeset(crtc->state))
- 		drm_crtc_vblank_on(crtc);
+@@ -245,7 +274,7 @@ static void ipu_crtc_hold_blender(struct ipu_crtc *ipu
+ 	struct drm_plane_state *old_state, *new_state;
+ 	struct drm_crtc *crtc = &ipu_crtc->base;
+ 	struct drm_plane *plane;
+-	bool alike = true;
++	bool alike = !ipu_crtc->base.state->color_mgmt_changed;
+ 	bool turns = false;
+ 	int i;
  
--	if (ipu_crtc->plane[0]->dp && !ipu_crtc_blends_alike(crtc, state))
-+	if (!ipu_crtc->plane[0]->dp)
-+		return;
+@@ -276,6 +305,11 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
+ 		drm_crtc_vblank_on(crtc);
+ 	else if (ipu_crtc->plane[0]->dp)
+ 		ipu_crtc_hold_blender(ipu_crtc, state);
 +
-+	if (crtc->state->color_mgmt_changed || !ipu_crtc_blends_alike(crtc, state))
- 		ipu_crtc_hold_blender(ipu_crtc);
-+
-+	if (crtc->state->color_mgmt_changed ||
-+	    drm_atomic_crtc_needs_modeset(crtc->state))
++	if (ipu_crtc->plane[0]->dp &&
++	    (crtc->state->color_mgmt_changed ||
++	     drm_atomic_crtc_needs_modeset(crtc->state)))
 +		ipu_crtc_set_matrix(ipu_crtc);
  }
  
  static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
-@@ -446,6 +482,8 @@ static int ipu_drm_bind(struct device *dev, struct dev
+@@ -428,6 +462,8 @@ static int ipu_drm_bind(struct device *dev, struct dev
  	crtc = &ipu_crtc->base;
  	crtc->port = pdata->of_node;
  	drm_crtc_helper_add(crtc, &ipu_helper_funcs);
@@ -105,7 +109,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -58,6 +58,8 @@ struct ipu_flow {
+@@ -59,6 +59,8 @@ struct ipu_flow {
  	void __iomem *base;
  	struct ipu_dp_priv *priv;
  	bool held;
@@ -114,7 +118,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  };
  
  struct ipu_dp_priv {
-@@ -164,11 +166,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -183,11 +185,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  		u32 place)
  {
  	u32 reg;
@@ -133,7 +137,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  		writel(reg, flow->base + DP_COM_CONF);
  		return;
  	}
-@@ -209,24 +218,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -228,24 +237,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  	writel(reg, flow->base + DP_COM_CONF);
  }
  
@@ -159,7 +163,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	if (flow->foreground.in_cs == flow->background.in_cs) {
  		/*
  		 * foreground and background are of same colorspace, put
-@@ -254,7 +247,28 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -273,7 +266,28 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  					flow->foreground.in_cs,
  					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
  	}
@@ -188,7 +192,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	ipu_dp_update(flow, true);
  
  	mutex_unlock(&priv->mutex);
-@@ -263,6 +277,77 @@ EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
+@@ -282,6 +296,77 @@ EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
  }
  EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
  
@@ -266,7 +270,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  int ipu_dp_enable(struct ipu_soc *ipu)
  {
  	struct ipu_dp_priv *priv = ipu->dp_priv;
-@@ -324,6 +409,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
+@@ -343,6 +428,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
  
  	reg &= ~DP_COM_CONF_FG_EN;
  	writel(reg, flow->base + DP_COM_CONF);
