@@ -27,11 +27,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="gpc-mask-") as scratch:
         root = Path(scratch)
         (root / "gpc-under-test.h").write_text(f'#line 1 "gpc.c"\n{body}\n')
-        subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        subprocess.run(["cc", "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                         "-Wno-unused-variable", "-Wno-unused-const-variable", "-Wno-sign-compare", "-Wno-unused-parameter",
                         "-pthread", "-I", root, Path(__file__).resolve().with_suffix(".c"), "-o", "check"],
                        cwd=root, check=True)
-        for case in ("each", "no-read", "two-cores", "suspend", "old-tree"):
+        for case in ("each", "no-read", "two-cores", "wakes", "suspend", "old-tree"):
             before = snapshot(root)
             result = subprocess.run(["./check", case], cwd=root, timeout=60)
             if snapshot(root) != before:

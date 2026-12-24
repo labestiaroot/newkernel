@@ -3,7 +3,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -19,30 +18,43 @@ typedef uint32_t u32;
 #define pr_warn(...) ((void)0)
 #define WARN_ON(x) (x)
 
-/* The GPC: 0x2b0 bytes of registers. A read gives the other thread a chance to run, as a slow bus does. */
-static _Atomic u32 regs[0x2b0 / 4];
-static atomic_int reads;
-static bool slow;
+/* The GPC: 0x2b0 bytes of registers. */
+static u32 regs[0x2b0 / 4];
+static int reads;
+
+/* What another core does while this one waits for the slow bus, unless this one holds the lock. */
+static void (*other_core)(void);
+static _Thread_local bool locked;
+
+static void let_other_core_run(void)
+{
+	void (*run)(void) = other_core;
+
+	if (!run || locked)
+		return;
+	other_core = NULL;
+	run();
+}
 
 static u32 readl_relaxed(const void *a)
 {
-	u32 v = atomic_load(&regs[((const char *)a - (const char *)regs) / 4]);
+	u32 v = regs[((const char *)a - (const char *)regs) / 4];
 
-	atomic_fetch_add(&reads, 1);
-	if (slow)
-		sched_yield();
+	reads++;
+	let_other_core_run();
 	return v;
 }
 
 static void writel_relaxed(u32 v, void *a)
 {
-	atomic_store(&regs[((char *)a - (char *)regs) / 4], v);
+	let_other_core_run();
+	regs[((char *)a - (char *)regs) / 4] = v;
 }
 
 typedef atomic_flag raw_spinlock_t;
 #define DEFINE_RAW_SPINLOCK(x) raw_spinlock_t x = ATOMIC_FLAG_INIT
-#define raw_spin_lock_irqsave(l, f) do { (f) = 0; while (atomic_flag_test_and_set(l)) sched_yield(); } while (0)
-#define raw_spin_unlock_irqrestore(l, f) do { (void)(f); atomic_flag_clear(l); } while (0)
+#define raw_spin_lock_irqsave(l, f) do { (f) = 0; while (atomic_flag_test_and_set(l)) ; locked = true; } while (0)
+#define raw_spin_unlock_irqrestore(l, f) do { (void)(f); locked = false; atomic_flag_clear(l); } while (0)
 
 typedef unsigned long irq_hw_number_t;
 struct irq_data { unsigned long hwirq; };
@@ -103,7 +115,7 @@ static void of_node_put(struct device_node *n) { (void)n; }
 	} \
 } while (0)
 
-static u32 imr(int i) { return atomic_load(&regs[2 + i]); }
+static u32 imr(int i) { return regs[2 + i]; }
 static void set(unsigned int irq, bool on)
 {
 	struct irq_data d = { .hwirq = irq };
@@ -111,20 +123,19 @@ static void set(unsigned int irq, bool on)
 	(on ? imx_gpc_chip.irq_unmask : imx_gpc_chip.irq_mask)(&d);
 }
 
-/* One core's interrupts: each is masked while its handler runs and unmasked after it. */
-static void *core(void *first)
+static void close_33(void) { set(33, false); }
+static void open_33(void) { set(33, true); }
+
+/* A driver that lets its interrupt wake the system, and takes it back. Without a lock this fails in nearly every run. */
+static void *wake(void *hwirq)
 {
-	unsigned int base = *(unsigned int *)first;
+	struct irq_data d = { .hwirq = *(unsigned int *)hwirq };
 
-	for (int i = 0; i < 40000; i++) {
-		unsigned int irq = base + i % 8;
-
-		set(irq, false);
-		if (!(imr(irq / 32) >> irq % 32 & 1))
-			return "a masked interrupt was open";
-		set(irq, true);
-		if (imr(irq / 32) >> irq % 32 & 1)
-			return "an unmasked interrupt was closed";
+	for (int i = 0; i < 300000; i++) {
+		imx_gpc_chip.irq_set_wake(&d, 1);
+		if (!(((volatile u32 *)gpc_wake_irqs)[d.hwirq / 32] >> d.hwirq % 32 & 1))
+			return "a wake-up interrupt was lost";
+		imx_gpc_chip.irq_set_wake(&d, 0);
 	}
 	return NULL;
 }
@@ -167,21 +178,31 @@ int main(int argc, char **argv)
 		set(2, false);
 		CHECK(reads == 0);
 	} else if (!strcmp(argv[1], "two-cores")) {
-		static unsigned int first[2] = { 32, 48 };
-		pthread_t t[2];
-		void *r;
+		/* Core 1 changes interrupt 33 in the middle of core 0's change of interrupt 32, in the same register. */
+		for (int k = 0; k < 4; k++) {
+			bool on = k & 1, other = k & 2;
 
-		slow = true;
-		for (int i = 0; i < 2; i++)
-			CHECK(!pthread_create(&t[i], NULL, core, &first[i]));
-		for (int i = 0; i < 2; i++) {
-			CHECK(!pthread_join(t[i], &r));
-			if (r)
-				fprintf(stderr, "two-cores: %s\n", (char *)r);
-			first[i] = r != NULL;
+			set(32, !on);
+			set(33, !other);
+			other_core = other ? open_33 : close_33;
+			set(32, on);
+			let_other_core_run();	/* if it had to wait for the lock */
+			CHECK(!other_core);
+			CHECK(imr(1) == ~((u32)on | (u32)other << 1));
 		}
-		CHECK(!first[0] && !first[1]);
-		CHECK(imr(1) == ~0x00ff00ffu);
+	} else if (!strcmp(argv[1], "wakes")) {
+		static unsigned int irq[4] = { 32, 40, 48, 56 };
+		pthread_t t[4];
+		void *r[4];
+
+		for (int i = 0; i < 4; i++)
+			CHECK(!pthread_create(&t[i], NULL, wake, &irq[i]));
+		for (int i = 0; i < 4; i++)
+			CHECK(!pthread_join(t[i], &r[i]));
+		for (int i = 0; i < 4; i++)
+			if (r[i])
+				fprintf(stderr, "wakes: %s\n", (char *)r[i]);
+		CHECK(!r[0] && !r[1] && !r[2] && !r[3]);
 	} else if (!strcmp(argv[1], "suspend")) {
 		struct irq_data wake = { .hwirq = 40 };
 

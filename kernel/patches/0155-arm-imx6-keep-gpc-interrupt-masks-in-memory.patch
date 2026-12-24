@@ -5,34 +5,35 @@ unmasked after it. Both change one bit in a mask register of the GPC, the power
 controller, by reading the register back and writing it.
 
 The read is a slow access over the peripheral bus, and the first one delays the
-handler. Nothing but this file writes the registers, so keep a copy in memory
-and only write.
+handler. While the system runs, only this file changes the registers, so keep a
+copy in memory and only write. Suspend changes them too, and the driver writes
+the copy back afterwards, as before.
 
 Neither the read nor the write took a lock. Two processors that changed bits in
-the same register at once could lose one of the changes. The GPC's masks decide
-which interrupts wake the system from a low-power mode, so a lost change could
-leave an interrupt unable to do that. Take a lock.
+the same register at once could lose one of the changes. The same is true of the
+list of interrupts that may wake the system from suspend. Take a lock for both.
 
 ---
 --- a/arch/arm/mach-imx/gpc.c
 +++ b/arch/arm/mach-imx/gpc.c
-@@ -29,8 +29,14 @@
+@@ -29,8 +29,15 @@
  
  static void __iomem *gpc_base;
  static u32 gpc_wake_irqs[IMR_NUM];
 -static u32 gpc_saved_imrs[IMR_NUM];
  
 +/*
-+ * What the interrupt mask registers hold while the system runs. Nothing else
-+ * writes them, and reading one costs a slow bus access in every interrupt.
++ * What the interrupt mask registers hold while the system runs. Only suspend
++ * changes them otherwise, and imx_gpc_post_resume() then writes these again.
++ * Reading a register costs a slow bus access in every interrupt.
 + */
 +static u32 gpc_imrs[IMR_NUM];
-+static DEFINE_RAW_SPINLOCK(gpc_imr_lock);
++static DEFINE_RAW_SPINLOCK(gpc_imr_lock);	/* also for gpc_wake_irqs */
 +
  void imx_gpc_set_arm_power_up_timing(u32 sw2iso, u32 sw)
  {
  	writel_relaxed((sw2iso << GPC_PGC_SW2ISO_SHIFT) |
-@@ -68,10 +74,8 @@
+@@ -68,10 +75,8 @@
  	if (arm_power_off)
  		imx_gpc_set_arm_power_in_lpm(arm_power_off);
  
@@ -44,7 +45,7 @@ leave an interrupt unable to do that. Take a lock.
  }
  
  void imx_gpc_post_resume(void)
-@@ -83,7 +87,7 @@
+@@ -83,17 +88,20 @@
  	imx_gpc_set_arm_power_in_lpm(false);
  
  	for (i = 0; i < IMR_NUM; i++)
@@ -53,7 +54,20 @@ leave an interrupt unable to do that. Take a lock.
  }
  
  static int imx_gpc_irq_set_wake(struct irq_data *d, unsigned int on)
-@@ -107,10 +111,8 @@
+ {
+ 	unsigned int idx = d->hwirq / 32;
++	unsigned long flags;
+ 	u32 mask;
+ 
+ 	mask = 1 << d->hwirq % 32;
++	raw_spin_lock_irqsave(&gpc_imr_lock, flags);
+ 	gpc_wake_irqs[idx] = on ? gpc_wake_irqs[idx] | mask :
+ 				  gpc_wake_irqs[idx] & ~mask;
++	raw_spin_unlock_irqrestore(&gpc_imr_lock, flags);
+ 
+ 	/*
+ 	 * Do *not* call into the parent, as the GIC doesn't have any
+@@ -107,10 +115,8 @@
  	void __iomem *reg_imr1 = gpc_base + GPC_IMR1;
  	int i;
  
@@ -65,7 +79,7 @@ leave an interrupt unable to do that. Take a lock.
  }
  
  void imx_gpc_restore_all(void)
-@@ -119,29 +121,29 @@
+@@ -119,29 +125,29 @@
  	int i;
  
  	for (i = 0; i < IMR_NUM; i++)
@@ -108,7 +122,7 @@ leave an interrupt unable to do that. Take a lock.
  }
  
  static void imx_gpc_irq_unmask(struct irq_data *d)
-@@ -254,8 +256,10 @@
+@@ -254,8 +260,10 @@
  	}
  
  	/* Initially mask all interrupts */
@@ -120,7 +134,7 @@ leave an interrupt unable to do that. Take a lock.
  
  	/*
  	 * Clear the OF_POPULATED flag set in of_irq_init so that
-@@ -270,6 +274,7 @@
+@@ -270,6 +278,7 @@
  void __init imx_gpc_check_dt(void)
  {
  	struct device_node *np;
@@ -128,7 +142,7 @@ leave an interrupt unable to do that. Take a lock.
  
  	np = of_find_compatible_node(NULL, NULL, "fsl,imx6q-gpc");
  	if (WARN_ON(!np))
-@@ -280,6 +285,8 @@
+@@ -280,6 +289,8 @@
  
  		/* map GPC, so that at least CPUidle and WARs keep working */
  		gpc_base = of_iomap(np, 0);
