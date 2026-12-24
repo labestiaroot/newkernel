@@ -7,8 +7,9 @@ The driver's functions run unchanged against a model of the GPU, the clocks,
 runtime PM and the job scheduler. Every register access and lock is a point
 where another thread of the model may go on. A register access without clocks,
 which can hang the real machine, fails the test. Nothing here says how the real
-GPU answers, or how much power it takes. Start-up, the reset after a hang and
-system suspend are not covered.
+GPU answers, or how much power it takes. The model takes for granted that the
+registers keep their values while the clocks are off. Start-up, the reset after
+a hang and system suspend are not covered.
 """
 import argparse
 import subprocess
@@ -23,6 +24,11 @@ FUNCTIONS = (
     "static int etnaviv_gpu_clk_enable(",
     "static int etnaviv_gpu_clk_disable(",
     "int etnaviv_gpu_wait_idle(",
+    "static int etnaviv_gpu_ungate(",
+    "static void etnaviv_gpu_gate(",
+    "static void etnaviv_gpu_inner_clocks(",
+    "static void etnaviv_gpu_irq_off(",
+    "static void etnaviv_gpu_irq_on(",
     "void etnaviv_gpu_rest(",
     "static void etnaviv_gpu_end_rest(",
     "static int etnaviv_gpu_wake(",
@@ -32,8 +38,10 @@ FUNCTIONS = (
     "int etnaviv_gpu_debugfs(",
     "static int event_alloc(",
     "static void event_free(",
-    "struct dma_fence *etnaviv_gpu_submit(",
     "void etnaviv_gpu_start_fe(",
+    "static u16 etnaviv_gpu_init_idleloop(",
+    "static void etnaviv_gpu_start_fe_idleloop(",
+    "struct dma_fence *etnaviv_gpu_submit(",
     "static void sync_point_worker(",
     "static irqreturn_t irq_handler(",
     "static void etnaviv_gpu_hw_suspend(",
@@ -44,8 +52,12 @@ FUNCTIONS = (
 )
 # Not in a tree without patches 0122 and 0124.
 OPTIONAL = {"static void etnaviv_gpu_load_fscale(", "void etnaviv_gpu_rest(", "static void etnaviv_gpu_end_rest(",
-            "static int etnaviv_gpu_wake(", "bool etnaviv_gpu_hold(", "void etnaviv_gpu_release("}
-CASES = ("events", "awake", "gating", "wait", "rest", "rest-off", "stuck", "timeout", "threads",
+            "static int etnaviv_gpu_wake(", "bool etnaviv_gpu_hold(", "void etnaviv_gpu_release(",
+            "static int etnaviv_gpu_ungate(", "static void etnaviv_gpu_gate(", "static void etnaviv_gpu_inner_clocks(",
+            "static void etnaviv_gpu_irq_off(", "static void etnaviv_gpu_irq_on(",
+            "static u16 etnaviv_gpu_init_idleloop(", "static void etnaviv_gpu_start_fe_idleloop("}
+CASES = ("events", "awake", "gating", "wait", "rest", "rest-off", "restless", "pick-up", "stuck", "timeout",
+         "threads",
          "threads-alone", "threads-off")
 
 
@@ -80,8 +92,10 @@ def main():
             piece(driver / "etnaviv_gpu.h", "struct etnaviv_event {", "\nint etnaviv_gpu_get_param").replace(
                 "\nint etnaviv_gpu_get_param", "\n"))
         (root / "driver.h").write_text(
+            piece(args.linux.resolve() / "include/linux/iopoll.h", "#define read_poll_timeout_atomic(", "\n})") +
             piece(gpu, "struct dma_debug {", "\n};") +
-            "".join(line + "\n" for line in source.splitlines() if line.startswith("#define ETNAVIV_FSCALE")) +
+            "".join(line + "\n" for line in source.splitlines() if line.startswith("#define ETNAVIV_")
+                    or line.startswith("\t\t\t\t VIVS_HI_CLOCK_CONTROL_CLK2D_DIS)")) +
             "".join(piece(gpu, name) for name in FUNCTIONS if name in source or name not in OPTIONAL) +
             piece(driver / "etnaviv_sched.c", "static enum drm_gpu_sched_stat etnaviv_sched_timedout_job(") +
             piece(driver / "etnaviv_sched.c", "static void etnaviv_sched_free_job("))
@@ -92,10 +106,10 @@ def main():
                         "-I", root, "-I", driver, Path(__file__).resolve().with_suffix(".c"), "-o", "check"],
                        cwd=root, check=True)
         for case in args.case or CASES:
-            if case == "rest" and not rest:
-                print("rest: skipped, this tree does not stop an idle GPU")
+            if case in ("rest", "restless", "pick-up") and not rest:
+                print(f"{case}: skipped, this tree does not stop an idle GPU")
                 continue
-            if subprocess.run(["./check", case, str(args.runs)], cwd=root, timeout=600).returncode:
+            if subprocess.run(["./check", case, str(args.runs)], cwd=root, timeout=120).returncode:
                 failed.append(case)
     if failed:
         raise SystemExit("FAILED: " + ", ".join(failed))
