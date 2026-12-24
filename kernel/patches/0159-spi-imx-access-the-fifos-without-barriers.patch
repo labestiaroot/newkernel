@@ -1,0 +1,84 @@
+Subject: spi: imx: access the FIFOs without barriers
+
+readl() and writel() order a device access against normal memory. On this
+processor, each writel() also drains the buffers of the L2 cache. The driver used
+them for every word in the FIFOs and for every look at the status register.
+
+Accesses to one device stay in order without barriers, and in PIO nothing else
+reads the data from memory. Use the relaxed forms for the FIFOs and the status.
+The register writes that start a transfer or change the interrupts keep theirs.
+
+---
+--- a/drivers/spi/spi-imx.c
++++ b/drivers/spi/spi-imx.c
+@@ -149,10 +149,15 @@
+ 	return d->devtype_data->devtype == IMX53_ECSPI;
+ }
+ 
++/*
++ * The FIFOs are read and written without barriers. Accesses to one device stay
++ * in order, and nothing else reads the data from memory. A barrier would also
++ * drain the L2 cache for each word.
++ */
+ #define MXC_SPI_BUF_RX(type)						\
+ static void spi_imx_buf_rx_##type(struct spi_imx_data *spi_imx)		\
+ {									\
+-	unsigned int val = readl(spi_imx->base + MXC_CSPIRXDATA);	\
++	unsigned int val = readl_relaxed(spi_imx->base + MXC_CSPIRXDATA); \
+ 									\
+ 	if (spi_imx->rx_buf) {						\
+ 		*(type *)spi_imx->rx_buf = val;				\
+@@ -174,7 +179,7 @@
+ 									\
+ 	spi_imx->count -= sizeof(type);					\
+ 									\
+-	writel(val, spi_imx->base + MXC_CSPITXDATA);			\
++	writel_relaxed(val, spi_imx->base + MXC_CSPITXDATA);		\
+ }
+ 
+ MXC_SPI_BUF_RX(u8)
+@@ -307,7 +312,7 @@
+ 
+ static void spi_imx_buf_rx_swap_u32(struct spi_imx_data *spi_imx)
+ {
+-	unsigned int val = readl(spi_imx->base + MXC_CSPIRXDATA);
++	unsigned int val = readl_relaxed(spi_imx->base + MXC_CSPIRXDATA);
+ 
+ 	if (spi_imx->rx_buf) {
+ #ifdef __LITTLE_ENDIAN
+@@ -343,7 +348,7 @@
+ 		return;
+ 	}
+ 
+-	val = readl(spi_imx->base + MXC_CSPIRXDATA);
++	val = readl_relaxed(spi_imx->base + MXC_CSPIRXDATA);
+ 
+ 	while (unaligned--) {
+ 		if (spi_imx->rx_buf) {
+@@ -375,7 +380,7 @@
+ 	else if (bytes_per_word == 2)
+ 		swahw32s(&val);
+ #endif
+-	writel(val, spi_imx->base + MXC_CSPITXDATA);
++	writel_relaxed(val, spi_imx->base + MXC_CSPITXDATA);
+ }
+ 
+ static void spi_imx_buf_tx_swap(struct spi_imx_data *spi_imx)
+@@ -403,7 +408,7 @@
+ 		spi_imx->count--;
+ 	}
+ 
+-	writel(val, spi_imx->base + MXC_CSPITXDATA);
++	writel_relaxed(val, spi_imx->base + MXC_CSPITXDATA);
+ }
+ 
+ static void mx53_ecspi_rx_target(struct spi_imx_data *spi_imx)
+@@ -711,7 +716,7 @@
+ 
+ static int mx51_ecspi_rx_available(struct spi_imx_data *spi_imx)
+ {
+-	return readl(spi_imx->base + MX51_ECSPI_STAT) & MX51_ECSPI_STAT_RR;
++	return readl_relaxed(spi_imx->base + MX51_ECSPI_STAT) & MX51_ECSPI_STAT_RR;
+ }
+ 
+ static void mx51_ecspi_reset(struct spi_imx_data *spi_imx)
