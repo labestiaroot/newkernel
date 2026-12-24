@@ -73,7 +73,7 @@ python3 tools/sp16-dt-driver-check.py --ksrc <linux-6.12.120> --dtb out/imx6q-to
 
 **App maintainers, please check the "out" list against your app.** The userspace set was validated with one app on hardware. The items most likely to matter to an app:
 - `/dev/tty0` (VT);
-- `SECCOMP` and `IO_URING`;
+- `SECCOMP` and `IO_URING`, and `CGROUPS`, which the full image lacks too;
 - `PTP_1588_CLOCK`, for AES67 or PTP work;
 - ext4 or FUSE on external media;
 - `HW_RANDOM`: without it, the time to `crng init done` and to the first SSH login may differ.
