@@ -12,13 +12,11 @@ halves what the display reads for it from memory all the time.
 The blender compares after it has filled up colours of five or six bits.
 It repeats their first bits, as NXP's programs for the vendor kernel do
 for their keys. Do that to the key too, so a user gives the colour it has
-drawn. A key for a picture with alpha or for video is refused. The key of
-the plane behind does nothing.
+drawn.
 
-A key, the alpha and the plane in front are now written before anything
-asks for the registers to be taken over, or a frame that starts in between
-could leave out the wrong colour. So the overlay's position comes last,
-and a colour encoding no longer sets up a plane without video.
+Refuse a key for a picture in front that has alpha or is video. The key of
+the plane behind does nothing. A program may have left one there, so it is
+no reason to refuse the next program's picture.
 
 ---
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
@@ -50,7 +48,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
  
  	return &state->base;
  }
-@@ -329,6 +335,32 @@ static void ipu_plane_destroy_state(struct drm_plane *plane,
+@@ -329,6 +335,32 @@ static void ipu_plane_destroy_state(struct drm_plane *
  	kfree(ipu_state);
  }
  
@@ -83,7 +81,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
  static bool ipu_plane_format_mod_supported(struct drm_plane *plane,
  					   uint32_t format, uint64_t modifier)
  {
-@@ -352,9 +384,33 @@ static const struct drm_plane_funcs ipu_plane_funcs = {
+@@ -352,9 +384,33 @@ static const struct drm_plane_funcs ipu_plane_funcs = 
  	.reset		= ipu_plane_state_reset,
  	.atomic_duplicate_state	= ipu_plane_duplicate_state,
  	.atomic_destroy_state	= ipu_plane_destroy_state,
@@ -117,27 +115,20 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
  static int ipu_plane_atomic_check(struct drm_plane *plane,
  				  struct drm_atomic_state *state)
  {
-@@ -410,6 +466,11 @@ static int ipu_plane_atomic_check(struct drm_plane *plane,
+@@ -410,6 +466,12 @@ static int ipu_plane_atomic_check(struct drm_plane *pl
  	if (drm_rect_height(&new_state->dst) < 2)
  		return -EINVAL;
  
 +	/* A key replaces an alpha, and it is for colours in RGB. */
-+	if (to_ipu_plane_state(new_state)->colorkey & IPU_COLORKEY_ON &&
++	if (new_state->normalized_zpos == 1 &&
++	    to_ipu_plane_state(new_state)->colorkey & IPU_COLORKEY_ON &&
 +	    (fb->format->has_alpha || fb->format->is_yuv))
 +		return -EINVAL;
 +
  	/*
  	 * We support resizing active plane or changing its format by
  	 * forcing CRTC mode change in plane's ->atomic_check callback
-@@ -586,27 +647,26 @@ static void ipu_plane_atomic_update(struct drm_plane *plane,
- 	u32 width, height;
- 	int active;
- 
--	if (ipu_plane->dp_flow == IPU_DP_FLOW_SYNC_FG)
--		ipu_dp_set_window_pos(ipu_plane->dp, dst->x1, dst->y1);
--
- 	switch (ipu_plane->dp_flow) {
- 	case IPU_DP_FLOW_SYNC_BG:
+@@ -594,18 +656,18 @@ static void ipu_plane_atomic_update(struct drm_plane *
  		if (new_state->normalized_zpos == 1) {
  			ipu_dp_set_global_alpha(ipu_plane->dp,
  						!fb->format->has_alpha, 0xff,
@@ -157,27 +148,21 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
 -						false);
 +						ipu_plane_key(new_state), false);
  		}
-+		/* This hands the alpha and the key over together. */
-+		ipu_dp_set_window_pos(ipu_plane->dp, dst->x1, dst->y1);
  		break;
  	}
+@@ -787,6 +849,7 @@ bool ipu_plane_blends_alike(struct drm_plane_state *a,
+ 	return a->color_encoding == b->color_encoding &&
+ 	       a->color_range == b->color_range &&
+ 	       a->normalized_zpos == b->normalized_zpos &&
++	       to_ipu_plane_state(a)->colorkey == to_ipu_plane_state(b)->colorkey &&
+ 	       a->dst.x1 == b->dst.x1 && a->dst.y1 == b->dst.y1;
+ }
  
-@@ -632,8 +692,9 @@ static void ipu_plane_atomic_update(struct drm_plane *plane,
- 
- 	if (!old_state->fb ||
- 	    old_state->fb->format->format != fb->format->format ||
--	    old_state->color_encoding != new_state->color_encoding ||
--	    old_state->color_range != new_state->color_range) {
-+	    (fb->format->is_yuv &&
-+	     (old_state->color_encoding != new_state->color_encoding ||
-+	      old_state->color_range != new_state->color_range))) {
- 		ics = ipu_drm_fourcc_to_colorspace(fb->format->format);
- 		switch (ipu_plane->dp_flow) {
- 		case IPU_DP_FLOW_SYNC_BG:
-@@ -934,6 +995,15 @@ struct ipu_plane *ipu_plane_init(struct drm_device *dev, struct ipu_soc *ipu,
+@@ -946,6 +1009,15 @@ struct ipu_plane *ipu_plane_init(struct drm_device *de
+ 							       0);
  	if (ret)
  		return ERR_PTR(ret);
- 
++
 +	if (dp == IPU_DP_FLOW_SYNC_BG || dp == IPU_DP_FLOW_SYNC_FG) {
 +		ipu_plane->colorkey = drm_property_create_range(dev, 0,
 +				"colorkey", 0, IPU_COLORKEY_ON | 0xffffff);
@@ -186,10 +171,9 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
 +		drm_object_attach_property(&ipu_plane->base.base,
 +					   ipu_plane->colorkey, 0);
 +	}
-+
+ 
  	ret = drm_plane_create_color_properties(&ipu_plane->base,
  			BIT(DRM_COLOR_YCBCR_BT601) |
- 			BIT(DRM_COLOR_YCBCR_BT709),
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h
@@ -205,8 +189,8 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h b/drivers/gpu/drm/imx/ipuv3
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -80,8 +80,9 @@ static inline struct ipu_flow *to_flow(struct ipu_dp *dp)
- 		return container_of(dp, struct ipu_flow, background);
+@@ -115,8 +115,9 @@ static void ipu_dp_update(struct ipu_flow *flow, bool 
+ 		ipu_srm_dp_update(flow->priv->ipu, sync);
  }
  
 +/* A key is the RGB888 colour that the plane in front does not show, or negative. */
@@ -216,7 +200,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  {
  	struct ipu_flow *flow = to_flow(dp);
  	struct ipu_dp_priv *priv = flow->priv;
-@@ -89,19 +90,23 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable,
+@@ -124,18 +125,21 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  
  	mutex_lock(&priv->mutex);
  
@@ -228,12 +212,10 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +	reg = readl(flow->base + DP_GRAPH_WIND_CTRL);
 +	if (enable)
 +		reg = (reg & 0x00FFFFFFL) | ((u32) alpha << 24);
-+	/* An old key stays, because the next frame may still use it. */
 +	if (key >= 0)
 +		reg = (reg & 0xFF000000L) | key;
 +	writel(reg, flow->base + DP_GRAPH_WIND_CTRL);
  
- 	/* In one write, because the next frame may already take it over. */
  	reg = readl(flow->base + DP_COM_CONF);
 -	reg &= ~(DP_COM_CONF_GWSEL | DP_COM_CONF_GWAM);
 +	reg &= ~(DP_COM_CONF_GWSEL | DP_COM_CONF_GWAM | DP_COM_CONF_GWCKE);
@@ -245,8 +227,8 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +		reg |= DP_COM_CONF_GWCKE;
  	writel(reg, flow->base + DP_COM_CONF);
  
- 	ipu_srm_dp_update(priv->ipu, true);
-@@ -373,7 +378,8 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
+ 	ipu_dp_update(flow, true);
+@@ -407,7 +411,8 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
  	if (csc == DP_COM_CONF_CSC_DEF_BOTH || csc == DP_COM_CONF_CSC_DEF_BG)
  		reg |= DP_COM_CONF_CSC_DEF_BG;
  
@@ -259,7 +241,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -337,7 +337,7 @@ int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *ctm, u32 matrix[6]);
+@@ -339,7 +339,7 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix);
  int ipu_dp_set_window_pos(struct ipu_dp *, u16 x_pos, u16 y_pos);
  int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable, u8 alpha,

@@ -81,8 +81,10 @@
 0112-drm-imx-ipuv3-keep-the-colour-encoding-of-each-plane.patch
 0113-gpu-ipu-v3-set-up-every-format-on-offer.patch
 0114-drm-imx-ipuv3-leave-the-alpha-of-an-overlay-alone.patch
-0142-drm-imx-ipuv3-offer-the-panel-s-colour-matrix.patch
-0143-drm-imx-ipuv3-offer-a-colour-key.patch
+0142-drm-imx-ipuv3-hand-over-blender-changes-together.patch
+0143-drm-imx-ipuv3-offer-the-panel-s-colour-matrix.patch
+0148-drm-imx-ipuv3-offer-a-colour-key.patch
+0149-drm-imx-ipuv3-offer-the-panel-s-gamma-curve.patch
 0125-gpu-ipu-v3-drop-old-interrupts-at-switch-on.patch
 0091-clk-imx6q-keep-boot-display-clocks.patch
 0092-drm-imx-ldb-keep-boot-display.patch

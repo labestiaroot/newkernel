@@ -1,0 +1,182 @@
+Subject: drm/imx/ipuv3: offer the panel's gamma curve
+
+The display processor can bend all levels on their way to the panel, after
+the planes are combined and after the matrix. The vendor kernel offers that
+for its framebuffers (MXCFB_SET_GAMMA), this driver doesn't.
+
+Offer it as the GAMMA_LUT property of the CRTC, a table with 256 entries.
+The processor has one curve for the three colours, made of 16 lines. So
+refuse a table that treats the colours differently, or one that falls.
+
+A straight line comes out within one level, powers from 0.7 to 2 within
+two. The lines can't rise by more than twelve levels for one. A power of
+0.45 asks for more at its dark end: its first level is 13 too dark, all
+from the third on are within two.
+
+The lines are the ones of the tables in NXP's manual (IMX6DQRM Rev. 2,
+37.4.9.6), and of NXP's test program for the vendor kernel. Both count what
+goes in from 0 to 383. A sentence in that section makes nine bits of it, up
+to 511, but the 16 lines would end too early for that. A panel has to show
+that this reading is right.
+
+As every property, it stays when the program that has set it ends.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+@@ -241,6 +241,14 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
+ 	if (crtc_state->active && (primary_plane_mask & crtc_state->plane_mask) == 0)
+ 		return -EINVAL;
+ 
++	/* One curve for all three colours */
++	if (crtc_state->gamma_lut &&
++	    (drm_color_lut_size(crtc_state->gamma_lut) != 256 ||
++	     drm_color_lut_check(crtc_state->gamma_lut,
++				 DRM_COLOR_LUT_EQUAL_CHANNELS |
++				 DRM_COLOR_LUT_NON_DECREASING)))
++		return -EINVAL;
++
+ 	if (!crtc_state->ctm)
+ 		return 0;
+ 
+@@ -257,15 +265,20 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
+ 	return 0;
+ }
+ 
+-static void ipu_crtc_set_matrix(struct ipu_crtc *ipu_crtc)
++static void ipu_crtc_set_colours(struct ipu_crtc *ipu_crtc)
+ {
++	struct drm_property_blob *lut = ipu_crtc->base.state->gamma_lut;
+ 	struct drm_property_blob *ctm = ipu_crtc->base.state->ctm;
+-	u32 matrix[6];
++	u32 matrix[6], gamma[12];
+ 
+ 	if (ctm && ipu_dp_ctm_to_matrix(ctm->data, matrix) > 0)
+ 		ipu_dp_set_matrix(ipu_crtc->plane[0]->dp, matrix);
+ 	else
+ 		ipu_dp_set_matrix(ipu_crtc->plane[0]->dp, NULL);
++
++	if (lut)
++		ipu_dp_lut_to_gamma(lut->data, gamma);
++	ipu_dp_set_gamma(ipu_crtc->plane[0]->dp, lut ? gamma : NULL);
+ }
+ 
+ static bool ipu_crtc_blends_alike(struct drm_crtc *crtc,
+@@ -329,7 +342,7 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
+ 
+ 	if (crtc->state->color_mgmt_changed ||
+ 	    drm_atomic_crtc_needs_modeset(crtc->state))
+-		ipu_crtc_set_matrix(ipu_crtc);
++		ipu_crtc_set_colours(ipu_crtc);
+ }
+ 
+ static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -483,7 +496,7 @@ static int ipu_drm_bind(struct device *dev, struct dev
+ 	crtc->port = pdata->of_node;
+ 	drm_crtc_helper_add(crtc, &ipu_helper_funcs);
+ 	if (dp >= 0)
+-		drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
++		drm_crtc_enable_color_mgmt(crtc, 0, true, 256);
+ 
+ 	ret = ipu_get_resources(drm, ipu_crtc, pdata);
+ 	if (ret) {
+diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
+--- a/drivers/gpu/ipu-v3/ipu-dp.c
++++ b/drivers/gpu/ipu-v3/ipu-dp.c
+@@ -21,6 +21,7 @@
+ #define DP_COM_CONF		0x0
+ #define DP_GRAPH_WIND_CTRL	0x0004
+ #define DP_FG_POS		0x0008
++#define DP_GAMMA(i)		(0x0014 + 4 * (i))
+ #define DP_CSC_A_0		0x0044
+ #define DP_CSC_A_1		0x0048
+ #define DP_CSC_A_2		0x004C
+@@ -37,6 +38,7 @@
+ #define DP_COM_CONF_CSC_DEF_FG		(3 << 8)
+ #define DP_COM_CONF_CSC_DEF_BG		(2 << 8)
+ #define DP_COM_CONF_CSC_DEF_BOTH	(1 << 8)
++#define DP_COM_CONF_GAMMA_EN		(1 << 12)
+ 
+ #define IPUV3_NUM_FLOWS		3
+ 
+@@ -351,6 +353,67 @@ EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
+ 	mutex_unlock(&priv->mutex);
+ }
+ EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
++
++/*
++ * A table with a new level for each of 256 as the display processor takes it:
++ * 16 lines, each with a constant of nine bits and a slope of eight in 32nds.
++ * The processor counts the levels in two thirds, from 0 to 383, and within a
++ * line in the last five bits only. Every line starts at the table's level. A
++ * rise of more than twelve levels for one is too steep, and the line ends lower.
++ */
++void ipu_dp_lut_to_gamma(const struct drm_color_lut *lut, u32 gamma[12])
++{
++	static const u16 start[] = {
++		0, 2, 4, 8, 16, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320,
++		352, 383
++	};
++	u32 level[ARRAY_SIZE(start)], constant, slope;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(start); i++) {
++		u32 entry = start[i] * 255 / 383, rest = start[i] * 255 % 383;
++		u32 sum = lut[entry].green * (383 - rest);
++
++		if (rest)
++			sum += lut[entry + 1].green * rest;
++		level[i] = DIV_ROUND_CLOSEST(sum, 383 * 257);
++	}
++
++	memset(gamma, 0, 12 * sizeof(*gamma));
++	for (i = 0; i < 16; i++) {
++		slope = DIV_ROUND_CLOSEST((level[i + 1] - level[i]) * 32,
++					  start[i + 1] - start[i]);
++		slope = min(slope, 255U);
++		constant = level[i] -
++			   DIV_ROUND_CLOSEST(slope * (start[i] & 31), 32);
++		gamma[i / 2] |= (constant & 0x1ff) << (i % 2 * 16);
++		gamma[8 + i / 4] |= slope << (i % 4 * 8);
++	}
++}
++EXPORT_SYMBOL_GPL(ipu_dp_lut_to_gamma);
++
++/* Bend what the panel gets, after the matrix, or leave it as it is with NULL */
++void ipu_dp_set_gamma(struct ipu_dp *dp, const u32 *gamma)
++{
++	struct ipu_flow *flow = to_flow(dp);
++	u32 reg;
++	int i;
++
++	mutex_lock(&flow->priv->mutex);
++
++	for (i = 0; gamma && i < 12; i++)
++		writel(gamma[i], flow->base + DP_GAMMA(i));
++
++	reg = readl(flow->base + DP_COM_CONF) & ~DP_COM_CONF_GAMMA_EN;
++	if (gamma)
++		reg |= DP_COM_CONF_GAMMA_EN;
++	writel(reg, flow->base + DP_COM_CONF);
++
++	ipu_dp_update(flow, true);
++
++	mutex_unlock(&flow->priv->mutex);
++}
++EXPORT_SYMBOL_GPL(ipu_dp_set_gamma);
+ 
+ int ipu_dp_enable(struct ipu_soc *ipu)
+ {
+diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
+--- a/include/video/imx-ipu-v3.h
++++ b/include/video/imx-ipu-v3.h
+@@ -337,6 +337,8 @@ void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *m
+ 		enum ipu_color_space in, enum ipu_color_space out);
+ int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *ctm, u32 matrix[6]);
+ void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix);
++void ipu_dp_lut_to_gamma(const struct drm_color_lut *lut, u32 gamma[12]);
++void ipu_dp_set_gamma(struct ipu_dp *dp, const u32 *gamma);
+ int ipu_dp_set_window_pos(struct ipu_dp *, u16 x_pos, u16 y_pos);
+ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable, u8 alpha,
+ 		s32 key, bool bg_chan);

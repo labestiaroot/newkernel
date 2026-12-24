@@ -16,15 +16,17 @@ A factor has ten bits: steps of 1/256 up to 1.99, or steps of 1/128 up to
 3.99 for a colour that needs more. A matrix with larger factors is
 refused. One that changes nothing leaves the converter off, as before.
 
+As every property, it stays when the program that has set it ends.
+
 The number format follows from the video matrices in this driver, whose
-effect is known. How the result of a matrix looks on a panel is not
-measured yet.
+effect is known, and from NXP's manual. How the result of a matrix looks
+on a panel is not measured yet.
 
 ---
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
-@@ -18,6 +18,7 @@
+@@ -19,6 +19,7 @@
  
  #include <drm/drm_atomic.h>
  #include <drm/drm_atomic_helper.h>
@@ -32,7 +34,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  #include <drm/drm_gem_dma_helper.h>
  #include <drm/drm_managed.h>
  #include <drm/drm_probe_helper.h>
-@@ -231,13 +232,44 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc,
+@@ -232,13 +233,41 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
  	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
  									  crtc);
  	u32 primary_plane_mask = drm_plane_mask(crtc->primary);
@@ -65,35 +67,33 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 +	struct drm_property_blob *ctm = ipu_crtc->base.state->ctm;
 +	u32 matrix[6];
 +
-+	if (!ipu_crtc->plane[0]->dp)
-+		return;
-+
 +	if (ctm && ipu_dp_ctm_to_matrix(ctm->data, matrix) > 0)
 +		ipu_dp_set_matrix(ipu_crtc->plane[0]->dp, matrix);
 +	else
 +		ipu_dp_set_matrix(ipu_crtc->plane[0]->dp, NULL);
 +}
 +
- static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
+ static bool ipu_crtc_blends_alike(struct drm_crtc *crtc,
  				  struct drm_atomic_state *state)
  {
-@@ -248,6 +280,15 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
- 	 */
+@@ -292,8 +321,15 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
  	if (drm_atomic_crtc_needs_modeset(crtc->state))
  		drm_crtc_vblank_on(crtc);
+ 
+-	if (ipu_crtc->plane[0]->dp && !ipu_crtc_blends_alike(crtc, state))
++	if (!ipu_crtc->plane[0]->dp)
++		return;
 +
-+	/*
-+	 * Before the planes: no other change is on its way to the next frame
-+	 * yet, so the panel never gets half of a new matrix. The planes hand it
-+	 * over: every commit has all of them, see ipu_planes_assign_pre().
-+	 */
++	if (crtc->state->color_mgmt_changed || !ipu_crtc_blends_alike(crtc, state))
+ 		ipu_crtc_hold_blender(ipu_crtc);
++
 +	if (crtc->state->color_mgmt_changed ||
 +	    drm_atomic_crtc_needs_modeset(crtc->state))
-+		ipu_crtc_set_matrix(to_ipu_crtc(crtc));
++		ipu_crtc_set_matrix(ipu_crtc);
  }
  
  static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
-@@ -397,6 +438,8 @@ static int ipu_drm_bind(struct device *dev, struct device *master, void *data)
+@@ -446,6 +482,8 @@ static int ipu_drm_bind(struct device *dev, struct dev
  	crtc = &ipu_crtc->base;
  	crtc->port = pdata->of_node;
  	drm_crtc_helper_add(crtc, &ipu_helper_funcs);
@@ -105,16 +105,16 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -57,6 +57,8 @@ struct ipu_flow {
- 	enum ipu_color_space out_cs;
+@@ -58,6 +58,8 @@ struct ipu_flow {
  	void __iomem *base;
  	struct ipu_dp_priv *priv;
+ 	bool held;
 +	bool has_matrix;
 +	u32 matrix[6];
  };
  
  struct ipu_dp_priv {
-@@ -131,11 +133,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -164,11 +166,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  		u32 place)
  {
  	u32 reg;
@@ -133,7 +133,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  		writel(reg, flow->base + DP_COM_CONF);
  		return;
  	}
-@@ -176,24 +185,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -209,24 +218,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  	writel(reg, flow->base + DP_COM_CONF);
  }
  
@@ -159,12 +159,12 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	if (flow->foreground.in_cs == flow->background.in_cs) {
  		/*
  		 * foreground and background are of same colorspace, put
-@@ -221,6 +214,27 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -254,7 +247,28 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  					flow->foreground.in_cs,
  					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
  	}
 +}
-+
+ 
 +int ipu_dp_setup_channel(struct ipu_dp *dp,
 +		enum drm_color_encoding ycbcr_enc,
 +		enum drm_color_range range,
@@ -184,17 +184,18 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +		flow->out_cs = out;
 +
 +	ipu_dp_csc_setup(flow);
++
+ 	ipu_dp_update(flow, true);
  
- 	ipu_srm_dp_update(priv->ipu, true);
- 
-@@ -230,6 +244,76 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+ 	mutex_unlock(&priv->mutex);
+@@ -263,6 +277,77 @@ EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
  }
  EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
  
 +/*
 + * A colour matrix as the converter takes it: three factors of ten bits and a
 + * scale for each of red, green and blue, with nothing added. Returns 1, or 0
-+ * for a matrix that leaves the colours as they are, or -ERANGE for one with a
++ * for a matrix that leaves the colours as they are, or -EINVAL for one with a
 + * factor below -4 or above 3.99.
 + */
 +int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *ctm, u32 matrix[6])
@@ -221,7 +222,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +				break;
 +		}
 +		if (!scale[row])
-+			return -ERANGE;
++			return -EINVAL;
 +	}
 +
 +	matrix[0] = factor[0] | factor[1] << 16;
@@ -240,8 +241,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +/*
 + * Apply a matrix to what the panel gets, or none with NULL. There is only one
 + * converter: while a plane needs it for video, the matrix waits for that plane
-+ * to go. Before the planes are set up it waits for them. It goes to the panel
-+ * with the next change of a plane.
++ * to go. Before the planes are set up it waits for them.
 + */
 +void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix)
 +{
@@ -257,6 +257,8 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +	if (flow->background.in_cs != IPUV3_COLORSPACE_UNKNOWN)
 +		ipu_dp_csc_setup(flow);
 +
++	ipu_dp_update(flow, true);
++
 +	mutex_unlock(&priv->mutex);
 +}
 +EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
@@ -264,21 +266,21 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  int ipu_dp_enable(struct ipu_soc *ipu)
  {
  	struct ipu_dp_priv *priv = ipu->dp_priv;
-@@ -292,6 +376,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
+@@ -324,6 +409,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
+ 
  	reg &= ~DP_COM_CONF_FG_EN;
  	writel(reg, flow->base + DP_COM_CONF);
- 
++
 +	/* A matrix can have waited for this plane's video to go. */
 +	if (flow->has_matrix && csc == DP_COM_CONF_CSC_DEF_FG)
 +		ipu_dp_csc_setup(flow);
-+
- 	writel(0, flow->base + DP_FG_POS);
- 	ipu_srm_dp_update(priv->ipu, sync);
  
+ 	writel(0, flow->base + DP_FG_POS);
+ 	ipu_dp_update(flow, sync);
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -333,6 +333,8 @@ void ipu_dp_disable(struct ipu_soc *ipu);
+@@ -335,6 +335,8 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  int ipu_dp_setup_channel(struct ipu_dp *dp,
  		enum drm_color_encoding ycbcr_enc, enum drm_color_range range,
  		enum ipu_color_space in, enum ipu_color_space out);
