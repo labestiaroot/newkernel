@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Kernel messages no longer go to a text screen that nobody can see. Without a `console=` option the kernel now prints nowhere, and neither does the trimmed `min` config. `dmesg` and ramoops keep every message, and a console named on the command line works as before (patch `0117`).
 - `fsync` and `sync` keep interrupts off for shorter turns when they mark the pages of a large file, 64 pages at a time instead of 4096.
 - Locking a large block of memory (`mlock`, `munlock`) lets audio run in between. It used to keep every other thread off its CPU for up to 512 pages at a time (patch `0131`).
+- After thousands of files have changed, or have only been read on a stick that records access times, the kernel queues them for writing in turns. A `sync` also skips the changed files of another partition in turns. Audio can run in between (patch `0138`).
 - The kernel moves and frees file and program pages in groups of 15 instead of 31, so each group holds up audio for half as long (patch `0119`).
 - Changing the protection of a large block of memory, or moving it to grow, now works on 32 pages at a time instead of 512, so audio waits for a shorter time (patch `0132`).
 - Each CPU no longer keeps a stock of partly used memory blocks for small objects. Emptying it gave back many pages at once and held up audio (`CONFIG_SLUB_CPU_PARTIAL` is off).
