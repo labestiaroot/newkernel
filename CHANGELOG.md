@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Keep the boot picture until the init draws (opt-in, `kernel/patches/0090`-`0092`, `initramfs/`):** with `imx_ipu_v3.boot_display_hold_ms=N` on the command line, the display the previous kernel left running stays on until the init's first frame (or N ms). `sp16-splash --release` and `sp16-app-init.sh` end the hold. Default 0: nothing changes. On an SP-16 (2026-12-20, min config, on the main of that day) there was no black gap and the init's splash was on at 0.68 s instead of 1.85 s; a short colour flash and a backlight jump remained.
 
 ### Changed
+- A thread switch calls the code for the NEON registers directly. It used to walk a list of listeners each time, although only this code looks at a switch (patch `0153`).
 - The full kernel leaves out `io_uring` and probes in programs (`uprobes`), as the trimmed `min` config does. Neither this repository nor DriftOS uses them. The image is about 0.13 MB smaller.
 - The kernel is laid out for the Cortex-A9's cache lines of 32 bytes instead of 64. Small allocations take less memory, and copying a page prefetches every line. The kernel reports a CPU with longer lines when it starts (patch `0147`).
 - A thread that finds its NEON registers still in the CPU no longer traps into the kernel to use them. An audio thread with a CPU to itself did that after every sleep (patch `0148`). `tests/qemu-vfp-switch.py` checks that threads keep their registers.
