@@ -1,8 +1,8 @@
 Subject: spi: go back to four chip selects per device
 
-Every transfer walks all possible chip selects of its device three times. The
-kernel raised their number from 4 to 16 for controllers with many devices. No
-device on the SP-16 or the DJS-1000 has more than one.
+For every message, the SPI core walks all possible chip selects of the device
+several times. The kernel raised their number from 4 to 16 for controllers with
+many devices. No device on the SP-16 or the DJS-1000 has more than one.
 
 Mainline went back to 4 as well (08fda410bae4). There the limit no longer covers
 the controller. Here it does, so a controller can have four chip selects at most.
