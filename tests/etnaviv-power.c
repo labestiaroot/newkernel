@@ -31,18 +31,20 @@ static unsigned int seed_now;
 #define CHECK(x) do { if (!(x)) FAIL("line %d: %s", __LINE__, #x); } while (0)
 
 /* The threads of the model */
-enum { WORKER, KILLER, IRQ, SYNC, PM, THERMAL, DEBUG, GPU, THREADS };
+enum { WORKER, KILLER, IRQ, SYNC, PM, THERMAL, DEBUG, TIMEOUT, GPU, THREADS };
 struct mutex { int owner; };	/* thread + 1 */
 struct completion { int done; };
 struct clk { bool on; };
 struct device { int usage; };
-struct drm_gpu_scheduler { atomic_t credit_count; };
+struct list_head { int x; };
+struct drm_gpu_scheduler { atomic_t credit_count; int job_list_lock; struct list_head pending_list; };
 struct etnaviv_cmdbuf { u32 size, user_size; };
 struct xarray { int x; };
 struct work_struct { int x; };
-struct drm_sched_job { int cleaned; };
+struct drm_sched_job { int cleaned; struct drm_gpu_scheduler *sched; struct list_head list; };
+enum drm_gpu_sched_stat { DRM_GPU_SCHED_STAT_NOMINAL };
 struct seq_file { bool stuck; };
-struct dma_fence { u64 seqno; struct etnaviv_gem_submit *submit; };
+struct dma_fence { u64 seqno; struct etnaviv_gem_submit *submit; bool done; };
 struct workqueue_struct;
 struct thermal_cooling_device { void *devdata; };
 struct drm_device;
@@ -52,6 +54,7 @@ struct etnaviv_gpu;
 
 #define __iomem
 #define BIT(n) (1u << (n))
+#define likely(x) (x)
 #define DECLARE_BITMAP(name, bits) unsigned long name[1]
 #define READ_ONCE(x) (x)
 #define ffs __builtin_ffs
@@ -90,8 +93,8 @@ struct etnaviv_gem_submit {
 	u32 exec_state;
 	unsigned int nr_pmrs;
 	int event, work, refcount;
-	bool put;
-	struct dma_fence fence;
+	bool put, event_given;
+	struct dma_fence finished, *out_fence;
 };
 
 static struct etnaviv_gpu gpu;
@@ -122,18 +125,21 @@ enum { ACTIVE, SUSPENDING, SUSPENDED, RESUMING } status;
 static bool powered, power_fails;
 static int pm_error;
 static u64 last_busy, idle_delay;
-static unsigned int resumes, suspends;
+static unsigned int resumes, suspends, rested;
 
 /* The GPU itself */
 /* A job, or with none a sync point: an event after which the front end stops */
 static struct { struct etnaviv_gem_submit *submit; int event; } ring[64];
 static unsigned int ring_in, ring_out;
 static bool front_end, at_sync_point, end_seen, job_running;
-static bool sync_work, fence_fails, seen_stopped;
+static bool sync_work, fence_fails, clk_fails;
 static void (*while_watched)(struct etnaviv_gpu *);
+static unsigned int resets;
+static bool at_sync_point_seen;
 static u32 scale;
 static u32 intr, busy_tail;
-static u64 cycles, idle_time;
+static bool plain;	/* no performance counters, no module that is busy after its job */
+static u64 cycles, rest_time;
 static unsigned int jobs_done, scales_loaded;
 
 /* The scheduler */
@@ -159,11 +165,10 @@ static u32 fscale(void)
 static void pass(u64 ns)
 {
 	now += ns;
-	if (!clocked())
-		return;
-	cycles += ns * 528 / 1000 * fscale() / 64;
-	if (fscale() == 1)
-		idle_time += ns;
+	if (clocked())
+		cycles += ns * 528 / 1000 * fscale() / 64;
+	else if (powered && status == ACTIVE)
+		rest_time += ns;
 }
 
 /* The GPU does a little of what it is there to do */
@@ -190,8 +195,6 @@ static void gpu_step(void)
 		}
 		if (!gpu.lock.owner && fscale() != 64u >> gpu.freq_scale)
 			FAIL("a job runs at %u/64, not %u/64", fscale(), 64u >> gpu.freq_scale);
-		if (fscale() == 1)
-			FAIL("a job runs at the idle clock");
 		if (!gpu.lock.owner && registers[VIVS_PM_MODULE_CONTROLS / 4] != GATING)
 			FAIL("a job runs with the module clock gating at 0x%x", registers[VIVS_PM_MODULE_CONTROLS / 4]);
 		if (!gpu.lock.owner && (clock & VIVS_HI_CLOCK_CONTROL_FSCALE_CMD_LOAD || (clock & OTHER_BITS) != OTHER_BITS))
@@ -201,13 +204,11 @@ static void gpu_step(void)
 		if (submit->work > 0)
 			return;
 		job_running = false;
-		busy_tail = rnd(8) ? 0 : 1 + rnd(20);
+		busy_tail = plain || rnd(8) ? 0 : 1 + rnd(20);
 		ring_out++;
 		jobs_done++;
 		intr |= BIT(submit->event);
 	} else if (end_seen) {
-		if (fscale() == 1)
-			FAIL("the front end was stopped at the idle clock");
 		front_end = end_seen = false;
 	}
 }
@@ -286,7 +287,7 @@ static u32 readl(void *address)
 		return value;
 	case VIVS_FE_DMA_ADDRESS:
 	case VIVS_FE_DMA_DEBUG_STATE:
-		seen_stopped |= !front_end;
+		at_sync_point_seen |= at_sync_point;
 		/* What another thread could do here if nobody held the lock */
 		if (other && !gpu.lock.owner) {
 			while_watched = NULL;
@@ -374,6 +375,8 @@ static int clk_prepare_enable(struct clk *clk)
 {
 	step();
 	CHECK(powered && !clk->on);
+	if (clk_fails)
+		return -EIO;
 	clk->on = true;
 	return 0;
 }
@@ -448,6 +451,15 @@ static void pm_runtime_put_noidle(struct device *d)
 	d->usage--;
 }
 
+static int pm_runtime_get_if_active(struct device *d)
+{
+	step();
+	if (status != ACTIVE)
+		return 0;
+	d->usage++;
+	return 1;
+}
+
 #define pm_runtime_put_autosuspend(d) pm_runtime_put_noidle(d)
 #define pm_runtime_mark_last_busy(d) ((void)(last_busy = now))
 #define pm_runtime_suspended(d) (status == SUSPENDED)
@@ -457,11 +469,15 @@ static void pm_runtime_put_noidle(struct device *d)
 /* False when the GPU is in use or was until just now */
 static bool try_suspend(void)
 {
+	bool at_rest = false;
 	int ret;
 
 	if (status != ACTIVE || dev.usage || now < last_busy + idle_delay)
 		return false;
 	status = SUSPENDING;
+#if REST
+	at_rest = gpu.resting;
+#endif
 	step();
 	ret = etnaviv_gpu_rpm_suspend(&dev);
 	if (ret) {
@@ -476,6 +492,7 @@ static bool try_suspend(void)
 	step();
 	status = SUSPENDED;
 	suspends++;
+	rested += at_rest;
 	return true;
 }
 
@@ -544,8 +561,35 @@ static void job_done(struct etnaviv_gem_submit *submit)
 
 static void dma_fence_signal_timestamp(struct dma_fence *fence, ktime_t t)
 {
+	step();
+	fence->submit->finished.done = true;
 	job_done(fence->submit);
 	step();
+}
+
+static bool dma_fence_is_signaled(struct dma_fence *fence)
+{
+	bool done = fence->done;
+
+	step();
+	return done;
+}
+
+/* The scheduler's side of a timeout, and what follows if the job is lost */
+static struct etnaviv_gem_submit *late;
+#define list_add(entry, list) ((void)(list), late = NULL)
+#define drm_sched_stop(s, job) step()
+#define drm_sched_increase_karma(job) ((void)(job))
+#define etnaviv_core_dump(submit) ((void)gpu_read((submit)->gpu, VIVS_HI_AXI_STATUS))
+#define drm_sched_resubmit_jobs(s) step()
+#define drm_sched_start(s) (late = NULL)
+
+static void etnaviv_gpu_recover_hang(struct etnaviv_gem_submit *submit)
+{
+	if (submit->finished.done && !front_end)
+		FAIL("a GPU that had done its work was reset");
+	gpu_read(submit->gpu, VIVS_HI_CLOCK_CONTROL);
+	resets++;
 }
 
 static void etnaviv_gpu_start_fe_idleloop(struct etnaviv_gpu *g, struct etnaviv_iommu_context *c)
@@ -564,6 +608,7 @@ static void etnaviv_buffer_queue(struct etnaviv_gpu *g, u32 exec_state, struct e
 
 	lockdep_assert_held(&g->lock);
 	submit->event = event;
+	submit->event_given = true;
 	g->event[event].fence->submit = submit;
 	enqueue(submit, event);
 }
@@ -593,7 +638,10 @@ static void etnaviv_submit_put(struct etnaviv_gem_submit *submit)
 	freed++;
 }
 
-static bool etnaviv_idle_clock;	/* the module parameter */
+static bool etnaviv_idle_stop;	/* the module parameter */
+#if REST
+static int etnaviv_gpu_wake(struct etnaviv_gpu *g);
+#endif
 #include "driver.h"
 
 /* Jobs */
@@ -604,7 +652,9 @@ static struct etnaviv_gem_submit *new_job(int work)
 {
 	struct etnaviv_gem_submit *submit = &submits[nr_submits++ % ARRAY_SIZE(submits)];
 
-	*submit = (struct etnaviv_gem_submit){ .gpu = &gpu, .cmdbuf.size = 64, .work = work, .refcount = 1 };
+	CHECK(submit != late);
+	*submit = (struct etnaviv_gem_submit){ .gpu = &gpu, .cmdbuf.size = 64, .work = work, .refcount = 1,
+					       .out_fence = &submit->finished, .sched_job.sched = &gpu.sched };
 	return submit;
 }
 
@@ -612,7 +662,7 @@ static bool run_job(int work)
 {
 	struct etnaviv_gem_submit *submit = new_job(work);
 
-	submit->nr_pmrs = threaded && !rnd(6);
+	submit->nr_pmrs = threaded && !plain && !rnd(6);
 	gpu.sched.credit_count.counter++;
 	submitted++;
 	if (etnaviv_gpu_submit(submit))
@@ -660,12 +710,14 @@ static void reset(unsigned int seed)
 	gpu.state = ETNA_GPU_STATE_IDENTIFIED;	/* probed, then left to go to sleep */
 	status = SUSPENDED;
 	powered = power_fails = front_end = at_sync_point = end_seen = job_running = threaded = finish = false;
-	sync_work = fence_fails = false;
+	sync_work = fence_fails = clk_fails = false;
+	resets = 0;
+	late = NULL;
 	pm_error = 0;
-	now = last_busy = cycles = idle_time = 0;
+	now = last_busy = cycles = rest_time = 0;
 	idle_delay = 200000;
 	ring_in = ring_out = free_in = free_out = submitted = freed = 0;
-	resumes = suspends = jobs_done = scales_loaded = intr = busy_tail = 0;
+	resumes = suspends = rested = jobs_done = scales_loaded = intr = busy_tail = 0;
 	running = 0;
 }
 
@@ -742,7 +794,7 @@ static void test_gating(void)
 	int i;
 
 	reset(1);
-	etnaviv_idle_clock = false;
+	etnaviv_idle_stop = false;
 	one_job(1000);
 	for (i = 0; i < 7; i++) {
 		CHECK(!etnaviv_gpu_cooling_set_cur_state(&cooling, i));
@@ -757,7 +809,7 @@ static void test_wait(void)
 	unsigned int level;
 
 	reset(1);
-	etnaviv_idle_clock = false;
+	etnaviv_idle_stop = false;
 	one_job(1000);
 	for (level = 0; level <= 6; level++) {
 		u64 ns;
@@ -769,19 +821,21 @@ static void test_wait(void)
 	}
 }
 
-static void test_idle(void)
+static void test_rest(void)
 {
-#if IDLE_CLOCK
+#if REST
 	struct thermal_cooling_device cooling = { &gpu };
-	unsigned int loaded;
+	u64 slept;
 
 	reset(1);
-	etnaviv_idle_clock = true;
+	etnaviv_idle_stop = true;
 	one_job(1000);
-	CHECK(gpu.idle_clock && fscale() == 1);
+	CHECK(gpu.resting && !gpu.awake && powered && !front_end && !dev.usage);
+	CHECK(!clks[0].on && !clks[1].on && !clks[2].on && !clks[3].on);
 	sleep_for(100000);
+	/* The next job runs with neither a reset nor a wake-up of the power. */
 	CHECK(run_job(100000));
-	CHECK(!gpu.idle_clock && fscale() == 64);
+	CHECK(!gpu.resting && gpu.awake && clocked() && front_end && fscale() == 64 && resumes == 1);
 
 	/* Another job is under way: no rest. */
 	CHECK(run_job(1000000));
@@ -789,60 +843,64 @@ static void test_idle(void)
 		sleep_for(1000);
 	busy_tail = 0;
 	CHECK(free_jobs() && !free_jobs());
-	CHECK(!gpu.idle_clock && fscale() == 64);
+	CHECK(!gpu.resting && clocked());
 	while (!interrupt())
 		sleep_for(1000);
 	/* Something is still busy: no rest. */
 	busy_tail = 1000000;
-	CHECK(free_jobs() && !gpu.idle_clock && fscale() == 64);
+	CHECK(free_jobs() && !gpu.resting && clocked());
 
-	/* Scaled down by the cooling device: back to that, not to 64/64. */
+	/* Somebody reads registers: no rest until they are done. */
 	busy_tail = 0;
-	CHECK(!etnaviv_gpu_cooling_set_cur_state(&cooling, 2));
-	CHECK(fscale() == 16);
+	CHECK(etnaviv_gpu_hold(&gpu) && dev.usage == 1);
 	one_job(1000);
-	CHECK(gpu.idle_clock && fscale() == 1);
-	/* A new level does not end the rest. The next job runs at it. */
-	CHECK(!etnaviv_gpu_cooling_set_cur_state(&cooling, 1));
-	CHECK(gpu.idle_clock && fscale() == 1);
+	CHECK(!gpu.resting && clocked());
+	etnaviv_gpu_release(&gpu);
 	one_job(1000);
-	CHECK(gpu.idle_clock && gpu.idle_clock_count == 3);
+	CHECK(gpu.resting && gpu.rest_count == 2);
 
-	/* Off to sleep at the full clock, back at the full clock. */
-	sleep_for(idle_delay);
-	CHECK(try_suspend() && !gpu.idle_clock);
-	/* A last job is cleaned up only now. */
-	etnaviv_sched_free_job(&new_job(1)->sched_job);
-	CHECK(!gpu.idle_clock);
-	CHECK(run_job(1000) && !gpu.idle_clock);
+	/* A new cooling level does not end the rest. The next job runs at it. */
+	CHECK(!etnaviv_gpu_cooling_set_cur_state(&cooling, 2));
+	CHECK(gpu.resting && !clocked());
+	CHECK(run_job(1000) && fscale() == 16);
 	while (!interrupt())
 		sleep_for(1000);
-	while (free_jobs())
-		;
-	CHECK(gpu.idle_clock_ns <= idle_time && gpu.idle_clock_ns > idle_time - 20000);
+	CHECK(free_jobs() && gpu.resting && gpu.rest_count == 3);
 
-	/* A GPU with clocks of its own to scale is left alone. */
-	reset(1);
-	gpu.identity.minor_features2 = chipMinorFeatures2_DYNAMIC_FREQUENCY_SCALING;
-	powered = clks[0].on = clks[1].on = clks[2].on = clks[3].on = gpu.awake = front_end = true;
-	gpu.state = ETNA_GPU_STATE_RUNNING;
-	loaded = scales_loaded;
-	etnaviv_gpu_idle_clock(&gpu);
-	CHECK(!gpu.idle_clock && scales_loaded == loaded);
+	/* A job that cannot start leaves the GPU ready to rest again. */
+	fence_fails = true;
+	CHECK(!run_job(1000) && !gpu.resting && free_jobs());
+	CHECK(gpu.resting && gpu.rest_count == 4 && !dev.usage);
+	fence_fails = false;
+	clk_fails = true;
+	CHECK(!run_job(1000) && gpu.resting && free_jobs());
+	CHECK(gpu.resting && !dev.usage && !gpu.event_bitmap[0]);
+	clk_fails = false;
+
+	/* The power goes during a rest, without a register access. */
+	sleep_for(idle_delay);
+	slept = rest_time;
+	CHECK(try_suspend() && !gpu.resting && !gpu.awake && !powered);
+	CHECK(gpu.rest_ns < slept + 20000 && gpu.rest_ns > slept - 20000);
+	CHECK(!etnaviv_gpu_hold(&gpu) && !dev.usage);
+	/* A last job is cleaned up only now. */
+	etnaviv_sched_free_job(&new_job(1)->sched_job);
+	CHECK(!gpu.resting && !gpu.awake && !dev.usage);
+	CHECK(run_job(1000) && gpu.awake && resumes == 2);
 #else
-	FAIL("no idle clock in this tree");
+	FAIL("this tree does not stop an idle GPU");
 #endif
 }
 
-static void test_idle_off(void)
+static void test_rest_off(void)
 {
 	reset(1);
-	etnaviv_idle_clock = false;
+	etnaviv_idle_stop = false;
 	one_job(1000);
-	CHECK(fscale() == 64);
+	CHECK(clocked() && front_end);
 	sleep_for(100000);
 	one_job(1000);
-	CHECK(fscale() == 64 && !idle_time);
+	CHECK(clocked() && front_end && fscale() == 64 && !rest_time);
 }
 
 static void test_stuck(void)
@@ -850,18 +908,42 @@ static void test_stuck(void)
 	struct seq_file m = { };
 
 	reset(1);
-	etnaviv_idle_clock = true;
+	etnaviv_idle_stop = true;
 	one_job(1000);
 	CHECK(!etnaviv_gpu_debugfs(&gpu, &m));
 	CHECK(!m.stuck && !dev.usage);
-#if IDLE_CLOCK
+	CHECK(run_job(1000000));
+	CHECK(!etnaviv_gpu_debugfs(&gpu, &m));
+	CHECK(!m.stuck && dev.usage == 1);
+#if REST
 	/* The last job is cleaned up while the front end is watched */
+	reset(1);
 	one_job(1000);
-	while_watched = etnaviv_gpu_idle_clock;
+	CHECK(run_job(1000));
+	while_watched = etnaviv_gpu_rest;
 	CHECK(!etnaviv_gpu_debugfs(&gpu, &m));
 	while_watched = NULL;
-	CHECK(!m.stuck && !dev.usage);
+	CHECK(!m.stuck && dev.usage == 1);
 #endif
+}
+
+/* The scheduler gives up on a job that was done after all */
+static void test_timeout(void)
+{
+	struct etnaviv_gem_submit *submit;
+
+	reset(1);
+	etnaviv_idle_stop = true;
+	one_job(1000);
+	submit = &submits[(nr_submits - 1) % ARRAY_SIZE(submits)];
+	late = submit;
+	etnaviv_sched_timedout_job(&submit->sched_job);
+	CHECK(!late && !resets && !dev.usage);
+	sleep_for(idle_delay);
+	CHECK(try_suspend());
+	late = submit;
+	etnaviv_sched_timedout_job(&submit->sched_job);
+	CHECK(!late && !resets && !powered);
 }
 
 /* All at once */
@@ -871,15 +953,17 @@ static void body(int self)
 {
 	struct thermal_cooling_device cooling = { &gpu };
 	struct seq_file m = { };
+	u64 next_job = 0;
+	unsigned int i;
 
 	switch (self) {
 	case WORKER:	/* the ordered workqueue: one job is run or freed at a time */
 		while (submitted < jobs_wanted || freed < nr_submits) {
 			if (rnd(2) && free_jobs())
 				continue;
-			if (submitted < jobs_wanted && gpu.sched.credit_count.counter < 4 && !rnd(3)) {
+			if (submitted < jobs_wanted && now >= next_job && gpu.sched.credit_count.counter < 4 && !rnd(3)) {
 				CHECK(run_job(64 * (1 + rnd(200))));
-				sleep_for(rnd(4) ? rnd(3) * 1000 : rnd(500) * 1000);
+				next_job = now + (rnd(4) ? rnd(3) * 1000 : rnd(500) * 1000);
 			} else {
 				sleep_for(1000);
 			}
@@ -920,10 +1004,21 @@ static void body(int self)
 	case DEBUG:
 		while (submitted < jobs_wanted) {
 			sleep_for(rnd(3000) * 1000);
+			at_sync_point_seen = false;
 			CHECK(!etnaviv_gpu_debugfs(&gpu, &m));
-			if (m.stuck && !seen_stopped)
-				FAIL("debugfs calls a running front end stuck");
-			m.stuck = seen_stopped = false;
+			if (m.stuck && !at_sync_point_seen)
+				FAIL("debugfs calls a front end stuck that is not");
+			m.stuck = false;
+		}
+		break;
+	case TIMEOUT:	/* far too early, so that it meets everything else */
+		while (submitted < jobs_wanted) {
+			sleep_for(rnd(300) * 1000);
+			for (i = 1; i <= nr_submits && i < 8 && !late; i++)
+				if (submits[nr_submits - i].event_given && !submits[nr_submits - i].sched_job.cleaned)
+					late = &submits[nr_submits - i];
+			if (late)
+				etnaviv_sched_timedout_job(&late->sched_job);
 		}
 		break;
 	case GPU:
@@ -958,24 +1053,27 @@ static void start(int thread)
 	wake[thread] = 0;
 }
 
-static void test_threads(unsigned int runs, bool idle)
+/* Plain jobs and nobody else at the registers: the last job before a sleep always leaves the GPU at rest */
+static void test_threads(unsigned int runs, bool idle, bool alone)
 {
-	unsigned int run, sleeps = 0, rests = 0;
+	unsigned int run, sleeps = 0, rests = 0, from_rest = 0;
 	int i;
 
 	for (run = 1; run <= runs; run++) {
 		u64 deadline;
 
 		reset(run);
-		etnaviv_idle_clock = idle;
+		etnaviv_idle_stop = idle;
 		idle_delay = 20000 + rnd(400) * 1000;
 		nr_submits = 0;
 		jobs_wanted = 40;
 		threaded = true;
+		plain = alone;
 		for (i = 0; i < THREADS; i++)
-			start(i);
+			if (!alone || (i != DEBUG && i != TIMEOUT && i != KILLER))
+				start(i);
 		deadline = 1000000000ull;
-		while (alive[WORKER] || alive[KILLER] || alive[THERMAL] || alive[DEBUG] ||
+		while (alive[WORKER] || alive[KILLER] || alive[THERMAL] || alive[DEBUG] || alive[TIMEOUT] ||
 		       status != SUSPENDED || dev.usage) {
 			if (now > deadline)
 				FAIL("still %u of %u jobs after a second, power state %d", jobs_done, jobs_wanted, status);
@@ -992,16 +1090,18 @@ static void test_threads(unsigned int runs, bool idle)
 			}
 		CHECK(jobs_done == jobs_wanted && freed == nr_submits && !gpu.event_bitmap[0]);
 		CHECK(gpu.event_free.done == ETNA_NR_EVENTS && !gpu.sched.credit_count.counter);
-		CHECK(idle || !idle_time);
+		CHECK(idle || !rest_time);
 		sleeps += suspends;
-#if IDLE_CLOCK
-		CHECK(!gpu.awake && !gpu.idle_clock);
-		rests += gpu.idle_clock_count;
+		from_rest += rested;
+#if REST
+		CHECK(!gpu.awake && !gpu.resting && !gpu.holds);
+		rests += gpu.rest_count;
 #endif
 	}
 	printf("%s: %u schedules, %u jobs, %u sleeps, %u rests\n", test_case, runs, runs * jobs_wanted, sleeps, rests);
 	CHECK(sleeps > runs);
 	CHECK(!idle || rests > runs * 5);
+	CHECK(!alone || from_rest == sleeps);
 }
 
 int main(int argc, char **argv)
@@ -1017,16 +1117,20 @@ int main(int argc, char **argv)
 		test_gating();
 	else if (!strcmp(test_case, "wait"))
 		test_wait();
-	else if (!strcmp(test_case, "idle"))
-		test_idle();
-	else if (!strcmp(test_case, "idle-off"))
-		test_idle_off();
+	else if (!strcmp(test_case, "rest"))
+		test_rest();
+	else if (!strcmp(test_case, "rest-off"))
+		test_rest_off();
 	else if (!strcmp(test_case, "stuck"))
 		test_stuck();
+	else if (!strcmp(test_case, "timeout"))
+		test_timeout();
 	else if (!strcmp(test_case, "threads"))
-		test_threads(runs, IDLE_CLOCK);
+		test_threads(runs, REST, false);
+	else if (!strcmp(test_case, "threads-alone"))
+		test_threads(runs, REST, REST);
 	else if (!strcmp(test_case, "threads-off"))
-		test_threads(runs, false);
+		test_threads(runs, false, false);
 	else
 		return 2;
 	printf("%s: ok\n", test_case);
