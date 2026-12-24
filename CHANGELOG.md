@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Keep the boot picture until the init draws (opt-in, `kernel/patches/0090`-`0092`, `initramfs/`):** with `imx_ipu_v3.boot_display_hold_ms=N` on the command line, the display the previous kernel left running stays on until the init's first frame (or N ms). `sp16-splash --release` and `sp16-app-init.sh` end the hold. Default 0: nothing changes. On an SP-16 (2026-12-20, min config, on the main of that day) there was no black gap and the init's splash was on at 0.68 s instead of 1.85 s; a short colour flash and a backlight jump remained.
 
 ### Changed
+- The start option `scu_spec_linefill=1` lets the CPU ask the L2 cache for data before the check of the other CPUs ends (patch `0146`). Off by default.
 - An app that hands memory back with `madvise(MADV_FREE)` no longer holds up audio while the kernel marks the pages (patch `0139`).
 - Unmapping a shared file with many changed pages works 64 pages at a time. Audio can run in between (patch `0140`).
 - PID 1 and the tools of the start image are one program with several names, instead of seven that each carried their own C library. The start image takes 2.9 MB less memory, and the kernel image is 1.6 MB smaller.

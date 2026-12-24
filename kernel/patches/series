@@ -135,3 +135,4 @@
 0132-mm-change-and-move-32-pages-at-a-time.patch
 0139-mm-madvise-let-other-threads-run-while-freeing.patch
 0140-mm-unmap-changed-shared-pages-in-turns.patch
+0146-arm-smp-scu-option-for-early-l2-reads.patch
