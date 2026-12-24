@@ -4,10 +4,11 @@ With threadirqs, the interrupt of an audio period only woke a FIFO 50 thread,
 which served the five streams and woke the audio thread. Until now
 imx_sdma.ssi_direct_irq=1 could ask for serving them in the interrupt itself.
 
-Counted with the five streams and everyday work on the same processor, the thread
-started about 4,200 instructions after the interrupt on average, and one time in
-a hundred after 9,000 to 11,000. In the interrupt it is about 870 and 4,000. The
-handler ran with interrupts disabled in both cases, so nothing else waits longer.
+Counted in QEMU with the five streams and everyday work on the same processor,
+the thread started 2,732 instructions after the interrupt on average, and one
+time in a hundred after more than 4,000. In the interrupt it is 489, and 99 %
+stay below 1,000. The handler runs with interrupts disabled in both cases, but
+now it also interrupts threads above FIFO 50.
 
 Make it the default. imx_sdma.ssi_direct_irq=0 brings the thread back.
 

@@ -20,32 +20,46 @@ instead, which also helps against threads below it but keeps the extra step.
 
 **This is the default since patch `0157`. It has not run on a unit.**
 
+**What changes for other threads.** The interrupt thread had priority FIFO 50, so
+a thread above that on the same processor could hold it up. Now the handler
+interrupts such a thread too, for about 5,000 instructions per period. Softirqs
+that are pending at that moment ran in the interrupt thread. Now they run in
+`ksoftirqd`, at normal priority.
+
 ## Counted in QEMU
 
 QEMU has no sound DMA. A test-only timer finished the periods of the five
 streams, so that the real driver, ASoC and ALSA served them. An audio program
-like DriftOS ran on CPU 3. Everyday work (plugging in a USB stick, reading and
-writing it, starting programs, filling memory, network) was bound to CPU 0,
-which takes the interrupt. Three runs each, about 6,000 interrupts per run.
+like DriftOS ran on CPU 3. Everyday work (reading and writing a USB stick,
+starting programs, filling memory, network) was bound to CPU 0, which takes the
+interrupt. The kernel also had patches `0154` to `0156`. About 30 runs each,
+each with a slightly different period.
 
 | Instructions CPU 0 runs between the interrupt and the handler | thread | interrupt |
 |---|---|---|
-| Mean | 4,124 to 4,280 | 855 to 884 |
-| 99 % of the interrupts stay below | 9,000 to 11,000 | 4,000 |
-| Interrupts with more than 5,000 | 1,533 to 1,860 | 5 to 8 |
+| Interrupts | 197,919 | 205,262 |
+| Mean | 2,732 | 489 |
+| 99 % stay below | 5,000 | 1,000 |
+| 99 % stay below, only while the everyday work runs | 7,000 | 3,000 |
+| More than 5,000 | 981 | 14 |
+| Longest, without reads of `/proc/zoneinfo` | 10,683 | 5,918 |
 
-The handler's whole work on CPU 0, without other work beside it:
+Reading `/proc/zoneinfo`, a diagnostic file, disables interrupts for up to about
+63,000 instructions. Do not read it while audio plays.
 
-| Per period, typical | thread | interrupt |
+The handler's whole work on CPU 0, without other work beside it, three runs:
+
+| Per period, median | thread | interrupt |
 |---|---|---|
-| Instructions | 13,493 | 5,079 |
-| Kernel code touched, lines of 32 bytes | 1,064 | 393 |
-| Kernel data touched, lines of 32 bytes | 469 | 283 |
+| Instructions | 12,429 to 13,732 | 5,079 |
+| Kernel code touched, lines of 32 bytes | 999 to 1,082 | 393 |
+| Kernel data touched, lines of 32 bytes | 441 to 477 | 278 |
 
 The difference is larger than the thread itself. Waking it ends the idle state,
-so the clock tick runs again: in 86 % of the periods with the thread, in 8 %
-without it. All five streams finished their period in one interrupt here. On a
-unit they may not, and then each interrupt saves a thread wake-up.
+so the clock tick runs again: the tick or other deferred work ran in 89 % of the
+periods with the thread, in 1 to 3 % without it. All five streams finished their
+period in one interrupt here. On a unit they may not, and then each interrupt
+saves a thread wake-up.
 
 ## Two boots of the same image
 
@@ -70,5 +84,6 @@ unit they may not, and then each interrupt saves a thread wake-up.
 
 The time with interrupts disabled should stay the same, because the same
 handler runs in both cases. Check it with `timerlat` on the CPU that takes the
-interrupt. Go back to the thread if the worst case, pad scanning or MIDI is
-worse without it.
+interrupt. Compare the panel reader as well, because the handler now interrupts
+it. Go back to the thread if the worst case, pad scanning or MIDI is worse
+without it.
