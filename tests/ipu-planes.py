@@ -7,9 +7,9 @@ The driver's functions, the DRM layer's frame counter and Linux's handling of a
 level interrupt run unchanged against a model of the display controller: its
 picture channels, its overlay blender and its end-of-frame interrupt. The parts
 of the interrupt core around that are short stand-ins. After every frame the
-model checks the addresses, sizes, pixel layouts, colour conversion and
-blending that the driver has set up, and that the app hears of its picture
-neither early nor late. Nothing here says how the real controller answers.
+model checks the addresses, sizes, pixel layouts, colour conversion, colour
+matrix, colour key and blending that the driver has set up, and that the app
+hears of its picture neither early nor late. Nothing here says how the real controller answers.
 Not covered: bursts and FIFO sizes, panel and clock set-up, the tiling units of
 newer chips, work on two processors at once, a frame that ends while the
 interrupt is being handled, and system suspend.
@@ -54,9 +54,11 @@ VBLANK = (
 )
 PLANE = (
     "struct ipu_plane_state {",
-    "static inline struct ipu_plane_state *\nto_ipu_plane_state(",
+    "static struct drm_plane_state *\nipu_plane_duplicate_state(",
+    "static int ipu_plane_atomic_set_property(",
+    "static int ipu_plane_atomic_get_property(",
+    "static s32 ipu_plane_key(",
     "static unsigned int ipu_src_rect_width(",
-    "static inline struct ipu_plane *to_ipu_plane(",
     "static const uint32_t ipu_plane_all_formats[] = {",
     "static const uint32_t ipu_plane_rgb_formats[] = {",
     "static inline unsigned long\ndrm_plane_state_to_eba(",
@@ -83,6 +85,7 @@ CRTC = (
     "static void ipu_disable_vblank(",
     "static irqreturn_t ipu_irq_handler(",
     "static int ipu_crtc_atomic_check(",
+    "static void ipu_crtc_set_matrix(",
     "static void ipu_crtc_atomic_begin(",
     "static void ipu_crtc_atomic_flush(",
 )
@@ -96,7 +99,8 @@ CHIP = (
     "void irq_enable(",
     "void handle_level_irq(",
 )
-CASES = ("flips", "ask", "restart", "rest", "alpha", "blend", "colour", "formats", "random")
+CASES = ("flips", "ask", "restart", "rest", "alpha", "blend", "colour", "formats", "matrix", "tint",
+         "key", "random")
 
 
 def piece(path, first, last=None):
@@ -158,7 +162,11 @@ def main():
                     ("static void ipu_irq_handle(", "static void ipu_irq_enable(", "static int ipu_irq_init(")
                     if name in common.read_text()))
         (root / "driver.h").write_text(
-            "".join(piece(driver / "ipuv3-plane.c", name) for name in PLANE) +
+            piece(driver / "ipuv3-plane.c", "#define IPU_COLORKEY_ON", "\n") +
+            piece(driver / "ipuv3-plane.c", PLANE[0]) +
+            piece(driver / "ipuv3-plane.c", "static inline struct ipu_plane_state *\nto_ipu_plane_state(") +
+            piece(driver / "ipuv3-plane.c", "static inline struct ipu_plane *to_ipu_plane(") +
+            "".join(piece(driver / "ipuv3-plane.c", name) for name in PLANE[1:]) +
             "".join(piece(driver / "ipuv3-crtc.c", name) for name in CRTC) +
             piece(driver / "imx-drm-core.c", "static void imx_drm_atomic_commit_tail("))
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",

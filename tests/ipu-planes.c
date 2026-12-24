@@ -15,6 +15,9 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef int32_t s32;
 typedef int64_t ktime_t;
 typedef int irqreturn_t;
 typedef int wait_queue_head_t;
@@ -36,6 +39,7 @@ static unsigned int seed_now;
 #define EXPORT_SYMBOL_GPL(x) struct exported_##x
 #define fallthrough __attribute__((fallthrough))
 #define BIT(n) (1u << (n))
+#define BIT_ULL(n) (1ull << (n))
 #define ALIGN(x, a) (((x) + (a) - 1) / (a) * (a))
 #define round_up ALIGN
 #define IS_ALIGNED(x, a) ((x) % (a) == 0)
@@ -167,9 +171,12 @@ struct drm_framebuffer {
 	struct drm_gem_dma_object obj[3];
 };
 #define drm_fb_dma_get_gem_obj(fb, plane) (&(fb)->obj[plane])
+struct drm_property { int unused; };
+struct drm_property_blob { void *data; };
 struct drm_crtc_state {
 	struct drm_crtc *crtc;
-	bool enable, active, mode_changed, active_changed, connectors_changed;
+	bool enable, active, mode_changed, active_changed, connectors_changed, color_mgmt_changed;
+	struct drm_property_blob *ctm;
 	u32 plane_mask;
 	struct drm_pending_vblank_event *event;
 };
@@ -223,6 +230,10 @@ static struct drm_crtc *the_crtc;
 	if (((plane) = (s)->planes[i].ptr, (o) = (s)->planes[i].old_state, (plane)))
 #define drm_atomic_crtc_state_for_each_plane(plane, state) \
 	for (int p_ = 0; p_ < 2; p_++) if ((state)->plane_mask & BIT(p_) && ((plane) = &planes[p_].base))
+#define drm_atomic_crtc_state_for_each_plane_state(plane, plane_state, state) \
+	for (int p_ = 0; p_ < 2; p_++) if ((state)->plane_mask & BIT(p_) && ((plane) = &planes[p_].base, \
+		(plane_state) = new_plane_states[p_]))
+static const struct drm_plane_state *new_plane_states[2];
 static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s)
 {
 	return s->mode_changed || s->active_changed || s->connectors_changed;
@@ -493,6 +504,8 @@ static int set_format(struct ipuv3_channel *ch, u32 format)
 	return ret;
 }
 #define ipu_cpmem_set_fmt set_format
+static void *kmalloc(size_t size, int flags);
+#define __drm_atomic_helper_plane_duplicate_state(plane, copy) (*(copy) = *(plane)->state)
 #include "driver.h"
 
 static struct drm_vblank_crtc vblank;
@@ -506,7 +519,12 @@ static const struct drm_crtc_funcs funcs = {
 static struct ipu_crtc crtc = { .dev = &dev, .base = { .dev = &drm, .primary = &planes[0].base, .funcs = &funcs },
 				.plane = { &planes[0], &planes[1] } };
 static struct ipuv3_channel channels[4] = { { 23 }, { 27 }, { 51 }, { 31 } };
-static struct ipu_plane_state plane_states[2][2];
+static struct ipu_plane_state plane_states[2][2], *next_state;
+static void *kmalloc(size_t size, int flags)
+{
+	CHECK(size == sizeof(*next_state));
+	return memset(next_state, 0xa5, size);	/* whatever was there */
+}
 static struct drm_crtc_state crtc_states[2];
 static struct drm_framebuffer pictures[2][2];
 static unsigned int commits, next_address;
@@ -677,12 +695,60 @@ static void check_matrix(enum drm_color_encoding encoding)
 	}
 }
 
-/* The blender takes its alpha from the picture in front, or a fixed one */
-static const char *check_blend(const struct drm_format_info *front, bool below)
+/* The matrix that a user has set, and whether it changes anything */
+struct tint { bool on; struct drm_color_ctm ctm; };
+static double factor_of(const struct tint *tint, int i)
+{
+	double size = (tint->ctm.matrix[i] & ~BIT_ULL(63)) / 4294967296.0;
+
+	return tint->ctm.matrix[i] >> 63 ? -size : size;
+}
+
+/* Three factors to a colour with a common scale: 64ths, 128ths or 256ths; and nothing added */
+static bool matrix_fits(const u32 *registers, const struct tint *tint)
+{
+	static const struct { u8 word, shift; } factors[9] = {
+		{ 0, 0 }, { 0, 16 }, { 1, 0 }, { 1, 16 }, { 2, 0 }, { 2, 16 }, { 3, 0 }, { 3, 16 }, { 4, 0 } };
+	static const struct { u8 word, shift; } sums[3] = { { 4, 16 }, { 5, 0 }, { 5, 16 } };
+
+	for (int i = 0; i < 9; i++) {
+		u32 sum = registers[sums[i / 3].word] >> sums[i / 3].shift;
+		int value = registers[factors[i].word] >> factors[i].shift & 0x3ff;
+		int scale = sum >> 14 & 3, one = 64 << scale;
+		double off = (value >= 512 ? value - 1024 : value) - factor_of(tint, i) * one;
+
+		if (sum & 0x3fff || scale < 1 || scale > 2 || off < -0.5 || off > 0.5)
+			return false;
+	}
+	return !(registers[4] & 0xfc00) && !((registers[0] | registers[1] | registers[2] | registers[3]) & 0xfc00fc00);
+}
+
+/* A colour as the display unpacks it from a picture with fewer bits: the bits start again from the first */
+static u32 unpacked(u32 rgb, const struct drm_format_info *format)
+{
+	int bits[3] = { 8, 8, 8 };	/* blue, green, red */
+	u32 out = 0;
+
+	if (format->cpp[0] == 2) {
+		bits[0] = bits[2] = 5;
+		bits[1] = format->format == DRM_FORMAT_RGB565 || format->format == DRM_FORMAT_BGR565 ? 6 : 5;
+	}
+	for (int i = 0; i < 24; i++)
+		if (rgb >> (i / 8 * 8 + 7 - i % 8 % bits[i / 8]) & 1)
+			out |= 1u << (i / 8 * 8 + 7 - i % 8);
+	return out;
+}
+
+/* The blender takes its alpha from the picture in front, or a fixed one; one colour of it can be left out */
+static const char *check_blend(const struct drm_format_info *front, bool below, u32 wanted_key)
 {
 	u32 conf = dp_registers[DP_COM_CONF / 4], alpha = dp_registers[DP_GRAPH_WIND_CTRL / 4] >> 24;
 	bool overlay_leads = conf & DP_COM_CONF_GWSEL, fixed = conf & DP_COM_CONF_GWAM;
 
+	if (!(conf & DP_COM_CONF_GWCKE) != !(wanted_key >> 24))
+		return wanted_key >> 24 ? "the key is off" : "a key is on that nobody asked for";
+	if (wanted_key >> 24 && (dp_registers[DP_GRAPH_WIND_CTRL / 4] & 0xffffff) != unpacked(wanted_key, front))
+		return "the key is another colour";
 	if (front->has_alpha)
 		return fixed || overlay_leads == below ? "the picture in front is opaque" : NULL;
 	return !fixed || alpha != (overlay_leads == below ? 0 : 255) ? "the picture in front lets the other through" : NULL;
@@ -692,18 +758,36 @@ static const char *check_blend(const struct drm_format_info *front, bool below)
  * The blender's registers go to the panel at the start of the next frame, and
  * that can be within a commit. It then has to show the old or the new order.
  */
-static struct { const struct drm_format_info *front; bool below; } order[2];
-static bool in_commit;
+static struct { const struct drm_format_info *front; bool below; u32 key; const struct tint *tint; } order[2];
+static bool in_commit, video_below;
+
+/* Without video, the converter is off or has a whole matrix, for all that is on the panel */
+static bool tint_fits(const struct tint *tint)
+{
+	u32 conf = dp_registers[DP_COM_CONF / 4], place = conf & DP_COM_CONF_CSC_DEF_MASK;
+
+	if (!tint->on)
+		return !place || (place == DP_COM_CONF_CSC_DEF_FG && !(conf & DP_COM_CONF_FG_EN));
+	return (place == DP_COM_CONF_CSC_DEF_BOTH || (place == DP_COM_CONF_CSC_DEF_BG && !(conf & DP_COM_CONF_FG_EN))) &&
+	       matrix_fits(&dp_registers[DP_CSC_A_0 / 4], tint);
+}
+
 static void check_within_commit(void)
 {
 	const char *fault = NULL;
+	bool overlay = dp_registers[DP_COM_CONF / 4] & DP_COM_CONF_FG_EN;
 
-	if (!in_commit || !screen || !dp_asked || !(dp_registers[DP_COM_CONF / 4] & DP_COM_CONF_FG_EN))
+	if (!in_commit || !screen || !dp_asked)
+		return;
+	if (!video_below && !(overlay && planes[1].dp->in_cs == IPUV3_COLORSPACE_YUV) &&
+	    !tint_fits(order[0].tint) && !tint_fits(order[1].tint))
+		FAIL("if a frame starts within the commit, its colours are neither the old nor the new ones");
+	if (!overlay)
 		return;
 	for (int k = 0; k < 2; k++) {
 		if (!order[k].front)
 			continue;
-		fault = check_blend(order[k].front, order[k].below);
+		fault = check_blend(order[k].front, order[k].below, order[k].key);
 		if (!fault)
 			return;
 	}
@@ -716,6 +800,9 @@ static void ipu_srm_dp_update(struct ipu_soc *i, bool sync)
 	dp_asked = true;
 	check_within_commit();
 }
+
+static struct tint tints[2], tint;	/* of the last commits, and for the next one */
+static u32 keys[2];			/* for the next commit */
 
 /* What the panel gets from now on, against what the last commit asked for */
 static void look(void)
@@ -755,13 +842,18 @@ static void look(void)
 	if (overlay->fb)
 		CHECK(dp_registers[DP_FG_POS / 4] == (overlay->dst.x1 << 16 | overlay->dst.y1));
 	/* There is one converter. Two videos share it, with the encoding of the primary plane. */
-	CHECK(place == (video[0] && video[1] ? DP_COM_CONF_CSC_DEF_BOTH : video[0] ? DP_COM_CONF_CSC_DEF_BG :
-			video[1] ? DP_COM_CONF_CSC_DEF_FG : 0));
-	if (place)
+	if (video[0] || video[1]) {
+		CHECK(place == (video[0] && video[1] ? DP_COM_CONF_CSC_DEF_BOTH : video[0] ? DP_COM_CONF_CSC_DEF_BG :
+				DP_COM_CONF_CSC_DEF_FG));
 		check_matrix(video[0] ? base->color_encoding : overlay->color_encoding);
+	} else if (!tint_fits(&tints[commits & 1])) {
+		FAIL("the panel's colours are not the ones of the matrix");
+	}
 	/* Without an overlay nothing is blended */
+	CHECK(overlay->fb || !(conf & DP_COM_CONF_GWCKE));
 	fault = !overlay->fb ? NULL :
-		check_blend(base->normalized_zpos ? base->fb->format : overlay->fb->format, base->normalized_zpos);
+		check_blend(base->normalized_zpos ? base->fb->format : overlay->fb->format, base->normalized_zpos,
+			    plane_states[!base->normalized_zpos][commits & 1].colorkey);
 	if (fault)
 		FAIL("%s", fault);
 }
@@ -885,10 +977,32 @@ static bool mode_change, connector_change;
 static bool under;	/* the next commit puts the overlay under the primary plane */
 static int from_x, from_y, to_x, to_y;	/* the part of the next picture, and the overlay's place */
 
-/* One commit, as drm_atomic_commit() with the driver's own checks and tail */
-static void commit(bool active, u32 primary, u32 overlay)
+/* Ten bits hold up to 3.99 and down to -4 */
+static bool in_range(const struct tint *t)
 {
+	for (int i = 0; i < 9; i++)
+		if (factor_of(t, i) >= 511.5 / 128 || factor_of(t, i) <= -512.5 / 128)
+			return false;
+	return true;
+}
+
+static bool tints_nothing(const struct tint *t)
+{
+	for (int i = 0; i < 9; i++) {
+		double steps = factor_of(t, i) * 256;
+
+		if (i % 4 ? steps >= 0.5 || steps <= -0.5 : steps >= 256.5 || steps < 255.5)
+			return false;
+	}
+	return true;
+}
+
+/* One commit, as drm_atomic_commit() with the driver's own checks and tail; false if they refuse it */
+static bool commit(bool active, u32 primary, u32 overlay)
+{
+	static struct drm_property_blob blobs[2];
 	struct drm_atomic_state state = { .dev = &drm };
+	bool wrong = false, refused = false;
 	struct drm_crtc_state *old = crtc.base.state, *new = &crtc_states[++commits & 1];
 	u32 wanted[2] = { primary, overlay };
 	bool all = false, both;
@@ -897,12 +1011,24 @@ static void commit(bool active, u32 primary, u32 overlay)
 	new->mode_changed = mode_change || !old->enable;
 	new->connectors_changed = connector_change;
 	new->active_changed = old->active != active;
+	tints[commits & 1] = tint;
+	blobs[commits & 1].data = &tints[commits & 1].ctm;
+	new->ctm = tint.on ? &blobs[commits & 1] : NULL;
+	new->color_mgmt_changed = tint.on != tints[!(commits & 1)].on ||
+				  memcmp(&tint.ctm, &tints[!(commits & 1)].ctm, sizeof(tint.ctm));
 	state.old_crtc_state = old;
 	state.new_crtc_state = new;
 	for (int i = 0; i < 2; i++) {
-		struct drm_plane_state *from = planes[i].base.state, *to = &plane_states[i][commits & 1].base;
+		struct drm_plane_state *from = planes[i].base.state, *to;
+		uint64_t key;
 
-		*to = *from;
+		next_state = &plane_states[i][commits & 1];
+		to = ipu_plane_duplicate_state(&planes[i].base);
+		next_state->use_pre = false;	/* see ipu_planes_assign_pre() */
+		CHECK(!ipu_plane_atomic_get_property(&planes[i].base, to, planes[i].colorkey, &key));
+		CHECK(key == to_ipu_plane_state(from)->colorkey);
+		if (keys[i] != key)
+			CHECK(!ipu_plane_atomic_set_property(&planes[i].base, to, planes[i].colorkey, keys[i]));
 		if (wanted[i] == OFF) {
 			to->crtc = NULL;
 			to->fb = NULL;
@@ -921,8 +1047,12 @@ static void commit(bool active, u32 primary, u32 overlay)
 			}
 			to->color_encoding = encoding[i];
 		}
-		if (to->fb)
+		if (to->fb) {
 			new->plane_mask |= BIT(i);
+			wrong |= keys[i] >> 24 && (to->fb->format->has_alpha || to->fb->format->is_yuv);
+			wrong |= tint.on && !tints_nothing(&tint) && to->fb->format->is_yuv;
+		}
+		new_plane_states[i] = to;
 		state.planes[i].old_state = from;
 		state.planes[i].new_state = to;
 	}
@@ -933,11 +1063,23 @@ static void commit(bool active, u32 primary, u32 overlay)
 		to->normalized_zpos = new->plane_mask == 3 ? i ^ under : 0;
 		both |= to->normalized_zpos != state.planes[i].old_state->normalized_zpos;
 	}
+	wrong |= tint.on && !in_range(&tint);
 	for (int i = 0; i < 2; i++) {
-		CHECK(!ipu_plane_atomic_check(&planes[i].base, &state));
+		refused |= ipu_plane_atomic_check(&planes[i].base, &state);
 		all |= drm_atomic_crtc_needs_modeset(new);
 	}
-	CHECK(!ipu_crtc_atomic_check(&crtc.base, &state));
+	refused |= ipu_crtc_atomic_check(&crtc.base, &state) != 0;
+	if (refused != wrong)
+		FAIL("a commit is %s", refused ? "refused for no reason" : "accepted that can't be shown");
+	if (refused) {	/* and all stays as it was */
+		tint = tints[!(commits & 1)];
+		for (int i = 0; i < 2; i++)
+			keys[i] = to_ipu_plane_state(planes[i].base.state)->colorkey;
+		mode_change = connector_change = false;
+		commits--;
+		return false;
+	}
+	tints[commits & 1].on &= !tints_nothing(&tint);
 	for (int i = 0; i < 2; i++) {
 		/* the driver adds every plane that was shown: see ipu_planes_assign_pre() */
 		if (all || both || wanted[i] != SAME || old->plane_mask & BIT(i))
@@ -956,7 +1098,10 @@ static void commit(bool active, u32 primary, u32 overlay)
 
 		order[k].below = base->normalized_zpos;
 		order[k].front = !over->fb ? NULL : order[k].below ? base->fb->format : over->fb->format;
+		order[k].key = to_ipu_plane_state(order[k].below ? base : over)->colorkey;
+		order[k].tint = &tints[(commits & 1) ^ !k];
 	}
+	video_below = state.planes[0].new_state->fb && state.planes[0].new_state->fb->format->is_yuv;
 	in_commit = !all;
 	imx_drm_atomic_commit_tail(&state);
 	in_commit = false;
@@ -965,13 +1110,18 @@ static void commit(bool active, u32 primary, u32 overlay)
 	CHECK(vblank.refcount.counter == waiting + vblank.inmodeset);
 	if (active)
 		CHECK(flip.event.vbl.sequence == vblank.count.counter);
+	return true;
 }
 
+static struct drm_property colorkeys[2];
 static void start(void)
 {
 	memset(dp_registers, 0, sizeof(dp_registers));
 	memset(plane_states, 0, sizeof(plane_states));
 	memset(crtc_states, 0, sizeof(crtc_states));
+	memset(tints, 0, sizeof(tints));
+	memset(&tint, 0, sizeof(tint));
+	memset(keys, 0, sizeof(keys));
 	vblank = (struct drm_vblank_crtc){ .dev = &drm };
 	INIT_LIST_HEAD(&vblank.pending_work);
 	INIT_LIST_HEAD(&drm.vblank_event_list);
@@ -993,7 +1143,8 @@ static void start(void)
 						   .chip = &chips[0].chip_types[0].chip, .generic = &chips[0] };
 	for (int i = 0; i < 2; i++) {
 		planes[i] = (struct ipu_plane){ .ipu = &ipu, .ipu_ch = &channels[i], .alpha_ch = &channels[i + 2],
-						.dp_flow = i, .dp = ipu_dp_get(&ipu, i), .dmfc = &fifos[i] };
+						.dp_flow = i, .dp = ipu_dp_get(&ipu, i), .dmfc = &fifos[i],
+						.colorkey = &colorkeys[i] };
 		fifos[i].on = false;
 		planes[i].base.base.id = i;
 		planes[i].base.dev = &drm;
@@ -1152,6 +1303,129 @@ static void every_format(void)
 	}
 }
 
+static u64 fixed_point(double value)
+{
+	u64 size = (value < 0 ? -value : value) * 4294967296.0;
+
+	return value < 0 ? size | BIT_ULL(63) : size;
+}
+
+static void set_tint(double r, double g, double b)
+{
+	tint = (struct tint){ .on = true };
+	tint.ctm.matrix[0] = fixed_point(r);
+	tint.ctm.matrix[4] = fixed_point(g);
+	tint.ctm.matrix[8] = fixed_point(b);
+}
+
+static void any_tint(void)
+{
+	static const double sizes[] = { 0.25, 1, 1.99, 2.01, 3.98, 4.02, 5000 };
+	double most = sizes[rnd(rnd(4) ? 5 : 7)];
+
+	memset(&tint, 0, sizeof(tint));
+	if (!rnd(4))
+		return;
+	set_tint(1, 1, 1);
+	for (int i = 0; i < 9 && most; i++)
+		if (rnd(3))
+			tint.ctm.matrix[i] = fixed_point((rnd(20001) / 10000.0 - 1) * most);
+}
+
+/* From a user's matrix to the registers: the whole range, both ends of it and the steps around 1 and 2 */
+static void matrices(void)
+{
+	static const double edges[] = { 0, 1, -1, 2, -2, 511 / 256.0, -511 / 256.0, 511 / 128.0, -4, 0.5 / 256, 1 / 512.0 };
+	u32 registers[6];
+
+	lottery = 1;
+	for (int i = 0; i < 400000; i++) {
+		int ret;
+
+		any_tint();
+		if (i < 9 * 11 * 41) {
+			set_tint(1, 1, 1);
+			tint.ctm.matrix[i % 9] = fixed_point(edges[i / 9 % 11] + (i / 99 - 20) / 8192.0);
+		}
+		memset(registers, 0xa5, sizeof(registers));
+		ret = ipu_dp_ctm_to_matrix(&tint.ctm, registers);
+		if (!tint.on)
+			CHECK(!registers[0] && ret == 1);	/* all zero: a black screen */
+		else if (!in_range(&tint))
+			CHECK(ret == -ERANGE);
+		else
+			CHECK(ret == !tints_nothing(&tint) && matrix_fits(registers, &tint));
+	}
+}
+
+/* The matrix comes, changes and goes with one plane or two, with video, and with the screen off */
+static void tinting(void)
+{
+	static const u32 formats[] = { DRM_FORMAT_RGB565, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12, OFF };
+
+	for (int i = 0; i < 96; i++) {
+		u32 before = formats[i % 4], after = formats[i / 4 % 4];
+
+		memset(&tint, 0, sizeof(tint));
+		CHECK(commit(true, DRM_FORMAT_RGB565, before));
+		set_tint(1, 0.8, 0.5);
+		CHECK(commit(true, SAME, after) == (after != DRM_FORMAT_NV12));
+		set_tint(0.3, 0, 2.5);
+		commit(true, i & 16 ? DRM_FORMAT_RGB565 : SAME, SAME);
+		set_tint(5, 1, 1);
+		CHECK(!commit(true, SAME, SAME));
+		if (i & 32) {
+			commit(false, SAME, SAME);
+			set_tint(0.1, 0.1, 0.1);
+			commit(false, SAME, SAME);
+			commit(true, SAME, SAME);
+		}
+		mode_change = i & 64;
+		commit(true, SAME, before);
+		set_tint(1, 1, 1);
+		CHECK(commit(true, DRM_FORMAT_RGB565, DRM_FORMAT_NV12));
+	}
+	memset(&tint, 0, sizeof(tint));
+	CHECK(commit(true, DRM_FORMAT_NV12, OFF));
+	set_tint(1, 1, 0);
+	CHECK(!commit(true, SAME, DRM_FORMAT_RGB565));
+	CHECK(commit(true, DRM_FORMAT_RGB565, SAME));
+}
+
+/* One colour of the picture in front is left out */
+static void keying(void)
+{
+	static const u32 plain[] = { DRM_FORMAT_RGB565, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB1555, DRM_FORMAT_RGBX8888 };
+	uint64_t value;
+
+	for (int i = 0; i < 128; i++) {
+		under = i & 1;
+		keys[!under] = BIT(24) | (i * 0x3a59c7 & 0xffffff);
+		CHECK(commit(true, plain[i / 2 % 4], plain[i / 8 % 4]));
+		keys[!under] ^= 0x818181;
+		commit(true, SAME, SAME);
+		keys[under] = i & 2 ? BIT(24) | 0xff00ff : 0;
+		commit(true, SAME, SAME);
+		under = !under;
+		commit(true, SAME, SAME);
+		commit(true, SAME, plain[i / 8 % 4]);
+		keys[i / 4 & 1] = 0;
+		commit(true, plain[i / 2 % 4], SAME);
+		if (i % 5 == 0) {
+			commit(true, SAME, OFF);
+			commit(true, SAME, SAME);
+		}
+		keys[1] = BIT(24);
+		CHECK(!commit(true, SAME, DRM_FORMAT_ARGB8888));
+		keys[1] = BIT(24);
+		CHECK(!commit(true, SAME, DRM_FORMAT_NV12));
+		keys[0] = keys[1] = 0;
+		commit(true, SAME, SAME);
+	}
+	CHECK(ipu_plane_atomic_set_property(&planes[0].base, planes[0].base.state, NULL, 1) == -EINVAL);
+	CHECK(ipu_plane_atomic_get_property(&planes[0].base, planes[0].base.state, NULL, &value) == -EINVAL);
+}
+
 static void anything(void)
 {
 	static const u32 back[] = { DRM_FORMAT_RGB565, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12 };
@@ -1170,9 +1444,15 @@ static void anything(void)
 			to_y = rnd(240);
 		}
 		encoding[0] ^= !rnd(10);
+		if (seed_now & 1 && !rnd(4))
+			any_tint();
+		if (seed_now & 2 && !rnd(4))
+			keys[rnd(2)] = rnd(3) ? BIT(24) | rnd(1 << 24) : 0;
 		switch (rnd(9)) {
 		case 0:
 			front = ipu_plane_all_formats[rnd(ARRAY_SIZE(ipu_plane_all_formats))];
+			if (rnd(2))
+				front = back[rnd(3)];
 			encoding[1] = rnd(2);
 			commit(on, SAME, front);
 			break;
@@ -1206,6 +1486,7 @@ int main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } cases[] = {
 		{ "flips", flips }, { "ask", asks }, { "restart", restarts }, { "rest", rests },
 		{ "alpha", alphas },		{ "blend", blends }, { "colour", colours }, { "formats", every_format },
+		{ "matrix", matrices },		{ "tint", tinting }, { "key", keying },
 	};
 	unsigned int runs;
 
