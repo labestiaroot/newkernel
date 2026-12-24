@@ -10,6 +10,8 @@
 #include <string.h>
 
 typedef uint32_t u32;
+typedef struct { int counter; } atomic_t;
+typedef struct { int64_t counter; } atomic64_t;
 
 static const char *test_case;
 static unsigned int seed_now;
