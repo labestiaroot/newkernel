@@ -1,0 +1,28 @@
+Subject: dmaengine: imx-sdma: serve SP-16 audio periods in the interrupt by default
+
+With threadirqs, the interrupt of an audio period only woke a FIFO 50 thread,
+which served the five streams and woke the audio thread. Until now
+imx_sdma.ssi_direct_irq=1 could ask for serving them in the interrupt itself.
+
+Counted with the five streams and everyday work on the same processor, the thread
+started about 4,200 instructions after the interrupt on average, and one time in
+a hundred after 9,000 to 11,000. In the interrupt it is about 870 and 4,000. The
+handler ran with interrupts disabled in both cases, so nothing else waits longer.
+
+Make it the default. imx_sdma.ssi_direct_irq=0 brings the thread back.
+
+---
+--- a/drivers/dma/imx-sdma.c
++++ b/drivers/dma/imx-sdma.c
+@@ -58,9 +58,9 @@
+ module_param(ssi_ring_prealloc, bool, 0444);
+ MODULE_PARM_DESC(ssi_ring_prealloc, "Reserve enabled SP-16 SSI ring sizes at configuration");
+ 
+-static bool ssi_direct_irq;
++static bool ssi_direct_irq = true;
+ module_param(ssi_direct_irq, bool, 0444);
+-MODULE_PARM_DESC(ssi_direct_irq, "Serve SP-16 SSI periods in the interrupt, not in its forced thread");
++MODULE_PARM_DESC(ssi_direct_irq, "Serve SP-16 SSI periods in the interrupt, not in its forced thread (default on)");
+ 
+ static bool ssi_local_timer;
+ module_param(ssi_local_timer, bool, 0444);
