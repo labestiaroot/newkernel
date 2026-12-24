@@ -1,0 +1,48 @@
+Subject: fs: shrink the caches of names and inodes with shorter locks
+
+When memory is short, the kernel frees cached names and inodes of files that
+nobody uses. It takes them off their list with a spinlock held, up to 1024 at a
+time, and no other thread runs on this CPU meanwhile. In QEMU, 750 inodes took
+78,000 instructions.
+
+Look at the same number, but give up the lock after each 128.
+
+---
+--- a/fs/super.c
++++ b/fs/super.c
+@@ -165,6 +165,22 @@ static void super_wake(struct super_block *sb, unsigne
+ 	 */
+ 	smp_mb();
+ 	wake_up_var(&sb->s_flags);
++}
++
++/* PRUNE holds a spinlock while it looks at the objects, so let it look at a few. */
++static long prune_in_steps(long (*prune)(struct super_block *,
++					 struct shrink_control *),
++			   struct super_block *sb, struct shrink_control *sc,
++			   long nr)
++{
++	const long step = 128;
++	long freed = 0;
++
++	for (; nr > 0; nr -= step) {
++		sc->nr_to_scan = min(nr, step);
++		freed += prune(sb, sc);
++	}
++	return freed;
+ }
+ 
+ /*
+@@ -217,10 +233,8 @@ static unsigned long super_cache_scan(struct shrinker 
+ 	 * Ensure that we always scan at least one object - memcg kmem
+ 	 * accounting uses this to fully empty the caches.
+ 	 */
+-	sc->nr_to_scan = dentries + 1;
+-	freed = prune_dcache_sb(sb, sc);
+-	sc->nr_to_scan = inodes + 1;
+-	freed += prune_icache_sb(sb, sc);
++	freed = prune_in_steps(prune_dcache_sb, sb, sc, dentries + 1);
++	freed += prune_in_steps(prune_icache_sb, sb, sc, inodes + 1);
+ 
+ 	if (fs_objects) {
+ 		sc->nr_to_scan = fs_objects + 1;

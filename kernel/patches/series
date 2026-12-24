@@ -106,6 +106,7 @@
 0119-mm-collect-15-pages-per-batch.patch
 0136-fat-skip-other-names-without-converting-them.patch
 0137-fat-start-a-search-at-the-last-entry.patch
+0133-fs-shrink-caches-with-shorter-locks.patch
 
 # Address translation
 0115-arm-tlb-flush-large-ranges-at-once.patch
@@ -129,3 +130,5 @@
 0127-mm-let-the-configuration-choose-the-page-block-size.patch
 0128-mm-compaction-do-not-work-ahead-without-huge-pages.patch
 0130-dma-contiguous-align-the-reserve-for-arm.patch
+0131-mm-mlock-let-other-threads-run.patch
+0132-mm-change-and-move-32-pages-at-a-time.patch
