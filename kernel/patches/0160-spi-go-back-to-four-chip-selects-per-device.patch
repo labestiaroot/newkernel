@@ -1,0 +1,22 @@
+Subject: spi: go back to four chip selects per device
+
+Every transfer walks all possible chip selects of its device three times. The
+kernel raised their number from 4 to 16 for controllers with many devices. No
+device on the SP-16 or the DJS-1000 has more than one.
+
+Mainline went back to 4 as well (08fda410bae4). There the limit no longer covers
+the controller. Here it does, so a controller can have four chip selects at most.
+The boards' controllers have three.
+
+---
+--- a/include/linux/spi/spi.h
++++ b/include/linux/spi/spi.h
+@@ -21,7 +21,7 @@
+ #include <uapi/linux/spi/spi.h>
+ 
+ /* Max no. of CS supported per spi device */
+-#define SPI_CS_CNT_MAX 16
++#define SPI_CS_CNT_MAX 4
+ 
+ struct dma_chan;
+ struct software_node;
