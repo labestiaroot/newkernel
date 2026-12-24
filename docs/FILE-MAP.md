@@ -68,6 +68,7 @@
 | `kernel/patches/0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch` | mmdc: `pioneer,mmdc-no-power-saving` keeps MAPSR.PSD=1 (DDR automatic power saving off, as stock) | `coreDirs` (Production) |
 | `kernel/patches/0015-spi-spidev-allow-cs-word.patch` | spidev: let userspace set `SPI_CS_WORD` so a 128-byte panel frame is one transfer with the chip select framed per word | `coreDirs` (Production) |
 | `initramfs/sp16-app-init.sh` | 6.12 app start per boot contract 0.2 (6.4-6.6): mounts, splash, network, `sp16_dev=` services, `app.ini`, exit and restart | `coreDirs` (Production) |
+| `initramfs/sp16-tools.c` | `/init`, `sp16-wdog`, `sp16-splash` and the diagnostic tools as one static program with a hard link for each name | `coreDirs` (Production) |
 | `initramfs/sp16_wdog/sp16-wdog.c` | The single WDOG1 keeper for `sp16_app=` starts (restart by 1 s time-out, deadline, per-CPU heartbeats) | `coreDirs` (Production) |
 | `initramfs/selftest-init612.sh` | Host self-test of the app-start scripts (dash / BusyBox ash) | `coreDirs` (Production) |
 | `tools/qemu-init612.sh` | QEMU sabrelite check of the app start and restart path | `coreDirs` (Production) |
