@@ -68,7 +68,7 @@ python3 tools/sp16-dt-driver-check.py --ksrc <linux-6.12.120> --dtb out/imx6q-to
   - `SECCOMP` and `CGROUPS` (`IO_URING` and `UPROBES` are off in the full image too);
   - `CPU_THERMAL`, which does nothing without cpufreq;
   - `COMPACTION` (CMA still migrates pages) and `PSTORE_COMPRESS` (ramoops records are stored uncompressed);
-  - `RPS`, `BQL`, `NET_FLOW_LIMIT`, `SMP_ON_UP`, `TASKS_TRACE_RCU` and `LOCALVERSION_AUTO`.
+  - `RPS`, `BQL`, `NET_FLOW_LIMIT`, `SMP_ON_UP` and `LOCALVERSION_AUTO`.
 - **Added:** `HIDRAW` is the only symbol that min has and the full image lacks.
 
 **App maintainers, please check the "out" list against your app.** The userspace set was validated with one app on hardware. The items most likely to matter to an app:
