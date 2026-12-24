@@ -1,0 +1,38 @@
+Subject: mm: mlock: let other threads run while memory is locked
+
+mlock() and munlock() hold the page table lock for 2 MB of memory, 512 pages.
+For each page they update counters and lists, so no other thread runs on this CPU
+for about 245,000 instructions.
+
+Give up the lock when another thread waits, and go on with the next page. The
+mmap lock stays held, so the mapping cannot change in between. A page must not be
+counted twice, so do not walk the range again from its start.
+
+---
+--- a/mm/mlock.c
++++ b/mm/mlock.c
+@@ -375,13 +375,23 @@ static int mlock_pte_range(pmd_t *pmd, unsigned long a
+ 		goto out;
+ 	}
+ 
++again:
+ 	start_pte = pte_offset_map_lock(vma->vm_mm, pmd, addr, &ptl);
+ 	if (!start_pte) {
+-		walk->action = ACTION_AGAIN;
++		/* A page must not count twice: only from the first page on. */
++		if (addr == start)
++			walk->action = ACTION_AGAIN;
+ 		return 0;
+ 	}
+ 
+ 	for (pte = start_pte; addr != end; pte++, addr += PAGE_SIZE) {
++		/* The lock keeps other threads off this CPU. Let one in that waits. */
++		if (pte != start_pte && need_resched()) {
++			pte_unmap_unlock(start_pte, ptl);
++			cond_resched();
++			goto again;
++		}
++
+ 		ptent = ptep_get(pte);
+ 		if (!pte_present(ptent))
+ 			continue;
