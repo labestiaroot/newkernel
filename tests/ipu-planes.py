@@ -10,7 +10,7 @@ of the interrupt core around that are short stand-ins. After every frame the
 model checks the addresses, sizes, pixel layouts, colour conversion, colour
 matrix, colour key and blending that the driver has set up, and that the app
 hears of its picture neither early nor late. Nothing here says how the real controller answers.
-Not covered: bursts and FIFO sizes, panel and clock set-up, the tiling units of
+Not covered: bursts, how the FIFOs fill, panel and clock set-up, the tiling units of
 newer chips, work on two processors at once, a frame that ends while the
 interrupt is being handled, and system suspend.
 """
@@ -103,7 +103,7 @@ CHIP = (
     "void irq_enable(",
     "void handle_level_irq(",
 )
-CASES = ("flips", "ask", "restart", "rest", "alpha", "blend", "move", "colour", "formats", "matrix", "tint",
+CASES = ("flips", "ask", "restart", "rest", "alpha", "blend", "move", "pan", "size", "edge", "blind", "colour", "formats", "matrix", "tint",
          "curve", "key", "random")
 
 
@@ -145,6 +145,8 @@ def main():
         (root / "layer.h").write_text(
             piece(gpu / "drm/drm_fourcc.c", "const struct drm_format_info *__drm_format_info(") +
             piece(gpu / "drm/drm_fourcc.c", "const struct drm_format_info *drm_format_info(") +
+            piece(gpu / "drm/drm_rect.c", "static u32 clip_scaled(") +
+            piece(gpu / "drm/drm_rect.c", "bool drm_rect_clip_scaled(") +
             piece(headers / "drm/drm_color_mgmt.h", "static inline int drm_color_lut_size(") +
             piece(gpu / "drm/drm_color_mgmt.c", "int drm_color_lut_check(") +
             piece(gpu / "drm/drm_internal.h", "static inline bool drm_vblank_passed(") +

@@ -71,6 +71,10 @@ static unsigned int seed_now;
 #define DRIVER_MODESET 1
 #define DRIVER_ATOMIC 2
 #define min(a, b) ({ __typeof__(a) a_ = (a), b_ = (b); a_ < b_ ? a_ : b_; })
+#define max(a, b) ({ __typeof__(a) a_ = (a), b_ = (b); a_ > b_ ? a_ : b_; })
+#define mul_u32_u32(a, b) ((u64)(a) * (b))
+#define DIV_ROUND_UP_ULL(a, b) (((a) + (b) - 1) / (b))
+#define DIV_ROUND_DOWN_ULL(a, b) ((a) / (b))
 #define DIV_ROUND_CLOSEST(a, b) (((a) + (b) / 2) / (b))
 #define DIV_ROUND_CLOSEST_ULL(a, b) (((a) + (b) / 2) / (b))
 
@@ -150,6 +154,7 @@ struct drm_pending_event { struct drm_event *event; struct drm_file *file_priv; 
 struct drm_rect { int x1, y1, x2, y2; };
 #define drm_rect_width(r) ((r)->x2 - (r)->x1)
 #define drm_rect_height(r) ((r)->y2 - (r)->y1)
+#define drm_rect_visible(r) (drm_rect_width(r) > 0 && drm_rect_height(r) > 0)
 enum drm_color_encoding { DRM_COLOR_YCBCR_BT601, DRM_COLOR_YCBCR_BT709, DRM_COLOR_YCBCR_BT2020 };
 enum drm_color_range { DRM_COLOR_YCBCR_LIMITED_RANGE, DRM_COLOR_YCBCR_FULL_RANGE };
 enum drm_plane_type { DRM_PLANE_TYPE_OVERLAY, DRM_PLANE_TYPE_PRIMARY, DRM_PLANE_TYPE_CURSOR };
@@ -206,6 +211,7 @@ struct drm_plane_state {
 	unsigned int normalized_zpos;
 	enum drm_color_encoding color_encoding;
 	enum drm_color_range color_range;
+	bool visible;
 };
 struct drm_plane {
 	struct { u32 id; } base;
@@ -249,7 +255,6 @@ static bool drm_atomic_plane_disabling(struct drm_plane_state *old, struct drm_p
 	return old->crtc && !new->crtc;
 }
 #define DRM_PLANE_NO_SCALING (1 << 16)
-#define drm_atomic_helper_check_plane_state(new, crtc, min, max, position, update) ((void)(position), 0)
 #define trace_drm_vblank_event_delivered(...) ((void)0)
 #define trace_drm_vblank_event(pipe, seq, time, precise) ((void)(precise))
 #define drm_handle_vblank_works(v) ((void)(v))
@@ -283,6 +288,8 @@ static bool controller, screen, blender;
 static bool dp_open;		/* written, and not yet handed over to the next frame */
 static bool dp_asked;		/* the next frame takes the registers over, as they are then */
 static bool dp_waiting;		/* and has not started yet */
+static bool in_commit;		/* without a new mode, which is set with the panel off */
+static bool commit_asked;	/* and it has asked for the take-over: too early for all that follows */
 static bool dp_repeats;		/* every frame after that takes them over too: NXP's manual leaves that open */
 static ktime_t copies;		/* and is at it until then */
 /* What comes next, or 0: */
@@ -299,6 +306,8 @@ static void check_within_commit(void);
 static u32 readl(void *address) { return *(u32 *)address; }
 static void writel(u32 value, void *address)
 {
+	if (commit_asked && *(u32 *)address != value)
+		FAIL("a register changes after its commit has asked for the hand-over");
 	*(u32 *)address = value;
 	dp_open = true;
 	check_within_commit();
@@ -406,20 +415,23 @@ static void ipu_cm_write(struct ipu_soc *ipu, u32 value, unsigned int reg)
 	if (reg == IPU_SRM_PRI2)
 		hand_over(value);
 }
-/* As the kernel's, but here everything that the driver waits for has to come */
+/* As the kernel's, but here everything that the driver waits for has to come, if the chip shows it */
+static bool blind;
 #define read_poll_timeout(op, val, cond, sleep_us, timeout_us, sleep_before, ...) ({ \
 	ktime_t last_ = time_now + (timeout_us) * 1000ll; \
 	while ((val) = op(__VA_ARGS__), !(cond)) { \
+		if (time_now > last_ && blind) \
+			break; \
 		if (time_now > last_) \
 			FAIL("the driver waits in vain"); \
 		usleep_range(((sleep_us) >> 2) + 1, sleep_us); \
 	} \
 	0; })
-/* A channel is busy from the start of its picture to the end */
+/* A channel is busy from the start of its picture until it has read the end */
 static bool ipu_idmac_channel_busy(struct ipu_soc *ipu, unsigned int channel)
 {
 	CHECK(channel == IPUV3_CHANNEL_MEM_BG_SYNC || channel == IPUV3_CHANNEL_MEM_FG_SYNC);
-	return channel == IPUV3_CHANNEL_MEM_FG_SYNC ? overlay_reads : ends && !starts;
+	return !blind && (channel == IPUV3_CHANNEL_MEM_FG_SYNC ? overlay_reads : ends && !starts);
 }
 #include "chip.h"
 
@@ -432,6 +444,7 @@ static void hand_over(u32 mode)
 	if (!mode && time_now < copies)
 		FAIL("registers are held back while the frame takes them over");
 	dp_asked = dp_waiting = mode == DP_S_SRM_MODE_NEXT_FRAME;
+	commit_asked = dp_asked && in_commit;
 	if (mode)
 		dp_open = false;
 	if (mode == DP_S_SRM_MODE_NOW) {
@@ -564,6 +577,15 @@ static int set_format(struct ipuv3_channel *ch, u32 format)
 #define ipu_cpmem_set_fmt set_format
 static void *kmalloc(size_t size, int flags);
 #define __drm_atomic_helper_plane_duplicate_state(plane, copy) (*(copy) = *(plane)->state)
+/* Cuts off what is beside the panel, with the kernel's own code */
+static int drm_atomic_helper_check_plane_state(struct drm_plane_state *state, const struct drm_crtc_state *crtc,
+					       int least, int most, bool can_position, bool can_update)
+{
+	static const struct drm_rect panel = { 0, 0, 800, 480 };
+
+	state->visible = drm_rect_clip_scaled(&state->src, &state->dst, &panel);
+	return can_position || !memcmp(&state->dst, &panel, sizeof(panel)) ? 0 : -EINVAL;
+}
 #include "driver.h"
 
 static struct drm_vblank_crtc vblank;
@@ -821,7 +843,7 @@ static const char *check_blend(const struct drm_format_info *front, bool below, 
  * that can be within a commit. It then has to show the old or the new order.
  */
 static struct { const struct drm_format_info *front; bool below; u32 key; const struct tint *tint; const struct curve *curve; } order[2];
-static bool in_commit, video_below;
+static bool video_below;
 
 static struct tint tints[2], tint;	/* of the last commits, and for the next one */
 static u32 keys[2];			/* for the next commit */
@@ -897,7 +919,8 @@ static void check_within_commit(void)
 
 /*
  * What the last commits have set up. A commit can be too late for the next frame, or for the overlay's part
- * of it. The panel then has an older one, but all of it: the pictures and what the blender does with them.
+ * of it. The panel then has an older picture of that plane, with all that the blender should do for it. Both
+ * planes can show pictures of different commits, if what the blender does is the same for both.
  */
 static struct setup {
 	struct ipu_plane_state planes[2];
@@ -939,6 +962,14 @@ static const char *blender_fault(const struct setup *s)
 	return check_blend(below ? base->fb->format : overlay->fb->format, below, s->planes[!below].colorkey);
 }
 
+/* So few pixels are in the FIFO at once. Nobody sees them read, and the blender can be one frame ahead of them. */
+static bool quick(const struct drm_plane_state *state)
+{
+	int width = drm_rect_width(&state->dst);
+
+	return width * drm_rect_height(&state->dst) < 1024 + 8 * width;
+}
+
 /* A plane's picture starts on the panel */
 static void look(int i)
 {
@@ -954,8 +985,11 @@ static void look(int i)
 		state = &s->planes[i].base;
 		if (state->fb && ch->buffer[ch->current] == start_of(state, 0)) {
 			const char *now = planes[0].dp ? blender_fault(s) : NULL;
+			bool whole = !ch->separate || alpha->buffer[alpha->current] == start_of(state, 1);
 
-			if (!now)
+			if (!whole)
+				now = "the alpha is one of another picture";
+			if (!now || (whole && (blind || (i && quick(state)))))
 				break;
 			fault = fault ?: now;
 		}
@@ -970,8 +1004,6 @@ static void look(int i)
 	CHECK(alpha->stride == state->fb->pitches[1] && alpha->bits == 8);
 	CHECK(alpha->width == ch->width && alpha->height == ch->height);
 	CHECK(field(ch, IPU_FIELD_WID3) == 7);
-	if (alpha->buffer[alpha->current] != start_of(state, 1))
-		FAIL("the alpha comes from %#x, not %#x", alpha->buffer[alpha->current], start_of(state, 1));
 }
 
 /*
@@ -997,9 +1029,10 @@ static bool blends_overlay(void)
 	return (starts && dp_asked ? dp_registers : dp_taken)[DP_COM_CONF / 4] & DP_COM_CONF_FG_EN;
 }
 
+static int fifo;	/* pixels */
 static void frame_starts(void)
 {
-	unsigned int y;
+	int y, left;
 
 	if (dp_asked) {
 		memcpy(dp_taken, dp_registers, sizeof(dp_taken));
@@ -1023,7 +1056,8 @@ static void frame_starts(void)
 		return;
 	y = dp_taken[DP_FG_POS / 4] & 0x7ff;
 	overlay_starts = time_now + (y ? y - 1 : 0) * LINE;
-	overlay_ends = time_now + (y + channels[1].height) * LINE;
+	left = (int)(channels[1].width * channels[1].height) - fifo;
+	overlay_ends = max(overlay_starts + 5000, time_now + y * LINE + (s64)left * LINE / channels[1].width);
 }
 
 static void overlay_begins(void)
@@ -1195,12 +1229,13 @@ static void drm_atomic_helper_wait_for_flip_done(struct drm_device *d, struct dr
 	CHECK(flip_done);
 }
 
+static int over_w, over_h;	/* the size of the overlay's next picture */
 static struct drm_framebuffer *picture(int plane, u32 format)
 {
 	struct drm_framebuffer *fb = &pictures[plane][commits & 1];
 
 	*fb = (struct drm_framebuffer){ .format = __drm_format_info(format),
-					.width = plane ? 352 : 832, .height = plane ? 242 : 482 };
+					.width = plane ? over_w + 32 : 832, .height = plane ? over_h + 2 : 482 };
 	CHECK(fb->format);
 	if (next_address > 0x7000000)
 		next_address = 0;
@@ -1217,6 +1252,7 @@ static enum drm_color_encoding encoding[2];
 static bool mode_change, connector_change;
 static bool under;	/* the next commit puts the overlay under the primary plane */
 static int from_x, from_y, to_x, to_y;	/* the part of the next picture, and the overlay's place */
+static bool same_moves, other_alpha;	/* an overlay that keeps its picture takes these too, or another alpha */
 
 /* Ten bits hold up to 3.99 and down to -4 */
 static bool in_range(const struct tint *t)
@@ -1248,6 +1284,7 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	struct drm_crtc_state *old = crtc.base.state, *new = &crtc_states[++commits & 1];
 	u32 wanted[2] = { primary, overlay };
 	bool all = false, both, turns;
+	ktime_t most;
 
 	/* At once after the last one, a bit later but before the next frame, when that has just started, or later */
 	pass(pause == 0 ? 0 : pause == 1 ? rnd(BLANK) : pause == 2 ? BLANK + rnd(10 * LINE) : rnd(PERIOD));
@@ -1285,10 +1322,17 @@ static bool commit(bool active, u32 primary, u32 overlay)
 			if (wanted[i] == SAME) {	/* keep the picture: its memory is reused by the next commit */
 				pictures[i][commits & 1] = *from->fb;
 				to->fb = &pictures[i][commits & 1];
-			} else {
-				int width = i ? 320 : 800, height = i ? 240 : 480, x = i ? to_x : 0, y = i ? to_y : 0;
+				if (i && other_alpha) {
+					to->fb->obj[1].dma_addr = 0x10000000 + next_address;
+					next_address += to->fb->pitches[1] * to->fb->height;
+				}
+			}
+			if (wanted[i] != SAME || (i && same_moves)) {
+				int width = i ? over_w : 800, height = i ? over_h : 480, x = i ? to_x : 0, y = i ? to_y : 0;
 
-				to->fb = picture(i, wanted[i]);
+				if (wanted[i] != SAME)
+					to->fb = picture(i, wanted[i]);
+				wrong |= min(x + width, 800) <= max(x, 0) || min(y + height, 480) < max(y, 0) + 2;
 				to->dst = (struct drm_rect){ x, y, x + width, y + height };
 				to->src = (struct drm_rect){ from_x << 16, from_y << 16, (from_x + width) << 16,
 							     (from_y + height) << 16 };
@@ -1351,15 +1395,22 @@ static bool commit(bool active, u32 primary, u32 overlay)
 		order[k].curve = &curves[(commits & 1) ^ !k];
 	}
 	video_below = state.planes[0].new_state->fb && state.planes[0].new_state->fb->format->is_yuv;
-	/* Another picture for an overlay that stays */
-	turns = !all && state.planes[1].old_state->fb && state.planes[1].new_state->fb &&
-		start_of(state.planes[1].old_state, 0) != start_of(state.planes[1].new_state, 0);
+	/* Another picture for an overlay that stays, or another alpha */
+	turns = false;
+	if (!all && state.planes[1].old_state->fb && state.planes[1].new_state->fb && !quick(state.planes[1].new_state))
+		for (int i = 0; i < state.planes[1].new_state->fb->format->num_planes; i++)
+			turns |= start_of(state.planes[1].old_state, i) != start_of(state.planes[1].new_state, i);
 	waited = 0;
+	commit_asked = false;
 	in_commit = !all;
 	imx_drm_atomic_commit_tail(&state);
-	in_commit = false;
+	in_commit = commit_asked = false;
 	/* At the most from the end of the overlay to its start in the next frame, or the blank lines */
-	if (waited > (all ? 0 : (turns ? PERIOD - 239 * LINE : BLANK) + 5 * LINE + 400000))
+	most = BLANK;
+	if (turns)
+		most = PERIOD - (drm_rect_height(&state.planes[1].new_state->dst) -
+				 fifo / drm_rect_width(&state.planes[1].new_state->dst)) * LINE;
+	if (waited > (all ? 0 : blind ? 50400000 : most + 5 * LINE + 400000))
 		FAIL("a commit waits for %lld us", (long long)waited / 1000);
 	mode_change = connector_change = false;
 	CHECK(!new->event && !crtc.event);
@@ -1391,6 +1442,9 @@ static void start(void)
 	commits = next_address = from_x = from_y = 0;
 	to_x = 40;
 	to_y = 60;
+	over_w = 320;
+	over_h = 240;
+	same_moves = other_alpha = blind = commit_asked = false;
 	controller = screen = waiting = mode_change = connector_change = under = dp_open = dp_asked = dp_waiting = overlay_reads = false;
 	encoding[0] = encoding[1] = DRM_COLOR_YCBCR_BT601;
 	ipu.dev = &dev;
@@ -1534,6 +1588,78 @@ static void moves(void)
 			to_y = rnd(8) ? rnd(240) : 0;
 		under ^= i % 4 == 3;
 		commit(true, i % 5 ? DRM_FORMAT_RGB565 : SAME, i % 7 ? DRM_FORMAT_RGB565 : SAME);
+	}
+}
+
+/* Another part of the same picture, or another alpha for it, at another place */
+static void pans(void)
+{
+	same_moves = true;
+	for (int i = 0; i < 400; i++) {
+		if (i % 100 == 0)
+			commit(true, DRM_FORMAT_RGB565, i / 100 % 2 ? DRM_FORMAT_RGB565_A8 : DRM_FORMAT_RGB565);
+		other_alpha = i / 100 % 2 && i % 3;
+		if (!other_alpha)
+			from_x = i % 5 * 8;
+		if (i % 4) {
+			to_x = rnd(480);
+			to_y = rnd(240);
+		}
+		commit(true, i % 5 ? DRM_FORMAT_RGB565 : SAME, SAME);
+	}
+}
+
+/* Overlays of any size: a few lines, a cursor, one column and the whole panel. Each moves, with a new picture or without. */
+static const struct { int w, h; } sizes[] = { { 320, 240 }, { 800, 480 }, { 800, 2 }, { 320, 2 }, { 32, 2 }, { 16, 16 },
+	{ 40, 40 }, { 64, 64 }, { 8, 240 }, { 320, 10 }, { 320, 12 }, { 800, 8 }, { 800, 10 }, { 8, 2 } };
+static void any_size(int i)
+{
+	over_w = sizes[i].w;
+	over_h = sizes[i].h;
+	to_x = rnd(800 - over_w + 1);
+	to_y = rnd(480 - over_h + 1);
+}
+
+static void resizes(void)
+{
+	same_moves = true;
+	for (int i = 0; i < ARRAY_SIZE(sizes); i++)
+		for (int k = 0; k < 80; k++) {
+			any_size(i);
+			commit(true, k % 3 != 1 ? DRM_FORMAT_RGB565 : SAME, k % 4 != 1 ? DRM_FORMAT_RGB565 : SAME);
+		}
+}
+
+/* Partly beside the panel, and all of it */
+static void edges(void)
+{
+	static const struct { int x, y; bool fits; } places[] = {
+		{ -304, 60, true }, { -320, 60, false }, { -400, 60, false }, { 784, 60, true }, { 800, 60, false },
+		{ 900, 60, false }, { 40, -238, true }, { 40, -239, false }, { 40, -300, false }, { 40, 478, true },
+		{ 40, 479, false }, { 40, 500, false }, { -160, -120, true }, { 640, 360, true }, { 900, 900, false } };
+
+	for (int i = 0; i < 90; i++) {
+		to_x = places[i % 15].x;
+		to_y = places[i % 15].y;
+		CHECK(commit(i % 4, DRM_FORMAT_RGB565, i / 15 % 2 ? DRM_FORMAT_ARGB8888 : DRM_FORMAT_RGB565) == places[i % 15].fits);
+		if (i / 30 == 1)
+			commit(true, SAME, OFF);
+	}
+}
+
+/* If the chip never shows that it reads, a change comes late and maybe in two parts. But all of it comes. */
+static void blinds(void)
+{
+	commit(true, DRM_FORMAT_RGB565, DRM_FORMAT_RGB565);
+	for (int i = 0; i < 40; i++) {
+		to_x = (to_x + 1 + rnd(400)) % 480;
+		blind = true;
+		commit(true, i % 3 ? DRM_FORMAT_RGB565 : SAME, DRM_FORMAT_RGB565);
+		CHECK(waited >= 50000000);
+		frame();
+		blind = false;
+		frame();
+		commit(true, DRM_FORMAT_RGB565, i % 2 ? SAME : DRM_FORMAT_RGB565);
 	}
 }
 
@@ -1800,8 +1926,11 @@ static void anything(void)
 		if (!rnd(4)) {
 			from_x = rnd(3) * 16;
 			from_y = rnd(2) * 2;
-			to_x = rnd(480);
-			to_y = rnd(240);
+			any_size(rnd(2) ? 0 : rnd(ARRAY_SIZE(sizes)));
+			if (!rnd(6)) {	/* partly or all beside the panel */
+				to_x = ((int)rnd(80) - 20) * 16;
+				to_y = ((int)rnd(300) - 40) * 2;
+			}
 		}
 		encoding[0] ^= !rnd(10);
 		if (seed_now & 1 && !rnd(4))
@@ -1851,7 +1980,8 @@ int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } cases[] = {
 		{ "flips", flips }, { "ask", asks }, { "restart", restarts }, { "rest", rests },
-		{ "alpha", alphas },		{ "blend", blends }, { "move", moves }, { "colour", colours }, { "formats", every_format },
+		{ "alpha", alphas },		{ "blend", blends }, { "move", moves }, { "pan", pans },
+		{ "size", resizes }, { "edge", edges }, { "blind", blinds }, { "colour", colours }, { "formats", every_format },
 		{ "matrix", matrices },		{ "tint", tinting }, { "curve", bending }, { "key", keying },
 	};
 	unsigned int runs, last;
@@ -1864,6 +1994,7 @@ int main(int argc, char **argv)
 			lottery = seed_now * 2654435761u;
 			turn_at_start = seed_now & 4;
 			dp_repeats = seed_now & 8;
+			fifo = seed_now & 32 ? 512 : 1024;
 			start();
 			anything();
 			frame();
@@ -1878,6 +2009,7 @@ int main(int argc, char **argv)
 			lottery = seed_now + 1;
 			turn_at_start = seed_now & 1;
 			dp_repeats = seed_now & 2;
+			fifo = seed_now % 3 ? 512 : 1024;
 			start();
 			cases[i].run();
 			frame();
