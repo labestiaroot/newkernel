@@ -13,10 +13,12 @@
 #     appeared within a bounded time after stock opened the panel.
 #
 # Test hooks (tools/bootorder_test.sh; never set on the unit): E16B_PROC (/proc), E16B_EMMC (/mnt/emmc), E16B_TMP
-# (/tmp), E16B_MOUNT_UPTIME (60), E16B_PANEL_WAIT (90), E16B_GRACE (15), E16B_INFLIGHT (30), E16B_LATE (150).
+# (/tmp), E16B_APL (/root/pdj/apl_start), E16B_MOUNT_UPTIME (60), E16B_PANEL_WAIT (90), E16B_GRACE (15),
+# E16B_INFLIGHT (30), E16B_LATE (150).
 P=${E16B_PROC:-/proc}
 EM=${E16B_EMMC:-/mnt/emmc}
 T=${E16B_TMP:-/tmp}
+APL=${E16B_APL:-/root/pdj/apl_start}   # the unit's start script: the hook is in it, or it is not
 S=$T/bootmenu
 W=$T/bootmenu.stick           # the stick image's files in RAM while the waiter decides (never inside $S)
 MOUNT_UPTIME=${E16B_MOUNT_UPTIME:-60}  # wait for stock to mount the eMMC until this many seconds after boot
@@ -81,6 +83,11 @@ stick_decides() {
   while ! emmc_mounted && [ $i -lt $n ]; do sleep 1; i=$((i+1)); done
   if ! emmc_mounted; then say "the eMMC is not mounted (uptime $(up) s): stick session"; return 0; fi
   if [ ! -f $EM/sp16boot/autoexec.bin ]; then say "no eMMC install: stick session"; return 0; fi
+  # INSTALL TO INTERNAL puts the menu there on a unit without the hook too (the menu calls it INSTALLED, ONE STEP LEFT):
+  # no eMMC session can come. The same test as the menu's own. Without the script: as before.
+  if [ -r "$APL" ] && ! grep -q /mnt/emmc/sp16boot "$APL"; then
+    say "eMMC install, but this unit's start script does not start it: stick session"; return 0
+  fi
   # The hook reads bootfail once, starts only on "", 0, 1 or 2, and writes the number + 1 right after stock was
   # started. So a 3 read before stock runs is a blocked hook; a 3 read later may be its own 2 -> 3 (it runs).
   b=$(cat $EM/sp16boot/bootfail 2>/dev/null)

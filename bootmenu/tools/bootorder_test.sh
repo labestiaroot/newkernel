@@ -25,6 +25,7 @@ chmod 755 "$IMG"/*
 fresh() {
   stop_all
   rm -rf "$P" "$EM" "$T" "$F"; mkdir -p "$P" "$EM" "$T" "$F"
+  echo '/root/pdj/decrypt_autoexec.sh /mnt/emmc/sp16boot &' > "$W/apl_start"      # a unit with the hook
   echo "${1:-20}.50 1.00" > "$P/uptime"
   printf 'rootfs / rootfs rw 0 0\n/dev/mmcblk0p1 %s vfat rw,noatime 0 0\n/dev/sda1 %s vfat rw 0 0\n' "$EM" "$F" > "$P/mounts"
 }
@@ -47,7 +48,7 @@ stop_all() {
 # plug [folder]: what decrypt_autoexec.sh does, with short test bounds; RET = seconds until it returned
 plug() {
   t0=$(date +%s)
-  ( cd "$IMG" && E16B_PROC=$P E16B_EMMC=$EM E16B_TMP=$T E16B_MOUNT_UPTIME=${MU:-25} E16B_PANEL_WAIT=${PW:-3} \
+  ( cd "$IMG" && E16B_PROC=$P E16B_EMMC=$EM E16B_TMP=$T E16B_APL=$W/apl_start E16B_MOUNT_UPTIME=${MU:-25} E16B_PANEL_WAIT=${PW:-3} \
       E16B_GRACE=${GR:-2} E16B_INFLIGHT=${IF:-5} E16B_LATE=${LATE:-150} sh ./autoexec.sh "${1:-$F}" )
   RET=$(( $(date +%s) - t0 ))
 }
@@ -136,6 +137,12 @@ check "re-plug: exactly one session" '[ "$(started)" = "$F" ]'
 # 11. the stick pulled while the waiter waits: no session
 fresh; install_emmc 0; stock; plug; sleep 1; rm -rf "$F"; settle 25
 check "stick pulled during the wait: no session" '[ -z "$(started)" ]'
+
+# 12. an eMMC install on a unit without the hook (INSTALLED, ONE STEP LEFT): no eMMC session can come -> no wait
+fresh; install_emmc; echo './EP085_Main_R' > "$W/apl_start"; t0=$(date +%s); plug; settle 25; t=$(( $(date +%s) - t0 ))
+check "no hook in the start script: the stick session at once" '[ "$(started)" = "$F" ] && logs "start script does not start it: stick session" && [ $t -le 10 ]'
+fresh; install_emmc; rm -f "$W/apl_start"; stock panel; emmc_session 1; plug; settle 20
+check "no start script there: eMMC first, as before" '[ "$(started)" = emmc ] && logs "eMMC first"'
 
 stop_all
 echo "bootorder_test: $PASS passed, $FAILS failed"
