@@ -14,6 +14,7 @@
 0030-dma-imx-sdma-check-active-cookie-first.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
 0080-asoc-ak4452-combine-sp16-clock-and-format.patch
+0162-asoc-ak4452-swap-left-and-right-on-request.patch
 0032-asoc-fsl-ssi-guard-duplex-prefill.patch
 0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
 0036-dma-imx-sdma-use-housekeeping-workers-on-sp16.patch

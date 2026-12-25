@@ -1,8 +1,6 @@
 """Run bootmenu-app/launch-kernel.sh for a DJS-1000 with fake commands.
 
-The shipped script refuses to start the new kernel on a DJS. The steps behind
-that guard run from a temporary copy with the approval flag set, so the script
-under test is otherwise unchanged. Each test runs under sh and BusyBox ash.
+Each test runs under sh and BusyBox ash.
 """
 from __future__ import annotations
 
@@ -15,10 +13,10 @@ from pathlib import Path
 
 import test_panel_mute as panel_mute
 import test_wave2_loader as wave2
+import test_wave9_boot_contract_init as wave9
 
 POSIX = wave2.POSIX
 DJS_RELEASE = wave2.TestWave2LaunchKernelSandbox.DJS_RELEASE
-APPROVAL = "DJS_LAUNCH_APPROVED=0\n"
 BUNDLE = ("kexec_ram.ko", "zImage-djs1000-dtb", "loader.abi", "panel-mute")
 DJS_FRAME = panel_mute.request((0, 0x02), (108, 0x01), (109, 0x04))
 SP16_FRAME = panel_mute.request((0, 0x02), (102, 0x01), (110, 0x04), (119, 0xAA))
@@ -33,6 +31,8 @@ HARMLESS = (
 ).split()
 STOCK_APPS = ("EP085_Main_R", "EP113_Main_R")
 BOARDS = ("djs1000", "sp16")
+# How long the new kernel keeps the display running for the app's first picture.
+BOOT_HOLD = "imx_ipu_v3.boot_display_hold_ms"
 # The stock layout behind the one volume that may stay writable. Loop 3 is unused.
 VOLUME = "/root/squash_misc"
 MISC = f"0:15 {VOLUME} ubifs ubi11:misc"
@@ -88,11 +88,6 @@ class Unit:
 
         self.busybox = shell == "busybox"
 
-        text = wave2.LAUNCH_SCRIPT.read_bytes().decode().replace("\r\n", "\n")
-        assert text.count(APPROVAL) == 1
-        self.approved = root / "launch-approved.sh"
-        self.approved.write_bytes(text.replace(APPROVAL, "DJS_LAUNCH_APPROVED=1\n").encode())
-
     def shell(self) -> list[str] | None:
         if not self.busybox:
             return None
@@ -135,7 +130,7 @@ class Unit:
         table.write_bytes("".join(lines).encode())
         return table
 
-    def run(self, *args: str, approved: bool = True, unit: str = "djs1000",
+    def run(self, *args: str, unit: str = "djs1000",
             env: dict[str, str] | None = None, app_dir: str | None = None, mute_tool: str = ""):
         self.paths["log"].write_bytes(b"")
         return wave2.TestWave2LaunchKernelSandbox()._run_launch(
@@ -144,7 +139,7 @@ class Unit:
             image_name="" if unit == "djs1000" else "zImage-sp16-dtb", mute_tool=mute_tool,
             args=list(args), overrides=env, app_dir_override=app_dir,
             net_root=POSIX.to_posix(self.disk / "net"),
-            script=self.approved if approved else None, shell=self.shell(),
+            shell=self.shell(),
         )
 
     def manifest(self, names: tuple[str, ...] = BUNDLE) -> None:
@@ -233,17 +228,6 @@ class TestDjsLaunch(unittest.TestCase):
         self.assertEqual(unit.panel.read_bytes(), b"")
         return proc
 
-    def test_shipped_script_refuses_and_the_environment_cannot_approve(self) -> None:
-        for env in (
-            {},
-            {"DJS_LAUNCH_APPROVED": "1"},
-            {"SP16_DJS_LAUNCH_APPROVED": "1"},
-            {"SP16_SKIP_UNAME_CHECK": "1", "DJS_LAUNCH_APPROVED": "1"},
-        ):
-            with self.subTest(env=env):
-                proc = self.refused(self.unit, (1,), approved=False, env=env)
-                self.assertIn("Nothing was changed", proc.stderr)
-
     def assert_ordered_launch(self, unit: Unit, proc, calls: list[str]) -> None:
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr + unit.console())
         emmc, stick = (POSIX.to_posix(unit.paths[n]) for n in ("emmc", "stick"))
@@ -269,7 +253,7 @@ class TestDjsLaunch(unittest.TestCase):
         self.assertEqual(calls[insmod - 1], "cpus 000")
         self.assertEqual(unit.cores(), "000")
 
-    def test_approved_launch_runs_the_shared_steps_with_the_djs_data(self) -> None:
+    def test_a_launch_runs_the_shared_steps_with_the_djs_data(self) -> None:
         for mac in (None, MAC):
             with self.subTest(mac=mac):
                 unit = self.fresh()
@@ -310,7 +294,7 @@ class TestDjsLaunch(unittest.TestCase):
         self.assertTrue(any(c.startswith("insmod ") for c in calls))
         self.assertIn("message 0 0 0 1 128 " + DJS_FRAME.hex(), log.read_text(encoding="ascii"))
 
-    def test_sp16_in_the_same_copy_keeps_its_own_request(self) -> None:
+    def test_the_sp16_keeps_its_own_request(self) -> None:
         unit = self.unit
         proc, calls = unit.run(unit="sp16")
         self.assertEqual(proc.returncode, 0, proc.stderr + unit.console())
@@ -1069,16 +1053,19 @@ class TestAppStart(unittest.TestCase):
         return insmod[0][len(head):].strip()
 
     @staticmethod
-    def expected(board: str, source: str, folder: str, extra: str = "", app: str = "demo") -> str:
+    def expected(board: str, source: str, folder: str, extra: str = "", app: str = "demo",
+                 splash: str = "", quiet: bool = True) -> str:
         line = (f'cmdline="{RT_ARGS} panic=10 sp16_app={app} sp16_source={source} '
-                f'sp16_folder={folder} sp16_contract=0.2{extra}"')
-        return line + (" wdt_timeout_sec=60" if board == "djs1000" else "")
+                f'sp16_folder={folder} sp16_contract=0.2{f" sp16_splash={splash}" if splash else ""}'
+                f'{f" {BOOT_HOLD}=5000" if quiet else ""}{extra}"')
+        return (line + (" wdt_timeout_sec=60" if board == "djs1000" else "")
+                + (" bands=0" if quiet else ""))
 
     def refused(self, unit: Unit, board: str, code: int, *args: str,
-                env: dict[str, str | None] | None = None, approved: bool = True) -> str:
+                env: dict[str, str | None] | None = None) -> str:
         for extra in ((), ("--preflight-only",)):
             before = state(unit.disk)
-            proc, calls = unit.run(*extra, *args, unit=board, env=env, approved=approved)
+            proc, calls = unit.run(*extra, *args, unit=board, env=env)
             self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
             self.assertEqual(state(unit.disk), before)
             self.assertEqual([c for c in calls if c != "uname -r"], [])
@@ -1268,7 +1255,64 @@ class TestAppStart(unittest.TestCase):
         self.mounts(unit, ("/dev/sda1", unit.paths["stick"]))
         args = self.launch(unit, "sp16", "--app", "demo", env={"SP16_CMDLINE": "quiet my_sp16_app=x"})
         self.assertEqual(args, 'cmdline="quiet my_sp16_app=x panic=10 sp16_app=demo sp16_source=usb '
-                               'sp16_folder= sp16_contract=0.2"')
+                               f'sp16_folder= sp16_contract=0.2 {BOOT_HOLD}=5000" bands=0')
+
+    def test_bands_on_request_leaves_the_display_alone(self) -> None:
+        for board in BOARDS:
+            for args in (("--app", "demo", "--bands"), ("--bands", "--app", "demo")):
+                with self.subTest(board=board, args=args):
+                    unit = self.fresh()
+                    self.mounts(unit, ("/dev/sda1", unit.paths["stick"]))
+                    self.assertEqual(self.launch(unit, board, *args),
+                                     self.expected(board, "usb", "", quiet=False))
+
+    def test_an_app_named_by_the_given_command_line_starts_quietly_too(self) -> None:
+        for given, passed in (
+            ("sp16_app=demo", f'cmdline="sp16_app=demo {BOOT_HOLD}=5000" bands=0'),
+            (f"sp16_app=demo {BOOT_HOLD}=100", f'cmdline="sp16_app=demo {BOOT_HOLD}=100" bands=0'),
+            ("sp16_app=demo sp16_dev=ssh", 'cmdline="sp16_app=demo sp16_dev=ssh"'),
+            ("sp16_dev=ssh sp16_app=demo", 'cmdline="sp16_dev=ssh sp16_app=demo"'),
+        ):
+            with self.subTest(given=given):
+                unit = self.fresh()
+                self.assertEqual(self.launch(unit, "sp16", env={"SP16_CMDLINE": given}), passed)
+
+    def test_the_splash_is_named_only_when_the_app_has_one(self) -> None:
+        for board in BOARDS:
+            for folder in ("", "sp16boot"):
+                for kind in ("file", "folder", "another app's", "none"):
+                    with self.subTest(board=board, folder=folder, splash=kind):
+                        unit = self.fresh()
+                        session = unit.paths["stick"] / folder
+                        self.app(session)
+                        self.app(session, "other")
+                        picture = session / "apps" / ("other" if kind == "another app's" else "demo") / "splash.bmp"
+                        if kind == "folder":
+                            picture.mkdir()
+                        elif kind != "none":
+                            picture.write_bytes(b"BM")
+                        self.mounts(unit, ("/dev/sda1", unit.paths["stick"]))
+                        args = self.launch(unit, board, "--app", "demo",
+                                           env={"BOOTMENU_STICK": POSIX.to_posix(session)})
+                        self.assertEqual(args, self.expected(board, "usb", folder,
+                                                             splash="apps/demo/splash.bmp" if kind == "file" else ""))
+
+    def test_the_app_start_finds_the_splash_the_launcher_names(self) -> None:
+        unit = self.fresh()
+        session = unit.paths["stick"] / "sp16boot"
+        self.app(session)
+        (session / "apps" / "demo" / "splash.bmp").write_bytes(b"BM")
+        self.mounts(unit, ("/dev/mmcblk0p1", unit.paths["stick"]))
+        args = self.launch(unit, "sp16", "--app", "demo", env={"BOOTMENU_STICK": POSIX.to_posix(session)})
+        # Hand that command line to the app start of the new kernel.
+        start = wave9.Wave9AppSandboxMixin()
+        with wave9.robust_tempdir() as root:
+            case = start.make_case(root, cmdline=args.split('"')[1])
+            picture = case["app_dir"] / "splash.bmp"
+            picture.write_bytes(b"BM")
+            start.run_init(case)
+            shown = [line for line in start.calls(case) if line.endswith("splash.bmp")]
+            self.assertEqual([line.split()[-1] for line in shown], [POSIX.to_posix(picture)])
 
     def test_the_network_address_and_framebuffer_follow_the_app(self) -> None:
         paddr = "sp16_fb_paddr=0x1a2b3c4d"
@@ -1313,17 +1357,6 @@ class TestAppStart(unittest.TestCase):
                 self.assertEqual(calls, ["uname -r"])
                 self.assertEqual(state(unit.disk), before)
                 self.assertFalse(unit.paths["stage"].exists())
-
-    def test_the_shipped_script_still_refuses_an_app_on_a_djs(self) -> None:
-        unit = self.fresh()
-        self.mounts(unit, ("/dev/sda1", unit.paths["stick"]))
-        before = state(unit.disk)
-        proc, calls = unit.run("--app", "demo", approved=False)
-        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("cannot be started on a DJS-1000 yet", proc.stderr)
-        self.assertEqual(calls, [])
-        self.assertEqual(state(unit.disk), before)
-        self.assertFalse(unit.paths["stage"].exists())
 
 
 @unittest.skipUnless(shutil.which("busybox") or POSIX.run(["busybox", "true"]).returncode == 0,

@@ -26,6 +26,33 @@ sp16_cmdline_get() {
     return 0
 }
 
+# sp16_quiesce_text CMDLINE -> says whether the loader stopped every controller
+# before the jump. The bits are SP16_QUIESCE_* in loader/kexec_validate.h.
+# Returns 1 when a part did not confirm its stop, or the result is missing.
+sp16_quiesce_text() {
+    qt_val=$(sp16_cmdline_get "$1" sp16_quiesce) || qt_val=""
+    case "$qt_val" in
+        0x[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+        *) qt_val=0xffffffff ;;
+    esac
+    if [ "$qt_val" = 0xffffffff ]; then
+        printf 'no shutdown result from the loader\n'
+        return 1
+    fi
+    if [ "$qt_val" = 0x00000000 ]; then
+        printf 'every controller confirmed its stop\n'
+        return 0
+    fi
+    qt_bits=$((qt_val))
+    qt_names=""
+    for qt_name in Ethernet USB-host USB-OTG SDMA SD/eMMC GPU/VPU; do
+        [ $((qt_bits & 1)) -eq 0 ] || qt_names="$qt_names $qt_name"
+        qt_bits=$((qt_bits >> 1))
+    done
+    printf 'not confirmed stopped:%s (%s)\n' "${qt_names:- unknown}" "$qt_val"
+    return 1
+}
+
 # sp16_list_has LIST ITEM -> 0 when ITEM is one of the comma-separated LIST.
 sp16_list_has() {
     case ",$1," in

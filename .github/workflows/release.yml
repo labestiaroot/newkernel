@@ -78,7 +78,7 @@ jobs:
 
           WORK_DIR=/tmp/sp16-nk-work CACHE_DIR="${PWD}/work/cache" OUT_DIR="${PWD}/out" sh kernel/build.sh
           [ -s out/imx6q-toraiz-sp16.dtb ]
-          # The DJS images are certified here but left out of the bundle while their launch is disabled.
+          # The DJS images are certified here but left out of the bundle. A DJS bundle is built from the unit's own stock report.
           python3 tools/check-board-image.py out/zImage-sp16-dtb out/zImage-djs1000-dtb out/zImage-djs1000-peripherals-dtb
 
       - name: Verify live ARMv7 QEMU smoke boot before packaging
