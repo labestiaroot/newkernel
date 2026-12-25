@@ -1,0 +1,138 @@
+Subject: spi: imx: let the caller read short transfers
+
+A PIO transfer that fits the 64 words of the FIFO is read in the interrupt
+thread. "TX FIFO empty" wakes it, it reads what has arrived with interrupts
+disabled, and if the last word is still on the wire it waits for a second
+interrupt. Then it wakes the caller.
+
+Handle these transfers without the thread. The interrupt handler only wakes the
+caller, which reads the answer itself, with interrupts enabled. When the TX FIFO
+is empty the last word is still on the wire. The caller polls for it if 32 bits
+take no longer than polling_limit_us, and otherwise the thread does the work as
+before. If the word does not come in that time, the caller sleeps until it does.
+
+A transfer of a single word needs no polling: the caller sleeps until the word
+has been received.
+
+After a timeout, switch the interrupt off. It could end the next transfer.
+
+---
+--- a/drivers/spi/spi-imx.c
++++ b/drivers/spi/spi-imx.c
+@@ -113,6 +113,7 @@
+ 	unsigned int txfifo; /* number of words pushed in tx FIFO */
+ 	unsigned int dynamic_burst;
+ 	bool rx_only;
++	bool whole; /* all words are in the TX FIFO, the caller reads the answer */
+ 
+ 	/* Target mode */
+ 	bool target_mode;
+@@ -1171,6 +1172,24 @@
+ 		spi_imx->devtype_data->trigger(spi_imx);
+ }
+ 
++/*
++ * If all words of the transfer were in the TX FIFO, the caller reads the answer
++ * itself. That saves the way through the interrupt thread, for each of two
++ * interrupts.
++ */
++static irqreturn_t spi_imx_hardirq(int irq, void *dev_id)
++{
++	struct spi_imx_data *spi_imx = dev_id;
++
++	if (!spi_imx->whole)
++		return IRQ_WAKE_THREAD;
++
++	spi_imx->devtype_data->intctrl(spi_imx, 0);
++	complete(&spi_imx->xfer_done);
++
++	return IRQ_HANDLED;
++}
++
+ static irqreturn_t spi_imx_isr(int irq, void *dev_id)
+ {
+ 	struct spi_imx_data *spi_imx = dev_id;
+@@ -1493,6 +1512,23 @@
+ 	return ret;
+ }
+ 
++/* Read the answer to a transfer that was in the TX FIFO as a whole. */
++static void spi_imx_read_whole(struct spi_imx_data *spi_imx)
++{
++	ktime_t end = 0;
++
++	while (spi_imx->txfifo) {
++		if (spi_imx->devtype_data->rx_available(spi_imx)) {
++			spi_imx->rx(spi_imx);
++			spi_imx->txfifo--;
++		} else if (!end) {
++			end = ktime_add_us(ktime_get(), polling_limit_us);
++		} else if (ktime_after(ktime_get(), end)) {
++			return;
++		}
++	}
++}
++
+ static int spi_imx_pio_transfer(struct spi_device *spi,
+ 				struct spi_transfer *transfer)
+ {
+@@ -1510,14 +1546,37 @@
+ 
+ 	spi_imx_push(spi_imx);
+ 
+-	spi_imx->devtype_data->intctrl(spi_imx, MXC_INT_TE);
++	/*
++	 * With several words, "TX FIFO empty" comes while the last one is on the
++	 * wire. The caller then reads all of them, and polls for the last one if
++	 * 32 bits take no longer than polling_limit_us. A single word is awaited
++	 * with "receive ready".
++	 */
++	spi_imx->whole = !spi_imx->count && (spi_imx->txfifo == 1 ||
++			 (u64)spi_imx->spi_bus_clk * polling_limit_us >= 32 * USEC_PER_SEC);
++	spi_imx->devtype_data->intctrl(spi_imx, spi_imx->whole && spi_imx->txfifo == 1 ?
++				       MXC_INT_RR : MXC_INT_TE);
+ 
+ 	transfer_timeout = spi_imx_calculate_timeout(spi_imx, transfer->len);
+ 
+ 	time_left = wait_for_completion_timeout(&spi_imx->xfer_done,
+ 						transfer_timeout);
+-	if (!time_left) {
++	if (time_left && spi_imx->whole) {
++		spi_imx_read_whole(spi_imx);
++		if (!spi_imx->txfifo)
++			return 0;
++
++		/* The last word is late. Wait for it in the interrupt thread. */
++		reinit_completion(&spi_imx->xfer_done);
++		spi_imx->whole = false;
++		spi_imx->devtype_data->intctrl(spi_imx, MXC_INT_RR);
++		time_left = wait_for_completion_timeout(&spi_imx->xfer_done,
++							transfer_timeout);
++	}
++	if (!time_left || spi_imx->txfifo) {
+ 		dev_err(&spi->dev, "I/O Error in PIO\n");
++		/* An interrupt that comes now must not end the next transfer */
++		spi_imx->devtype_data->intctrl(spi_imx, 0);
+ 		spi_imx->devtype_data->reset(spi_imx);
+ 		return -ETIMEDOUT;
+ 	}
+@@ -1591,6 +1650,7 @@
+ 	spi_imx->count = transfer->len;
+ 	spi_imx->txfifo = 0;
+ 	spi_imx->remainder = 0;
++	spi_imx->whole = false;
+ 
+ 	reinit_completion(&spi_imx->xfer_done);
+ 	spi_imx->target_aborted = false;
+@@ -1806,8 +1866,9 @@
+ 		goto out_controller_put;
+ 	}
+ 
+-	ret = devm_request_irq(&pdev->dev, irq, spi_imx_isr, 0,
+-			       dev_name(&pdev->dev), spi_imx);
++	ret = devm_request_threaded_irq(&pdev->dev, irq, spi_imx_hardirq,
++					spi_imx_isr, IRQF_ONESHOT,
++					dev_name(&pdev->dev), spi_imx);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "can't get irq%d: %d\n", irq, ret);
+ 		goto out_controller_put;
