@@ -87,7 +87,7 @@ Code: [`initramfs/init`](../initramfs/init) + `initramfs/wdt_keeper/sp16_wdt_kee
    **sequencing** (pre-keeper waits), not the keeper.
 2. **Splash (contract §6.4.2).** Show `sp16_splash=` again as early as it can on 6.12 (so the
    switch shows the app splash, not debug output); colour bands only with `sp16_dev=`.
-   Code: **missing** — no splash tooling exists in the initramfs yet [S]. Timing row **E1**.
+   Code: `sp16-splash`. `launch-kernel.sh --app` passes the app's `splash.bmp` [S]. Timing row **E1**.
 3. **Network: DHCP first (contract §6.4.3).** BusyBox `udhcpc` ("a few seconds") on `eth0`;
    only if no lease, the `sp16_ip=` fallback (stock's address may be its fixed boot address
    if the unit powered straight into a 6.12 app), then link-local. Code: `udhcpc_ok` block +

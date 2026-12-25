@@ -35,6 +35,19 @@ extern "C" {
 
 #define SP16_INITRD_MAX_SIZE     33554432U
 #define SP16_CMDLINE_MAX_LEN     1023U
+#define SP16_HEX8_LEN            8U
+
+/*
+ * sp16_quiesce= on the new kernel's command line: the parts that did not
+ * confirm their stop. sp16_quiesce_text in initramfs/sp16-bootlib.sh names them.
+ */
+#define SP16_QUIESCE_ETHERNET    (1U << 0)
+#define SP16_QUIESCE_USB_HOST    (1U << 1)
+#define SP16_QUIESCE_USB_OTG     (1U << 2)
+#define SP16_QUIESCE_SDMA        (1U << 3)
+#define SP16_QUIESCE_SD_EMMC     (1U << 4)
+#define SP16_QUIESCE_GRAPHICS    (1U << 5)
+#define SP16_QUIESCE_UNKNOWN     0xFFFFFFFFU
 
 /* The whole copy (zImage, pad, DTB, initrd) stays inside this window. */
 #define SP16_STAGING_MAX_BYTES   0x04000000U
@@ -90,6 +103,9 @@ int sp16_kexec_validate_boot_trigger(const char *buf, size_t len,
 int sp16_kexec_validate_wdt_timeout(uint32_t timeout_sec);
 uint16_t sp16_kexec_wdt_wcr_value(uint16_t cur_wcr, uint32_t timeout_sec);
 int sp16_kexec_append_fb_paddr(char *cmdline, size_t cap, uint32_t fb_paddr);
+int sp16_kexec_append_quiesce(char *cmdline, size_t cap);
+size_t sp16_kexec_find_quiesce(const uint8_t *dtb, size_t len);
+void sp16_kexec_format_hex8(char *dst, uint32_t val);
 int sp16_fdt_check_mem_base(const uint8_t *fdt, size_t len,
 			    uint32_t load_addr);
 int sp16_fdt_patch_chosen(uint8_t *fdt, size_t fdt_cap, size_t *fdt_len_io,
