@@ -69,6 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 - The display takes one interrupt for each new picture. Until now the end-of-frame interrupt stayed on for five seconds after every picture, 60 times a second. The interrupt goes off at once when nobody waits. The frame counter now also counts the frames of a longer rest, and its time stamps no longer include the delay of the interrupt's thread (patch `0164`). `tests/ipu-planes.py` runs the driver's code against a model of the controller. Not run on a unit.
+- The DIN MIDI port drops bytes that come in while no program listens (patch `0168`). Before, if the output was still open, they arrived with the first byte after the next open. The driver also no longer uses a NULL pointer when a byte comes in while a program opens or closes the port.
+- The DIN MIDI port waits until its last bytes are sent before it closes, unless the program is killed (patch `0167`). Before, it discarded what the UART had not sent yet, so a last "all notes off" could be lost. `tests/qemu-midi-close.py` checks it in QEMU.
 - The SPI driver no longer drains the buffers of the L2 cache for every word it sends. A panel exchange did that 39 times and now does it 7 times (patch `0159`).
 - The kernel prepares for four chip selects per SPI device instead of 16, as mainline does again. It goes through all of them several times for each message (patch `0160`).
 - The Ethernet driver copies outgoing packets into uncached buffers (patch `0161`). The copy no longer takes room in the caches and does not have to be flushed. Large TCP packets get two missing memory barriers. `tests/fec-send.py` runs the driver's code against a model of the controller.

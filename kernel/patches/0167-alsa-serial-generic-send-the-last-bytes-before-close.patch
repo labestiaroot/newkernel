@@ -1,0 +1,25 @@
+Subject: ALSA: serial-generic: send the last bytes before the port closes
+
+When a program closes the MIDI port or drains it, ALSA waits until its own
+buffer is empty and then calls the driver's drain function. By then, the bytes
+are in the buffer of the UART. The driver flushed that buffer, which discards
+the bytes. A program that wrote "all notes off" and closed the port left the
+notes on.
+
+Wait until the UART has sent the bytes. At 31,250 baud, a full buffer of 4,096
+bytes takes 1.3 s. A signal ends the wait.
+
+---
+--- a/sound/drivers/serial-generic.c
++++ b/sound/drivers/serial-generic.c
+@@ -243,8 +243,8 @@
+ {
+ 	struct snd_serial_generic *drvdata = substream->rmidi->card->private_data;
+ 
+-	/* Flush any pending characters */
+-	serdev_device_write_flush(drvdata->serdev);
++	/* Wait until the UART has sent all bytes. A flush would discard them. */
++	serdev_device_wait_until_sent(drvdata->serdev, 10 * HZ);
+ 	cancel_work_sync(&drvdata->tx_work);
+ }
+ 

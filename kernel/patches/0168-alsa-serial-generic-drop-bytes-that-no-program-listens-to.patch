@@ -1,0 +1,135 @@
+Subject: ALSA: serial-generic: drop bytes that no program listens to
+
+The driver refused received bytes while no program had the input open. If the
+output stayed open, the serial port kept them and handed them over with the
+first byte that came after the next open, so old notes could sound late.
+Bytes that do not fit in the buffer of a slow program still wait there.
+
+The driver also stored a pointer to the open input or output after it had
+marked it as open, and cleared the pointer on close. A byte that came in
+between, or the end of a transmission, used a NULL pointer. Both objects live
+as long as the card, so set the pointers once. ALSA itself refuses the call when
+nothing is open.
+
+When a program is killed while it writes, ALSA closes the output without a drain.
+The work that sends could then pass an error number on as a length, or go on
+after the next open. Check the number, and end the work on close. The port can
+ask for more data until it is closed, so end the work once more after that.
+
+---
+--- a/drivers/tty/serdev/serdev-ttyport.c
++++ b/drivers/tty/serdev/serdev-ttyport.c
+@@ -29,8 +29,9 @@
+ 	struct serport *serport = serdev_controller_get_drvdata(ctrl);
+ 	size_t ret;
+ 
++	/* Not open yet, or closing. Refused bytes would come with the next one. */
+ 	if (!test_bit(SERPORT_ACTIVE, &serport->flags))
+-		return 0;
++		return count;
+ 
+ 	ret = serdev_controller_receive_buf(ctrl, cp, count);
+ 
+--- a/sound/drivers/serial-generic.c
++++ b/sound/drivers/serial-generic.c
+@@ -80,10 +80,13 @@
+ 
+ 		num_bytes = snd_rawmidi_transmit_peek(substream, drvdata->tx_buf,
+ 						      INTERNAL_BUF_SIZE);
++		if (num_bytes <= 0)
++			break;
++
+ 		num_bytes = serdev_device_write_buf(drvdata->serdev, drvdata->tx_buf,
+ 						    num_bytes);
+ 
+-		if (!num_bytes)
++		if (num_bytes <= 0)
+ 			break;
+ 
+ 		snd_rawmidi_transmit_ack(substream, num_bytes);
+@@ -108,11 +111,15 @@
+ 	int ret;
+ 	struct snd_serial_generic *drvdata = serdev_device_get_drvdata(serdev);
+ 
++	/*
++	 * Drop the bytes when no program listens. The serial port would keep
++	 * them, and hand them over with the first byte after the next open.
++	 */
+ 	if (!test_bit(SERIAL_MODE_INPUT_OPEN, &drvdata->filemode))
+-		return 0;
++		return count;
+ 
+ 	ret = snd_rawmidi_receive(drvdata->midi_input, buf, count);
+-	return ret < 0 ? 0 : ret;
++	return ret < 0 ? count : ret;
+ }
+ 
+ static const struct serdev_device_ops snd_serial_generic_serdev_device_ops = {
+@@ -157,7 +164,6 @@
+ 		return err;
+ 
+ 	set_bit(SERIAL_MODE_INPUT_OPEN, &drvdata->filemode);
+-	drvdata->midi_input = substream;
+ 	return 0;
+ }
+ 
+@@ -171,10 +177,11 @@
+ 	clear_bit(SERIAL_MODE_INPUT_OPEN, &drvdata->filemode);
+ 	clear_bit(SERIAL_MODE_INPUT_TRIGGERED, &drvdata->filemode);
+ 
+-	drvdata->midi_input = NULL;
+-
+-	if (!drvdata->filemode)
++	if (!drvdata->filemode) {
+ 		serdev_device_close(drvdata->serdev);
++		/* Until now, the port could still ask for more data */
++		cancel_work_sync(&drvdata->tx_work);
++	}
+ 	return 0;
+ }
+ 
+@@ -203,7 +210,6 @@
+ 
+ 	set_bit(SERIAL_MODE_OUTPUT_OPEN, &drvdata->filemode);
+ 
+-	drvdata->midi_output = substream;
+ 	return 0;
+ };
+ 
+@@ -217,11 +223,15 @@
+ 	clear_bit(SERIAL_MODE_OUTPUT_OPEN, &drvdata->filemode);
+ 	clear_bit(SERIAL_MODE_OUTPUT_TRIGGERED, &drvdata->filemode);
+ 
+-	if (!drvdata->filemode)
++	/* When a program is killed, ALSA closes without a drain */
++	cancel_work_sync(&drvdata->tx_work);
++
++	if (!drvdata->filemode) {
+ 		serdev_device_close(drvdata->serdev);
++		/* Until now, the port could still ask for more data */
++		cancel_work_sync(&drvdata->tx_work);
++	}
+ 
+-	drvdata->midi_output = NULL;
+-
+ 	return 0;
+ };
+ 
+@@ -312,6 +322,17 @@
+ 	rrawmidi->info_flags = SNDRV_RAWMIDI_INFO_OUTPUT |
+ 			       SNDRV_RAWMIDI_INFO_INPUT |
+ 			       SNDRV_RAWMIDI_INFO_DUPLEX;
++
++	/*
++	 * They live as long as the card. The serial port can call in while a
++	 * program opens or closes them, and ALSA then refuses the call.
++	 */
++	drvdata->midi_output =
++		list_first_entry(&rrawmidi->streams[SNDRV_RAWMIDI_STREAM_OUTPUT].substreams,
++				 struct snd_rawmidi_substream, list);
++	drvdata->midi_input =
++		list_first_entry(&rrawmidi->streams[SNDRV_RAWMIDI_STREAM_INPUT].substreams,
++				 struct snd_rawmidi_substream, list);
+ 
+ 	if (rmidi)
+ 		*rmidi = rrawmidi;
