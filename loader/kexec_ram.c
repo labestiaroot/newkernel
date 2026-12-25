@@ -59,9 +59,14 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 #define SP16_STOCK_PHYS_OFFSET      0x10000000UL
 
 #define SP16_FEC0_PHYS              0x02188000UL
+#define SP16_FEC_EIR                0x004U
+#define SP16_FEC_EIR_GRA            (1U << 28)
 #define SP16_FEC_EIMR               0x008U
 #define SP16_FEC_ECR                0x024U
-#define SP16_FEC_ECR_RESET          1U
+#define SP16_FEC_ECR_RESET          (1U << 0)
+#define SP16_FEC_ECR_ETHEREN        (1U << 1)
+#define SP16_FEC_TCR                0x0C4U
+#define SP16_FEC_TCR_GTS            (1U << 0)
 
 #define SP16_APBH_PHYS              0x00110000UL
 #define SP16_APBH_CHANNELS          16U
@@ -76,11 +81,33 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 #define SP16_USB_USBCMD             0x140U
 #define SP16_USB_USBSTS             0x144U
 #define SP16_USB_USBINTR            0x148U
-#define SP16_USB_USBCMD_STOP_MASK   0x31U
+#define SP16_USB_USBMODE            0x1A8U
+#define SP16_USB_ENDPTPRIME         0x1B0U
+#define SP16_USB_ENDPTFLUSH         0x1B4U
+#define SP16_USB_ENDPTSTAT          0x1B8U
+#define SP16_USB_USBCMD_RUN         (1U << 0)
+#define SP16_USB_USBCMD_SCHED       (0x3U << 4)
 #define SP16_USB_USBSTS_HCH         (1U << 12)
+#define SP16_USB_USBSTS_SCHED       (0x3U << 14)
+#define SP16_USB_USBMODE_CM         0x3U
+#define SP16_USB_USBMODE_DEVICE     0x2U
+#define SP16_USB_USBMODE_HOST       0x3U
 
 #define SP16_SDMA_PHYS              0x020EC000UL
+#define SP16_SDMA_STATSTOP          0x008U
 #define SP16_SDMA_RESET             0x024U
+
+#define SP16_USDHC_COUNT            4U
+#define SP16_USDHC_PHYS(n)          (0x02190000UL + (n) * 0x4000UL)
+#define SP16_USDHC_PRES_STATE       0x024U
+/* Data line in use, write active, read active. */
+#define SP16_USDHC_DATA_ACTIVE      0x00000302U
+
+/* How long each part gets to stop. A USB host halts within 2 ms. */
+#define SP16_STOP_POLL_US           10U
+#define SP16_STOP_SHORT_US          1000U
+#define SP16_STOP_USB_US            4000U
+#define SP16_STOP_CARD_US           100000U
 
 #define SP16_GPC_PHYS               0x020DC000UL
 #define SP16_GPC_IMR1               0x008U
@@ -128,10 +155,15 @@ extern const unsigned char sp16_kexec_trampoline_end[];
 #define SP16_CCM_CCGR1              0x06CU
 #define SP16_CCM_CCGR1_ENET_MASK    (0x3U << 10)
 #define SP16_CCM_CCGR1_GPT_MASK     (0x3U << 20)
+#define SP16_CCM_CCGR1_GPU_MASK     (0xFU << 24)
+#define SP16_CCM_CCGR3              0x074U
+#define SP16_CCM_CCGR3_OPENVG_MASK  (0x3U << 30)
 #define SP16_CCM_CCGR5              0x07CU
 #define SP16_CCM_CCGR5_SDMA_MASK    (0x3U << 6)
 #define SP16_CCM_CCGR6              0x080U
 #define SP16_CCM_CCGR6_USBOH3_MASK  (0x3U << 0)
+#define SP16_CCM_CCGR6_USDHC_MASK(n) (0x3U << (2U + (n) * 2U))
+#define SP16_CCM_CCGR6_VPU_MASK     (0x3U << 14)
 
 /*
  * ANATOP PMU_REG_CORE (F38, Stage 5A pd_pu): v6.12.120 imx6qdl.dtsi
@@ -214,6 +246,12 @@ module_param(ramoops_probe, uint, 0444);
 MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FFFF000 (0|1)");
 #endif
 
+static unsigned int bands = 1U;
+#ifndef SP16_HOST_TEST
+module_param(bands, uint, 0444);
+MODULE_PARM_DESC(bands, "Paint the amber and cyan progress bands on fb0 (0|1, default 1)");
+#endif
+
 #ifndef SP16_HOST_TEST
 static unsigned int ubi_devices = 0U;
 module_param(ubi_devices, uint, 0444);
@@ -282,12 +320,15 @@ struct sp16_quiesce_mmio {
 	void __iomem *anatop;
 	void __iomem *wdog;
 	void __iomem *apbh;
+	void __iomem *usdhc[SP16_USDHC_COUNT];
 };
 
 static struct sp16_quiesce_mmio g_mmio;
 static struct mtd_info *g_nand;
 static struct clk *g_apbh_clk;
 #endif
+/* The result digits in the new kernel's command line. They can cross a page. */
+static uint8_t *g_quiesce_digits[SP16_HEX8_LEN];
 
 static uint32_t sp16_le32(const uint8_t *p)
 {
@@ -808,6 +849,10 @@ static int sp16_fb0_prepare_and_band0(struct fb_info *info,
 		}
 	}
 
+	if (!bands) {
+		return 0;
+	}
+
 	fb_px = (u16 __iomem *)info->screen_base;
 	for (i = 0U; i < SP16_FB0_BAND0_PIXELS; i++) {
 		writew((u16)SP16_FB0_BAND0_AMBER, fb_px + i);
@@ -929,34 +974,42 @@ static inline void sp16_mmio_wr32(uint32_t val, void __iomem *base, uint32_t off
 	writel(val, (volatile void __iomem *)((u8 __iomem *)base + off));
 }
 
-static void sp16_map_one_mmio(void __iomem **slot, unsigned long phys, const char *name)
+static int sp16_map_one_mmio(void __iomem **slot, unsigned long phys, const char *name)
 {
-	if (*slot != NULL) {
-		return;
-	}
-	*slot = ioremap(phys, PAGE_SIZE);
 	if (*slot == NULL) {
-		printk(KERN_WARNING
-		       "kexec_ram: ioremap %s (0x%08lx) failed; continuing quiesce\n",
-		       name, phys);
+		*slot = ioremap(phys, PAGE_SIZE);
 	}
+	if (*slot == NULL) {
+		printk(KERN_ERR "kexec_ram: refused, no %s registers (0x%08lx)\n",
+		       name, phys);
+		return 1;
+	}
+	return 0;
 }
 
-static void sp16_map_quiesce_mmio(void)
+/* A part that cannot be reached cannot be stopped, so all of them must map. */
+static int sp16_map_quiesce_mmio(void)
 {
-	sp16_map_one_mmio(&g_mmio.ccm,   SP16_CCM_PHYS,      "CCM");
-	sp16_map_one_mmio(&g_mmio.fec0,  SP16_FEC0_PHYS,     "FEC0");
-	sp16_map_one_mmio(&g_mmio.usb,   SP16_USB_PHYS,      "USB");
-	sp16_map_one_mmio(&g_mmio.sdma,  SP16_SDMA_PHYS,     "SDMA");
-	sp16_map_one_mmio(&g_mmio.gpc,   SP16_GPC_PHYS,      "GPC");
-	sp16_map_one_mmio(&g_mmio.gpt1,  SP16_GPT1_PHYS,     "GPT1");
-	sp16_map_one_mmio(&g_mmio.scu,   SP16_SCU_PHYS,      "SCU/GICC");
-	sp16_map_one_mmio(&g_mmio.gicd,  SP16_GIC_DIST_PHYS, "GICD");
-	sp16_map_one_mmio(&g_mmio.pl310,  SP16_PL310_PHYS,    "PL310");
-	sp16_map_one_mmio(&g_mmio.src,    SP16_SRC_PHYS,      "SRC");
-	sp16_map_one_mmio(&g_mmio.anatop, SP16_ANATOP_PHYS,   "ANATOP");
-	sp16_map_one_mmio(&g_mmio.wdog,   SP16_IMX2_WDT_PHYS, "WDOG1");
-	sp16_map_one_mmio(&g_mmio.apbh,   SP16_APBH_PHYS,     "APBH");
+	int missing = 0;
+	uint32_t i;
+
+	missing |= sp16_map_one_mmio(&g_mmio.ccm,   SP16_CCM_PHYS,      "CCM");
+	missing |= sp16_map_one_mmio(&g_mmio.fec0,  SP16_FEC0_PHYS,     "FEC0");
+	missing |= sp16_map_one_mmio(&g_mmio.usb,   SP16_USB_PHYS,      "USB");
+	missing |= sp16_map_one_mmio(&g_mmio.sdma,  SP16_SDMA_PHYS,     "SDMA");
+	missing |= sp16_map_one_mmio(&g_mmio.gpc,   SP16_GPC_PHYS,      "GPC");
+	missing |= sp16_map_one_mmio(&g_mmio.gpt1,  SP16_GPT1_PHYS,     "GPT1");
+	missing |= sp16_map_one_mmio(&g_mmio.scu,   SP16_SCU_PHYS,      "SCU/GICC");
+	missing |= sp16_map_one_mmio(&g_mmio.gicd,  SP16_GIC_DIST_PHYS, "GICD");
+	missing |= sp16_map_one_mmio(&g_mmio.pl310,  SP16_PL310_PHYS,    "PL310");
+	missing |= sp16_map_one_mmio(&g_mmio.src,    SP16_SRC_PHYS,      "SRC");
+	missing |= sp16_map_one_mmio(&g_mmio.anatop, SP16_ANATOP_PHYS,   "ANATOP");
+	missing |= sp16_map_one_mmio(&g_mmio.wdog,   SP16_IMX2_WDT_PHYS, "WDOG1");
+	missing |= sp16_map_one_mmio(&g_mmio.apbh,   SP16_APBH_PHYS,     "APBH");
+	for (i = 0U; i < SP16_USDHC_COUNT; i++) {
+		missing |= sp16_map_one_mmio(&g_mmio.usdhc[i], SP16_USDHC_PHYS(i), "USDHC");
+	}
+	return missing ? -ENOMEM : 0;
 }
 
 /*
@@ -998,6 +1051,11 @@ static void sp16_unmap_one_mmio(void __iomem **slot)
 
 static void sp16_unmap_quiesce_mmio(void)
 {
+	uint32_t i;
+
+	for (i = 0U; i < SP16_USDHC_COUNT; i++) {
+		sp16_unmap_one_mmio(&g_mmio.usdhc[i]);
+	}
 	sp16_unmap_one_mmio(&g_mmio.apbh);
 	sp16_unmap_one_mmio(&g_mmio.wdog);
 	sp16_unmap_one_mmio(&g_mmio.anatop);
@@ -1015,9 +1073,6 @@ static void sp16_unmap_quiesce_mmio(void)
 
 static int sp16_ccm_clk_active(uint32_t ccgr_off, uint32_t mask)
 {
-	if (g_mmio.ccm == NULL) {
-		return 1;
-	}
 	return (sp16_mmio_rd32(g_mmio.ccm, ccgr_off) & mask) != 0U;
 }
 
@@ -1165,64 +1220,176 @@ static int sp16_nand_hold(void)
 	return sp16_nand_quiet();
 }
 
-static void sp16_quiesce_usb_ctrl(void __iomem *usb_base, uint32_t ctrl_off)
+/*
+ * Wait in real time for register bits, with interrupts off. Returns 1 once they
+ * match and 0 when the time runs out.
+ */
+static int sp16_wait_bits(void __iomem *base, uint32_t off, uint32_t mask,
+			  uint32_t want, uint32_t limit_us)
 {
-	uint32_t val;
-	uint32_t i;
+	uint32_t waited;
 
-	sp16_mmio_wr32(0U, usb_base, ctrl_off + SP16_USB_USBINTR);
-	val = sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_USBCMD);
-	val &= ~SP16_USB_USBCMD_STOP_MASK;
-	sp16_mmio_wr32(val, usb_base, ctrl_off + SP16_USB_USBCMD);
-	for (i = 0U; i < 10000U; i++) {
-		if ((sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_USBSTS) &
-		     SP16_USB_USBSTS_HCH) != 0U) {
-			break;
+	for (waited = 0U; ; waited += SP16_STOP_POLL_US) {
+		if ((sp16_mmio_rd32(base, off) & mask) == want) {
+			return 1;
 		}
-		cpu_relax();
+		if (waited >= limit_us) {
+			return 0;
+		}
+		udelay(SP16_STOP_POLL_US);
 	}
 }
 
-static void sp16_quiesce_silicon_pre_mm(void)
+static int sp16_stop_fec(void __iomem *base)
 {
+	int reset_done;
+
+	sp16_mmio_wr32(0U, base, SP16_FEC_EIMR);
+	/* Let the frame being sent finish. Without a link this never completes. */
+	if ((sp16_mmio_rd32(base, SP16_FEC_ECR) & SP16_FEC_ECR_ETHEREN) != 0U) {
+		sp16_mmio_wr32(SP16_FEC_EIR_GRA, base, SP16_FEC_EIR);
+		sp16_mmio_wr32(sp16_mmio_rd32(base, SP16_FEC_TCR) |
+			       SP16_FEC_TCR_GTS, base, SP16_FEC_TCR);
+		(void)sp16_wait_bits(base, SP16_FEC_EIR, SP16_FEC_EIR_GRA,
+				     SP16_FEC_EIR_GRA, SP16_STOP_SHORT_US);
+	}
+	sp16_mmio_wr32(SP16_FEC_ECR_RESET, base, SP16_FEC_ECR);
+	reset_done = sp16_wait_bits(base, SP16_FEC_ECR, SP16_FEC_ECR_RESET, 0U,
+				    SP16_STOP_SHORT_US);
+	sp16_mmio_wr32(0U, base, SP16_FEC_ECR);
+	return reset_done &&
+	       sp16_wait_bits(base, SP16_FEC_ECR,
+			      SP16_FEC_ECR_RESET | SP16_FEC_ECR_ETHEREN, 0U,
+			      SP16_STOP_SHORT_US);
+}
+
+/* Each port can be a host, a device or unused. Only a host reports a halt. */
+static int sp16_stop_usb_ctrl(void __iomem *usb_base, uint32_t ctrl_off)
+{
+	uint32_t cmd_off = ctrl_off + SP16_USB_USBCMD;
+	uint32_t sts_off = ctrl_off + SP16_USB_USBSTS;
+	uint32_t mode;
+	uint32_t cmd;
+	int stopped = 1;
+
+	sp16_mmio_wr32(0U, usb_base, ctrl_off + SP16_USB_USBINTR);
+	mode = sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_USBMODE) &
+	       SP16_USB_USBMODE_CM;
+	cmd = sp16_mmio_rd32(usb_base, cmd_off);
+
+	if (mode == SP16_USB_USBMODE_HOST) {
+		cmd &= ~SP16_USB_USBCMD_SCHED;
+		sp16_mmio_wr32(cmd, usb_base, cmd_off);
+		(void)sp16_wait_bits(usb_base, sts_off, SP16_USB_USBSTS_SCHED,
+				     0U, SP16_STOP_USB_US);
+	} else if (mode == SP16_USB_USBMODE_DEVICE &&
+		   (sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_ENDPTSTAT) |
+		    sp16_mmio_rd32(usb_base, ctrl_off + SP16_USB_ENDPTPRIME)) != 0U) {
+		sp16_mmio_wr32(0xFFFFFFFFU, usb_base,
+			       ctrl_off + SP16_USB_ENDPTFLUSH);
+		stopped = sp16_wait_bits(usb_base, ctrl_off + SP16_USB_ENDPTFLUSH,
+					 0xFFFFFFFFU, 0U, SP16_STOP_USB_US) &&
+			  sp16_wait_bits(usb_base, ctrl_off + SP16_USB_ENDPTSTAT,
+					 0xFFFFFFFFU, 0U, SP16_STOP_USB_US);
+	}
+
+	cmd &= ~(SP16_USB_USBCMD_SCHED | SP16_USB_USBCMD_RUN);
+	sp16_mmio_wr32(cmd, usb_base, cmd_off);
+	if (!sp16_wait_bits(usb_base, cmd_off, SP16_USB_USBCMD_RUN, 0U,
+			    SP16_STOP_USB_US)) {
+		stopped = 0;
+	}
+	if (mode == SP16_USB_USBMODE_HOST &&
+	    !sp16_wait_bits(usb_base, sts_off, SP16_USB_USBSTS_HCH,
+			    SP16_USB_USBSTS_HCH, SP16_STOP_USB_US)) {
+		stopped = 0;
+	}
+	return stopped;
+}
+
+/* A stopped channel can still finish its current burst for up to 1 ms. */
+static int sp16_stop_sdma(void __iomem *base)
+{
+	int stopped;
+
+	sp16_mmio_wr32(0xFFFFFFFFU, base, SP16_SDMA_STATSTOP);
+	udelay(SP16_STOP_SHORT_US);
+	stopped = sp16_wait_bits(base, SP16_SDMA_STATSTOP, 0xFFFFFFFFU, 0U,
+				 SP16_STOP_SHORT_US);
+	sp16_mmio_wr32(1U, base, SP16_SDMA_RESET);
+	return sp16_wait_bits(base, SP16_SDMA_RESET, 1U, 0U,
+			      SP16_STOP_SHORT_US) && stopped;
+}
+
+/* The launcher made the storage read-only, so only wait for a last transfer. */
+static int sp16_usdhc_idle(void)
+{
+	uint32_t i;
+	int idle = 1;
+
+	for (i = 0U; i < SP16_USDHC_COUNT; i++) {
+		if (sp16_ccm_clk_active(SP16_CCM_CCGR6,
+					SP16_CCM_CCGR6_USDHC_MASK(i)) &&
+		    !sp16_wait_bits(g_mmio.usdhc[i], SP16_USDHC_PRES_STATE,
+				    SP16_USDHC_DATA_ACTIVE, 0U,
+				    SP16_STOP_CARD_US)) {
+			idle = 0;
+		}
+	}
+	return idle;
+}
+
+/*
+ * Reading a GPU or VPU register without power hangs the bus, so this only
+ * looks at the supply and the clocks. Call it before step 9 sets the supply.
+ */
+static int sp16_graphics_off(void)
+{
+	if ((sp16_mmio_rd32(g_mmio.anatop, SP16_ANATOP_REG1_TARG_OFF) &
+	     SP16_ANATOP_REG1_TARG_MASK) == 0U) {
+		return 1;
+	}
+	return !sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_GPU_MASK) &&
+	       !sp16_ccm_clk_active(SP16_CCM_CCGR3, SP16_CCM_CCGR3_OPENVG_MASK) &&
+	       !sp16_ccm_clk_active(SP16_CCM_CCGR6, SP16_CCM_CCGR6_VPU_MASK);
+}
+
+/* Returns the SP16_QUIESCE_* bits of the parts that did not confirm. */
+static uint32_t sp16_quiesce_silicon_pre_mm(void)
+{
+	uint32_t failed = 0U;
 	uint32_t ctr;
 	uint32_t regs;
 	uint32_t val;
 	uint32_t iar;
 	uint32_t i;
 
-	/* 1. Halt FEC0 DMA & IRQs (only if ENET AIPS clock gate is enabled) */
-	if (g_mmio.fec0 != NULL &&
-	    sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_ENET_MASK)) {
-		sp16_mmio_wr32(0U, g_mmio.fec0, SP16_FEC_EIMR);
-		sp16_mmio_wr32(SP16_FEC_ECR_RESET, g_mmio.fec0, SP16_FEC_ECR);
-		for (i = 0U; i < 1000U; i++) {
-			if ((sp16_mmio_rd32(g_mmio.fec0, SP16_FEC_ECR) &
-			     SP16_FEC_ECR_RESET) == 0U) {
-				break;
-			}
-			cpu_relax();
-		}
-		sp16_mmio_wr32(0U, g_mmio.fec0, SP16_FEC_ECR);
+	/* 1. Stop Ethernet (only if ENET AIPS clock gate is enabled) */
+	if (sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_ENET_MASK) &&
+	    !sp16_stop_fec(g_mmio.fec0)) {
+		failed |= SP16_QUIESCE_ETHERNET;
 	}
 
-	/* 2. Halt USBH1 & USB_OTG DMA/schedules (only if USBOH3 clock gate is enabled) */
-	if (g_mmio.usb != NULL &&
-	    sp16_ccm_clk_active(SP16_CCM_CCGR6, SP16_CCM_CCGR6_USBOH3_MASK)) {
-		sp16_quiesce_usb_ctrl(g_mmio.usb, SP16_USBH1_OFF);
-		sp16_quiesce_usb_ctrl(g_mmio.usb, SP16_USB_OTG_OFF);
+	/* 2. Stop both USB ports (only if USBOH3 clock gate is enabled) */
+	if (sp16_ccm_clk_active(SP16_CCM_CCGR6, SP16_CCM_CCGR6_USBOH3_MASK)) {
+		if (!sp16_stop_usb_ctrl(g_mmio.usb, SP16_USBH1_OFF)) {
+			failed |= SP16_QUIESCE_USB_HOST;
+		}
+		if (!sp16_stop_usb_ctrl(g_mmio.usb, SP16_USB_OTG_OFF)) {
+			failed |= SP16_QUIESCE_USB_OTG;
+		}
 	}
 
-	/* 3. Halt SDMA engine (only if SDMA clock gate is enabled) */
-	if (g_mmio.sdma != NULL &&
-	    sp16_ccm_clk_active(SP16_CCM_CCGR5, SP16_CCM_CCGR5_SDMA_MASK)) {
-		sp16_mmio_wr32(1U, g_mmio.sdma, SP16_SDMA_RESET);
-		for (i = 0U; i < 1000U; i++) {
-			if ((sp16_mmio_rd32(g_mmio.sdma, SP16_SDMA_RESET) & 1U) == 0U) {
-				break;
-			}
-			cpu_relax();
-		}
+	/* 3. Stop SDMA (only if its clock gate is enabled), then the read-only checks */
+	if (sp16_ccm_clk_active(SP16_CCM_CCGR5, SP16_CCM_CCGR5_SDMA_MASK) &&
+	    !sp16_stop_sdma(g_mmio.sdma)) {
+		failed |= SP16_QUIESCE_SDMA;
+	}
+	if (!sp16_usdhc_idle()) {
+		failed |= SP16_QUIESCE_SD_EMMC;
+	}
+	if (!sp16_graphics_off()) {
+		failed |= SP16_QUIESCE_GRAPHICS;
 	}
 
 	/* 4. Mask GPC wakeup/interrupt mask registers IMR1..IMR4 */
@@ -1234,8 +1401,7 @@ static void sp16_quiesce_silicon_pre_mm(void)
 	}
 
 	/* 5. Stop & clear GPT1 (only if GPT IPG clock gate is enabled) */
-	if (g_mmio.gpt1 != NULL &&
-	    sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_GPT_MASK)) {
+	if (sp16_ccm_clk_active(SP16_CCM_CCGR1, SP16_CCM_CCGR1_GPT_MASK)) {
 		sp16_mmio_wr32(0U, g_mmio.gpt1, SP16_GPT_IR);
 		sp16_mmio_wr32(SP16_GPT_TSTAT_CLEAR_ALL, g_mmio.gpt1, SP16_GPT_TSTAT);
 		sp16_mmio_wr32(0U, g_mmio.gpt1, SP16_GPT_CR);
@@ -1308,6 +1474,22 @@ static void sp16_quiesce_silicon_pre_mm(void)
 	}
 
 	wmb();
+	return failed;
+}
+
+/* The caches are flushed after this, so the new kernel sees the digits. */
+static void sp16_record_quiesce(uint32_t failed)
+{
+	char hex[SP16_HEX8_LEN];
+	uint32_t i;
+
+	if (g_quiesce_digits[0] == NULL) {
+		return;
+	}
+	sp16_kexec_format_hex8(hex, failed);
+	for (i = 0U; i < SP16_HEX8_LEN; i++) {
+		*g_quiesce_digits[i] = (uint8_t)hex[i];
+	}
 }
 
 static void sp16_pl310_clear_intr(void)
@@ -1329,7 +1511,7 @@ SP16_TESTABLE void sp16_kexec_ring0_quiesce_and_jump(
 	local_irq_disable();
 	local_fiq_disable();
 #ifndef SP16_HOST_TEST
-	sp16_quiesce_silicon_pre_mm();
+	sp16_record_quiesce(sp16_quiesce_silicon_pre_mm());
 #endif
 	setup_mm_fn(0);
 	flush_fn();
@@ -1383,6 +1565,22 @@ static int sp16_pack_buffer_pages(struct sp16_payload_buf *dst,
 	return 0;
 }
 
+/* Call after the DTB pages reached their final place. Offset 0 means none. */
+static void sp16_locate_quiesce_digits(const struct sp16_payload_buf *dtb,
+				       size_t off)
+{
+	size_t i;
+
+	memset(g_quiesce_digits, 0, sizeof(g_quiesce_digits));
+	if (off == 0U || off + SP16_HEX8_LEN > dtb->bytes) {
+		return;
+	}
+	for (i = 0U; i < SP16_HEX8_LEN; i++) {
+		g_quiesce_digits[i] = (uint8_t *)dtb->pages[(off + i) / PAGE_SIZE] +
+				      ((off + i) % PAGE_SIZE);
+	}
+}
+
 /* Every refused launch names its step. Some steps say more themselves. */
 static int sp16_log_refusal(int rc)
 {
@@ -1409,6 +1607,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	size_t dtb_src_len;
 	size_t dtb_cap;
 	size_t patched_len;
+	size_t quiesce_off;
 	uint8_t *dtb_work;
 	struct sp16_payload_buf patched_dtb;
 	uint32_t image_dst;
@@ -1645,6 +1844,12 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			sizeof(g_state.bootargs), fb_smem_start)) {
 		return -EINVAL;
 	}
+	quiesce_off = 0U;
+	if (have_dtb && sp16_kexec_append_quiesce(g_state.bootargs,
+						  sizeof(g_state.bootargs))) {
+		printk(KERN_WARNING
+		       "kexec_ram: no room on the command line for the shutdown result\n");
+	}
 
 	if (have_dtb) {
 		g_state.stage = "allocating the DTB copy";
@@ -1683,6 +1888,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			vfree(dtb_work);
 			return rc;
 		}
+		quiesce_off = sp16_kexec_find_quiesce(dtb_work, patched_len);
 		g_state.stage = "storing the patched DTB";
 		rc = sp16_pack_buffer_pages(&patched_dtb, dtb_work, patched_len);
 		vfree(dtb_work);
@@ -1708,6 +1914,7 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 			return rc;
 		}
 	}
+	sp16_locate_quiesce_digits(&patched_dtb, quiesce_off);
 	g_state.stage = "moving the initrd pages";
 	rc = sp16_relocate_payload_conflicts(&g_state.initrd,
 					     image_dst, total_dst_bytes);
@@ -1810,13 +2017,18 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	}
 	args->chunk_count = (uint32_t)chunk_count;
 	args->chunks_phys = chunks_phys;
-	args->fb_smem_start = fb_smem_start;
+	/* The trampoline paints its band only when it has an address. */
+	args->fb_smem_start = bands ? fb_smem_start : 0U;
 
 	flush_icache_range((unsigned long)tramp_virt,
 			   (unsigned long)tramp_virt + PAGE_SIZE);
 
 #ifndef SP16_HOST_TEST
-	sp16_map_quiesce_mmio();
+	g_state.stage = "mapping the controller registers";
+	rc = sp16_map_quiesce_mmio();
+	if (rc) {
+		goto release_pages;
+	}
 	g_state.stage = "holding the internal flash";
 	rc = sp16_nand_hold();
 	if (rc) {
@@ -2489,9 +2701,6 @@ SP16_TESTABLE int __init sp16_kexec_ram_init(void)
 		printk(KERN_ERR "kexec_ram: refused, built for " UTS_RELEASE "\n");
 		return -EINVAL;
 	}
-	/* Block both image_path and procfs entry before touching hardware. */
-	printk(KERN_ERR "kexec_ram: DJS preflight only, module loading disabled\n");
-	return -EPERM;
 #endif
 	memset(&g_state, 0, sizeof(g_state));
 	mutex_init(&g_state.lock);
@@ -2590,7 +2799,6 @@ MODULE_LICENSE("GPL v2");
 MODULE_AUTHOR("newkernel");
 #ifdef SP16_DJS1000
 MODULE_INFO(sampler_board, "djs1000");
-MODULE_INFO(djs_handoff, "blocked");
 MODULE_DESCRIPTION("DJS-1000 volatile DDR3 RAM kexec loader");
 #else
 MODULE_DESCRIPTION("TORAIZ SP-16 volatile DDR3 RAM kexec loader");

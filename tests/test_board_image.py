@@ -342,24 +342,12 @@ class TestLauncherBoardMatch(unittest.TestCase):
         self.assertIn("was not built for this unit", proc.stderr)
         self.assertEqual(calls, ["uname -r"])
 
-    def test_a_plain_djs_launch_says_it_cannot_start_and_changes_nothing(self) -> None:
-        for label, overrides in (("plain", {}), ("approval in the environment", {"DJS_LAUNCH_APPROVED": "1"}),
-                                 ("uname skip", {"SP16_SKIP_UNAME_CHECK": "1"})):
-            with self.subTest(label), robust_tempdir() as root:
-                paths, _ = self.sandbox(root, "djs1000")
-                proc, calls = self.run_unit(paths, "djs1000", [], overrides=overrides)
-                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-                self.assertIn("Linux 6.12 cannot be started on a DJS-1000 yet. Nothing was changed.",
-                              proc.stderr)
-                self.assertEqual(calls, [])
-
-    def test_a_refused_djs_check_keeps_its_own_message(self) -> None:
+    def test_a_djs_check_accepts_no_overrides(self) -> None:
         with robust_tempdir() as root:
             paths, _ = self.sandbox(root, "djs1000")
             proc, _ = self.run_unit(paths, "djs1000", ["--preflight-only"],
                                     overrides={"SP16_SKIP_UNAME_CHECK": "1"})
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertNotIn("cannot be started", proc.stderr)
         self.assertIn("DJS accepts no overrides", proc.stderr)
 
     def assert_compiled_match(self, busybox: bool) -> None:

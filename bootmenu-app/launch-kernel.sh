@@ -9,21 +9,19 @@ EXIT_MISSING_PAYLOAD=2
 EXIT_RO_REMOUNT_FAIL=3
 EXIT_INSMOD_OR_STAGE_FAIL=4
 
-# Physical DJS launch is disabled. Only the owner's approval changes this line.
-# The environment cannot override it.
-DJS_LAUNCH_APPROVED=0
-
 PREFLIGHT_ONLY=0
 START_APP=""
+BANDS=""
 
 show_help() {
     printf '%s\n' \
-        "Usage: launch-kernel.sh [--preflight-only] [--app ID] [--help]" \
+        "Usage: launch-kernel.sh [--preflight-only] [--app ID] [--bands] [--help]" \
         "" \
         "Options:" \
         "  --preflight-only   Validate unit, kernel, payloads, SHA-256, and passive" \
         "                     watchdog state without mounting, killing, or insmod." \
         "  --app ID           Start apps/ID of the session folder on Linux 6.12." \
+        "  --bands            Show the loader's progress bands when an app starts." \
         "  --help             Show this help message and exit 0."
 }
 
@@ -45,6 +43,9 @@ while [ "$#" -gt 0 ]; do
                 exit "$EXIT_UNIT_GUARD"
             fi
             START_APP=$1
+            ;;
+        --bands)
+            BANDS=1
             ;;
         --help)
             show_help
@@ -522,7 +523,9 @@ check_board_tree() {
 app_start_args() {
     session=$(cd -P "${BOOTMENU_STICK:-/nonexistent}" 2>/dev/null && pwd -P) || return 1
     [ -f "$session/apps/$START_APP/app.ini" ] || return 1
-    awk -v session="$session" -v app="$START_APP" '
+    splash=apps/$START_APP/splash.bmp
+    [ -f "$session/$splash" ] || splash=""
+    awk -v session="$session" -v app="$START_APP" -v splash="$splash" '
         {
             at = $2 == "/" ? "/" : $2 "/"
             # The last mount on a path hides the earlier ones.
@@ -537,7 +540,9 @@ app_start_args() {
             else exit 1
             folder = substr(session, best + 1)
             if (folder ~ /[^A-Za-z0-9._\/-]/ || folder ~ /\.\./) exit 1
-            printf "panic=10 sp16_app=%s sp16_source=%s sp16_folder=%s sp16_contract=0.2\n", app, source, folder
+            printf "panic=10 sp16_app=%s sp16_source=%s sp16_folder=%s sp16_contract=0.2", app, source, folder
+            if (splash) printf " sp16_splash=%s", splash
+            printf "\n"
         }
     ' "$PROC_ROOT/mounts"
 }
@@ -552,10 +557,6 @@ case "${BOOTMENU_UNIT:-}" in
         MUTE_FRAME=emit_tx102_mute_frame
         ;;
     djs1000)
-        if [ "$PREFLIGHT_ONLY" != 1 ] && [ "$DJS_LAUNCH_APPROVED" != 1 ]; then
-            echo "launch-kernel: Linux 6.12 cannot be started on a DJS-1000 yet. Nothing was changed." >&2
-            exit "$EXIT_UNIT_GUARD"
-        fi
         if [ "$SKIP_UNAME_CHECK" != 0 ] ||
            [ -n "${SP16_UNAME_R:-}${SP16_IMAGE_NAME:-}${SP16_FB_TOOL:-}$CMDLINE$MUTE_TOOL" ] ||
            [ -n "${SP16_STAGE_DIR:-}${SP16_PROC_ROOT:-}${SP16_SYS_CPU_ROOT:-}" ] ||
@@ -604,6 +605,19 @@ if [ -n "$START_APP" ]; then
     esac
     CMDLINE="${CMDLINE:-$DEFAULT_BOOTARGS} $app_args"
 fi
+# An app start shows no progress bands, except on a test device or on request.
+# The new kernel then keeps the current picture until its own first one.
+case "$BANDS $CMDLINE " in
+    1*|*" sp16_dev="*) BANDS=1 ;;
+    *" sp16_app="*)
+        BANDS=0
+        case " $CMDLINE " in
+            *" imx_ipu_v3.boot_display_hold_ms="*) ;;
+            *) CMDLINE="$CMDLINE imx_ipu_v3.boot_display_hold_ms=5000" ;;
+        esac
+        ;;
+    *) BANDS=1 ;;
+esac
 # From here on APP_DIR is the unit's own bundle.
 FB_TOOL=${SP16_FB_TOOL:-$APP_DIR/sp16-fb-postcode}
 
@@ -992,6 +1006,9 @@ if [ -n "$CMDLINE" ]; then
 fi
 if [ "$WDT_TIMEOUT_SEC" -ne 0 ]; then
     set -- "$@" "wdt_timeout_sec=$WDT_TIMEOUT_SEC"
+fi
+if [ "$BANDS" = 0 ]; then
+    set -- "$@" "bands=0"
 fi
 if [ "$RAMOOPS_PROBE" = "1" ]; then
     set -- "$@" "ramoops_probe=1"

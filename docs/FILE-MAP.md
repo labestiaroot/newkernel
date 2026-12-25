@@ -26,7 +26,7 @@
 | `docs/AUDIO-RESTART-REVIEW.md` | Audio restart experiments, DMA ordering, linked map and remaining hardware checks | Driver review | [Audio restart review](AUDIO-RESTART-REVIEW.md) |
 | `docs/KERNEL-PROCESSES.md` | BOOT-CONTRACT v0.2 processes P0–P4 expanded against the merged tree (keeper-first init, mute-before-stop, devaccess, crash/fallback matrix); kernel-only companion to the driver review | Tier B `docs-architect` | [`KERNEL-PROCESSES.md`](./KERNEL-PROCESSES.md) |
 | `docs/sp16-field-notes/` | SP-16 on 6.12 field notes: hardware facts, gotchas, measurements and lessons per subsystem, mistakes log, corrections to repo docs | Docs / Bring-Up (Tristantinus) | [`README.md`](./sp16-field-notes/README.md) |
-| `docs/DJS-1000.md` | Pioneer DJS-1000 against the SP-16 (CONFIRMED / ASSUMED per fact), the stock boot route, what a 6.12 DJS bring-up would need, the read-only capture kit; the 6.12 path still refuses the DJS | Docs / Bring-Up | [`DJS-1000.md`](./DJS-1000.md) |
+| `docs/DJS-1000.md` | Pioneer DJS-1000 against the SP-16 (CONFIRMED / ASSUMED per fact), the stock boot route, what a 6.12 DJS bring-up would need, the read-only capture kit, how the 6.12 path starts on a DJS | Docs / Bring-Up | [`DJS-1000.md`](./DJS-1000.md) |
 | `docs/atlas/` | Code-First Architecture Atlas (`INDEX.md`, `01..04.md`, `newkernel-atlas-index.json`) & adjudicated gap ledger | Tier B `docs-architect` | [`docs/atlas/INDEX.md`](./atlas/INDEX.md) |
 | `.github/` | SHA-pinned CI, HIL stub, Release SBOM/provenance, and image build workflows (`ci.yml`, `ci-images.yml`, `hil.yml`, `release.yml`); PR merges use GitHub Native Auto-Merge + Repository Rulesets (no custom automerge workflow) | Governance / CI | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) · [`.github/workflows/release.yml`](../.github/workflows/release.yml) |
 | `docs/ROADMAP.md` | Wave 0–6 execution plan and exit gates | Tier 1 Architect | [`ROADMAP.md`](./ROADMAP.md) |
@@ -57,6 +57,7 @@
 | `kernel/patches/0004-asoc-fsl-ssi-fixed-baudclk.patch` | `pioneer,fixed-baudclk` for `fsl_ssi`: divide the 45.1584 MHz SSI clock with PM only, never re-rate it (stock SSI1 PM=1, SSI2 PM=7) | `coreDirs` (Production) |
 | `kernel/patches/0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch` | `imx-sp16` machine driver (`CONFIG_SND_SOC_IMX_SP16`): cards `ak4458audio` and `ak4452audio`, SSI3 as clock consumer of SSI2 | `coreDirs` (Production) |
 | `kernel/patches/0058-asoc-imx-sp16-add-djs1000-card.patch` | `imx-sp16` card for the DJS-1000 (`pioneer,djs1000-io-audio`): `ak4452audio` with the master output on PCM 1 | `coreDirs` (Production) |
+| `kernel/patches/0162-asoc-ak4452-swap-left-and-right-on-request.patch` | `pioneer,swap-outputs` for the AK4452: left and right trade places inside the DAC, for the DJS-1000 board that crosses them | `coreDirs` (Production) |
 | `kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch` | Epson S1R72V27 USB-B device controller (`CONFIG_USB_S1R72V27=y`), adopted from PR #20 with F40 hardening (bounded IRQ budget, locked err_quiet); `&weim` enabled after the EIM HIL checks | `coreDirs` (Production) |
 | `kernel/patches/0050-usb-gadget-u_audio-larger-pcm-buffer.patch` | u_audio PCM buffer 256 KiB / 16 KiB periods (many-channel UAC2 streams) | `coreDirs` (Production) |
 | `kernel/patches/0051-usb-gadget-f_uac2-more-than-27-playback-channels.patch` | f_uac2 configfs `p_nchannels`: playback streams of more than 27 channels (`bmChannelConfig` 0) | `coreDirs` (Production) |
@@ -68,6 +69,7 @@
 | `kernel/patches/0017-arm-imx-mmdc-keep-power-saving-off-sp16.patch` | mmdc: `pioneer,mmdc-no-power-saving` keeps MAPSR.PSD=1 (DDR automatic power saving off, as stock) | `coreDirs` (Production) |
 | `kernel/patches/0015-spi-spidev-allow-cs-word.patch` | spidev: let userspace set `SPI_CS_WORD` so a 128-byte panel frame is one transfer with the chip select framed per word | `coreDirs` (Production) |
 | `initramfs/sp16-app-init.sh` | 6.12 app start per boot contract 0.2 (6.4-6.6): mounts, splash, network, `sp16_dev=` services, `app.ini`, exit and restart | `coreDirs` (Production) |
+| `initramfs/sp16-tools.c` | `/init`, `sp16-wdog`, `sp16-splash` and the diagnostic tools as one static program with a hard link for each name | `coreDirs` (Production) |
 | `initramfs/sp16_wdog/sp16-wdog.c` | The single WDOG1 keeper for `sp16_app=` starts (restart by 1 s time-out, deadline, per-CPU heartbeats) | `coreDirs` (Production) |
 | `initramfs/selftest-init612.sh` | Host self-test of the app-start scripts (dash / BusyBox ash) | `coreDirs` (Production) |
 | `tools/qemu-init612.sh` | QEMU sabrelite check of the app start and restart path | `coreDirs` (Production) |

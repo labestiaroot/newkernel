@@ -138,6 +138,7 @@ static void wake_up(int *queue) { ++*queue; }
 #define trace_hw_ptr_error(s, reason) ((void)0)
 #define xrun_debug(s, mask) 0
 #define hw_ptr_error(s, irq, reason, fmt, ...) ((void)0)
+#define snd_pcm_copy_old_status(runtime) ((void)0) /* no program maps a page here */
 
 #include <pcm-under-test.h>
 

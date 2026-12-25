@@ -1,0 +1,120 @@
+Subject: mm: let the configuration choose the size of a page block
+
+The kernel sorts memory into blocks by what can be done with their pages: move
+them, free them on demand, or neither. When one kind runs out, it takes over a
+block of another kind and first looks at every page in it, with the zone lock
+held and interrupts off.
+
+Without huge pages a block has as many pages as the largest allocation: 1024 on
+this system. Add an option for a smaller block.
+
+Backport of mainline commit e13e7922d034 by Juan Yescas, with the names from
+commit 3800d5525097 by Zi Yan.
+
+---
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -36,6 +36,22 @@
+ #define IS_MAX_ORDER_ALIGNED(pfn) IS_ALIGNED(pfn, MAX_ORDER_NR_PAGES)
+ 
+ #define NR_PAGE_ORDERS (MAX_PAGE_ORDER + 1)
++
++/* Defines the order for the number of pages that have a migrate type. */
++#ifndef CONFIG_PAGE_BLOCK_MAX_ORDER
++#define PAGE_BLOCK_MAX_ORDER MAX_PAGE_ORDER
++#else
++#define PAGE_BLOCK_MAX_ORDER CONFIG_PAGE_BLOCK_MAX_ORDER
++#endif /* CONFIG_PAGE_BLOCK_MAX_ORDER */
++
++/*
++ * The MAX_PAGE_ORDER, which defines the max order of pages to be allocated
++ * by the buddy allocator, has to be larger or equal to the PAGE_BLOCK_MAX_ORDER,
++ * which defines the order for the number of pages that can have a migrate type
++ */
++#if (PAGE_BLOCK_MAX_ORDER > MAX_PAGE_ORDER)
++#error MAX_PAGE_ORDER must be >= PAGE_BLOCK_MAX_ORDER
++#endif
+ 
+ /*
+  * PAGE_ALLOC_COSTLY_ORDER is the order at which allocations are deemed
+--- a/include/linux/pageblock-flags.h
++++ b/include/linux/pageblock-flags.h
+@@ -41,18 +41,18 @@
+  * Huge pages are a constant size, but don't exceed the maximum allocation
+  * granularity.
+  */
+-#define pageblock_order		MIN_T(unsigned int, HUGETLB_PAGE_ORDER, MAX_PAGE_ORDER)
++#define pageblock_order		MIN_T(unsigned int, HUGETLB_PAGE_ORDER, PAGE_BLOCK_MAX_ORDER)
+ 
+ #endif /* CONFIG_HUGETLB_PAGE_SIZE_VARIABLE */
+ 
+ #elif defined(CONFIG_TRANSPARENT_HUGEPAGE)
+ 
+-#define pageblock_order		MIN_T(unsigned int, HPAGE_PMD_ORDER, MAX_PAGE_ORDER)
++#define pageblock_order		MIN_T(unsigned int, HPAGE_PMD_ORDER, PAGE_BLOCK_MAX_ORDER)
+ 
+ #else /* CONFIG_TRANSPARENT_HUGEPAGE */
+ 
+-/* If huge pages are not used, group by MAX_ORDER_NR_PAGES */
+-#define pageblock_order		MAX_PAGE_ORDER
++/* If huge pages are not used, group by PAGE_BLOCK_MAX_ORDER */
++#define pageblock_order		PAGE_BLOCK_MAX_ORDER
+ 
+ #endif /* CONFIG_HUGETLB_PAGE */
+ 
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1004,7 +1004,42 @@
+ 	  number of CMA area in the system.
+ 
+ 	  If unsure, leave the default value "8" in UMA and "20" in NUMA.
++
++#
++# Select this config option from the architecture Kconfig, if available, to set
++# the max page order for physically contiguous allocations.
++#
++config ARCH_FORCE_MAX_ORDER
++	int
+ 
++#
++# When ARCH_FORCE_MAX_ORDER is not defined,
++# the default page block order is MAX_PAGE_ORDER (10) as per
++# include/linux/mmzone.h.
++#
++config PAGE_BLOCK_MAX_ORDER
++	int "Page Block Order Upper Limit"
++	range 1 10 if ARCH_FORCE_MAX_ORDER = 0
++	default 10 if ARCH_FORCE_MAX_ORDER = 0
++	range 1 ARCH_FORCE_MAX_ORDER if ARCH_FORCE_MAX_ORDER != 0
++	default ARCH_FORCE_MAX_ORDER if ARCH_FORCE_MAX_ORDER != 0
++	help
++	  The page block order refers to the power of two number of pages that
++	  are physically contiguous and can have a migrate type associated to
++	  them. The maximum size of the page block order is at least limited by
++	  ARCH_FORCE_MAX_ORDER/MAX_PAGE_ORDER.
++
++	  This config adds a new upper limit of default page block
++	  order when the page block order is required to be smaller than
++	  ARCH_FORCE_MAX_ORDER/MAX_PAGE_ORDER or other limits
++	  (see include/linux/pageblock-flags.h for details).
++
++	  Reducing pageblock order can negatively impact THP generation
++	  success rate. If your workloads use THP heavily, please use this
++	  option with caution.
++
++	  Don't change if unsure.
++
+ config MEM_SOFT_DIRTY
+ 	bool "Track memory changes"
+ 	depends on CHECKPOINT_RESTORE && HAVE_ARCH_SOFT_DIRTY && PROC_FS
+--- a/mm/mm_init.c
++++ b/mm/mm_init.c
+@@ -1482,7 +1482,7 @@
+ /* Initialise the number of pages represented by NR_PAGEBLOCK_BITS */
+ void __init set_pageblock_order(void)
+ {
+-	unsigned int order = MAX_PAGE_ORDER;
++	unsigned int order = PAGE_BLOCK_MAX_ORDER;
+ 
+ 	/* Check that pageblock_nr_pages has not already been setup */
+ 	if (pageblock_order)

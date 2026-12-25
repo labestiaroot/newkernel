@@ -14,10 +14,10 @@ from pathlib import Path
 
 def definitions(source):
     for line in source.splitlines():
-        if line.startswith("#define AK4458_") and "_MASK" in line:
+        if line.startswith(("#define AK4458_", "#define AK4452_")) and "_MASK" in line:
             yield line + "\n"
     for entry in ("static int ak4458_get_tdm_mode(", "static int ak4458_rstn_control(",
-                  "static int ak4458_hw_params("):
+                  "static int ak4458_hw_params(", "static int ak4458_set_dai_fmt("):
         start = source.index(entry)
         end = source.index("\n}", start) + 2
         line = source.count("\n", 0, start) + 1

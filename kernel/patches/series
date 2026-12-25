@@ -14,6 +14,7 @@
 0030-dma-imx-sdma-check-active-cookie-first.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
 0080-asoc-ak4452-combine-sp16-clock-and-format.patch
+0162-asoc-ak4452-swap-left-and-right-on-request.patch
 0032-asoc-fsl-ssi-guard-duplex-prefill.patch
 0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
 0036-dma-imx-sdma-use-housekeeping-workers-on-sp16.patch
@@ -76,8 +77,18 @@
 0082-asoc-fsl-ssi-order-sp16-dma-provider-removal.patch
 0074-alsa-pcm-stop-transfers-on-pointer-errors.patch
 0090-gpu-ipu-v3-keep-boot-display-until-released.patch
+0110-drm-imx-ipuv3-count-each-frame-once.patch
+0111-drm-imx-ipuv3-show-the-alpha-of-the-new-picture.patch
+0112-drm-imx-ipuv3-keep-the-colour-encoding-of-each-plane.patch
+0113-gpu-ipu-v3-set-up-every-format-on-offer.patch
+0114-drm-imx-ipuv3-leave-the-alpha-of-an-overlay-alone.patch
+0125-gpu-ipu-v3-drop-old-interrupts-at-switch-on.patch
 0091-clk-imx6q-keep-boot-display-clocks.patch
 0092-drm-imx-ldb-keep-boot-display.patch
+0120-drm-etnaviv-give-events-back-when-power-up-fails.patch
+0121-drm-etnaviv-cool-only-an-awake-gpu.patch
+0122-drm-etnaviv-hold-module-clocks-while-scaling.patch
+0123-drm-etnaviv-keep-the-idle-wait-short-when-cooled.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
@@ -94,6 +105,10 @@
 # Files
 0105-xarray-take-shorter-turns-with-interrupts-off.patch
 0119-mm-collect-15-pages-per-batch.patch
+0138-writeback-let-other-threads-run-while-queueing.patch
+0136-fat-skip-other-names-without-converting-them.patch
+0137-fat-start-a-search-at-the-last-entry.patch
+0133-fs-shrink-caches-with-shorter-locks.patch
 
 # Address translation
 0115-arm-tlb-flush-large-ranges-at-once.patch
@@ -102,6 +117,7 @@
 0069-net-fec-use-sp16-housekeeping-for-ptp.patch
 0107-net-fec-sync-only-what-the-controller-can-write.patch
 0118-net-fec-poll-fewer-packets-at-a-time.patch
+0129-net-fec-stop-the-controller-when-open-fails.patch
 
 # Console
 0117-printk-allow-ttynull-to-be-the-default-console.patch
@@ -112,6 +128,25 @@
 # Memory
 0108-mm-keep-locked-pages-in-place-in-preemptible-kernels.patch
 0116-mm-move-fewer-free-pages-at-a-time.patch
+0126-mm-let-other-threads-run-while-free-pages-drain.patch
+0127-mm-let-the-configuration-choose-the-page-block-size.patch
+0128-mm-compaction-do-not-work-ahead-without-huge-pages.patch
+0130-dma-contiguous-align-the-reserve-for-arm.patch
+0131-mm-mlock-let-other-threads-run.patch
+0132-mm-change-and-move-32-pages-at-a-time.patch
+0139-mm-madvise-let-other-threads-run-while-freeing.patch
+0140-mm-unmap-changed-shared-pages-in-turns.patch
+0144-hid-make-the-files-in-debugfs-optional.patch
+0147-arm-allow-32-byte-cache-lines-on-armv7.patch
+0148-arm-vfp-no-trap-when-registers-are-still-loaded.patch
+0153-arm-call-vfp-directly-in-a-thread-switch.patch
+0149-kernel-align-scheduler-timer-and-interrupt-code.patch
+0155-arm-imx6-keep-gpc-interrupt-masks-in-memory.patch
+0154-alsa-pcm-map-status-page-with-32-bit-time-on-arm.patch
+0156-alsa-pcm-put-the-fields-of-every-period-together.patch
+0159-spi-imx-access-the-fifos-without-barriers.patch
+0160-spi-go-back-to-four-chip-selects-per-device.patch
+0161-net-fec-copy-packets-into-uncached-send-buffers.patch
 
 # Thumb-2 kernel
 0097-arm-imx-enter-secondary-cpus-in-arm-state.patch

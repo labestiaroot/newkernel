@@ -358,7 +358,6 @@ if [ ! -f "$BUILT_ZIMAGE" ]; then
   exit 1
 fi
 
-# The launch of both DJS images stays disabled.
 cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-toraiz-sp16.dtb" > "$OUT_DIR/zImage-sp16-dtb"
 cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-djs1000.dtb" > "$OUT_DIR/zImage-djs1000-dtb"
 cat "$BUILT_ZIMAGE" "$OUT_DIR/imx6q-djs1000-peripherals.dtb" > "$OUT_DIR/zImage-djs1000-peripherals-dtb"
