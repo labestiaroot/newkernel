@@ -18,6 +18,11 @@ The counter runs from the ARM peripheral clock. `sp16.config` keeps cpuidle
 and cpufreq off, and WFI leaves that clock running, which the local timers
 already depend on. `SOC_IMX6Q_ARM_GLOBAL_TIMER` cannot be selected together
 with `CPU_IDLE` or `ARM_IMX6Q_CPUFREQ`. Revisit it before enabling either.
+NXP does not recommend this timer, "due to limitations of this timer
+specifically in low power mode operation" ([errata list](https://www.nxp.com/docs/en/errata/IMX6DQCE.pdf),
+ERR003717). The erratum itself concerns the timer's interrupt, which stays unused
+here.
+
 Suspend to RAM is not covered: it powers the counter down, and the wake-up
 path calls `udelay()` before the driver restarts it. Nothing here suspends the
 SP-16 today.
