@@ -1,0 +1,180 @@
+Subject: ALSA: usb: send MIDI without a worker
+
+A program that writes to a USB MIDI device, or to the USB MIDI port of a gadget,
+only queued a work. The kernel ran it on the same CPU at ordinary priority, so a
+MIDI clock from the most urgent thread waited for everything else that is urgent
+there. Send at once, as the driver for MIDI 2.0 (midi2.c) does.
+
+Whoever writes now also builds the transfer, with interrupts off. That is a
+program, or the timer interrupt for events that the ALSA sequencer has scheduled.
+Several messages in a row are no longer collected into one transfer, unless all
+transfers are under way.
+
+The two drivers also marked the port as active without the lock. The end of the
+transfer before could find the buffer empty, and clear the mark for bytes that
+had come since. They then stayed in the buffer until the next write.
+
+The end of a transfer looked at its result after it had released the lock. By
+then another CPU could have sent the URB again. Look at it before.
+
+On disconnect the driver waited for the work before it ended the transfers. Take
+the lock instead. Who gets it later sees that the device has gone. Then discard
+what is left in the buffer. A program that closed the port later could wait 10 s
+for it.
+
+The gadget still needs the work at the end of a transfer, because it may come
+while the lock is held.
+
+---
+--- a/drivers/usb/gadget/function/f_midi.c
++++ b/drivers/usb/gadget/function/f_midi.c
+@@ -737,14 +737,22 @@
+ static void f_midi_in_trigger(struct snd_rawmidi_substream *substream, int up)
+ {
+ 	struct f_midi *midi = substream->rmidi->private_data;
++	unsigned long flags;
+ 
+ 	if (substream->number >= midi->in_ports)
+ 		return;
+ 
+ 	VDBG(midi, "%s() %d\n", __func__, up);
++	/*
++	 * The end of a transfer clears this when it finds the buffer empty.
++	 * The lock keeps it from clearing it for bytes that came since.
++	 */
++	spin_lock_irqsave(&midi->transmit_lock, flags);
+ 	midi->in_ports_array[substream->number].active = up;
++	spin_unlock_irqrestore(&midi->transmit_lock, flags);
++	/* A worker would wait for everything urgent on this CPU */
+ 	if (up)
+-		queue_work(system_highpri_wq, &midi->work);
++		f_midi_transmit(midi);
+ }
+ 
+ static int f_midi_out_open(struct snd_rawmidi_substream *substream)
+--- a/sound/usb/midi.c
++++ b/sound/usb/midi.c
+@@ -126,7 +126,6 @@
+ 	unsigned int active_urbs;
+ 	unsigned int drain_urbs;
+ 	int max_transfer;		/* size of urb buffer */
+-	struct work_struct work;
+ 	unsigned int next_urb;
+ 	spinlock_t buffer_lock;
+ 
+@@ -266,7 +265,11 @@
+ 	struct snd_usb_midi_out_endpoint *ep = context->ep;
+ 	unsigned int urb_index;
+ 	unsigned long flags;
++	int err = 0;
+ 
++	/* Once the lock is free, a program may already send this URB again */
++	if (urb->status < 0)
++		err = snd_usbmidi_urb_error(urb);
+ 	spin_lock_irqsave(&ep->buffer_lock, flags);
+ 	urb_index = context - ep->urbs;
+ 	ep->active_urbs &= ~(1 << urb_index);
+@@ -275,14 +278,11 @@
+ 		wake_up(&ep->drain_wait);
+ 	}
+ 	spin_unlock_irqrestore(&ep->buffer_lock, flags);
+-	if (urb->status < 0) {
+-		int err = snd_usbmidi_urb_error(urb);
+-		if (err < 0) {
+-			if (err != -ENODEV)
+-				mod_timer(&ep->umidi->error_timer,
+-					  jiffies + ERROR_DELAY_JIFFIES);
+-			return;
+-		}
++	if (err < 0) {
++		if (err != -ENODEV)
++			mod_timer(&ep->umidi->error_timer,
++				  jiffies + ERROR_DELAY_JIFFIES);
++		return;
+ 	}
+ 	snd_usbmidi_do_output(ep);
+ }
+@@ -328,14 +328,6 @@
+ 	spin_unlock_irqrestore(&ep->buffer_lock, flags);
+ }
+ 
+-static void snd_usbmidi_out_work(struct work_struct *work)
+-{
+-	struct snd_usb_midi_out_endpoint *ep =
+-		container_of(work, struct snd_usb_midi_out_endpoint, work);
+-
+-	snd_usbmidi_do_output(ep);
+-}
+-
+ /* called after transfers had been interrupted due to some USB error */
+ static void snd_usbmidi_error_timer(struct timer_list *t)
+ {
+@@ -1217,9 +1209,6 @@
+ 
+ static int snd_usbmidi_output_close(struct snd_rawmidi_substream *substream)
+ {
+-	struct usbmidi_out_port *port = substream->runtime->private_data;
+-
+-	flush_work(&port->ep->work);
+ 	return substream_open(substream, 0, 0);
+ }
+ 
+@@ -1228,16 +1217,25 @@
+ {
+ 	struct usbmidi_out_port *port =
+ 		(struct usbmidi_out_port *)substream->runtime->private_data;
++	struct snd_usb_midi_out_endpoint *ep = port->ep;
++	unsigned long flags;
+ 
++	/*
++	 * The end of a transfer clears this when it finds the buffer empty.
++	 * The lock keeps it from clearing it for bytes that came since.
++	 */
++	spin_lock_irqsave(&ep->buffer_lock, flags);
+ 	port->active = up;
++	spin_unlock_irqrestore(&ep->buffer_lock, flags);
+ 	if (up) {
+-		if (port->ep->umidi->disconnected) {
++		if (ep->umidi->disconnected) {
+ 			/* gobble up remaining bytes to prevent wait in
+ 			 * snd_rawmidi_drain_output */
+ 			snd_rawmidi_proceed(substream);
+ 			return;
+ 		}
+-		queue_work(system_highpri_wq, &port->ep->work);
++		/* A worker would wait for everything urgent on this CPU */
++		snd_usbmidi_do_output(ep);
+ 	}
+ }
+ 
+@@ -1501,7 +1499,6 @@
+ 	}
+ 
+ 	spin_lock_init(&ep->buffer_lock);
+-	INIT_WORK(&ep->work, snd_usbmidi_out_work);
+ 	init_waitqueue_head(&ep->drain_wait);
+ 
+ 	for (i = 0; i < 0x10; ++i)
+@@ -1563,11 +1560,20 @@
+ 
+ 	for (i = 0; i < MIDI_MAX_ENDPOINTS; ++i) {
+ 		struct snd_usb_midi_endpoint *ep = &umidi->endpoints[i];
+-		if (ep->out)
+-			cancel_work_sync(&ep->out->work);
+ 		if (ep->out) {
++			/* Wait for a program that is sending. Later ones give up. */
++			spin_lock_irq(&ep->out->buffer_lock);
++			spin_unlock_irq(&ep->out->buffer_lock);
+ 			for (j = 0; j < OUTPUT_URBS; ++j)
+ 				usb_kill_urb(ep->out->urbs[j].urb);
++			/*
++			 * Nobody sends the rest, and a program would wait for
++			 * it on close. If no program has a port open, the
++			 * substreams may have been freed already.
++			 */
++			for (j = 0; umidi->opened[0] && j < ARRAY_SIZE(ep->out->ports); ++j)
++				if (ep->out->ports[j].substream)
++					snd_rawmidi_proceed(ep->out->ports[j].substream);
+ 			if (umidi->usb_protocol_ops->finish_out_endpoint)
+ 				umidi->usb_protocol_ops->finish_out_endpoint(ep->out);
+ 			ep->out->active_urbs = 0;
