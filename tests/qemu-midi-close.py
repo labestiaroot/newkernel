@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Opt-in QEMU check: DIN MIDI bytes must arrive when the program closes the port at once.
+"""Opt-in QEMU check: DIN MIDI bytes must arrive when the program closes the port at once,
+and bytes that came while no program listened must not come later.
 
 Run python3 tests/qemu-midi-close.py PATH/TO/zImage-sp16-dtb PATH/TO/board.dtb
 with qemu-system-arm, ARM hard-float GCC, cpio and dtc tools available.
@@ -41,7 +42,8 @@ def check(kernel, dtb, root):
                        input=b"midi-close\n", stdout=initrd, check=True)
     before = snapshot(root)
     received = bytearray()
-    console, rows, faults = [], 0, 0
+    console, rows, faults, old = [], 0, 0, None
+    echo = threading.Event()
     with socket.create_server(("127.0.0.1", 0)) as server:
         guest = subprocess.Popen([
             "qemu-system-arm", "-no-user-config", "-nodefaults", "-accel", "tcg",
@@ -61,6 +63,8 @@ def check(kernel, dtb, root):
         def receive():
             while data := port.recv(4096):
                 received.extend(data)
+                if echo.is_set():
+                    port.sendall(data)
 
         threading.Thread(target=receive, daemon=True).start()
         for line in map(str.rstrip, guest.stdout):
@@ -73,14 +77,18 @@ def check(kernel, dtb, root):
                     faults += 1
                     print(f"{length} bytes written, {len(received)} arrived")
                 received.clear()
+            elif line == "MIDI_ECHO":
+                echo.set()
+            elif line.startswith("MIDI_OLD "):
+                old = int(line.split()[1])
         guest.wait()
         limit.cancel()
     if snapshot(root) != before:
         raise SystemExit("QEMU modified its sandbox")
-    if guest.returncode or console.count(f"MIDI_PASS {tag}") != 1 or rows != 24:
+    if guest.returncode or console.count(f"MIDI_PASS {tag}") != 1 or rows != 24 or old is None:
         raise SystemExit("\n".join(console + ["QEMU MIDI check failed"]))
-    print(f"MIDI: {rows} writes, {faults} incomplete")
-    raise SystemExit(faults != 0)
+    print(f"MIDI: {rows} writes, {faults} incomplete, {old} old bytes received")
+    raise SystemExit(faults != 0 or old != 0)
 
 
 if __name__ == "__main__":

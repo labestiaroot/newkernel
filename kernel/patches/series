@@ -147,3 +147,4 @@
 0160-spi-go-back-to-four-chip-selects-per-device.patch
 0161-net-fec-copy-packets-into-uncached-send-buffers.patch
 0163-alsa-serial-generic-send-the-last-bytes-before-close.patch
+0164-alsa-serial-generic-drop-bytes-that-no-program-listens-to.patch
