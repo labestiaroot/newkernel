@@ -7,12 +7,13 @@ waited for them, even if the program that needed it has real-time priority.
 
 Give each serial port with a device behind it a thread with the priority of the
 interrupt threads. It hands over the received data, and the MIDI driver sends
-from it. All other serial ports keep the workqueue.
+from it. All other serial ports keep the workqueue, and so does ALSA when it
+passes the bytes on to its sequencer.
 
 ---
 --- a/drivers/tty/serdev/serdev-ttyport.c
 +++ b/drivers/tty/serdev/serdev-ttyport.c
-@@ -3,6 +3,7 @@
+@@ -3,10 +3,12 @@
   * Copyright (C) 2016-2017 Linaro Ltd., Rob Herring <robh@kernel.org>
   */
  #include <linux/kernel.h>
@@ -20,7 +21,12 @@ from it. All other serial ports keep the workqueue.
  #include <linux/serdev.h>
  #include <linux/tty.h>
  #include <linux/tty_driver.h>
-@@ -295,6 +296,15 @@
+ #include <linux/poll.h>
++#include "../tty.h"
+ 
+ #define SERPORT_ACTIVE		1
+ 
+@@ -295,6 +297,15 @@
  
  	ctrl->ops = &ctrl_ops;
  
@@ -32,11 +38,11 @@ from it. All other serial ports keep the workqueue.
 +	}
 +	sched_set_fifo(ctrl->worker->task);
 +
-+	port->buf.worker = ctrl->worker;
++	tty_buffer_set_worker(port, ctrl->worker);
  	port->client_ops = &client_ops;
  	port->client_data = ctrl;
  
-@@ -308,6 +318,9 @@
+@@ -308,6 +319,9 @@
  err_reset_data:
  	port->client_data = NULL;
  	port->client_ops = &tty_port_default_client_ops;
@@ -46,7 +52,7 @@ from it. All other serial ports keep the workqueue.
  	serdev_controller_put(ctrl);
  
  	return ERR_PTR(ret);
-@@ -324,6 +337,8 @@
+@@ -324,6 +338,8 @@
  	serdev_controller_remove(ctrl);
  	port->client_data = NULL;
  	port->client_ops = &tty_port_default_client_ops;
@@ -55,6 +61,16 @@ from it. All other serial ports keep the workqueue.
  	serdev_controller_put(ctrl);
  
  	return 0;
+--- a/drivers/tty/tty.h
++++ b/drivers/tty/tty.h
+@@ -77,6 +77,7 @@
+ void tty_buffer_flush(struct tty_struct *tty, struct tty_ldisc *ld);
+ void tty_buffer_init(struct tty_port *port);
+ void tty_buffer_set_lock_subclass(struct tty_port *port);
++void tty_buffer_set_worker(struct tty_port *port, struct kthread_worker *worker);
+ bool tty_buffer_restart_work(struct tty_port *port);
+ bool tty_buffer_cancel_work(struct tty_port *port);
+ void tty_buffer_flush_work(struct tty_port *port);
 --- a/drivers/tty/tty_buffer.c
 +++ b/drivers/tty/tty_buffer.c
 @@ -40,6 +40,14 @@
@@ -127,17 +143,28 @@ from it. All other serial ports keep the workqueue.
  
  	return size;
  }
-@@ -585,6 +602,8 @@
+@@ -585,6 +602,7 @@
  	atomic_set(&buf->mem_used, 0);
  	atomic_set(&buf->priority, 0);
  	INIT_WORK(&buf->work, flush_to_ldisc);
-+	kthread_init_work(&buf->kwork, flush_to_ldisc_kthread);
 +	buf->worker = NULL;
  	buf->mem_limit = TTYB_DEFAULT_MEM_LIMIT;
  }
  
-@@ -614,15 +633,21 @@
+@@ -612,17 +630,33 @@
+ 	lockdep_set_subclass(&port->buf.lock, TTY_LOCK_SLAVE);
+ }
  
++/*
++ * Call this before the port can receive. The work remembers the last worker it
++ * ran on, and that one may be gone, so prepare the work again.
++ */
++void tty_buffer_set_worker(struct tty_port *port, struct kthread_worker *worker)
++{
++	kthread_init_work(&port->buf.kwork, flush_to_ldisc_kthread);
++	port->buf.worker = worker;
++}
++
  bool tty_buffer_restart_work(struct tty_port *port)
  {
 -	return queue_work(system_unbound_wq, &port->buf.work);

@@ -6,7 +6,8 @@ could take the place before the copy: it sent old bytes. After an invalid
 address, it sent them as well.
 
 Copy the bytes from the program first, and add them to the buffer under the
-lock. Writes of up to 64 bytes use the stack. With O_APPEND, a message now also
+lock. Writes of up to 64 bytes use the stack, and larger ones go in
+pieces of up to a page. With O_APPEND, a message now also
 stays whole at the end of the buffer, where the lock was dropped in between.
 
 ---
@@ -88,7 +89,7 @@ stays whole at the end of the buffer, where the lock was dropped in between.
 +
 +	if (count > size) {
 +		/* With append, others write here too, and the message stays whole */
-+		size = substream->append ? count : min(count, 1024L);
++		size = substream->append ? count : min_t(long, count, PAGE_SIZE);
 +		copy = kvmalloc(size, GFP_KERNEL);
 +		if (!copy)
 +			return -ENOMEM;

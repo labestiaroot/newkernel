@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Programs write MIDI data while a driver sends. The driver takes whatever the
- * buffer holds, also in the middle of a copy from the program. Every byte must
- * leave once, in order, and only after it was copied.
+ * Programs write MIDI data while a driver sends. Whenever the lock is free, also
+ * in the middle of a copy, the driver takes what the buffer holds, or another
+ * thread writes a note. Every byte must leave once, in order, and only after it
+ * was copied, and the note must not land inside a message that had room.
  */
 #include <errno.h>
 #include <stdbool.h>
@@ -13,7 +14,9 @@
 
 #define __user
 #define GFP_KERNEL 0
+#define PAGE_SIZE 4096UL
 #define min(a, b) ((a) < (b) ? (a) : (b))
+#define min_t(type, a, b) min((type)(a), (type)(b))
 #define snd_BUG_ON(x) ({ bool bug = (x); faults += bug; bug; })
 #define rmidi_dbg(...) ((void)0)
 #define wake_up(x) ((void)(x))
@@ -21,6 +24,8 @@
 #define spin_unlock_irqrestore(l, f) ((void)(f), drop(l))
 #define get_aligned_size(runtime, size) ((void)(runtime), (size))
 #define kvfree(p) (live--, free(p))
+#define snd_rawmidi_buffer_ref(runtime) ((void)(runtime))
+#define snd_rawmidi_buffer_unref(runtime) ((void)(runtime))
 #define snd_rawmidi_output_trigger(s, up) (triggered = true, driver(s))
 
 struct snd_rawmidi_runtime {
@@ -36,15 +41,19 @@ struct snd_rawmidi_substream {
 	bool append;
 };
 
-static int live, faults, checks, copies;
+static int live, faults, torn, checks, copies;
 static bool triggered;
 static void take(int *l) { if ((*l)++) faults++; }
-static void drop(int *l) { if (--(*l)) faults++; }
+static void drop(int *l);
 static void driver(struct snd_rawmidi_substream *s);
+static void *watched_memcpy(void *to, const void *from, size_t n);
 static unsigned long copy_from_user(void *to, const void *from, unsigned long n);
 static __attribute__((unused)) void *kvmalloc(size_t n, int gfp) { (void)gfp; live++; return malloc(n); }
 
+#undef memcpy
+#define memcpy watched_memcpy
 #include "rawmidi-under-test.h"
+#undef memcpy
 
 static uint32_t seed = 7;
 static uint32_t rnd(void) { seed = seed * 1103515245 + 12345; return seed >> 8; }
@@ -52,7 +61,9 @@ static struct snd_rawmidi_substream *writing;
 static const unsigned char *bad;	/* the first address that cannot be read */
 static unsigned char sent[1 << 16];
 static size_t nsent;
-static bool busy, stopped;
+static bool busy, stopped, acting;
+static const unsigned char note[] = { 0xf1, 0xf2, 0xf3 };
+static bool note_waits;
 
 /* Sends some or all of what the buffer holds. */
 static void driver(struct snd_rawmidi_substream *s)
@@ -74,6 +85,36 @@ static void driver(struct snd_rawmidi_substream *s)
 	drop(&s->lock);
 }
 
+/* The lock is free: the driver and the other thread may run. */
+static void others(void)
+{
+	if (acting || writing->lock)
+		return;
+	acting = true;
+	driver(writing);
+	if (note_waits && rnd() % 4 == 0) {
+		note_waits = false;
+		if (snd_rawmidi_user_write1(writing, note, sizeof(note)) != sizeof(note))
+			faults++;
+	}
+	acting = false;
+}
+
+static void drop(int *l)
+{
+	if (--(*l))
+		faults++;
+	others();
+}
+
+static void *watched_memcpy(void *to, const void *from, size_t n)
+{
+	others();
+	memcpy(to, from, n / 2);
+	others();
+	return memcpy((char *)to + n / 2, (const char *)from + n / 2, n - n / 2);
+}
+
 static unsigned long copy_from_user(void *to, const void *from, unsigned long n)
 {
 	if (writing->lock)
@@ -82,12 +123,45 @@ static unsigned long copy_from_user(void *to, const void *from, unsigned long n)
 		printf("a write to a full buffer does not end\n");
 		exit(1);
 	}
-	driver(writing);
+	others();
 	if (bad && (const unsigned char *)from + n > bad)
 		return n;
-	memcpy(to, from, n);
-	driver(writing);
+	watched_memcpy(to, from, n);
+	others();
 	return 0;
+}
+
+/* Two threads share the port: one sends a long message, the other a note. */
+static void two_threads(void)
+{
+	static unsigned char buffer[4096], data[4096];
+	long n = 4 + rnd() % (sizeof(buffer) - sizeof(note) - 4);
+	size_t start = rnd() % sizeof(buffer), at;
+	struct snd_rawmidi_runtime r = { .buffer = buffer, .buffer_size = sizeof(buffer), .appl_ptr = start,
+					 .hw_ptr = start, .avail = sizeof(buffer), .avail_min = 1 };
+	struct snd_rawmidi_substream s = { .runtime = &r, .append = rnd() % 2 };
+
+	for (long i = 0; i < n; i++)
+		data[i] = rnd() % 0xee;
+	writing = &s;
+	nsent = copies = 0;
+	bad = NULL;
+	note_waits = true;
+	stopped = rnd() % 2;
+	busy = !stopped;
+	if (snd_rawmidi_user_write1(&s, data, n) != n)
+		faults++;
+	if (note_waits) {
+		note_waits = false;
+		if (snd_rawmidi_user_write1(&s, note, sizeof(note)) != sizeof(note))
+			faults++;
+	}
+	busy = stopped = false;
+	driver(&s);
+	at = sent[0] == note[0] ? 0 : n;
+	if (nsent != n + sizeof(note) || memcmp(sent + at, note, sizeof(note)) ||
+	    memcmp(sent + (at ? 0 : sizeof(note)), data, n))
+		torn++;
 }
 
 int main(void)
@@ -146,6 +220,9 @@ int main(void)
 			faults++;
 		total += done;
 	}
-	printf("MIDI writes: %d, %ld bytes, %d faults\n", checks, total, faults);
-	return faults != 0;
+	for (int i = 0; i < 20000; i++)
+		two_threads();
+	printf("MIDI writes: %d, %ld bytes, %d faults, %d of 20000 messages torn by a note\n",
+	       checks, total, faults, torn);
+	return faults || torn;
 }

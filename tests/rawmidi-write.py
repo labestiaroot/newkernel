@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check how a trusted Linux 6.12.120 rawmidi.c with patch 0166 takes MIDI data from a program.
+"""Check how a trusted Linux 6.12.120 rawmidi.c takes MIDI data from a program.
 
 Usage: python3 tests/rawmidi-write.py [--arm] PATH/TO/rawmidi.c
-The host plays a driver that sends whatever the buffer holds, in the middle of each copy.
+Whenever the lock is free, the host plays a driver that sends what the buffer holds,
+or another thread that writes. The file passes with patch 0166 and fails without it.
 """
 import argparse
 import hashlib
@@ -18,9 +19,16 @@ ENTRIES = (
 )
 
 
+# Without the patch, one function copies for the kernel and for programs.
+ORIGINAL = "#define snd_rawmidi_user_write1(s, buf, n) snd_rawmidi_kernel_write1(s, buf, NULL, n)\n"
+
+
 def definitions(source):
     # Keep the actual kernel bodies, with line numbers for compiler diagnostics.
     for entry in ENTRIES:
+        if entry == ENTRIES[-1] and entry not in source:
+            yield ORIGINAL
+            continue
         start = source.index(entry)
         end = source.index("\n}", start) + 2
         line = source.count("\n", 0, start) + 1

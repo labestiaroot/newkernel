@@ -16,6 +16,7 @@ typedef uint8_t u8;
 #define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
 #define dev_dbg(dev, ...) ((void)(dev))
 #define dev_warn(dev, ...) ((void)(dev))
+#define dev_WARN_ONCE(dev, bad, ...) ((void)(dev), lengths += (bad))
 
 struct list_head { struct list_head *next; };
 #define list_first_entry(head, type, member) container_of((head)->next, type, member)
@@ -26,8 +27,11 @@ struct list_head { struct list_head *next; };
 struct work_struct { bool queued; };
 struct kthread_work { bool queued; };
 struct kthread_worker { int unused; };
-struct serdev_controller { int nr; struct kthread_worker *worker; };
+struct serdev_controller { int nr, dev; struct kthread_worker *worker; };
 struct serdev_device { struct serdev_controller *ctrl; void *data; };
+struct tty_struct;
+struct tty_driver;
+struct tty_port { struct serdev_controller *client_data; };
 struct serdev_device_ops {
 	size_t (*receive_buf)(struct serdev_device *serdev, const u8 *buf, size_t count);
 	void (*write_wakeup)(struct serdev_device *serdev);
@@ -64,6 +68,7 @@ static struct snd_rawmidi_substream sides[2];
 static const struct snd_rawmidi_ops *ops[2];
 static uint32_t seed = 1;
 static bool power;				/* the serial port is open */
+static void power_changed(void);
 static long nulls, lengths, old, gaps, lost;	/* faults */
 static long received, sent, opens;
 
@@ -108,8 +113,14 @@ static bool queued, working, waiting;
 static u8 output[1 << 16];
 static int written, taken, uart;
 
-static int serdev_device_open(struct serdev_device *s) { power = true; other_side(); return 0; }
-static void serdev_device_close(struct serdev_device *s) { power = false; }
+static int serdev_device_open(struct serdev_device *s)
+{
+	power = true;
+	other_side();	/* the UART receives already */
+	power_changed();
+	return 0;
+}
+static void serdev_device_close(struct serdev_device *s) { power = false; power_changed(); }
 static unsigned int serdev_device_set_baudrate(struct serdev_device *s, unsigned int baud)
 {
 	other_side();
@@ -119,8 +130,10 @@ static void *serdev_device_get_drvdata(struct serdev_device *s) { return s->data
 static __attribute__((unused)) void serdev_device_write_flush(struct serdev_device *s) { lost += uart; uart = 0; }
 static __attribute__((unused)) void serdev_device_wait_until_sent(struct serdev_device *s, long timeout)
 {
+	long sends = timeout * 3125 / HZ;	/* at 31,250 baud */
+
 	other_side();
-	uart = 0;
+	uart -= uart < sends ? uart : sends;
 }
 
 static int serdev_device_write_buf(struct serdev_device *s, const char *buf, size_t count)
@@ -227,6 +240,26 @@ static void snd_rawmidi_set_ops(struct snd_rawmidi *m, int stream, const struct 
 static struct snd_serial_generic driver;
 static struct serdev_controller controller;
 static struct serdev_device device = { .ctrl = &controller, .data = &driver };
+
+/* The serial port between the UART and the driver, with its own receive function */
+static void *serdev_controller_get_drvdata(struct serdev_controller *ctrl);
+static size_t serdev_controller_receive_buf(struct serdev_controller *ctrl, const u8 *buf, size_t count)
+{
+	return snd_serial_generic_serdev_device_ops.receive_buf(&device, buf, count);
+}
+#include "ttyport-under-test.h"
+static struct serport serport;
+static struct tty_port tty_port = { .client_data = &controller };
+static void *serdev_controller_get_drvdata(struct serdev_controller *ctrl) { return &serport; }
+
+static void power_changed(void)
+{
+	if (power)
+		serport.flags |= 1UL << SERPORT_ACTIVE;
+	else
+		serport.flags &= ~(1UL << SERPORT_ACTIVE);
+}
+
 static int depth;
 static bool in_program, in_port, drained;
 
@@ -246,7 +279,7 @@ static void port_acts(void)
 			stamp[held].full = false;
 		}
 		while (held) {
-			size_t count = snd_serial_generic_serdev_device_ops.receive_buf(&device, port, held);
+			size_t count = ttyport_receive_buf(&tty_port, port, NULL, held);
 
 			if (count > held) {
 				lengths++;
@@ -306,6 +339,7 @@ static void program_acts(void)
 	} else if (side == SNDRV_RAWMIDI_STREAM_OUTPUT && !drained) {
 		if (!working && taken == written) {	/* waits for the work */
 			ops[side]->drain(s);
+			lost += uart;	/* the port may close now */
 			drained = true;
 		}
 	} else if (side == SNDRV_RAWMIDI_STREAM_OUTPUT || rnd() % 4 == 0) {
