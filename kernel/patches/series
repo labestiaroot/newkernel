@@ -149,3 +149,4 @@
 0159-spi-imx-access-the-fifos-without-barriers.patch
 0160-spi-go-back-to-four-chip-selects-per-device.patch
 0161-net-fec-copy-packets-into-uncached-send-buffers.patch
+0146-arm-smp-scu-option-for-early-l2-reads.patch

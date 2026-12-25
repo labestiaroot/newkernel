@@ -1,0 +1,67 @@
+Subject: ARM: smp_scu: option for early reads from the L2 cache
+
+The Cortex-A9's snoop control unit can send a read to the L2 cache while it still
+looks whether another CPU has the line (SCU control register, bit 3). ARM: "This
+enables the L2C-310 to return data to the level 1 cache sooner for a level 2 cache
+hit." Linux 6.12 does not set the bit. ARM's condition for it, a level 2 cache that
+takes requests on every cycle of its clock, is not documented for the i.MX 6Quad.
+
+Add scu_spec_linefill=1 to turn it on and =0 to turn it off. Without the option
+nothing changes. Print the register once.
+
+---
+--- a/arch/arm/kernel/smp_scu.c
++++ b/arch/arm/kernel/smp_scu.c
+@@ -15,6 +15,7 @@
+ 
+ #define SCU_CTRL		0x00
+ #define SCU_ENABLE		(1 << 0)
++#define SCU_SPEC_LINEFILL	(1 << 3)
+ #define SCU_STANDBY_ENABLE	(1 << 5)
+ #define SCU_CONFIG		0x04
+ #define SCU_CPU_STATUS		0x08
+@@ -33,6 +34,26 @@
+ }
+ 
+ /*
++ * Send a coherent read to the L2 cache while the SCU still looks whether another
++ * CPU has the line. The data then arrives sooner. ARM allows this only if the L2
++ * cache takes requests on every cycle of its clock (INCLKEN and OUTCLKEN tied
++ * high), which a system-on-chip does not always document. scu_spec_linefill=1
++ * turns it on, 0 turns it off. Without the option the bit stays as it was found.
++ */
++static int scu_spec_linefill __ro_after_init = -1;
++
++static int __init scu_spec_linefill_setup(char *str)
++{
++	bool on;
++	int ret = kstrtobool(str, &on);
++
++	if (!ret)
++		scu_spec_linefill = on;
++	return ret;
++}
++early_param("scu_spec_linefill", scu_spec_linefill_setup);
++
++/*
+  * Enable the SCU
+  */
+ void scu_enable(void __iomem *scu_base)
+@@ -57,10 +78,16 @@
+ 
+ 	/* Cortex-A9 earlier than r2p0 has no standby bit in SCU */
+ 	if ((read_cpuid_id() & 0xff0ffff0) == 0x410fc090 &&
+-	    (read_cpuid_id() & 0x00f0000f) >= 0x00200000)
++	    (read_cpuid_id() & 0x00f0000f) >= 0x00200000) {
+ 		scu_ctrl |= SCU_STANDBY_ENABLE;
++		if (scu_spec_linefill > 0)
++			scu_ctrl |= SCU_SPEC_LINEFILL;
++		else if (!scu_spec_linefill)
++			scu_ctrl &= ~SCU_SPEC_LINEFILL;
++	}
+ 
+ 	writel_relaxed(scu_ctrl, scu_base + SCU_CTRL);
++	pr_info("SCU: control %#x\n", readl_relaxed(scu_base + SCU_CTRL));
+ 
+ 	/*
+ 	 * Ensure that the data accessed by CPU0 before the SCU was
