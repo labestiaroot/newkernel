@@ -18,9 +18,12 @@ refused. One that changes nothing leaves the converter off, as before.
 
 As every property, it stays when the program that has set it ends.
 
-The number format follows from the video matrices in this driver, whose
-effect is known, and from NXP's manual. How the result of a matrix looks
-on a panel is not measured yet.
+The number format is the one of NXP's manual (IMX6DQRM Rev. 2, 37.4.9.5):
+ten bits with a sign, eight of them behind the point, times two to the
+power of an exponent. The video to RGB matrices of this driver, whose
+effect is known, agree. Its RGB to video matrix is twice as large by that
+formula; it isn't used here. How the result of a matrix looks on a panel
+is not measured yet.
 
 ---
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
@@ -109,16 +112,16 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -59,6 +59,8 @@ struct ipu_flow {
- 	void __iomem *base;
- 	struct ipu_dp_priv *priv;
- 	bool held;
+@@ -70,6 +70,8 @@ struct ipu_flow {
+ 	int channel;
+ 	int turns;
+ 	struct ipu_turn turn[4];	/* two planes, each with an alpha of its own */
 +	bool has_matrix;
 +	u32 matrix[6];
  };
  
  struct ipu_dp_priv {
-@@ -184,11 +186,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -271,11 +273,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  		u32 place)
  {
  	u32 reg;
@@ -137,7 +140,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  		writel(reg, flow->base + DP_COM_CONF);
  		return;
  	}
-@@ -229,24 +238,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -316,24 +325,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  	writel(reg, flow->base + DP_COM_CONF);
  }
  
@@ -163,12 +166,12 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	if (flow->foreground.in_cs == flow->background.in_cs) {
  		/*
  		 * foreground and background are of same colorspace, put
-@@ -274,7 +267,28 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -361,6 +354,27 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  					flow->foreground.in_cs,
  					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
  	}
 +}
- 
++
 +int ipu_dp_setup_channel(struct ipu_dp *dp,
 +		enum drm_color_encoding ycbcr_enc,
 +		enum drm_color_range range,
@@ -188,11 +191,10 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +		flow->out_cs = out;
 +
 +	ipu_dp_csc_setup(flow);
-+
+ 
  	ipu_dp_update(flow, true);
  
- 	mutex_unlock(&priv->mutex);
-@@ -283,6 +297,77 @@ EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
+@@ -370,6 +384,77 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  }
  EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
  
@@ -270,21 +272,21 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  int ipu_dp_enable(struct ipu_soc *ipu)
  {
  	struct ipu_dp_priv *priv = ipu->dp_priv;
-@@ -344,6 +429,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
- 
+@@ -432,6 +517,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
  	reg &= ~DP_COM_CONF_FG_EN;
  	writel(reg, flow->base + DP_COM_CONF);
-+
+ 
 +	/* A matrix can have waited for this plane's video to go. */
 +	if (flow->has_matrix && csc == DP_COM_CONF_CSC_DEF_FG)
 +		ipu_dp_csc_setup(flow);
- 
++
  	writel(0, flow->base + DP_FG_POS);
  	ipu_dp_update(flow, sync);
+ 
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -337,6 +337,8 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -340,6 +340,8 @@ void ipu_dp_start(struct ipu_dp *dp, struct ipuv3_chan
  int ipu_dp_setup_channel(struct ipu_dp *dp,
  		enum drm_color_encoding ycbcr_enc, enum drm_color_range range,
  		enum ipu_color_space in, enum ipu_color_space out);

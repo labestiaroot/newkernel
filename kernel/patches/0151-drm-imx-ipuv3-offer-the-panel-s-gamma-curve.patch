@@ -100,11 +100,10 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  #define IPUV3_NUM_FLOWS		3
  
-@@ -371,6 +373,67 @@ EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
- 	mutex_unlock(&priv->mutex);
+@@ -459,6 +461,67 @@ void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *m
  }
  EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
-+
+ 
 +/*
 + * A table with a new level for each of 256 as the display processor takes it:
 + * 16 lines, each with a constant of nine bits and a slope of eight in 32nds.
@@ -165,13 +164,14 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +	mutex_unlock(&flow->priv->mutex);
 +}
 +EXPORT_SYMBOL_GPL(ipu_dp_set_gamma);
- 
++
  int ipu_dp_enable(struct ipu_soc *ipu)
  {
+ 	struct ipu_dp_priv *priv = ipu->dp_priv;
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -339,6 +339,8 @@ void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *m
+@@ -342,6 +342,8 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  		enum ipu_color_space in, enum ipu_color_space out);
  int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *ctm, u32 matrix[6]);
  void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix);

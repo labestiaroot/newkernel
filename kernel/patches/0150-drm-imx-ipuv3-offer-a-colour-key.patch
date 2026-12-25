@@ -81,7 +81,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
  static bool ipu_plane_format_mod_supported(struct drm_plane *plane,
  					   uint32_t format, uint64_t modifier)
  {
-@@ -352,9 +384,34 @@ static const struct drm_plane_funcs ipu_plane_funcs = 
+@@ -352,9 +384,34 @@ static const struct drm_plane_funcs ipu_plane_funcs =
  	.reset		= ipu_plane_state_reset,
  	.atomic_duplicate_state	= ipu_plane_duplicate_state,
  	.atomic_destroy_state	= ipu_plane_destroy_state,
@@ -116,7 +116,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
  static int ipu_plane_atomic_check(struct drm_plane *plane,
  				  struct drm_atomic_state *state)
  {
-@@ -594,18 +651,18 @@ static void ipu_plane_atomic_update(struct drm_plane *
+@@ -593,18 +650,18 @@ static void ipu_plane_atomic_update(struct drm_plane *
  		if (new_state->normalized_zpos == 1) {
  			ipu_dp_set_global_alpha(ipu_plane->dp,
  						!fb->format->has_alpha, 0xff,
@@ -138,7 +138,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
  		}
  		break;
  	}
-@@ -787,6 +844,7 @@ bool ipu_plane_blends_alike(struct drm_plane_state *a,
+@@ -782,6 +839,7 @@ bool ipu_plane_blends_alike(struct drm_plane_state *a,
  	return a->color_encoding == b->color_encoding &&
  	       a->color_range == b->color_range &&
  	       a->normalized_zpos == b->normalized_zpos &&
@@ -146,11 +146,10 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
  	       a->dst.x1 == b->dst.x1 && a->dst.y1 == b->dst.y1;
  }
  
-@@ -971,6 +1029,15 @@ struct ipu_plane *ipu_plane_init(struct drm_device *de
- 							       0);
+@@ -968,6 +1026,15 @@ struct ipu_plane *ipu_plane_init(struct drm_device *de
  	if (ret)
  		return ERR_PTR(ret);
-+
+ 
 +	if (dp == IPU_DP_FLOW_SYNC_BG || dp == IPU_DP_FLOW_SYNC_FG) {
 +		ipu_plane->colorkey = drm_property_create_range(dev, 0,
 +				"colorkey", 0, IPU_COLORKEY_ON | 0xffffff);
@@ -159,9 +158,10 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
 +		drm_object_attach_property(&ipu_plane->base.base,
 +					   ipu_plane->colorkey, 0);
 +	}
- 
++
  	ret = drm_plane_create_color_properties(&ipu_plane->base,
  			BIT(DRM_COLOR_YCBCR_BT601) |
+ 			BIT(DRM_COLOR_YCBCR_BT709),
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h
@@ -177,7 +177,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h b/drivers/gpu/drm/imx/ipuv3
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -135,8 +135,9 @@ static void ipu_dp_update(struct ipu_flow *flow, bool 
+@@ -222,8 +222,9 @@ static void ipu_dp_update(struct ipu_flow *flow, bool
  		ipu_srm_dp_update(flow->priv->ipu, sync);
  }
  
@@ -188,7 +188,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  {
  	struct ipu_flow *flow = to_flow(dp);
  	struct ipu_dp_priv *priv = flow->priv;
-@@ -144,18 +145,21 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
+@@ -231,18 +232,21 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  
  	mutex_lock(&priv->mutex);
  
@@ -216,7 +216,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	writel(reg, flow->base + DP_COM_CONF);
  
  	ipu_dp_update(flow, true);
-@@ -427,7 +431,8 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
+@@ -514,7 +518,8 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
  	if (csc == DP_COM_CONF_CSC_DEF_BOTH || csc == DP_COM_CONF_CSC_DEF_BG)
  		reg |= DP_COM_CONF_CSC_DEF_BG;
  
@@ -229,7 +229,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -341,7 +341,7 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
+@@ -344,7 +344,7 @@ int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *c
  void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix);
  int ipu_dp_set_window_pos(struct ipu_dp *, u16 x_pos, u16 y_pos);
  int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable, u8 alpha,
