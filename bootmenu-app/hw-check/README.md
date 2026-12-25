@@ -12,8 +12,8 @@ Build it with a hard-float ARM compiler:
 make -C bootmenu-app/hw-check CROSS_COMPILE=arm-linux-gnueabihf-
 ```
 
-Copy `app.ini`, `run.sh` and the built `hw-check` to `apps/hw-check` of the
-session folder. [Starting an app](../README.md#starting-an-app) explains how to
+Copy `app.ini`, `run.sh`, `splash.bmp` and the built `hw-check` to
+`apps/hw-check` of the session folder. [Starting an app](../README.md#starting-an-app) explains how to
 start it with `launch-kernel.sh --app hw-check`.
 
 ## Choosing the tests

@@ -1084,6 +1084,23 @@ class TestHwCheckProgram(unittest.TestCase):
                 self.assertEqual(proc.stdout, "")
 
 
+class TestHwCheckSplash(unittest.TestCase):
+    def test_the_splash_tool_shows_the_apps_picture(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary, screen = f"{posix(root)}/splash", root / "fb"
+            built = POSIX.run(["gcc", "-std=c99", "-Wall", posix(INITRAMFS / "splash" / "sp16-splash.c"),
+                               "-o", binary])
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            screen.write_bytes(b"")
+            proc = POSIX.run([binary, "--fb", posix(screen), "--geometry", "800x480x16",
+                              posix(APP / "splash.bmp")])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            shown = screen.read_bytes()
+        self.assertEqual(len(shown), 800 * 480 * 2)
+        self.assertTrue(any(shown), "a black screen")
+
+
 class TestHwCheckAppIni(unittest.TestCase):
     def test_the_initramfs_reader_accepts_it_and_it_names_a_program_of_the_app(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

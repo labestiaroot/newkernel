@@ -47,6 +47,15 @@ A boot menu that sets `SP16_CMDLINE` with `sp16_app=` itself does not need the
 option. With bootmenu 1.3.0, an `app.ini` with `exe=/bin/sh` and
 `args=launch-kernel.sh --app ID` makes a menu entry.
 
+An app start does not paint the loader's progress bands. The new kernel keeps the
+display running until its own first picture, for 5 seconds at most
+(`imx_ipu_v3.boot_display_hold_ms=`). To show a picture while the app loads, put
+an uncompressed 24 or 32-bit `splash.bmp`, at most 800x480, in the app's folder.
+It appears once the volume is mounted.
+
+For debugging, `--bands` brings the loader's bands back and leaves that hold off.
+So does `sp16_dev=` in `SP16_CMDLINE`. A start without an app keeps the bands.
+
 ## Launch path
 - **Unit & Payload Preflight (`launch-kernel.sh`):** Verifies `BOOTMENU_UNIT` is `sp16` or `djs1000` (exit `1`), validates `zImage-dtb` + `kexec_ram.ko` integrity via `openssl dgst -sha256` (exit `2`, never `sha256sum`), stages payloads in a dedicated `128 MiB` `tmpfs` (never `10 MiB` `/tmp`), and supports `--preflight-only` dry runs (exit `0`).
 - **Board match.** After the digest check, the image's appended device tree must name the unit that bootmenu reported. A kernel image built for the other unit returns 2 before anything changes. After staging, the copies are checked again and a mismatch returns 4.

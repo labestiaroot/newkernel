@@ -214,6 +214,12 @@ module_param(ramoops_probe, uint, 0444);
 MODULE_PARM_DESC(ramoops_probe, "Write SP16 pre-jump ramoops retention marker at 0x4FFFF000 (0|1)");
 #endif
 
+static unsigned int bands = 1U;
+#ifndef SP16_HOST_TEST
+module_param(bands, uint, 0444);
+MODULE_PARM_DESC(bands, "Paint the amber and cyan progress bands on fb0 (0|1, default 1)");
+#endif
+
 #ifndef SP16_HOST_TEST
 static unsigned int ubi_devices = 0U;
 module_param(ubi_devices, uint, 0444);
@@ -806,6 +812,10 @@ static int sp16_fb0_prepare_and_band0(struct fb_info *info,
 		    !sp16_fb0_matches(info, layout) || !sp16_fb0_geometry_valid(info)) {
 			return -EBUSY;
 		}
+	}
+
+	if (!bands) {
+		return 0;
 	}
 
 	fb_px = (u16 __iomem *)info->screen_base;
@@ -1810,7 +1820,8 @@ SP16_TESTABLE int sp16_kexec_execute_handoff(void)
 	}
 	args->chunk_count = (uint32_t)chunk_count;
 	args->chunks_phys = chunks_phys;
-	args->fb_smem_start = fb_smem_start;
+	/* The trampoline paints its band only when it has an address. */
+	args->fb_smem_start = bands ? fb_smem_start : 0U;
 
 	flush_icache_range((unsigned long)tramp_virt,
 			   (unsigned long)tramp_virt + PAGE_SIZE);
