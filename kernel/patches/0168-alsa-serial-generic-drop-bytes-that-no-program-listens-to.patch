@@ -1,8 +1,9 @@
 Subject: ALSA: serial-generic: drop bytes that no program listens to
 
-The driver refused received bytes while no program had the input open. The
-serial port kept them and handed them over with the first byte that came after
-the next open, so old notes could sound late.
+The driver refused received bytes while no program had the input open. If the
+output stayed open, the serial port kept them and handed them over with the
+first byte that came after the next open, so old notes could sound late.
+Bytes that do not fit in the buffer of a slow program still wait there.
 
 The driver also stored a pointer to the open input or output after it had
 marked it as open, and cleared the pointer on close. A byte that came in
@@ -21,7 +22,7 @@ after the next open. Check the number, and end the work on close.
  	struct serport *serport = serdev_controller_get_drvdata(ctrl);
  	size_t ret;
  
-+	/* Not open yet, or closing: nobody would ask for these bytes again */
++	/* Not open yet, or closing. Refused bytes would come with the next one. */
  	if (!test_bit(SERPORT_ACTIVE, &serport->flags))
 -		return 0;
 +		return count;
