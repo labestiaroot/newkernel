@@ -514,7 +514,7 @@ uint16_t sp16_kexec_wdt_wcr_value(uint16_t cur_wcr, uint32_t timeout_sec)
 	return (uint16_t)(cleared | wt_field | 0x0004U);
 }
 
-static void sp16_fmt_hex8(char *dst, uint32_t val)
+void sp16_kexec_format_hex8(char *dst, uint32_t val)
 {
 	static const char hex_digits[] = "0123456789abcdef";
 	size_t i;
@@ -542,37 +542,15 @@ static int sp16_cmdline_has_fb_paddr(const char *cmdline, size_t len)
 	return 0;
 }
 
-int sp16_kexec_append_fb_paddr(char *cmdline, size_t cap, uint32_t fb_paddr)
+/* Append "KEY0x" and eight hex digits as one more word. */
+static int sp16_cmdline_append_hex(char *cmdline, size_t cap, size_t cur_len,
+				   const char *key, size_t key_len,
+				   uint32_t val)
 {
-	static const char prefix[] = "sp16_fb_paddr=0x";
-	const size_t prefix_len = 16U;
-	const size_t hex_len = 8U;
-	size_t cur_len;
 	size_t add_len;
 	size_t pos;
 
-	if (cmdline == NULL || cap == 0U) {
-		return -EINVAL;
-	}
-	if ((fb_paddr & 0xFFFU) != 0U) {
-		return -EINVAL;
-	}
-	if (fb_paddr < 0x10000000U || fb_paddr >= SP16_RAMOOPS_START) {
-		return -EINVAL;
-	}
-
-	cur_len = 0U;
-	while (cur_len < cap && cmdline[cur_len] != '\0') {
-		cur_len++;
-	}
-	if (cur_len >= cap) {
-		return -EINVAL;
-	}
-	if (sp16_cmdline_has_fb_paddr(cmdline, cur_len)) {
-		return 0;
-	}
-
-	add_len = prefix_len + hex_len + ((cur_len > 0U) ? 1U : 0U);
+	add_len = key_len + SP16_HEX8_LEN + ((cur_len > 0U) ? 1U : 0U);
 	if (cur_len > SP16_CMDLINE_MAX_LEN ||
 	    add_len > (SP16_CMDLINE_MAX_LEN - cur_len)) {
 		return -EINVAL;
@@ -586,12 +564,93 @@ int sp16_kexec_append_fb_paddr(char *cmdline, size_t cap, uint32_t fb_paddr)
 		cmdline[pos] = ' ';
 		pos++;
 	}
-	memcpy(cmdline + pos, prefix, prefix_len);
-	pos += prefix_len;
-	sp16_fmt_hex8(cmdline + pos, fb_paddr);
-	pos += hex_len;
+	memcpy(cmdline + pos, key, key_len);
+	pos += key_len;
+	sp16_kexec_format_hex8(cmdline + pos, val);
+	pos += SP16_HEX8_LEN;
 	cmdline[pos] = '\0';
 	return 0;
+}
+
+/* Returns cap when the command line has no end within it. */
+static size_t sp16_cmdline_len(const char *cmdline, size_t cap)
+{
+	size_t len = 0U;
+
+	while (len < cap && cmdline[len] != '\0') {
+		len++;
+	}
+	return len;
+}
+
+int sp16_kexec_append_fb_paddr(char *cmdline, size_t cap, uint32_t fb_paddr)
+{
+	static const char key[] = "sp16_fb_paddr=0x";
+	size_t cur_len;
+
+	if (cmdline == NULL || cap == 0U) {
+		return -EINVAL;
+	}
+	if ((fb_paddr & 0xFFFU) != 0U) {
+		return -EINVAL;
+	}
+	if (fb_paddr < 0x10000000U || fb_paddr >= SP16_RAMOOPS_START) {
+		return -EINVAL;
+	}
+
+	cur_len = sp16_cmdline_len(cmdline, cap);
+	if (cur_len >= cap) {
+		return -EINVAL;
+	}
+	if (sp16_cmdline_has_fb_paddr(cmdline, cur_len)) {
+		return 0;
+	}
+	return sp16_cmdline_append_hex(cmdline, cap, cur_len, key,
+				       sizeof(key) - 1U, fb_paddr);
+}
+
+static const char sp16_quiesce_key[] = "sp16_quiesce=0x";
+
+/*
+ * The result is known only right before the jump, after the command line is
+ * already in place. Reserve its digits here. This must be the last word.
+ */
+int sp16_kexec_append_quiesce(char *cmdline, size_t cap)
+{
+	size_t cur_len;
+
+	if (cmdline == NULL || cap == 0U) {
+		return -EINVAL;
+	}
+	cur_len = sp16_cmdline_len(cmdline, cap);
+	if (cur_len >= cap) {
+		return -EINVAL;
+	}
+	return sp16_cmdline_append_hex(cmdline, cap, cur_len, sp16_quiesce_key,
+				       sizeof(sp16_quiesce_key) - 1U,
+				       SP16_QUIESCE_UNKNOWN);
+}
+
+/* Returns the offset of the reserved digits in the DTB, or 0 without any. */
+size_t sp16_kexec_find_quiesce(const uint8_t *dtb, size_t len)
+{
+	const size_t key_len = sizeof(sp16_quiesce_key) - 1U;
+	const size_t word_len = key_len + SP16_HEX8_LEN + 1U;
+	char word[sizeof(sp16_quiesce_key) + SP16_HEX8_LEN];
+	size_t i;
+
+	if (dtb == NULL || len < word_len) {
+		return 0U;
+	}
+	memcpy(word, sp16_quiesce_key, key_len);
+	sp16_kexec_format_hex8(word + key_len, SP16_QUIESCE_UNKNOWN);
+	word[word_len - 1U] = '\0';
+	for (i = 0U; i <= len - word_len; i++) {
+		if (memcmp(dtb + i, word, word_len) == 0) {
+			return i + key_len;
+		}
+	}
+	return 0U;
 }
 
 #define SP16_FDT_BEGIN_NODE 0x00000001U
