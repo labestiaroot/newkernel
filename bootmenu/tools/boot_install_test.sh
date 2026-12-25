@@ -1,0 +1,217 @@
+#!/bin/sh
+# [bootinstall] Ember16 boot: RUN FROM USB / INSTALL TO INTERNAL / UPDATE / ROLLBACK / REMOVE (user 2026-12-19), on
+# this computer, with a fake stick and a fake eMMC.
+#   usage: tools/boot_install_test.sh <scratch> [<host menu binary>]
+# Without a binary it builds the Mac menu (with the sanitizers). Covers: install, update, same version, rollback,
+# remove (with cancel), out of space, a corrupt copy (bad .sha256 and a byte flipped after the copy), power loss mid-copy
+# / mid-swap / mid-rollback (start-up recovery), a folder without app.ini left alone, the shared kernel copy, the
+# countdown never firing on an action screen, touch and pads, and nothing outside apps/<id>, kernel/, .install/ changed.
+set -e
+cd "$(dirname "$0")/.."
+W=${1:?usage: tools/boot_install_test.sh <scratch> [binary]}
+mkdir -p "$W"; W=$(cd "$W" && pwd)
+B=$2
+if [ -z "$B" ]; then
+  SAN=${SAN:--fsanitize=address,undefined}
+  cc -O1 -g $SAN -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function -DE16_HOST -I/opt/homebrew/include/freetype2 \
+     -o "$W/ember16boot_host" boot/ember16boot.c boot/e16install.c src/gfx.c src/png.c src/text.c -L/opt/homebrew/lib -lfreetype -lz
+  B=$W/ember16boot_host
+fi
+PASS=0; FAILS=0
+check() { if eval "$2"; then PASS=$((PASS+1)); else FAILS=$((FAILS+1)); echo "FAIL: $1"; [ -n "$DEBUG" ] && grep -v "skip\|font" "$W/m.err" | tail -8; fi; return 0; }
+elf() { mkdir -p "$(dirname "$1")"; printf '\177ELF\001\001\001\000\000\000\000\000\000\000\000\000\002\000\050\000' > "$1"; }
+sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
+same() { diff -r "$1" "$2" > /dev/null 2>&1; }
+ver() { sed -n 's/^version=//p' "$1/app.ini" 2>/dev/null; }
+
+U=$W/usb; E=$W/emmc; I=$E/sp16boot
+rm -rf "$U" "$E" "$W"/ember-* "$W"/kernel-* "$W"/k612-*; mkdir -p "$U/apps" "$I"
+# the stick: EMBER16 (stock kernel) with a file that has a .sha256, a 6.12 app, the shared kernel
+elf "$U/apps/ember/ember"
+printf 'name=EMBER16\nversion=1.1.1\nkernel=stock\n' > "$U/apps/ember/app.ini"
+mkdir -p "$U/apps/ember/bin"; head -c 3000000 /dev/urandom > "$U/apps/ember/bin/data.bin"
+echo "$(sha "$U/apps/ember/bin/data.bin")  data.bin" > "$U/apps/ember/bin/data.bin.sha256"
+echo "readme" > "$U/apps/ember/README.txt"
+mkdir -p "$U/apps/k612"; echo '#!/bin/sh' > "$U/apps/k612/run.sh"
+printf 'name=K612 APP\nversion=0.5\nkernel=6.12\nexe=run.sh\n' > "$U/apps/k612/app.ini"
+mkdir -p "$U/kernel"; head -c 700000 /dev/urandom > "$U/kernel/zImage-sp16-dtb"; head -c 9000 /dev/urandom > "$U/kernel/kexec_ram.ko"
+for f in zImage-sp16-dtb kexec_ram.ko; do echo "$(sha "$U/kernel/$f")  $f" > "$U/kernel/$f.sha256"; done
+# the eMMC: things that are not ours and must never change
+mkdir -p "$E/PIONEER DJ SAMPLER/PROJECT"; echo "user project" > "$E/PIONEER DJ SAMPLER/PROJECT/a.prj"
+mkdir -p "$I/data/ember"; echo "my data" > "$I/data/ember/song.txt"
+mkdir -p "$I/apps/other"; elf "$I/apps/other/other"; printf 'name=OTHER APP\nversion=9\n' > "$I/apps/other/app.ini"
+mkdir -p "$I/apps/foreign"; echo "not an app" > "$I/apps/foreign/notes.txt"
+mkdir -p "$I/.install"; echo keep > "$I/.install/not ours.txt"
+echo "sp16boot" > "$I/bootmenu.conf"
+outside() {   # a fingerprint of everything outside apps/<ember|k612|foreign>, kernel/, .install/ (and the logs we write)
+  ( cd "$E" && find . -type f ! -path './sp16boot/apps/ember/*' ! -path './sp16boot/apps/k612/*' ! -path './sp16boot/kernel/*' \
+      ! -path './sp16boot/.install/*' ! -name autoexec.bin ! -name 'bootmenu.*' ! -name bootmenu.last ! -name 'k612.boots' | sort | while read -r f; do echo "$f $(sha "$f")"; done )
+}
+echo "the menu" > "$U/autoexec.bin"; echo 5 > "$U/bootmenu.version"      # (a 6.12 app takes them along: checked apart, below)
+BEFORE=$(outside)
+FOREIGN=$(sha "$I/apps/foreign/notes.txt")
+
+# 1. SHA-256 against shasum
+check "sha256 = shasum -a 256" '[ "$("$B" sha256 "$U/apps/ember/bin/data.bin" 2>/dev/null)" = "$(sha "$U/apps/ember/bin/data.bin")" ]'
+: > "$W/empty"; check "sha256 of an empty file" '[ "$("$B" sha256 "$W/empty" 2>/dev/null)" = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ]'
+
+# the stick session (the menu from the stick, the eMMC as --internal); the keys run out on the result screen = no choice
+stick() { rm -f "$W/m.sh" "$U/bootmenu.last"; "$B" menu --folder "$U" --internal "$I" --choice "$W/m.sh" --always-menu "$@" 2> "$W/m.err"; }
+emmc() { rm -f "$W/m.sh" "$I/bootmenu.last"; "$B" menu --folder "$I" --internal "$I" --usb "$U" --choice "$W/m.sh" --always-menu "$@" 2> "$W/m.err"; }
+chosen() { sed -n "s/^E16_ID='\(.*\)'$/\1/p" "$W/m.sh" 2>/dev/null; }
+
+# 2. INSTALL from the stick session (rows: EMBER16, K612 APP; actions: RUN FROM USB / INSTALL TO INTERNAL / BACK)
+stick --keys "push" || true
+check "a stick app offers RUN FROM USB / INSTALL TO INTERNAL" 'grep -q "ember@stick: actions RUN FROM USB / INSTALL TO INTERNAL / BACK | NOT ON THE INTERNAL STORAGE YET" $W/m.err'
+check "keys running out on an action screen: no choice, nothing installed" '[ ! -f $W/m.sh ] && [ ! -d $I/apps/ember ]'
+stick --keys "push,down,push" || true
+check "install: the folder is on the internal storage, identical" 'same $U/apps/ember $I/apps/ember'
+check "install: no .new left, nothing chosen" '[ ! -e $I/.install/ember.new ] && [ ! -f $W/m.sh ] && grep -q "result: INSTALLED" $W/m.err'
+check "install: no .prev for a first install" '[ ! -e $I/.install/ember.prev ]'
+# 3. the same version: info only
+stick --keys "push" || true
+check "same version: info, no INSTALL/UPDATE" 'grep -q "ember@stick: actions RUN FROM USB / BACK | THE SAME VERSION IS INSTALLED: 1.1.1" $W/m.err'
+"$B" list --folder "$U" --internal "$I" > "$W/l.txt" 2>/dev/null
+check "the internal copy is listed in the stick session" 'grep -q "^ember@internal	EMBER16	" $W/l.txt'
+check "the other storage's app never resolves" '! "$B" resolve --no-last --folder $U --internal $I --choice $W/r.sh other 2>/dev/null'
+# 4. same version number, other files
+echo "changed" >> "$U/apps/ember/README.txt"
+stick --keys "push" || true
+check "same version number, different files: UPDATE offered" 'grep -q "actions RUN FROM USB / UPDATE FROM USB / BACK | SAME VERSION NUMBER (1.1.1), DIFFERENT FILES" $W/m.err'
+# 5. UPDATE to 1.1.2
+cp -R "$I/apps/ember" "$W/ember-1.1.1"
+sed -i '' 's/1.1.1/1.1.2/' "$U/apps/ember/app.ini"
+stick --keys "push" || true
+check "a newer version: UPDATE FROM USB with both versions" 'grep -q "UPDATE FROM USB / BACK | INTERNAL 1.1.1   ->   USB STICK 1.1.2" $W/m.err'
+stick --keys "push,down,push" || true
+check "update: the new version in place" 'same $U/apps/ember $I/apps/ember && grep -q "result: UPDATED" $W/m.err'
+check "update: the old version kept as .install/ember.prev" 'same $W/ember-1.1.1 $I/.install/ember.prev'
+cp -R "$I/apps/ember" "$W/ember-1.1.2"
+# 6. ROLLBACK from the internal session (actions RUN / ROLLBACK / REMOVE / BACK)
+emmc --keys "push" || true
+check "internal app: RUN / ROLLBACK / REMOVE / BACK" 'grep -q "ember@stick: actions RUN / ROLLBACK / REMOVE / BACK" $W/m.err'
+check "internal session lists the stick apps (install only)" '"$B" list --folder $I --internal $I --usb $U 2>/dev/null | grep -q "^k612@usb	"'
+emmc --keys "push,down,push" || true
+check "rollback: 1.1.1 back in place, 1.1.2 is the backup" 'same $W/ember-1.1.1 $I/apps/ember && same $W/ember-1.1.2 $I/.install/ember.prev && grep -q "result: ROLLED BACK" $W/m.err'
+emmc --keys "push,down,push" || true
+check "rollback again: back to 1.1.2" 'same $W/ember-1.1.2 $I/apps/ember && same $W/ember-1.1.1 $I/.install/ember.prev'
+# 7. the internal session sees the stick: same version -> info, nothing to do
+emmc --keys "down,push" || true
+check "internal session: the stick's copy, same version: info, no RUN" 'grep -q "ember@usb: actions BACK | THE SAME VERSION IS INSTALLED: 1.1.2" $W/m.err'
+emmc --keys "play" || true
+check "PLAY starts the internal app at once" '[ "$(chosen)" = ember ]'
+stick --keys "down,down,play" || true   # rows: EMBER16 (stick), EMBER16 (internal), K612 APP
+check "PLAY on a stick app in the stick session starts it" '[ "$(chosen)" = k612 ]'
+
+# 8. out of space (the copy is ~3 MB + the 20 MB margin)
+sed -i '' 's/1.1.2/1.1.3/' "$U/apps/ember/app.ini"
+r=$(E16_TEST_FREE_MB=12 "$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null) || true
+check "out of space: a plain message" '[ "$r" = "Not enough space: needs 23 MB, 12 MB free." ]'
+check "out of space: nothing changed" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.new ]'
+( export E16_TEST_FREE_MB=12; stick --keys "push,down,push" ) || true
+check "out of space on screen: NOT UPDATED with the message" 'grep -q "result: NOT UPDATED: Not enough space: needs 23 MB, 12 MB free." $W/m.err'
+
+# 9. a corrupt copy: the stick's .sha256 does not match, and a byte flipped after the copy; the old one is kept
+cp "$U/apps/ember/bin/data.bin.sha256" "$W/good.sha256"
+echo "0000000000000000000000000000000000000000000000000000000000000000  data.bin" > "$U/apps/ember/bin/data.bin.sha256"
+r=$("$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null) || true
+check "sha mismatch: refused, the old version kept, no .new" 'echo "$r" | grep -q "does not match its .sha256" && same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.new ]'
+cp "$W/good.sha256" "$U/apps/ember/bin/data.bin.sha256"
+r=$(E16_TEST_CORRUPT=README.txt "$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null) || true
+check "a byte flipped after the copy: refused, the old version kept" 'echo "$r" | grep -q "reads back different" && same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.new ]'
+check "the backup is untouched by a failed update" 'same $W/ember-1.1.1 $I/.install/ember.prev'
+
+# 10. power loss mid-copy: a .new is left; the next menu start deletes it, the old one stays
+( E16_TEST_DIE_AFTER=2 "$B" install --internal "$I" --from "$U/apps/ember" ember > /dev/null 2>&1 ) || true
+check "power loss mid-copy: a .new is left, the old one in place" '[ -d $I/.install/ember.new ] && same $W/ember-1.1.2 $I/apps/ember'
+stick --keys "" || true
+check "next menu start: the unfinished .new deleted, the old one stays" '[ ! -e $I/.install/ember.new ] && same $W/ember-1.1.2 $I/apps/ember && grep -q "unfinished copy" $W/m.err'
+# 11. power loss between the two renames of the swap
+( E16_TEST_DIE_AT=swap "$B" install --internal "$I" --from "$U/apps/ember" ember > /dev/null 2>&1 ) || true
+check "power loss in the swap: apps/ember gone, the old one in .prev" '[ ! -e $I/apps/ember ] && same $W/ember-1.1.2 $I/.install/ember.prev'
+r=$("$B" recover --internal "$I" 2>/dev/null)
+check "recovery: the old version put back, .new and the marker gone" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.new ] && [ ! -e $I/.install/ember.swap ]'
+# 12. power loss in a rollback
+"$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null
+cp -R "$I/apps/ember" "$W/ember-1.1.3"
+( E16_TEST_DIE_AT=rollback "$B" rollback --internal "$I" ember > /dev/null 2>&1 ) || true
+check "power loss in a rollback: apps/ember gone for a moment" '[ ! -e $I/apps/ember ]'
+emmc --keys "" || true
+check "recovery after a cut rollback: the current version back, its backup kept" 'same $W/ember-1.1.3 $I/apps/ember && same $W/ember-1.1.2 $I/.install/ember.prev && [ ! -e $I/.install/ember.old ]'
+
+# 13. a folder without app.ini is not ours: never replaced or deleted
+mkdir -p "$U/apps/foreign"; elf "$U/apps/foreign/foreign"; printf 'name=FOREIGN\n' > "$U/apps/foreign/app.ini"
+r=$("$B" install --internal "$I" --from "$U/apps/foreign" foreign 2>/dev/null) || true
+check "install over a folder without app.ini: refused" 'echo "$r" | grep -q "has no app.ini: it is not an app folder, so it was left alone" && [ "$(sha $I/apps/foreign/notes.txt)" = $FOREIGN ] && [ ! -e $I/apps/foreign/app.ini ]'
+r=$("$B" remove --internal "$I" foreign 2>/dev/null) || true
+check "remove of a folder without app.ini: refused" 'echo "$r" | grep -q "left alone" && [ -f $I/apps/foreign/notes.txt ]'
+stick --keys "down,down,push" || true
+check "on screen: the stick app says the internal folder is not an app folder" 'grep -q "foreign@stick: actions RUN FROM USB / BACK | THE INTERNAL apps/foreign HAS NO app.ini" $W/m.err'
+rm -rf "$U/apps/foreign"
+check ".install/ is never listed, unknown files in it left alone" '! "$B" list --folder $I 2>/dev/null | cut -f1 | grep -q install && [ -f "$I/.install/not ours.txt" ]'
+
+# 14. REMOVE with a confirm (CANCEL first)
+emmc --keys "push,down,down,push,push" || true
+check "remove: CANCEL keeps it" '[ -d $I/apps/ember ] && grep -q "ember@stick: actions RUN / ROLLBACK / REMOVE / BACK" $W/m.err'
+emmc --keys "push,down,down,push,down,push" || true
+check "remove: gone with its backup, its data kept" '[ ! -e $I/apps/ember ] && [ ! -e $I/.install/ember.prev ] && [ ! -e $I/.install/ember.del ] && [ -f $I/data/ember/song.txt ] && grep -q "result: REMOVED" $W/m.err'
+
+# a REMOVE cut short: the app gone, its backup (and a half-deleted .del) left; the next start clears both
+cp -R "$W/ember-1.1.1" "$I/.install/ember.prev"; mkdir -p "$I/.install/ember.del/bin"; echo x > "$I/.install/ember.del/bin/x"
+"$B" recover --internal "$I" > /dev/null 2>&1
+check "recovery after a cut REMOVE: the orphan backup and the .del gone, nothing listed" '[ ! -e $I/.install/ember.prev ] && [ ! -e $I/.install/ember.del ] && [ ! -e $I/apps/ember ]'
+
+# 15. the shared 6.12 kernel with a kernel=6.12 app (rows: EMBER16, K612 APP, OTHER APP@internal)
+check "kernel offered when the internal storage has none" '[ "$("$B" kernel-offer --internal $I --kernel $U/kernel 2>/dev/null)" = offer ]'
+stick --keys "down,push" || true
+check "the 6.12 app's screen says the stick has a kernel" 'grep -q "k612@stick: actions RUN FROM USB / INSTALL TO INTERNAL / BACK | NOT ON THE INTERNAL STORAGE YET | THE STICK ALSO HAS A LINUX 6.12 KERNEL" $W/m.err'
+stick --keys "down,push,down,push,push" || true
+check "install + COPY THE KERNEL TOO: app and kernel in place" 'same $U/apps/k612 $I/apps/k612 && same $U/kernel $I/kernel && grep -q "result: INSTALLED" $W/m.err'
+check "kernel no longer offered" '[ "$("$B" kernel-offer --internal $I --kernel $U/kernel 2>/dev/null)" = no ]'
+# [internal start] the menu itself and the default go along; a newer internal menu stays; other lines of bootmenu.conf stay
+B1=$W/ib; rm -rf "$B1"; mkdir -p "$B1/stick" "$B1/root"; echo menuNEW > "$B1/stick/autoexec.bin"; echo 5 > "$B1/stick/bootmenu.version"; printf 'timeout=3\ndefault=sp16app\nssh=0' > "$B1/root/bootmenu.conf"; echo menuOLD > "$B1/root/autoexec.bin"
+mkdir -p "$B1/root/apps"
+check "install-boot: the menu, its number and the default; the old menu kept, other lines kept" '"$B" install-boot --internal "$B1/root" --from "$B1/stick" sp16app612 > /dev/null 2>&1 && [ "$(cat $B1/root/autoexec.bin)" = menuNEW ] && [ "$(cat $B1/root/autoexec.bin.prev)" = menuOLD ] && [ "$(cat $B1/root/bootmenu.version)" = 5 ] && [ "$(cat $B1/root/bootmenu.conf)" = "$(printf "timeout=3\ndefault=sp16app612\nssh=0")" ]'
+echo menuOLDER > "$B1/stick/autoexec.bin"; echo 4 > "$B1/stick/bootmenu.version"
+check "install-boot: an older menu never replaces a newer one" '"$B" install-boot --internal "$B1/root" --from "$B1/stick" sp16app612 > /dev/null 2>&1 && [ "$(cat $B1/root/autoexec.bin)" = menuNEW ]'
+mkdir -p "$B1/root/apps/driftos"; echo name=D > "$B1/root/apps/driftos/app.ini"; printf 'default=driftos\n' > "$B1/root/bootmenu.conf"
+check "install-boot: the player's own default stays while that app is there" '"$B" install-boot --internal "$B1/root" --from "$B1/stick" sp16app612 > /dev/null 2>&1 && [ "$(cat $B1/root/bootmenu.conf)" = default=driftos ]'
+rm -rf "$B1/root"; mkdir -p "$B1/root/apps"; check "install-boot: a unit that never had the menu" '"$B" install-boot --internal "$B1/root" --from "$B1/stick" sp16app612 > /dev/null 2>&1 && [ -f $B1/root/autoexec.bin ] && [ "$(cat $B1/root/bootmenu.conf)" = default=sp16app612 ]'
+# a stick copied on a Mac: ._ files beside every file, .DS_Store
+printf 'Mac OS X' > "$U/kernel/._zImage-sp16-dtb.sha256"; printf 'Mac' > "$U/apps/k612/._run.sh"; printf 'x' > "$U/apps/k612/.DS_Store"; rm -rf "$W/mac"; mkdir -p "$W/mac/sp16boot"
+check "a stick copied on a Mac installs, without the Mac's own files" '"$B" install --internal "$W/mac/sp16boot" --from "$U/apps/k612" --kernel "$U/kernel" k612 > "$W/mac.txt" 2>&1; [ -f "$W/mac/sp16boot/apps/k612/run.sh" ] && [ -f "$W/mac/sp16boot/kernel/zImage-sp16-dtb" ] && [ -z "$(find "$W/mac" -name "._*" -o -name .DS_Store)" ]'
+rm -f "$U/kernel/._zImage-sp16-dtb.sha256" "$U/apps/k612/._run.sh" "$U/apps/k612/.DS_Store"
+echo "kept" > "$I/kernel/notes.txt"; cp -R "$I/kernel" "$W/kernel-1"
+head -c 700000 /dev/urandom > "$U/kernel/zImage-sp16-dtb"; echo "$(sha "$U/kernel/zImage-sp16-dtb")  zImage-sp16-dtb" > "$U/kernel/zImage-sp16-dtb.sha256"
+sed -i '' 's/0.5/0.6/' "$U/apps/k612/app.ini"
+stick --keys "down,push,down,push,down,push" || true
+check "APP ONLY: the kernel untouched" 'same $W/kernel-1 $I/kernel && [ "$(ver $I/apps/k612)" = 0.6 ]'
+sed -i '' 's/0.6/0.7/' "$U/apps/k612/app.ini"
+stick --keys "down,push,down,push,push" || true
+check "kernel update: new image in, notes.txt kept, the old kernel as .install/@kernel.prev" '[ "$(sha $I/kernel/zImage-sp16-dtb)" = "$(sha $U/kernel/zImage-sp16-dtb)" ] && [ -f $I/kernel/notes.txt ] && same $W/kernel-1 "$I/.install/@kernel.prev"'
+head -c 700000 /dev/urandom > "$U/kernel/zImage-sp16-dtb"   # its .sha256 is now wrong
+sed -i '' 's/0.7/0.8/' "$U/apps/k612/app.ini"; cp -R "$I/kernel" "$W/kernel-2"; cp -R "$I/apps/k612" "$W/k612-07"
+r=$("$B" install --internal "$I" --from "$U/apps/k612" --kernel "$U/kernel" k612 2>/dev/null) || true
+check "a kernel that fails its .sha256: nothing changed (app and kernel)" 'echo "$r" | grep -q "zImage-sp16-dtb does not match its .sha256" && same $W/kernel-2 $I/kernel && same $W/k612-07 $I/apps/k612'
+
+# 16. the internal storage not mounted
+r=$(E16_TEST_NOT_MOUNTED=1 "$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null) || true
+check "not mounted: refused with a plain message" '[ "$r" = "The internal storage is not ready (not mounted)." ] && [ ! -e $I/apps/ember ]'
+
+# 17. touch and pads; the 5 s countdown never fires on an action screen
+stick --keys "tap:400:120,tap:400:286" || true
+check "touch: tap the row, then INSTALL TO INTERNAL" 'same $U/apps/ember $I/apps/ember && grep -q "result: INSTALLED" $W/m.err'
+"$B" remove --internal "$I" ember 2>/dev/null
+stick --keys "push,pad:1" || true
+check "pads: pad 2 = the second action (INSTALL)" 'same $U/apps/ember $I/apps/ember'
+echo "ember@stick" > "$U/bootmenu.last"; printf 'show_official=1\n' > "$U/bootmenu.conf"
+rm -f "$W/m.sh"; "$B" menu --folder "$U" --internal "$I" --choice "$W/m.sh" --keys "push,push" 2> "$W/m.err" || true
+check "countdown interrupted, then an action screen: no auto-start, no choice" 'grep -q "notice interrupted: the menu" $W/m.err && [ ! -f $W/m.sh ] && ! grep -q "MODE not held" $W/m.err'
+rm -f "$U/bootmenu.last" "$U/bootmenu.conf"
+check "without --internal: PUSH starts at once (as before)" '"$B" menu --folder "$U" --choice "$W/m.sh" --always-menu --keys "push" 2>/dev/null; [ "$(chosen)" = ember ]'
+
+# 18. nothing outside apps/<id>, kernel/, .install/ changed
+check "user data, other apps, PIONEER DJ SAMPLER untouched" '[ "$(outside)" = "$BEFORE" ]'
+
+echo "boot_install_test: $PASS passed, $FAILS failed"
+[ $FAILS = 0 ]

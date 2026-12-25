@@ -13,6 +13,7 @@
 | `AGENTS.md` | Project-wide hardware survival, clean-room, and SoD constitution | Tier 1 Architect | [`AGENTS.md`](../AGENTS.md) |
 | `.agents/rules/loader-kernel-safety.md` | Antigravity glob rule for `loader/`, `stub/`, `stock-kbuild/`, `kernel/`, `initramfs/`, `bootmenu-app/`, `tools/`, `toolchain/` | Tier 1 Architect | [`.agents/rules/loader-kernel-safety.md`](../.agents/rules/loader-kernel-safety.md) |
 | `.agents/rules/tests-forensic-sod.md` | Antigravity glob rule enforcing QA SoD and anti-static testing in `tests/` | Tier 1 Architect | [`.agents/rules/tests-forensic-sod.md`](../.agents/rules/tests-forensic-sod.md) |
+| `bootmenu/` | The shared SP-16 start menu (AGPL-3.0-only, its own program): apps on 3.0.101 and 6.12, stick and internal storage | Ecosystem | [`bootmenu/README.md`](../bootmenu/README.md) |
 | `docs/00-inception/` | Sealed Wave 0 specs (`ADR-001..003`, `LOADER-ABI-CONTRACT.md`, `PRD.md`, `THREAT-MODEL.md`, `SPEC-TO-TEST-MATRIX.md`) | Tier 1 Directors | [`LOADER-ABI-CONTRACT.md`](./00-inception/LOADER-ABI-CONTRACT.md) |
 | `docs/01-bringup/` | Zero-UART, Mainline `6.12`, and Stage 4–5 Peripherals/RT bring-up runbooks | Docs / Bring-Up | [`STAGE3-MAINLINE-6-12-RUNBOOK.md`](./01-bringup/STAGE3-MAINLINE-6-12-RUNBOOK.md) |
 | `docs/02-qa/` | Wave 6 Forensic QA, Chaos, Mutation, and Red Team certification report | Tier S QA / Security | [`WAVE6-CERTIFICATION-REPORT.md`](./02-qa/WAVE6-CERTIFICATION-REPORT.md) |
