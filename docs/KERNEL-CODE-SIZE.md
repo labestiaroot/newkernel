@@ -38,6 +38,12 @@ on the SP-16 is not measured.**
 32-bit instructions. ARM and Thumb programs still run. The kernel is still
 entered in ARM state, so the loader does not change.
 
+**What gets worse.** An ARM kernel switches a static key without stopping the
+CPUs (patch 0106). ARM guarantees that only for ARM code, so a Thumb-2 kernel
+stops all four CPUs with interrupts off, once for each changed place. That
+happens 28 times when the random number generator is ready, some seconds after
+boot, and again when the first socket asks for receive timestamps.
+
 **Not yet run on a unit.**
 
 ## Compare on a unit
@@ -54,7 +60,9 @@ entered in ARM state, so the loader does not change.
    show.
 4. With a `perf` built for 6.12, count `L1-icache-load-misses`,
    `instructions:k` and `cycles:k` on CPU 1 for the same project.
-5. Check every device once: panel, strip, display, USB host and gadget,
+5. Play while the first network program starts, for example the clock sync, and
+   look for a late block. This is where all four CPUs stop.
+6. Check every device once: panel, strip, display, USB host and gadget,
    network, eMMC and MIDI.
 
 Go back to ARM code by removing `CONFIG_THUMB2_KERNEL=y` from `sp16.config`.
