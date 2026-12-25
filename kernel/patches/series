@@ -92,6 +92,7 @@
 0122-drm-etnaviv-hold-module-clocks-while-scaling.patch
 0123-drm-etnaviv-keep-the-idle-wait-short-when-cooled.patch
 0055-usb-gadget-u_audio-avoid-packet-remainders.patch
+0124-drm-etnaviv-stop-the-clocks-of-an-idle-gpu.patch
 0059-alsa-pcm-prepare-late-period-rounding.patch
 0060-alsa-pcm-inline-transfer-iterator-setup.patch
 0061-alsa-pcm-skip-disabled-timestamp-calls.patch

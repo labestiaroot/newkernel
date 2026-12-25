@@ -1,0 +1,588 @@
+Subject: drm/etnaviv: stop the clocks of a GPU that has no work
+
+Runtime PM stops a GPU 200 ms after its last job. One that draws every
+frame never gets there: between frames its front end polls for work at
+the full clock, however little of the frame it needs. The vendor driver
+rests as soon as its queue is empty. It stops the front end and two of
+the three clocks of the 3D core.
+
+Rest at the same moment. When a job is cleaned up and no event is
+outstanding, end the front end's wait loop, wait until every module is
+idle, and stop the clocks: first inside the GPU, then outside, in the
+vendor driver's order. The driver gives back all the clocks it has. On an
+i.MX6 that closes the gate of the core clock, and stops the PLL output
+that the shader clock comes from if nobody else needs it. The bus clock
+has no gate of its own. The power stays on and the registers keep their
+values, so the next job needs the clocks and a start of the front end, but
+no reset. The clocks stay prepared, or every frame would take the mutex
+that all clocks share.
+
+Start the front end only when its first job is in the ring, so that it
+fetches the job at once. It used to start first, find a WAIT, and count
+that to its end, which is 30 us, before it looked again.
+
+A GPU that does not become idle within 2 ms keeps its clocks. It is
+reset, because the next job writes a new ring, and the driver does not
+try to rest again until it is loaded anew.
+
+Clocks that are off are a trap for whoever reads a register. Jobs turn
+them on under the lock. debugfs, the scheduler's timeout and the worker
+for sync points ask for them, and hold off the next rest until they are
+done. The interrupt is off as long as the clocks are, in a sleep and
+before the first start too: its handler reads a register first of all. The
+cooling device leaves a resting GPU alone, the next job takes over its
+level. Runtime suspend of a resting GPU has nothing left to stop. If
+another core keeps the power on meanwhile, the switches inside the GPU are
+still off when it wakes, so set them there as well. Without runtime PM a
+GPU does not rest.
+
+The interrupt handler now gives a job's event back before it signals the
+fence, or the clean-up of the last job could still find it taken. The
+event's power reference still goes last, as a suspend that finds the job
+not done gives up, and with a delay of 0 nobody would ask again.
+
+etnaviv.idle_stop=0 turns this off, also at run time through
+/sys/module/etnaviv/parameters/idle_stop. The debugfs file "gpu" counts
+the rests and their time. The power saved is still to be measured, and
+so is that the registers of these cores survive a rest.
+
+---
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+@@ -8,6 +8,7 @@
+ #include <linux/delay.h>
+ #include <linux/dma-fence.h>
+ #include <linux/dma-mapping.h>
++#include <linux/iopoll.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+@@ -518,6 +519,200 @@ static void etnaviv_gpu_update_clock(struct etnaviv_gp
+ 				   200UL, 0xffffUL);
+ }
+ 
++static bool etnaviv_idle_stop = true;
++module_param_named(idle_stop, etnaviv_idle_stop, bool, 0644);
++MODULE_PARM_DESC(idle_stop, "Stop the GPU's clocks while it has no work (default: Y)");
++
++static int etnaviv_hw_reset(struct etnaviv_gpu *gpu);
++static void etnaviv_gpu_hw_init(struct etnaviv_gpu *gpu);
++
++/*
++ * The clocks stay prepared during a rest. The next job then meets neither the
++ * mutex of all clocks nor a PLL that has to lock.
++ */
++static int etnaviv_gpu_ungate(struct etnaviv_gpu *gpu)
++{
++	struct clk *clks[] = { gpu->clk_reg, gpu->clk_bus, gpu->clk_core,
++			       gpu->clk_shader };
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(clks); i++) {
++		ret = clk_enable(clks[i]);
++		if (ret) {
++			while (i--)
++				clk_disable(clks[i]);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static void etnaviv_gpu_gate(struct etnaviv_gpu *gpu)
++{
++	clk_disable(gpu->clk_shader);
++	clk_disable(gpu->clk_core);
++	clk_disable(gpu->clk_bus);
++	clk_disable(gpu->clk_reg);
++}
++
++/* The switches inside the GPU. The register itself runs on the bus clock. */
++#define ETNAVIV_CLOCKS_OFF	(VIVS_HI_CLOCK_CONTROL_CLK3D_DIS | \
++				 VIVS_HI_CLOCK_CONTROL_CLK2D_DIS)
++
++static void etnaviv_gpu_inner_clocks(struct etnaviv_gpu *gpu, bool on)
++{
++	u32 clock = gpu_read(gpu, VIVS_HI_CLOCK_CONTROL);
++
++	clock &= ~ETNAVIV_CLOCKS_OFF;
++	gpu_write(gpu, VIVS_HI_CLOCK_CONTROL,
++		  on ? clock : clock | ETNAVIV_CLOCKS_OFF);
++	/* It has to arrive before anything else happens to the clocks */
++	gpu_read(gpu, VIVS_HI_CLOCK_CONTROL);
++}
++
++/* The handler reads a register, and it may run late in a thread */
++static void etnaviv_gpu_irq_off(struct etnaviv_gpu *gpu)
++{
++	if (!gpu->irq_off) {
++		disable_irq(gpu->irq);
++		gpu->irq_off = true;
++	}
++}
++
++static void etnaviv_gpu_irq_on(struct etnaviv_gpu *gpu)
++{
++	if (gpu->irq_off) {
++		gpu->irq_off = false;
++		enable_irq(gpu->irq);
++	}
++}
++
++/*
++ * A job is done. If it was the last one, stop the front end and the clocks.
++ * Runtime PM takes the power away only later, so a GPU that draws every frame
++ * would never get a rest. The registers keep their values: the next job turns
++ * the clocks on and starts the front end again, without a reset.
++ */
++void etnaviv_gpu_rest(struct etnaviv_gpu *gpu)
++{
++	u32 idle;
++
++	if (!READ_ONCE(etnaviv_idle_stop))
++		return;
++
++	/* The events gave their power references back. Stay clear of a suspend. */
++	if (pm_runtime_get_if_active(gpu->dev) <= 0)
++		return;
++
++	mutex_lock(&gpu->lock);
++
++	/* An event is taken before its job gets the lock, and given back when it is done */
++	if (!gpu->awake || gpu->holds || gpu->restless ||
++	    !bitmap_empty(gpu->event_bitmap, ETNA_NR_EVENTS) ||
++	    (gpu->state != ETNA_GPU_STATE_RUNNING &&
++	     gpu->state != ETNA_GPU_STATE_INITIALIZED))
++		goto out;
++
++	if (gpu->state == ETNA_GPU_STATE_RUNNING) {
++		etnaviv_buffer_end(gpu);
++		gpu->state = ETNA_GPU_STATE_INITIALIZED;
++	}
++
++	/*
++	 * The front end sees the END after one WAIT at the latest, that is 30 us.
++	 * Count the time that was spent here, not the time that has passed: this
++	 * thread may have to give way to others.
++	 */
++	if (read_poll_timeout_atomic(gpu_read, idle,
++				     (idle & gpu->idle_mask) == gpu->idle_mask,
++				     2, 2000, false, gpu, VIVS_HI_IDLE_STATE)) {
++		/* Never cut the clocks of a GPU at work, and do not try again */
++		gpu->restless = true;
++		dev_warn(gpu->dev, "does not come to rest, its clocks stay on: idle=0x%x\n",
++			 idle);
++		/* The next job writes a new ring, so nothing may still read the old one */
++		if (!etnaviv_hw_reset(gpu))
++			etnaviv_gpu_hw_init(gpu);
++		goto out;
++	}
++
++	etnaviv_gpu_irq_off(gpu);
++
++	/* As the vendor driver does it: first inside the GPU, then outside */
++	etnaviv_gpu_inner_clocks(gpu, false);
++
++	gpu->awake = false;
++	gpu->resting = true;
++	gpu->rest_count++;
++	gpu->rest_since = ktime_get_ns();
++	etnaviv_gpu_gate(gpu);
++
++out:
++	mutex_unlock(&gpu->lock);
++	pm_runtime_put_autosuspend(gpu->dev);
++}
++
++static void etnaviv_gpu_end_rest(struct etnaviv_gpu *gpu)
++{
++	gpu->resting = false;
++	gpu->rest_ns += ktime_get_ns() - gpu->rest_since;
++}
++
++/* Under the lock and with a power reference */
++static int etnaviv_gpu_wake(struct etnaviv_gpu *gpu)
++{
++	int ret;
++
++	if (!gpu->resting)
++		return 0;
++
++	ret = etnaviv_gpu_ungate(gpu);
++	if (ret)
++		return ret;
++
++	etnaviv_gpu_end_rest(gpu);
++	etnaviv_gpu_inner_clocks(gpu, true);
++	/* The cooling level may have changed since */
++	etnaviv_gpu_update_clock(gpu);
++	gpu->awake = true;
++	etnaviv_gpu_irq_on(gpu);
++
++	return 0;
++}
++
++/*
++ * For register access apart from a job: neither rest nor sleep until the
++ * release. False if the GPU is asleep, or on its way there or back.
++ */
++bool etnaviv_gpu_hold(struct etnaviv_gpu *gpu)
++{
++	int ret;
++
++	/* Without runtime PM it is always awake */
++	if (IS_ENABLED(CONFIG_PM) && pm_runtime_get_if_active(gpu->dev) <= 0)
++		return false;
++
++	mutex_lock(&gpu->lock);
++	ret = etnaviv_gpu_wake(gpu);
++	if (!ret)
++		gpu->holds++;
++	mutex_unlock(&gpu->lock);
++
++	if (ret)
++		pm_runtime_put_autosuspend(gpu->dev);
++
++	return !ret;
++}
++
++void etnaviv_gpu_release(struct etnaviv_gpu *gpu)
++{
++	mutex_lock(&gpu->lock);
++	gpu->holds--;
++	mutex_unlock(&gpu->lock);
++	pm_runtime_put_autosuspend(gpu->dev);
++}
++
+ static int etnaviv_hw_reset(struct etnaviv_gpu *gpu)
+ {
+ 	u32 control, idle;
+@@ -693,25 +888,23 @@ void etnaviv_gpu_start_fe(struct etnaviv_gpu *gpu, u32
+ 	}
+ }
+ 
+-static void etnaviv_gpu_start_fe_idleloop(struct etnaviv_gpu *gpu,
+-					  struct etnaviv_iommu_context *context)
++/* All but the start of the front end. Returns how much it has to prefetch. */
++static u16 etnaviv_gpu_init_idleloop(struct etnaviv_gpu *gpu,
++				     struct etnaviv_iommu_context *context,
++				     u32 *address)
+ {
+ 	u16 prefetch;
+-	u32 address;
+ 
+ 	WARN_ON(gpu->state != ETNA_GPU_STATE_INITIALIZED);
+ 
+ 	/* setup the MMU */
+ 	etnaviv_iommu_restore(gpu, context);
+ 
+-	/* Start command processor */
+ 	prefetch = etnaviv_buffer_init(gpu);
+-	address = etnaviv_cmdbuf_get_va(&gpu->buffer,
+-					&gpu->mmu_context->cmdbuf_mapping);
+-
+-	etnaviv_gpu_start_fe(gpu, address, prefetch);
++	*address = etnaviv_cmdbuf_get_va(&gpu->buffer,
++					 &gpu->mmu_context->cmdbuf_mapping);
+ 
+-	gpu->state = ETNA_GPU_STATE_RUNNING;
++	return prefetch;
+ }
+ 
+ static void etnaviv_gpu_setup_pulse_eater(struct etnaviv_gpu *gpu)
+@@ -901,6 +1094,7 @@ int etnaviv_gpu_init(struct etnaviv_gpu *gpu)
+ 	/* The cooling level can have changed since the reset */
+ 	etnaviv_gpu_update_clock(gpu);
+ 	gpu->awake = true;
++	etnaviv_gpu_irq_on(gpu);
+ 	mutex_unlock(&gpu->lock);
+ 
+ 	pm_runtime_mark_last_busy(gpu->dev);
+@@ -945,6 +1139,7 @@ int etnaviv_gpu_debugfs(struct etnaviv_gpu *gpu, struc
+ {
+ 	struct dma_debug debug;
+ 	u32 dma_lo, dma_hi, axi, idle;
++	bool stopped;
+ 	int ret;
+ 
+ 	seq_printf(m, "%s Status:\n", dev_name(gpu->dev));
+@@ -953,11 +1148,25 @@ int etnaviv_gpu_debugfs(struct etnaviv_gpu *gpu, struc
+ 	if (ret < 0)
+ 		goto pm_put;
+ 
++	if (!etnaviv_gpu_hold(gpu)) {
++		ret = -EIO;
++		goto pm_put;
++	}
++
+ 	dma_lo = gpu_read(gpu, VIVS_FE_DMA_LOW);
+ 	dma_hi = gpu_read(gpu, VIVS_FE_DMA_HIGH);
+ 	axi = gpu_read(gpu, VIVS_HI_AXI_STATUS);
+ 	idle = gpu_read(gpu, VIVS_HI_IDLE_STATE);
+ 
++	/* A front end at rest is not stuck. The hold keeps it from stopping now. */
++	mutex_lock(&gpu->lock);
++	stopped = gpu->state == ETNA_GPU_STATE_INITIALIZED;
++	seq_printf(m, "\trests: %u times, %llu ms%s\n", gpu->rest_count,
++		   div_u64(gpu->rest_ns, NSEC_PER_MSEC),
++		   gpu->restless ? ", none any more: it did not stop" : "");
++	mutex_unlock(&gpu->lock);
++
++	/* This can take a while, and the next job needs the lock */
+ 	verify_dma(gpu, &debug);
+ 
+ 	seq_puts(m, "\tidentity\n");
+@@ -1078,8 +1287,10 @@ int etnaviv_gpu_debugfs(struct etnaviv_gpu *gpu, struc
+ 
+ 	seq_puts(m, "\tDMA ");
+ 
+-	if (debug.address[0] == debug.address[1] &&
+-	    debug.state[0] == debug.state[1]) {
++	if (stopped) {
++		seq_puts(m, "is stopped, there is no work\n");
++	} else if (debug.address[0] == debug.address[1] &&
++		   debug.state[0] == debug.state[1]) {
+ 		seq_puts(m, "seems to be stuck\n");
+ 	} else if (debug.address[0] == debug.address[1]) {
+ 		seq_puts(m, "address is constant\n");
+@@ -1096,6 +1307,7 @@ int etnaviv_gpu_debugfs(struct etnaviv_gpu *gpu, struc
+ 
+ 	ret = 0;
+ 
++	etnaviv_gpu_release(gpu);
+ 	pm_runtime_mark_last_busy(gpu->dev);
+ pm_put:
+ 	pm_runtime_put_autosuspend(gpu->dev);
+@@ -1397,6 +1609,8 @@ struct dma_fence *etnaviv_gpu_submit(struct etnaviv_ge
+ 	struct etnaviv_gpu *gpu = submit->gpu;
+ 	struct dma_fence *gpu_fence;
+ 	unsigned int i, nr_events = 1, event[3];
++	u32 address = 0;
++	u16 prefetch = 0;
+ 	int ret;
+ 
+ 	/*
+@@ -1417,7 +1631,8 @@ struct dma_fence *etnaviv_gpu_submit(struct etnaviv_ge
+ 
+ 	mutex_lock(&gpu->lock);
+ 
+-	gpu_fence = etnaviv_gpu_fence_alloc(gpu);
++	ret = etnaviv_gpu_wake(gpu);
++	gpu_fence = ret ? NULL : etnaviv_gpu_fence_alloc(gpu);
+ 	if (!gpu_fence) {
+ 		for (i = 0; i < nr_events; i++)
+ 			event_free(gpu, event[i]);
+@@ -1426,7 +1641,8 @@ struct dma_fence *etnaviv_gpu_submit(struct etnaviv_ge
+ 	}
+ 
+ 	if (gpu->state == ETNA_GPU_STATE_INITIALIZED)
+-		etnaviv_gpu_start_fe_idleloop(gpu, submit->mmu_context);
++		prefetch = etnaviv_gpu_init_idleloop(gpu, submit->mmu_context,
++						     &address);
+ 
+ 	if (submit->prev_mmu_context)
+ 		etnaviv_iommu_context_put(submit->prev_mmu_context);
+@@ -1451,6 +1667,15 @@ struct dma_fence *etnaviv_gpu_submit(struct etnaviv_ge
+ 		etnaviv_sync_point_queue(gpu, event[2]);
+ 	}
+ 
++	/*
++	 * Not before the job is in the ring. A front end that finds a WAIT there
++	 * counts it to the end, which is 30 us, before it looks again.
++	 */
++	if (prefetch) {
++		etnaviv_gpu_start_fe(gpu, address, prefetch);
++		gpu->state = ETNA_GPU_STATE_RUNNING;
++	}
++
+ out_unlock:
+ 	mutex_unlock(&gpu->lock);
+ 
+@@ -1462,7 +1687,15 @@ static void sync_point_worker(struct work_struct *work
+ 	struct etnaviv_gpu *gpu = container_of(work, struct etnaviv_gpu,
+ 					       sync_point_work);
+ 	struct etnaviv_event *event = &gpu->event[gpu->sync_point_event];
+-	u32 addr = gpu_read(gpu, VIVS_FE_DMA_ADDRESS);
++	u32 addr;
++
++	/* Only a reset takes the event away, and the GPU may rest or sleep after it */
++	if (!etnaviv_gpu_hold(gpu)) {
++		etnaviv_submit_put(event->submit);
++		return;
++	}
++
++	addr = gpu_read(gpu, VIVS_FE_DMA_ADDRESS);
+ 
+ 	event->sync_point(gpu, event);
+ 	etnaviv_submit_put(event->submit);
+@@ -1470,6 +1703,8 @@ static void sync_point_worker(struct work_struct *work
+ 
+ 	/* restart FE last to avoid GPU and IRQ racing against this worker */
+ 	etnaviv_gpu_start_fe(gpu, addr + 2, 2);
++
++	etnaviv_gpu_release(gpu);
+ }
+ 
+ void etnaviv_gpu_recover_hang(struct etnaviv_gem_submit *submit)
+@@ -1618,9 +1853,16 @@ static irqreturn_t irq_handler(int irq, void *data)
+ 			 */
+ 			if (fence_after(fence->seqno, gpu->completed_fence))
+ 				gpu->completed_fence = fence->seqno;
+-			dma_fence_signal_timestamp(fence, now);
+ 
++			/*
++			 * The event first, or the last job's clean-up could find it
++			 * taken and let the GPU run on. The power reference still
++			 * last, as a suspend that finds the job not done gives up.
++			 */
++			pm_runtime_get_noresume(gpu->dev);
+ 			event_free(gpu, event);
++			dma_fence_signal_timestamp(fence, now);
++			pm_runtime_put_autosuspend(gpu->dev);
+ 		}
+ 
+ 		ret = IRQ_HANDLED;
+@@ -1726,9 +1968,12 @@ static int etnaviv_gpu_hw_resume(struct etnaviv_gpu *g
+ 	if (ret)
+ 		return ret;
+ 
++	/* Off since a rest, if another core has kept the power on */
++	etnaviv_gpu_inner_clocks(gpu, true);
+ 	etnaviv_gpu_update_clock(gpu);
+ 	etnaviv_gpu_hw_init(gpu);
+ 	gpu->awake = true;
++	etnaviv_gpu_irq_on(gpu);
+ 
+ 	mutex_unlock(&gpu->lock);
+ 
+@@ -1852,6 +2097,7 @@ static void etnaviv_gpu_unbind(struct device *dev, str
+ 		pm_runtime_put_sync_suspend(gpu->dev);
+ 	} else {
+ 		etnaviv_gpu_hw_suspend(gpu);
++		etnaviv_gpu_irq_off(gpu);
+ 		etnaviv_gpu_clk_disable(gpu);
+ 	}
+ 
+@@ -1906,8 +2152,10 @@ static int etnaviv_gpu_platform_probe(struct platform_
+ 	if (gpu->irq < 0)
+ 		return gpu->irq;
+ 
+-	err = devm_request_irq(&pdev->dev, gpu->irq, irq_handler, 0,
+-			       dev_name(gpu->dev), gpu);
++	/* There are no clocks yet */
++	gpu->irq_off = true;
++	err = devm_request_irq(&pdev->dev, gpu->irq, irq_handler,
++			       IRQF_NO_AUTOEN, dev_name(gpu->dev), gpu);
+ 	if (err) {
+ 		dev_err(dev, "failed to request IRQ%u: %d\n", gpu->irq, err);
+ 		return err;
+@@ -1972,6 +2220,24 @@ static int etnaviv_gpu_rpm_suspend(struct device *dev)
+ 	if (atomic_read(&gpu->sched.credit_count))
+ 		return -EBUSY;
+ 
++	/*
++	 * All is done already, and there is no clock to read a register with.
++	 * The interrupt stays off until the GPU is awake again.
++	 */
++	if (gpu->resting) {
++		mutex_lock(&gpu->lock);
++		clk_unprepare(gpu->clk_shader);
++		clk_unprepare(gpu->clk_core);
++		clk_unprepare(gpu->clk_bus);
++		clk_unprepare(gpu->clk_reg);
++		etnaviv_gpu_end_rest(gpu);
++		gpu->exec_state = -1;
++		gpu->state = ETNA_GPU_STATE_IDENTIFIED;
++		mutex_unlock(&gpu->lock);
++
++		return 0;
++	}
++
+ 	/* Check whether the hardware (except FE and MC) is idle */
+ 	mask = gpu->idle_mask & ~(VIVS_HI_IDLE_STATE_FE |
+ 				  VIVS_HI_IDLE_STATE_MC);
+@@ -1983,6 +2249,7 @@ static int etnaviv_gpu_rpm_suspend(struct device *dev)
+ 	}
+ 
+ 	etnaviv_gpu_hw_suspend(gpu);
++	etnaviv_gpu_irq_off(gpu);
+ 
+ 	gpu->state = ETNA_GPU_STATE_IDENTIFIED;
+ 
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.h b/drivers/gpu/drm/etnaviv/etnaviv_gpu.h
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.h
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.h
+@@ -160,6 +160,15 @@ struct etnaviv_gpu {
+ 
+ 	/* clocks on and registers in reach; set and read under the lock */
+ 	bool awake;
++	/* clocks off because there is no work, power on; under the lock too */
++	bool resting;
++	/* it did not stop once, so its clocks stay on */
++	bool restless;
++	bool irq_off;
++	unsigned int holds;
++	u32 rest_count;
++	u64 rest_since;
++	u64 rest_ns;
+ 	unsigned int freq_scale;
+ 	unsigned int fe_waitcycles;
+ 	unsigned long base_rate_core;
+@@ -226,6 +235,9 @@ int etnaviv_gpu_wait_obj_inactive(struct etnaviv_gpu *
+ 	struct etnaviv_gem_object *etnaviv_obj,
+ 	struct drm_etnaviv_timespec *timeout);
+ struct dma_fence *etnaviv_gpu_submit(struct etnaviv_gem_submit *submit);
++void etnaviv_gpu_rest(struct etnaviv_gpu *gpu);
++bool etnaviv_gpu_hold(struct etnaviv_gpu *gpu);
++void etnaviv_gpu_release(struct etnaviv_gpu *gpu);
+ int etnaviv_gpu_pm_get_sync(struct etnaviv_gpu *gpu);
+ void etnaviv_gpu_pm_put(struct etnaviv_gpu *gpu);
+ int etnaviv_gpu_wait_idle(struct etnaviv_gpu *gpu, unsigned int timeout_ms);
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_sched.c b/drivers/gpu/drm/etnaviv/etnaviv_sched.c
+--- a/drivers/gpu/drm/etnaviv/etnaviv_sched.c
++++ b/drivers/gpu/drm/etnaviv/etnaviv_sched.c
+@@ -39,6 +39,13 @@ static enum drm_gpu_sched_stat etnaviv_sched_timedout_
+ 	u32 dma_addr;
+ 	int change;
+ 
++	/*
++	 * Keep the registers in reach until this is over. A GPU that sleeps has
++	 * no unfinished job.
++	 */
++	if (!etnaviv_gpu_hold(gpu))
++		goto out_put_back;
++
+ 	/*
+ 	 * If the GPU managed to complete this jobs fence, the timout is
+ 	 * spurious. Bail out.
+@@ -73,10 +80,14 @@ static enum drm_gpu_sched_stat etnaviv_sched_timedout_
+ 
+ 	drm_sched_resubmit_jobs(&gpu->sched);
+ 
++	etnaviv_gpu_release(gpu);
++
+ 	drm_sched_start(&gpu->sched);
+ 	return DRM_GPU_SCHED_STAT_NOMINAL;
+ 
+ out_no_timeout:
++	etnaviv_gpu_release(gpu);
++out_put_back:
+ 	spin_lock(&sched->job_list_lock);
+ 	list_add(&sched_job->list, &sched->pending_list);
+ 	spin_unlock(&sched->job_list_lock);
+@@ -86,10 +97,13 @@ out_no_timeout:
+ static void etnaviv_sched_free_job(struct drm_sched_job *sched_job)
+ {
+ 	struct etnaviv_gem_submit *submit = to_etnaviv_submit(sched_job);
++	struct etnaviv_gpu *gpu = submit->gpu;
+ 
+ 	drm_sched_job_cleanup(sched_job);
+ 
+ 	etnaviv_submit_put(submit);
++
++	etnaviv_gpu_rest(gpu);
+ }
+ 
+ static const struct drm_sched_backend_ops etnaviv_sched_ops = {
