@@ -60,7 +60,7 @@ except the menu's own log and `bootmenu.last`, which then reads `<id>@usb`. INST
 **Plug-ins.** Once something is installed inside, the list ends with PLUG-INS. INSTALL TO INTERNAL and UPDATE FROM USB copy the
 stick's `Plugins/` to `/mnt/emmc/sp16boot/Plugins/` the way an app is installed: a finished copy, every file checked by SHA-256,
 then swapped in, and put right at the next start if the power goes. Plug-ins that are only inside are kept. A plug-in that the stick
-replaces takes its `.sha256` with it. REMOVE deletes the
+replaces takes its `.sha256` with it. No backup is kept, so UPDATE names what it replaces and asks first. REMOVE deletes the
 internal folder, never the stick's. `ember16boot plugins-install` and `plugins-remove` do the same without a screen.
 
 `bootmenu.conf` (one `key=value` per line, `#` comments):

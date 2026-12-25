@@ -61,10 +61,14 @@ int e16i_install(const char *root, const char *id, const char *src_dir, const ch
 int e16i_remove(const char *root, const char *id, char *msg, size_t ml);
 /* ROLLBACK: apps/<id> <-> .install/<id>.prev. 0 = done */
 int e16i_rollback(const char *root, const char *id, char *msg, size_t ml);
-/* the shared plug-ins. compare: 0 = every file of <src> (the stick's Plugins/) is inside and the same (more may be inside),
- * 1 = one is missing or differs, -1 = cannot read. install: as e16i_install, for <root>/Plugins; what is only inside is kept; no
- * backup stays (the stick is the source). remove: the whole folder. 0 = done, else msg and nothing changed */
-int e16i_plugins_compare(const char *src, const char *root);
+/* the shared plug-ins. compare: <src> (the stick's Plugins/) against the ones inside, 0 = done, -1 = cannot read. install: as
+ * e16i_install, for <root>/Plugins; what is only inside is kept; an empty file never replaces one inside; no backup stays (the stick is
+ * the source). remove: the whole folder. 0 = done, else msg and nothing changed */
+typedef struct {
+    int fresh, differ, inside;                /* plug-ins that are only on the stick, on both but not the same, only inside */
+    char names[88];                           /* the first ones that differ, "Kerf.clap, Set.lv2, ..." */
+} e16i_plugins_t;
+int e16i_plugins_compare(const char *src, const char *root, e16i_plugins_t *c);
 int e16i_plugins_install(const char *root, const char *src, e16i_progress_fn progress, void *ctx, char *msg, size_t ml);
 int e16i_plugins_remove(const char *root, char *msg, size_t ml);
 /* does .install/<id>.prev hold an app (app.ini)? */

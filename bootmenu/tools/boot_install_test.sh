@@ -194,6 +194,10 @@ head -c 700000 /dev/urandom > "$U/kernel/zImage-sp16-dtb"   # its .sha256 is now
 sed -i '' 's/0.7/0.8/' "$U/apps/k612/app.ini"; cp -R "$I/kernel" "$W/kernel-2"; cp -R "$I/apps/k612" "$W/k612-07"
 r=$("$B" install --internal "$I" --from "$U/apps/k612" --kernel "$U/kernel" k612 2>/dev/null) || true
 check "a kernel that fails its .sha256: nothing changed (app and kernel)" 'echo "$r" | grep -q "zImage-sp16-dtb does not match its .sha256" && same $W/kernel-2 $I/kernel && same $W/k612-07 $I/apps/k612'
+cp "$U/kernel/zImage-sp16-dtb" "$W/zimage"; cp "$I/kernel/zImage-sp16-dtb" "$U/kernel/"; head -c 9000 /dev/urandom > "$U/kernel/kexec_ram.ko"; mv "$U/kernel/kexec_ram.ko.sha256" "$W/ko.sha256"
+r=$("$B" install --internal "$I" --from "$U/apps/k612" --kernel "$U/kernel" k612 2>/dev/null) || true
+check "a new kernel file without its .sha256: refused, the internal one keeps its own" 'echo "$r" | grep -q "kexec_ram.ko does not match its .sha256" && same $W/kernel-2 $I/kernel && same $W/k612-07 $I/apps/k612'
+cp "$W/zimage" "$U/kernel/zImage-sp16-dtb"; mv "$W/ko.sha256" "$U/kernel/kexec_ram.ko.sha256"
 
 # 16. the internal storage not mounted
 r=$(E16_TEST_NOT_MOUNTED=1 "$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null) || true
@@ -319,10 +323,12 @@ check "power lost in the copy: the installed ones in place" '[ -d "$I/.install/@
 check "power lost in the swap: gone for a moment" '[ ! -e $I/Plugins ]'
 "$B" recover --internal "$I" > /dev/null 2>&1
 check "the next start puts them back" 'same $W/s3/before $I/Plugins && [ -z "$(ls "$I/.install")" ]'
-emmc --keys "down,down,push,push" || true
+emmc --keys "down,down,push,push,push" || true
+check "UPDATE asks first, with the name of what it replaces; CANCEL changes nothing" 'grep -q "plug-ins: update? 1 FILE INSIDE WILL BE REPLACED BY THE STICK.S. NO BACKUP IS KEPT. Kerf.clap$" $W/m.err && same $W/s3/before $I/Plugins'
+emmc --keys "down,down,push,push,down,push" || true
 check "UPDATE: the stick's are in, the one that is only inside is kept, no backup left" 'grep -q "result: UPDATED" $W/m.err && cmp -s $U/Plugins/Kerf.clap $I/Plugins/Kerf.clap && [ -f $I/Plugins/New.clap ] && [ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ "$(ls $I/Plugins | grep -ci "^kerf.clap$")" = 1 ] && [ -z "$(ls "$I/.install")" ]'
 emmc --keys "down,down,push,push,push" || true
-check "REMOVE asks first, CANCEL keeps them" '[ -f $I/Plugins/New.clap ]'
+check "REMOVE asks first, says that one is only inside, CANCEL keeps them" '[ -f $I/Plugins/New.clap ] && grep -q "plug-ins: remove? NOT ON THE STICK: 1   -   THERE IN ANOTHER VERSION: 0" $W/m.err'
 check "POWER on PLUG-INS, and on its question" 'off emmc --keys "down,down,push,power,push" && off emmc --keys "down,down,push,push,down,power,push" && [ -f $I/Plugins/New.clap ]'
 # a .sha256 belongs to the copy it came with
 head -c 5000 /dev/urandom > "$U/Plugins/Sum.clap"; echo "$(sha "$U/Plugins/Sum.clap")  Sum.clap" > "$U/Plugins/Sum.clap.sha256"
@@ -337,6 +343,34 @@ check "a file where a folder was, a folder where a file was: the stick's" '[ -z 
 mkdir "$I/Plugins/Lock"; chmod 000 "$I/Plugins/Lock"; r=$(ins) || true; chmod 755 "$I/Plugins/Lock"
 [ "$(id -u)" = 0 ] || check "a folder inside that cannot be read: refused, nothing lost" 'echo "$r" | grep -q "Cannot read the internal" && [ -f $I/Plugins/Mine.clap ]'
 rm -rf "$U/Plugins/Sum.clap" "$U/Plugins/Swap" "$U/Plugins/Fold"
+# what UPDATE asks: only new ones: nothing; a .clap folder is one name, a .sha256 none; an empty file replaces nothing
+echo more > "$U/Plugins/More.clap"; emmc --keys "down,down,push,push" || true
+check "only new ones on the stick: UPDATE without a question" 'grep -q "result: UPDATED" $W/m.err && ! grep -q "update?" $W/m.err && [ -f $I/Plugins/More.clap ]'
+for d in "$U" "$I"; do mkdir -p "$d/Plugins/Fold.clap/res"; for f in Fold.clap/a Fold.clap/res/b Sum.clap Sum.clap.sha256; do echo "$d" > "$d/Plugins/$f"; done; done
+emmc --keys "down,down,push,push,push" || true
+check "a changed .clap folder is one name, a .sha256 is none" 'grep -q "plug-ins: update? 2 FILES INSIDE WILL BE REPLACED BY THE STICK.S. NO BACKUP IS KEPT. Fold.clap, Sum.clap$" $W/m.err'
+for i in 1 2 3 4 5 6 7 8 9; do echo "$i" > "$U/Plugins/Zz Long Name $i.clap"; echo old > "$I/Plugins/Zz Long Name $i.clap"; done
+emmc --keys "down,down,push,push,push" || true
+check "more names than fit: the first ones" 'grep -q "update? 11 FILES INSIDE .* Fold.clap, Sum.clap, Zz Long Name 1.clap, .*, \.\.\.$" $W/m.err'
+rm -rf "$U"/Plugins/Zz* "$I"/Plugins/Zz* "$U"/Plugins/Fold.clap "$I"/Plugins/Fold.clap "$U"/Plugins/Sum* "$I"/Plugins/Sum*
+: > "$U/Plugins/More.clap"; echo newer > "$U/Plugins/New.clap"; rm -rf "$W/s3/before"; cp -R "$I/Plugins" "$W/s3/before"
+emmc --keys "down,down,push,push,down,push" || true
+check "an empty file on the stick: refused with its name, nothing changed" 'grep -q "result: NOT UPDATED: More.clap on the stick is empty: nothing was changed." $W/m.err && same $W/s3/before $I/Plugins'
+: > "$I/Plugins/More.clap"; r=$(ins) || true
+check "empty on both sides: no reason to refuse" '[ -z "$r" ] && [ "$(cat $I/Plugins/New.clap)" = newer ]'
+rm -f "$U/Plugins/More.clap" "$I/Plugins/More.clap"
+# the installed ones could not be put back after a power cut: they are the only copy of what was only inside
+mine() { rm -rf "$I/Plugins" "$I/.install"/*; mkdir "$I/.install/@plugins.prev"; echo mine > "$I/.install/@plugins.prev/Mine.clap"; }
+mine; "$B" recover --internal "$I" > /dev/null 2>&1
+check "their .prev without Plugins is never taken for a removal: put back" '[ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ -z "$(ls "$I/.install")" ]'
+mine; echo old > "$I/.install/@plugins.swap"; r=$(ins) || true
+check "back in place during an installation: nothing is copied over them" 'echo "$r" | grep -q "are back in place: nothing was installed" && [ "$(cat $I/Plugins/Mine.clap)" = mine ]'
+if [ "$(id -u)" != 0 ]; then
+  mine; echo old > "$I/.install/@plugins.swap"; chmod 555 "$I"; "$B" recover --internal "$I" > /dev/null 2>&1; r=$(ins) || true; r=$(ins) || true; chmod 755 "$I"
+  check "they cannot be put back yet: nothing installed, nothing dropped" 'echo "$r" | grep -q "could not be put back yet: nothing was installed" && [ ! -e $I/Plugins ] && [ "$(cat "$I/.install/@plugins.prev/Mine.clap")" = mine ]'
+  "$B" recover --internal "$I" > /dev/null 2>&1; check "the next start puts them back after all" '[ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ -z "$(ls "$I/.install")" ]'
+fi
+rm -rf "$I/Plugins" "$I/.install"/*; cp -R "$W/s3/before" "$I/Plugins"
 # a stick that only brings plug-ins
 mv "$U/apps" "$P3/apps.away"; emmc --keys "usb:out,down,push" || true; [ -d "$U.out" ] && mv "$U.out" "$U"
 check "a stick with plug-ins only, pulled: the list follows" 'grep -q "the USB stick is out: the list again" $W/m.err && grep -q "plug-ins: REMOVE / BACK | THE STICK IS NOT IN" $W/m.err'
@@ -345,6 +379,7 @@ check "and put in again" 'grep -q "the USB stick is in: the list again" $W/m.err
 mv "$U" "$U.away"; emmc --keys "down,push" || true
 check "without the stick: REMOVE only" 'grep -q "plug-ins: REMOVE / BACK | THE STICK IS NOT IN" $W/m.err'
 emmc --keys "down,push,push,down,push" || true; mv "$U.away" "$U"
+check "without the stick, REMOVE says that they are the only copies" 'grep -q "plug-ins: remove? THE STICK IS NOT IN, OR HAS NO PLUG-INS: THESE ARE THE ONLY COPIES THE MENU CAN SEE" $W/m.err'
 check "REMOVE: gone inside, the stick's and the app untouched" 'grep -q "result: REMOVED" $W/m.err && [ ! -e $I/Plugins ] && [ -f $U/Plugins/New.clap ] && [ -f $I/apps/one/one ] && [ -z "$(ls "$I/.install")" ]'
 r=$(E16_TEST_NOT_MOUNTED=1 "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null) || true
 check "the internal storage not mounted: refused" 'echo "$r" | grep -q "not ready" && [ ! -e $I/Plugins ]'

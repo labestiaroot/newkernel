@@ -1342,9 +1342,10 @@ static void plugins_screen(const app_t *a)
 {
     char src[420], in[420], msg[256] = "", i1[160];
     const char *labels[3];
-    int act[3], n = 0, same = 1, r;
+    int act[3], n = 0, same = 1, r, known = 0;
+    e16i_plugins_t c = { 0 };
     plugins_at(stick_root(), src, sizeof src); plugins_at(g_internal, in, sizeof in);
-    if (a->plugins == 3) { draw_wait("CHECKING THE FILES ..."); same = e16i_plugins_compare(src, g_internal) == 0; }
+    if (a->plugins == 3) { draw_wait("CHECKING THE FILES ..."); known = !e16i_plugins_compare(src, g_internal, &c); same = known && !c.fresh && !c.differ; }
     if (a->plugins == 1) act[n++] = A_INSTALL;
     if (a->plugins == 3 && !same) act[n++] = A_UPDATE;
     if (a->plugins & 2) act[n++] = A_REMOVE;
@@ -1358,13 +1359,25 @@ static void plugins_screen(const app_t *a)
     e16i_log = logf_;
     if (act[r] == A_REMOVE) {
         static const char *const q[2] = { "CANCEL", "REMOVE" };
-        if (rows_loop("REMOVE?", "", "REMOVE ALL PLUG-INS FROM THE INTERNAL STORAGE?", "The stick's and your presets are kept. Projects need their plug-ins to sound.", q, 2, 0, 2) != 1) return;
+        if (a->plugins == 2) snprintf(i1, sizeof i1, "THE STICK IS NOT IN, OR HAS NO PLUG-INS: THESE ARE THE ONLY COPIES THE MENU CAN SEE");
+        else if (!known) snprintf(i1, sizeof i1, "THE FILES COULD NOT BE COMPARED: SOME MAY NOT BE ON THE STICK");
+        else if (c.inside || c.differ) snprintf(i1, sizeof i1, "NOT ON THE STICK: %d   -   THERE IN ANOTHER VERSION: %d", c.inside, c.differ);
+        else snprintf(i1, sizeof i1, "ALL OF THEM ARE ON THE STICK TOO");
+        logf_("plug-ins: remove? %s", i1);
+        if (rows_loop("REMOVE?", "ALL PLUG-INS ON THE INTERNAL STORAGE", i1, "The stick's and your presets are kept. Projects need their plug-ins to sound.", q, 2, 0, 2) != 1) return;
         draw_wait("REMOVING ...");
         if (e16i_plugins_remove(g_internal, msg, sizeof msg)) show_result("NOT REMOVED", msg);
         else show_result("REMOVED", "The plug-ins were removed from the internal storage.");
     } else {
         progctx_t pc = { 0, act[r] == A_INSTALL ? "INSTALLING THE PLUG-INS" : "UPDATING THE PLUG-INS" };
         int bad;
+        if (act[r] == A_UPDATE && (!known || c.differ)) {
+            static const char *const q[2] = { "CANCEL", "UPDATE" };
+            if (known) snprintf(i1, sizeof i1, "%d FILE%s INSIDE WILL BE REPLACED BY THE STICK'S. NO BACKUP IS KEPT.", c.differ, c.differ == 1 ? "" : "S");
+            else snprintf(i1, sizeof i1, "THE FILES COULD NOT BE COMPARED. THE STICK'S REPLACE THOSE INSIDE. NO BACKUP IS KEPT.");
+            logf_("plug-ins: update? %s %s", i1, c.names);
+            if (rows_loop("UPDATE THE PLUG-INS?", "THE ONES THAT ARE ONLY INSIDE ARE KEPT", i1, c.names, q, 2, 0, 2) != 1) return;
+        }
         draw_progress(pc.title, 0, 1, "COPYING"); present();
         bad = e16i_plugins_install(g_internal, src, on_progress, &pc, msg, sizeof msg);
         after_long_op();

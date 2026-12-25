@@ -220,7 +220,7 @@ static int drop_via_del(const char *root, const char *tag, const char *path)
 
 /* ---------- the file list of a folder ---------- */
 typedef struct { char rel[512]; int64_t size; int dir, from; char hash[65]; } ent_t;
-typedef struct { ent_t *e; int n, cap; } list_t;
+typedef struct { ent_t *e; int n, cap, plugins; } list_t;     /* plugins: a list of plug-ins, which has its own rules for a merge */
 static int list_add(list_t *l, const char *rel, int64_t size, int dir, int from)
 {
     if (l->n == l->cap) {
@@ -234,10 +234,10 @@ static int list_add(list_t *l, const char *rel, int64_t size, int dir, int from)
     l->n++;
     return 0;
 }
-static ent_t *list_find(const list_t *l, const char *rel)    /* FAT: Kerf.clap and kerf.clap are one file */
+static ent_t *list_find(const list_t *l, const char *rel)    /* plug-ins: Kerf.clap and kerf.clap are one file (FAT) */
 {
     int i;
-    for (i = 0; i < l->n; i++) if (!strcasecmp(l->e[i].rel, rel)) return &l->e[i];
+    for (i = 0; i < l->n; i++) if (!(l->plugins ? strcasecmp : strcmp)(l->e[i].rel, rel)) return &l->e[i];
     return NULL;
 }
 /* regular files and folders; links and special files are skipped (a FAT stick has none) */
@@ -262,10 +262,10 @@ static int scan(list_t *l, const char *base, const char *rel, int from, const li
         if (snprintf(r, sizeof r, "%s%s%s", rel, rel[0] ? "/" : "", e->d_name) >= (int)sizeof r || jp(q, sizeof q, base, r)) { bad = 1; break; }
         if (lstat(q, &st)) { bad = 1; break; }
         if (skip && (there = list_find(skip, r))) {      /* already there from the first source: its folder's */
-            if (S_ISDIR(st.st_mode) && there->dir && scan(l, base, r, from, skip, depth + 1)) bad = 1;   /* other files still count */
+            if (S_ISDIR(st.st_mode) && (there->dir || !skip->plugins) && scan(l, base, r, from, skip, depth + 1)) bad = 1;   /* other files still count */
             continue;
         }
-        if (skip && S_ISREG(st.st_mode)) {               /* the .sha256 of a file that the first source replaces goes with it */
+        if (skip && skip->plugins && S_ISREG(st.st_mode)) {   /* the .sha256 of a plug-in that the first source replaces goes with it */
             const size_t n = strlen(r);
             char of[600];
             if (n > 7 && !strcasecmp(r + n - 7, ".sha256")) {
@@ -376,6 +376,7 @@ static int recover_tag(const char *root, const char *tag)
 {
     char t[1100], pnew[1100], pprev[1100], pold[1100], pdel[1100], pswap[1100], mk[32];
     int fixed = 0, have_mk;
+    const int plugins = !strcmp(tag, E16I_PLUGINS_TAG);  /* a removal never leaves their .prev: without Plugins it is the only copy */
     if (target_of(root, tag, t, sizeof t) || inst_of(root, tag, "new", pnew, sizeof pnew) || inst_of(root, tag, "prev", pprev, sizeof pprev)
         || inst_of(root, tag, "old", pold, sizeof pold) || inst_of(root, tag, "del", pdel, sizeof pdel) || inst_of(root, tag, "swap", pswap, sizeof pswap))
         return 0;
@@ -386,17 +387,17 @@ static int recover_tag(const char *root, const char *tag)
             else if (!exists(pprev)) { if (!rename(pold, pprev)) LOG("recovery: %s: a rollback was cut short: finished it", tag); fixed++; }
             else { safe_rm(root, pold); fixed++; }
         }
-    } else if (have_mk && !strcmp(mk, "old") && !exists(t)) {
+    } else if (!exists(t) && (plugins ? exists(pprev) : have_mk && !strcmp(mk, "old"))) {
         if (exists(pprev)) { if (!rename(pprev, t)) LOG("recovery: %s: an update was cut short: the installed version put back", tag); fixed++; }
         else LOG("recovery: %s: an update was cut short and no previous version is there", tag);
     }
-    if (!have_mk && !exists(t) && exists(pprev)) {    /* a REMOVE cut short: the backup of an app that is gone */
+    if (!have_mk && !plugins && !exists(t) && exists(pprev)) {    /* a REMOVE cut short: the backup of an app that is gone */
         LOG("recovery: %s: a removal was cut short: its backup deleted", tag);
         if (exists(pdel)) safe_rm(root, pdel);
         if (!rename(pprev, pdel)) sync();
         fixed++;
     }
-    if (!strcmp(tag, E16I_PLUGINS_TAG) && !have_mk && exists(t) && exists(pprev)) { drop_via_del(root, tag, pprev); fixed++; }   /* installed, but its old one not yet cleared */
+    if (plugins && !have_mk && exists(t) && exists(pprev)) { drop_via_del(root, tag, pprev); fixed++; }   /* installed, but its old one not yet cleared */
     if (exists(pnew)) { LOG("recovery: %s: an unfinished copy (.install/%s.new) deleted", tag, tag); safe_rm(root, pnew); fixed++; }
     if (exists(pdel)) { LOG("recovery: %s: a removal was cut short: finished it", tag); safe_rm(root, pdel); fixed++; }
     if (exists(pold) && (!have_mk || strcmp(mk, "rollback"))) { safe_rm(root, pold); fixed++; }
@@ -527,7 +528,7 @@ static int verify(const char *dst, list_t *l, prog_t *pg, char *msg, size_t ml)
         }
         snprintf(sp, sizeof sp, "%s.sha256", l->e[i].rel);
         side = list_find(l, sp);
-        if (side && side->from == l->e[i].from) {         /* (one that came with another copy says nothing about this one) */
+        if (side && (!l->plugins || side->from == l->e[i].from)) {   /* (a plug-in's that came with another copy says nothing about this one) */
             if (e16i_want_sha(p, want)) { MSG("Copy check failed (%s.sha256 is not a SHA-256): nothing was changed.", l->e[i].rel); return -1; }
             if (strcmp(want, h)) { MSG("Copy check failed (%s does not match its .sha256): nothing was changed.", l->e[i].rel); return -1; }
         }
@@ -715,23 +716,47 @@ int e16i_install_boot(const char *root, const char *stick, const char *id, char 
 }
 
 /* ---------- the shared plug-ins ---------- */
-int e16i_plugins_compare(const char *src, const char *root)
+static int is_sum(const char *rel) { const size_t n = strlen(rel); return n > 7 && !strcasecmp(rel + n - 7, ".sha256"); }
+/* the plug-in a file belongs to: the .clap or .lv2 folder it is in, else the file itself. 1 = another one than the last time */
+static int next_name(char *last, size_t n, const char *rel)
 {
-    char t[1100];
+    size_t k = strcspn(rel, "/");
+    while (rel[k] && (k < 4 || strncasecmp(rel + k - 4, ".lv2", 4)) && (k < 5 || strncasecmp(rel + k - 5, ".clap", 5))) k += 1 + strcspn(rel + k + 1, "/");
+    if (strlen(last) == k && !strncmp(last, rel, k)) return 0;
+    snprintf(last, n, "%.*s", (int)k, rel);
+    return 1;
+}
+int e16i_plugins_compare(const char *src, const char *root, e16i_plugins_t *c)
+{
+    char t[1100], fresh[512] = "", differ[512] = "", inside[512] = "";
     list_t l = { 0 };
-    int r = 0, i;
-    if (target_of(root, E16I_PLUGINS_TAG, t, sizeof t)) return -1;
-    if (scan(&l, src, "", 0, NULL, 0)) { free(l.e); return -1; }
-    for (i = 0; i < l.n && !r; i++) {                       /* names and sizes first: a difference is usually found without reading */
-        char p[1100];
-        struct stat st;
-        if (jp(p, sizeof p, t, l.e[i].rel)) r = -1;
-        else if (lstat(p, &st) || (l.e[i].dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode) || (int64_t)st.st_size != l.e[i].size)) r = 1;
-    }
-    for (i = 0; i < l.n && !r; i++) {
+    int r = -1, i;
+    memset(c, 0, sizeof *c);
+    l.plugins = 1;
+    if (target_of(root, E16I_PLUGINS_TAG, t, sizeof t) || scan(&l, src, "", 0, NULL, 0) || (is_dir(t) && scan(&l, t, "", 1, &l, 0))) goto out;
+    qsort(l.e, (size_t)l.n, sizeof l.e[0], cmp_ent);         /* the files of one plug-in in a row */
+    for (i = 0; i < l.n; i++) {
+        const ent_t *e = &l.e[i];
         char p[1100], q[1100];
-        if (!l.e[i].dir) r = jp(p, sizeof p, src, l.e[i].rel) || jp(q, sizeof q, t, l.e[i].rel) ? -1 : e16i_compare_files(p, q) ? 1 : 0;
+        struct stat st;
+        if (is_sum(e->rel)) continue;
+        if (e->from) { if (!e->dir) c->inside += next_name(inside, sizeof inside, e->rel); continue; }
+        if (jp(p, sizeof p, src, e->rel) || jp(q, sizeof q, t, e->rel)) goto out;
+        if (lstat(q, &st)) {
+            if (errno != ENOENT && errno != ENOTDIR) goto out;
+            if (!e->dir) c->fresh += next_name(fresh, sizeof fresh, e->rel);
+            continue;
+        }
+        if (e->dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && (int64_t)st.st_size == e->size && !e16i_compare_files(p, q)) continue;
+        if (next_name(differ, sizeof differ, e->rel)) {
+            const size_t n = strlen(c->names);
+            if (n + strlen(differ) + 8 < sizeof c->names) snprintf(c->names + n, sizeof c->names - n, "%s%s", c->differ ? ", " : "", differ);
+            else if (n < 3 || strcmp(c->names + n - 3, "...")) snprintf(c->names + n, sizeof c->names - n, "%s", n ? ", ..." : "...");
+            c->differ++;
+        }
     }
+    r = 0;
+out:
     free(l.e);
     return r;
 }
@@ -744,14 +769,28 @@ int e16i_plugins_install(const char *root, const char *src, e16i_progress_fn pro
     prog_t pg = { progress, ctx, 0, 0 };
     const char *base[2];
     struct stat old;
-    int i, r = -1;
+    int i, r = -1, had;
     if (e16i_root_ready(root, msg, ml)) return -1;
-    e16i_recover(root);
     if (target_of(root, E16I_PLUGINS_TAG, t, sizeof t) || inst_of(root, E16I_PLUGINS_TAG, "new", pnew, sizeof pnew)
         || inst_of(root, E16I_PLUGINS_TAG, "prev", pprev, sizeof pprev) || jp(inst, sizeof inst, root, ".install")) { MSG("A path is too long."); return -1; }
+    had = exists(t);
+    e16i_recover(root);
+    if (!had && (exists(t) || exists(pprev))) {           /* an update was cut short: what was inside may be there and nowhere else */
+        MSG(exists(t) ? "The plug-ins that were inside are back in place: nothing was installed. Choose PLUG-INS again."
+                      : "The plug-ins that were inside could not be put back yet: nothing was installed. Switch the unit off and on again.");
+        return -1;
+    }
     if (lstat(t, &old) ? errno != ENOENT : !S_ISDIR(old.st_mode)) { MSG("The internal Plugins cannot be read, or is not a folder: not touched."); return -1; }
+    l.plugins = 1;
     if (!is_dir(src) || scan(&l, src, "", 0, NULL, 0)) { MSG("Cannot read the Plugins folder on the stick."); goto out; }
     if (!l.n) { MSG("The Plugins folder on the stick is empty: nothing was changed."); goto out; }
+    for (i = 0; i < l.n; i++) {                           /* a copy that went wrong on the stick never replaces one inside */
+        char p[1100];
+        struct stat st;
+        if (l.e[i].dir || l.e[i].size || jp(p, sizeof p, t, l.e[i].rel) || lstat(p, &st) || (S_ISREG(st.st_mode) && !st.st_size)) continue;
+        MSG("%s on the stick is empty: nothing was changed.", l.e[i].rel);
+        goto out;
+    }
     if (is_dir(t) && scan(&l, t, "", 1, &l, 0)) { MSG("Cannot read the internal Plugins folder."); goto out; }        /* kept */
     if (statvfs(root, &vs)) { MSG("Cannot read the free space (%s).", strerror(errno)); goto out; }
     cl = vs.f_frsize ? (int64_t)vs.f_frsize : (int64_t)vs.f_bsize;
