@@ -265,7 +265,53 @@ echo both@stick > "$I/bootmenu.last"; echo only > "$U/bootmenu.next"; cold || tr
 check "a request on some stick is not followed when the last app was inside" '[ "$(chosen)" = both ] && [ -f $U/bootmenu.next ]'
 U=$U0; I=$I0
 
-# 19. nothing outside apps/<id>, kernel/, .install/ changed
+# 19. the shared plug-ins: one row, install / update / remove, what is only inside is kept
+P3=$W/s3; rm -rf "$P3"; mkdir -p "$P3/usb/apps" "$P3/emmc/sp16boot"; U=$P3/usb; I=$P3/emmc/sp16boot
+echo "the menu" > "$U/autoexec.bin"
+elf "$U/apps/one/one"; printf 'name=ONE\nversion=1\n' > "$U/apps/one/app.ini"
+stick --keys "down,push" || true
+check "no plug-ins on the stick: no row" '! grep -q "plug-ins:" $W/m.err'
+mkdir -p "$U/Plugins/Set.lv2"; head -c 400000 /dev/urandom > "$U/Plugins/Kerf.clap"; echo ttl > "$U/Plugins/Set.lv2/manifest.ttl"; echo mac > "$U/Plugins/._Kerf.clap"
+stick --keys "down,push" || true
+check "nothing installed inside: no row either (everything runs from the stick)" '! grep -q "plug-ins:" $W/m.err'
+stick --keys "push,down,push" || true
+check "an app installed: the result says that the plug-ins are not inside" 'grep -q "result: INSTALLED: .*PLUG-INS in the list installs them" $W/m.err'
+stick --keys "down,down,push" || true
+check "then the row is there: INSTALL TO INTERNAL" 'grep -q "plug-ins: INSTALL TO INTERNAL / BACK | NOT ON THE INTERNAL STORAGE YET" $W/m.err'
+stick --keys "down,down,play,push" || true
+check "PLAY opens it too, nothing is started; installed, without the Mac's own files" '[ ! -f $W/m.sh ] && grep -q "result: INSTALLED" $W/m.err && cmp -s $U/Plugins/Kerf.clap $I/Plugins/Kerf.clap && [ -f $I/Plugins/Set.lv2/manifest.ttl ] && [ ! -e $I/Plugins/._Kerf.clap ]'
+check "never in list, never an app" '! "$B" list --folder $U --internal $I 2>/dev/null | grep -qi "plug" && ! "$B" resolve --no-last --folder $U --internal $I --choice $W/r.sh @plugins 2>/dev/null'
+echo mine > "$I/Plugins/Mine.clap"
+if [ -f "$I/Plugins/kerf.clap" ]; then mv "$I/Plugins/Kerf.clap" "$I/Plugins/x"; mv "$I/Plugins/x" "$I/Plugins/kerf.clap"; fi   # a disk that ignores case, as FAT does
+emmc --keys "down,down,push" || true      # rows: ONE (internal), ONE (stick), PLUG-INS
+check "all inside (another case of a name is the same file on FAT; one more inside): REMOVE only" 'grep -q "plug-ins: REMOVE / BACK | THE STICK.S PLUG-INS ARE ALL INSIDE" $W/m.err'
+head -c 400000 /dev/urandom > "$U/Plugins/Kerf.clap"; echo new > "$U/Plugins/New.clap"
+emmc --keys "down,down,push" || true
+check "a changed one, the same size: UPDATE FROM USB" 'grep -q "plug-ins: UPDATE FROM USB / REMOVE / BACK" $W/m.err'
+cp -R "$I/Plugins" "$W/s3/before"
+r=$(E16_TEST_FREE_MB=12 "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null) || true
+check "out of space: a plain message, nothing changed" 'echo "$r" | grep -q "^Not enough space: needs" && same $W/s3/before $I/Plugins && [ ! -e "$I/.install/@plugins.new" ]'
+r=$(E16_TEST_CORRUPT=New.clap "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null) || true
+check "a bad copy: refused, nothing changed" 'echo "$r" | grep -q "reads back different" && same $W/s3/before $I/Plugins'
+( E16_TEST_DIE_AFTER=2 "$B" plugins-install --internal "$I" --from "$U/Plugins" > /dev/null 2>&1 ) || true
+check "power lost in the copy: the installed ones in place" '[ -d "$I/.install/@plugins.new" ] && same $W/s3/before $I/Plugins'
+( E16_TEST_DIE_AT=swap "$B" plugins-install --internal "$I" --from "$U/Plugins" > /dev/null 2>&1 ) || true
+check "power lost in the swap: gone for a moment" '[ ! -e $I/Plugins ]'
+"$B" recover --internal "$I" > /dev/null 2>&1
+check "the next start puts them back" 'same $W/s3/before $I/Plugins && [ -z "$(ls "$I/.install")" ]'
+emmc --keys "down,down,push,push" || true
+check "UPDATE: the stick's are in, the one that is only inside is kept, no backup left" 'grep -q "result: UPDATED" $W/m.err && cmp -s $U/Plugins/Kerf.clap $I/Plugins/Kerf.clap && [ -f $I/Plugins/New.clap ] && [ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ "$(ls $I/Plugins | grep -ci "^kerf.clap$")" = 1 ] && [ -z "$(ls "$I/.install")" ]'
+emmc --keys "down,down,push,push,push" || true
+check "REMOVE asks first, CANCEL keeps them" '[ -f $I/Plugins/New.clap ]'
+mv "$U" "$U.away"; emmc --keys "down,push" || true
+check "without the stick: REMOVE only" 'grep -q "plug-ins: REMOVE / BACK | THE STICK IS NOT IN" $W/m.err'
+emmc --keys "down,push,push,down,push" || true; mv "$U.away" "$U"
+check "REMOVE: gone inside, the stick's and the app untouched" 'grep -q "result: REMOVED" $W/m.err && [ ! -e $I/Plugins ] && [ -f $U/Plugins/New.clap ] && [ -f $I/apps/one/one ] && [ -z "$(ls "$I/.install")" ]'
+r=$(E16_TEST_NOT_MOUNTED=1 "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null) || true
+check "the internal storage not mounted: refused" 'echo "$r" | grep -q "not ready" && [ ! -e $I/Plugins ]'
+U=$U0; I=$I0
+
+# 20. nothing outside apps/<id>, kernel/, .install/ changed
 check "user data, other apps, PIONEER DJ SAMPLER untouched" '[ "$(outside)" = "$BEFORE" ]'
 
 echo "boot_install_test: $PASS passed, $FAILS failed"

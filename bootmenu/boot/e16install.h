@@ -5,13 +5,14 @@
  * Layout (shared contract 0.2 section 3, plus .install/):
  *   <root>/apps/<id>/            the installed app (root = /mnt/emmc/sp16boot on the unit)
  *   <root>/kernel/               the shared Linux 6.12 files
+ *   <root>/Plugins/              the shared plug-ins (CLAP, LV2), for every program that uses them
  *   <root>/.install/<tag>.new    a copy being made (deleted at the next start if it was not finished)
  *   <root>/.install/<tag>.prev   the version before the last update (one rollback level)
  *   <root>/.install/<tag>.swap   "old" | "none" | "rollback": a swap in progress (start-up recovery reads it)
  *   <root>/.install/<tag>.old    the current version during a rollback
  *   <root>/.install/<tag>.del    a folder being removed
- * <tag> is the app id, or "@kernel" for kernel/ (never a valid app id).
- * Nothing outside apps/<id>, kernel/ and .install/ is ever written or deleted; a folder in apps/ without app.ini is
+ * <tag> is the app id, "@kernel" for kernel/ or "@plugins" for Plugins/ (never valid app ids).
+ * Nothing outside apps/<id>, kernel/, Plugins/ and .install/ is ever written or deleted; a folder in apps/ without app.ini is
  * never deleted or replaced (it is not ours). */
 #ifndef E16INSTALL_H
 #define E16INSTALL_H
@@ -24,6 +25,7 @@ int e16i_install_boot(const char *root, const char *stick, const char *id, char 
 
 #define E16I_MARGIN (20LL * 1024 * 1024)      /* free space kept on top of the copy */
 #define E16I_KERNEL_TAG "@kernel"
+#define E16I_PLUGINS_TAG "@plugins"
 
 typedef void (*e16i_log_fn)(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern e16i_log_fn e16i_log;                 /* set by the caller; NULL = stderr */
@@ -59,6 +61,12 @@ int e16i_install(const char *root, const char *id, const char *src_dir, const ch
 int e16i_remove(const char *root, const char *id, char *msg, size_t ml);
 /* ROLLBACK: apps/<id> <-> .install/<id>.prev. 0 = done */
 int e16i_rollback(const char *root, const char *id, char *msg, size_t ml);
+/* the shared plug-ins. compare: 0 = every file of <src> (the stick's Plugins/) is inside and the same (more may be inside),
+ * 1 = one is missing or differs, -1 = cannot read. install: as e16i_install, for <root>/Plugins; what is only inside is kept; no
+ * backup stays (the stick is the source). remove: the whole folder. 0 = done, else msg and nothing changed */
+int e16i_plugins_compare(const char *src, const char *root);
+int e16i_plugins_install(const char *root, const char *src, e16i_progress_fn progress, void *ctx, char *msg, size_t ml);
+int e16i_plugins_remove(const char *root, char *msg, size_t ml);
 /* does .install/<id>.prev hold an app (app.ini)? */
 int e16i_has_prev(const char *root, const char *id);
 #endif

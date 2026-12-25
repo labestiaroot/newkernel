@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -137,10 +138,11 @@ static int id_ok(const char *id)          /* contract 0.2: ^[a-z0-9_-]{1,32}$ */
     for (i = 0; i < n; i++) if (!((id[i] >= 'a' && id[i] <= 'z') || (id[i] >= '0' && id[i] <= '9') || id[i] == '_' || id[i] == '-')) return 0;
     return 1;
 }
-static int tag_ok(const char *t) { return id_ok(t) || !strcmp(t, E16I_KERNEL_TAG); }
+static int tag_ok(const char *t) { return id_ok(t) || !strcmp(t, E16I_KERNEL_TAG) || !strcmp(t, E16I_PLUGINS_TAG); }
 static int target_of(const char *root, const char *tag, char *out, size_t n)
 {
     if (!strcmp(tag, E16I_KERNEL_TAG)) return snprintf(out, n, "%s/kernel", root) < (int)n ? 0 : -1;
+    if (!strcmp(tag, E16I_PLUGINS_TAG)) return snprintf(out, n, "%s/Plugins", root) < (int)n ? 0 : -1;
     return snprintf(out, n, "%s/apps/%s", root, tag) < (int)n ? 0 : -1;
 }
 static int inst_of(const char *root, const char *tag, const char *suffix, char *out, size_t n)
@@ -182,7 +184,7 @@ static int rm_tree_raw(const char *p, int depth)
     }
     return unlink(p);
 }
-/* the only delete: <root>/.install/<tag>.<new|prev|old|del|swap>, <tag> an app id or @kernel. Anything else is
+/* the only delete: <root>/.install/<tag>.<new|prev|old|del|swap>, <tag> an app id, @kernel or @plugins. Anything else is
  * refused (an app folder is first renamed into .install/, never deleted where it is). */
 static int safe_rm(const char *root, const char *path)
 {
@@ -232,10 +234,10 @@ static int list_add(list_t *l, const char *rel, int64_t size, int dir, int from)
     l->n++;
     return 0;
 }
-static int list_has(const list_t *l, const char *rel)
+static int list_has(const list_t *l, const char *rel)       /* FAT: Kerf.clap and kerf.clap are one file */
 {
     int i;
-    for (i = 0; i < l->n; i++) if (!strcmp(l->e[i].rel, rel)) return 1;
+    for (i = 0; i < l->n; i++) if (!strcasecmp(l->e[i].rel, rel)) return 1;
     return 0;
 }
 /* regular files and folders; links and special files are skipped (a FAT stick has none) */
@@ -383,6 +385,7 @@ static int recover_tag(const char *root, const char *tag)
         if (!rename(pprev, pdel)) sync();
         fixed++;
     }
+    if (!strcmp(tag, E16I_PLUGINS_TAG) && !have_mk && exists(t) && exists(pprev)) { drop_via_del(root, tag, pprev); fixed++; }   /* installed, but its old one not yet cleared */
     if (exists(pnew)) { LOG("recovery: %s: an unfinished copy (.install/%s.new) deleted", tag, tag); safe_rm(root, pnew); fixed++; }
     if (exists(pdel)) { LOG("recovery: %s: a removal was cut short: finished it", tag); safe_rm(root, pdel); fixed++; }
     if (exists(pold) && (!have_mk || strcmp(mk, "rollback"))) { safe_rm(root, pold); fixed++; }
@@ -692,6 +695,95 @@ int e16i_install_boot(const char *root, const char *stick, const char *id, char 
     if (!seen) n += (size_t)snprintf(conf + n, sizeof conf - n, "default=%s\n", id);
     if (put_file(s, NULL, conf, n)) { MSG("bootmenu.conf could not be written (%s).", strerror(errno)); return -1; }
     sync_all(root); LOG("install %s: the start menu (%d) and default=%s are in place", id, vs, id);
+    return 0;
+}
+
+/* ---------- the shared plug-ins ---------- */
+int e16i_plugins_compare(const char *src, const char *root)
+{
+    char t[1100];
+    list_t l = { 0 };
+    int r = 0, i;
+    if (target_of(root, E16I_PLUGINS_TAG, t, sizeof t)) return -1;
+    if (scan(&l, src, "", 0, NULL, 0)) { free(l.e); return -1; }
+    for (i = 0; i < l.n && !r; i++) {                       /* names and sizes first: a difference is usually found without reading */
+        char p[1100];
+        struct stat st;
+        if (jp(p, sizeof p, t, l.e[i].rel)) r = -1;
+        else if (lstat(p, &st) || (l.e[i].dir ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode) || (int64_t)st.st_size != l.e[i].size)) r = 1;
+    }
+    for (i = 0; i < l.n && !r; i++) {
+        char p[1100], q[1100];
+        if (!l.e[i].dir) r = jp(p, sizeof p, src, l.e[i].rel) || jp(q, sizeof q, t, l.e[i].rel) ? -1 : e16i_compare_files(p, q) ? 1 : 0;
+    }
+    free(l.e);
+    return r;
+}
+int e16i_plugins_install(const char *root, const char *src, e16i_progress_fn progress, void *ctx, char *msg, size_t ml)
+{
+    char t[1100], pnew[1100], pprev[1100], inst[1100];
+    list_t l = { 0 };
+    struct statvfs vs;
+    int64_t need = 0, freeb, cl;
+    prog_t pg = { progress, ctx, 0, 0 };
+    const char *base[2];
+    int i, r = -1;
+    if (e16i_root_ready(root, msg, ml)) return -1;
+    e16i_recover(root);
+    if (target_of(root, E16I_PLUGINS_TAG, t, sizeof t) || inst_of(root, E16I_PLUGINS_TAG, "new", pnew, sizeof pnew)
+        || inst_of(root, E16I_PLUGINS_TAG, "prev", pprev, sizeof pprev) || jp(inst, sizeof inst, root, ".install")) { MSG("A path is too long."); return -1; }
+    if (exists(t) && !is_dir(t)) { MSG("The internal Plugins is not a folder: not touched."); return -1; }
+    if (!is_dir(src) || scan(&l, src, "", 0, NULL, 0)) { MSG("Cannot read the Plugins folder on the stick."); goto out; }
+    if (!l.n) { MSG("The Plugins folder on the stick is empty: nothing was changed."); goto out; }
+    if (is_dir(t) && scan(&l, t, "", 1, &l, 0)) { MSG("Cannot read the internal Plugins folder."); goto out; }        /* kept */
+    if (statvfs(root, &vs)) { MSG("Cannot read the free space (%s).", strerror(errno)); goto out; }
+    cl = vs.f_frsize ? (int64_t)vs.f_frsize : (int64_t)vs.f_bsize;
+    if (cl < 512) cl = 512;
+    freeb = (int64_t)vs.f_bavail * (int64_t)(vs.f_frsize ? vs.f_frsize : vs.f_bsize);
+#ifdef E16_HOST
+    if (getenv("E16_TEST_FREE_MB")) freeb = (int64_t)atoll(getenv("E16_TEST_FREE_MB")) * 1024 * 1024;
+#endif
+    for (i = 0; i < l.n; i++) { need += l.e[i].dir ? cl : (l.e[i].size + cl - 1) / cl * cl; pg.total += l.e[i].size; }
+    pg.total *= 2;                                        /* copy + check */
+    LOG("install the plug-ins: %d entries, needs %lld bytes + margin, %lld free", l.n, (long long)need, (long long)freeb);
+    if (need + E16I_MARGIN > freeb) {
+        MSG("Not enough space: needs %lld MB, %lld MB free.", (long long)((need + E16I_MARGIN + 1048575) / 1048576), (long long)(freeb / 1048576));
+        goto out;
+    }
+    if (!is_dir(inst) && mkdir(inst, 0755)) { MSG("Cannot make %s (%s).", inst, strerror(errno)); goto out; }
+    base[0] = src; base[1] = t;
+    if (stage(pnew, base, &l, &pg, msg, ml)) goto fail;
+    sync_all(root);
+    drop_caches();
+    if (verify(pnew, &l, &pg, msg, ml)) goto fail;
+    if (progress) progress(ctx, pg.total, pg.total, "FINISHING");
+    if (swap_in(root, E16I_PLUGINS_TAG, msg, ml)) goto fail;
+    if (exists(pprev)) { drop_via_del(root, E16I_PLUGINS_TAG, pprev); sync_all(root); }
+    LOG("install the plug-ins: in place");
+    r = 0;
+    goto out;
+fail:
+    safe_rm(root, pnew);
+    sync_all(root);
+out:
+    free(l.e);
+    return r;
+}
+int e16i_plugins_remove(const char *root, char *msg, size_t ml)
+{
+    char t[1100], pdel[1100], inst[1100];
+    if (e16i_root_ready(root, msg, ml)) return -1;
+    e16i_recover(root);
+    if (target_of(root, E16I_PLUGINS_TAG, t, sizeof t) || inst_of(root, E16I_PLUGINS_TAG, "del", pdel, sizeof pdel) || jp(inst, sizeof inst, root, ".install"))
+        { MSG("A path is too long."); return -1; }
+    if (!is_dir(t)) { MSG("There are no plug-ins on the internal storage."); return -1; }
+    if (!is_dir(inst) && mkdir(inst, 0755)) { MSG("Cannot make %s (%s).", inst, strerror(errno)); return -1; }
+    if (exists(pdel)) safe_rm(root, pdel);
+    if (rename(t, pdel)) { MSG("Cannot remove the plug-ins (%s).", strerror(errno)); return -1; }
+    sync_all(root);
+    if (safe_rm(root, pdel)) LOG("remove the plug-ins: some files are left in .install (deleted at the next start)");
+    sync_all(root);
+    LOG("remove the plug-ins: done");
     return 0;
 }
 

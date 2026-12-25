@@ -95,6 +95,7 @@ typedef struct {
     int official, hidden, script, bad;                       /* bad: a value did not fit or is not allowed */
     int where;                                               /* 0 = the session folder; 1 = the other storage: source usb
                                                               * (runnable, see runnable()) | internal (install / remove only) */
+    int plugins;                                             /* the PLUG-INS row, no app: 1 = on the stick, 2 = inside, 3 = both */
     long size, mtime;
 } app_t;
 
@@ -343,6 +344,37 @@ static int usb_in(void)
     return !stat(p, &st) && S_ISDIR(st.st_mode);
 }
 static int g_usb_listed;                   /* usb_in() when the list was read */
+static int g_plugins_row;                  /* the menu on stock: the shared plug-ins have a row (never in list / resolve) */
+#define PLUGINS "Plugins"                  /* <session folder>/Plugins: every program's plug-ins (CLAP, LV2) */
+static const char *stick_root(void) { return internal_session() ? g_usb : g_folder; }
+static int plugins_at(const char *root, char *p, size_t n)       /* 1 = there is a Plugins folder with something in it */
+{
+    DIR *d;
+    struct dirent *e;
+    int any = 0;
+    if (!root[0] || snprintf(p, n, "%s/" PLUGINS, root) >= (int)n || !(d = opendir(p))) return 0;
+    while (!any && (e = readdir(d)) != NULL) any = e->d_name[0] != '.';
+    closedir(d);
+    return any;
+}
+/* the last row: install, update or remove the shared plug-ins inside. Only when something is installed there: a player who
+ * runs everything from the stick has no use for it */
+static void add_plugins_row(void)
+{
+    app_t *a = &g_apps[g_napps];
+    char p[420];
+    int i, inside = internal_session(), has;
+    if (!g_plugins_row || !g_internal[0] || g_napps >= E16_MAX_APPS) return;
+    for (i = 0; i < g_napps; i++) inside |= !strcmp(g_apps[i].source, "internal");
+    has = plugins_at(stick_root(), p, sizeof p) | plugins_at(g_internal, p, sizeof p) << 1;
+    if (!(has & 2) && !(has && inside)) return;
+    memset(a, 0, sizeof *a);
+    snprintf(a->id, sizeof a->id, "@plugins");              /* never an app id: nothing resolves to it */
+    snprintf(a->name, sizeof a->name, "PLUG-INS");
+    snprintf(a->desc, sizeof a->desc, "For every program: install, update or remove");
+    a->plugins = has; a->where = 1;
+    g_napps++;
+}
 static void discover(void)
 {
     char p[512];
@@ -378,6 +410,7 @@ static void discover(void)
             if (d > first) { app_t t = g_apps[d]; memmove(&g_apps[first + 1], &g_apps[first], sizeof(app_t) * (size_t)(d - first)); g_apps[first] = t; }
         }
     }
+    add_plugins_row();
 }
 /* spec: <id>[@<source>] | default; returns the index or -1. Without a source the session folder's own copy comes first,
  * then the stick's */
@@ -641,7 +674,8 @@ static void draw_menu(int cur, int top, const char *msg)
             if (nx < 520) txt(a->version, nx, y + 23, 540 - nx, 0, 13, sub);
         }
         txt(a->desc, 44, y + 42, 500, 0, 13, sub);
-        snprintf(tag, sizeof tag, "%s%s", !strcmp(a->source, "official") ? "PIONEER"
+        snprintf(tag, sizeof tag, "%s%s", a->plugins ? (a->plugins == 3 ? "USB STICK + INTERNAL" : a->plugins == 2 ? "INTERNAL" : "USB STICK")
+                 : !strcmp(a->source, "official") ? "PIONEER"
                  : g_612 && !strcmp(a->source, "stick") ? (g_612_usb ? "USB STICK" : "INTERNAL") : !strcmp(a->source, "embedded") ? "BUILT IN"
                  : !strcmp(a->source, "usb") ? "USB STICK" : !strcmp(a->source, "internal") ? "INTERNAL"
                  : internal_session() ? "INTERNAL" : (g_internal[0] || strstr(g_folder, "/media/")) ? "USB STICK" : "INTERNAL",
@@ -1095,7 +1129,7 @@ static void app_actions(int k, acts_t *x)
 {
     const app_t *a = &g_apps[k];
     memset(x, 0, sizeof *x);
-    snprintf(x->stick_root, sizeof x->stick_root, "%s", internal_session() ? g_usb : g_folder);
+    snprintf(x->stick_root, sizeof x->stick_root, "%s", stick_root());
     if (!a->where) {
         x->act[x->n++] = A_RUN;
         if (a->official || !strcmp(a->source, "embedded") || !g_internal[0]) return;   /* RUN only: PUSH starts it */
@@ -1263,8 +1297,13 @@ static int do_action(int k, const acts_t *x, int act)
             snprintf(msg, sizeof msg, "%s %s is on the internal storage. This unit's start script does not look there yet, so it still starts from the stick (BOOT.md, Internal).", a->name, a->version);
             return show_result("INSTALLED, ONE STEP LEFT", msg);
         }
-        snprintf(msg, sizeof msg, "%s %s is on the internal storage now%s.%s", a->name, a->version, with_kernel ? ", with the Linux 6.12 kernel" : "",
-                 act == A_UPDATE ? " The version before is kept for ROLLBACK." : "");
+        {
+            char p[420];
+            const int left = plugins_at(x->stick_root, p, sizeof p) && !plugins_at(g_internal, p, sizeof p);
+            snprintf(msg, sizeof msg, "%s %s is on the internal storage now%s.%s%s", a->name, a->version, with_kernel ? ", with the Linux 6.12 kernel" : "",
+                     act == A_UPDATE ? " The version before is kept for ROLLBACK." : "",
+                     left ? " The stick's plug-ins are not: PLUG-INS in the list installs them." : "");
+        }
         return show_result(act == A_INSTALL ? "INSTALLED" : "UPDATED", msg);
     }
     if (act == A_REMOVE) {
@@ -1289,6 +1328,41 @@ static int do_action(int k, const acts_t *x, int act)
     }
     return 0;
 }
+/* PUSH on PLUG-INS. The stick's go in beside what is there already; the stick stays as it is */
+static void plugins_screen(const app_t *a)
+{
+    char src[420], in[420], msg[256] = "", i1[160];
+    const char *labels[3];
+    int act[3], n = 0, same = 1, r;
+    plugins_at(stick_root(), src, sizeof src); plugins_at(g_internal, in, sizeof in);
+    if (a->plugins == 3) { draw_wait("CHECKING THE FILES ..."); same = e16i_plugins_compare(src, g_internal) == 0; }
+    if (a->plugins == 1) act[n++] = A_INSTALL;
+    if (a->plugins == 3 && !same) act[n++] = A_UPDATE;
+    if (a->plugins & 2) act[n++] = A_REMOVE;
+    act[n++] = A_BACK;
+    for (r = 0; r < n; r++) labels[r] = act_label(a, act[r]);
+    snprintf(i1, sizeof i1, "%s", a->plugins == 1 ? "NOT ON THE INTERNAL STORAGE YET" : a->plugins == 2 ? "THE STICK IS NOT IN, OR HAS NO PLUG-INS"
+             : same ? "THE STICK'S PLUG-INS ARE ALL INSIDE" : "THE STICK HAS PLUG-INS THAT ARE NOT INSIDE, OR OTHER VERSIONS");
+    logf_("plug-ins: %s%s%s%s%s | %s", labels[0], n > 1 ? " / " : "", n > 1 ? labels[1] : "", n > 2 ? " / " : "", n > 2 ? labels[2] : "", i1);
+    r = rows_loop("PLUG-INS", "THE Plugins FOLDER, SHARED BY EVERY PROGRAM", i1, "WITH THE STICK IN, PROGRAMS CAN ALSO USE THEM FROM THE STICK.", labels, n, 0, 0);
+    if (r < 0 || act[r] == A_BACK) return;
+    e16i_log = logf_;
+    if (act[r] == A_REMOVE) {
+        static const char *const q[2] = { "CANCEL", "REMOVE" };
+        if (rows_loop("REMOVE?", "", "REMOVE ALL PLUG-INS FROM THE INTERNAL STORAGE?", "The stick's and your presets are kept. Projects need their plug-ins to sound.", q, 2, 0, 2) != 1) return;
+        draw_wait("REMOVING ...");
+        if (e16i_plugins_remove(g_internal, msg, sizeof msg)) show_result("NOT REMOVED", msg);
+        else show_result("REMOVED", "The plug-ins were removed from the internal storage.");
+    } else {
+        progctx_t pc = { 0, act[r] == A_INSTALL ? "INSTALLING THE PLUG-INS" : "UPDATING THE PLUG-INS" };
+        int bad;
+        draw_progress(pc.title, 0, 1, "COPYING"); present();
+        bad = e16i_plugins_install(g_internal, src, on_progress, &pc, msg, sizeof msg);
+        after_long_op();
+        if (bad) show_result(act[r] == A_INSTALL ? "NOT INSTALLED" : "NOT UPDATED", msg);
+        else show_result(act[r] == A_INSTALL ? "INSTALLED" : "UPDATED", "The stick's plug-ins are on the internal storage now. Programs started without the stick can use them.");
+    }
+}
 /* PUSH on an app: its action screen (or RUN at once when that is all there is). 1 = start it, 0 = the list */
 static int app_screen(int k)
 {
@@ -1297,6 +1371,7 @@ static int app_screen(int k)
     char sub[160];
     int i, r;
     const app_t *a = &g_apps[k];
+    if (a->plugins) { plugins_screen(a); return 0; }
     app_actions(k, &x);
     if (x.n == 1 && x.act[0] == A_RUN) return 1;
     {
@@ -1527,6 +1602,7 @@ static void usage(void)
           "       [--message TEXT] [--keep-stock] [--always-menu] [--internal DIR] [--usb DIR] [SPEC]\n"
           "       ember16boot install --internal DIR --from APPDIR [--kernel KDIR] ID\n"
           "       ember16boot remove|rollback --internal DIR ID;  recover --internal DIR;  sha256 FILE\n"
+          "       ember16boot plugins-install --internal DIR --from STICK/Plugins;  plugins-remove --internal DIR\n"
           "       ember16boot compare --from DIR_A DIR_B;  kernel-offer --internal DIR --kernel KDIR\n", stderr);
 }
 
@@ -1572,13 +1648,15 @@ int main(int argc, char **argv)
             if (e16i_install(g_internal, spec, from, kdir, NULL, NULL, msg, sizeof msg)) { printf("%s\n", msg); return 1; }
             return 0;
         }
+        if (!strcmp(cmd, "plugins-install") && g_internal[0] && from) { const int r = e16i_plugins_install(g_internal, from, NULL, NULL, msg, sizeof msg); if (r) printf("%s\n", msg); return r ? 1 : 0; }
+        if (!strcmp(cmd, "plugins-remove") && g_internal[0]) { const int r = e16i_plugins_remove(g_internal, msg, sizeof msg); if (r) printf("%s\n", msg); return r ? 1 : 0; }
         if ((!strcmp(cmd, "remove") || !strcmp(cmd, "rollback")) && g_internal[0] && spec) {
             const int r = !strcmp(cmd, "remove") ? e16i_remove(g_internal, spec, msg, sizeof msg) : e16i_rollback(g_internal, spec, msg, sizeof msg);
             if (r) printf("%s\n", msg);
             return r ? 1 : 0;
         }
         if (!strcmp(cmd, "sha256") || !strcmp(cmd, "compare") || !strcmp(cmd, "kernel-offer") || !strcmp(cmd, "recover")
-            || !strcmp(cmd, "install") || !strcmp(cmd, "remove") || !strcmp(cmd, "rollback")) { usage(); return 2; }
+            || !strcmp(cmd, "plugins-install") || !strcmp(cmd, "plugins-remove") || !strcmp(cmd, "install") || !strcmp(cmd, "remove") || !strcmp(cmd, "rollback")) { usage(); return 2; }
     }
 #ifndef E16_HOST
     if (!strcmp(cmd, "screen-off")) return gpufb_restore_screen(1) == 0 ? 0 : 1;   /* the overlay cleared + off */
@@ -1626,6 +1704,7 @@ int main(int argc, char **argv)
         const int n = e16i_recover(g_internal);
         if (n) logf_("install recovery: %d fixes in %s/.install", n, g_internal);
     }
+    g_plugins_row = !g_612 && !strcmp(cmd, "menu");
     discover();
     if (g_612) return menu612_run(render, font);
     if (!strcmp(cmd, "list")) {

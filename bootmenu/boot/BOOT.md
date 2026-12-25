@@ -42,6 +42,7 @@ The session folder is the stick's root or `/mnt/emmc/sp16boot` (the "folder" bel
       app.ini           what the app is and how to start it
       <exe>             the app's program
       ...               anything else the app needs
+  Plugins/              plug-ins (CLAP, LV2), shared by every program that uses them (optional)
 ```
 
 **The stick's programs in an internal session.** With the menu on the internal storage and a stick in, the list also has the
@@ -53,6 +54,11 @@ except the menu's own log and `bootmenu.last`, which then reads `<id>@usb`. INST
 - A stick put in or pulled while the list is on the screen: the list follows.
 - The stick pulled while one of its programs runs: that program is ended and the list comes back. The internal session goes on.
 - A program that is in both places is listed twice. `<id>` alone means the internal copy, `<id>@usb` the stick's.
+
+**Plug-ins.** Once something is installed inside, the list ends with PLUG-INS. INSTALL TO INTERNAL and UPDATE FROM USB copy the
+stick's `Plugins/` to `/mnt/emmc/sp16boot/Plugins/` the way an app is installed: a finished copy, every file checked by SHA-256,
+then swapped in, and put right at the next start if the power goes. Plug-ins that are only inside are kept. REMOVE deletes the
+internal folder, never the stick's. `ember16boot plugins-install` and `plugins-remove` do the same without a screen.
 
 `bootmenu.conf` (one `key=value` per line, `#` comments):
 
