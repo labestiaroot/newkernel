@@ -19,6 +19,7 @@ typedef uint64_t u64;
 typedef int64_t s64;
 typedef int32_t s32;
 typedef int64_t ktime_t;
+typedef u32 dma_addr_t;
 typedef int irqreturn_t;
 typedef int wait_queue_head_t;
 typedef struct { int counter; } atomic_t;
@@ -96,6 +97,7 @@ static struct timespec64 ktime_to_timespec64(ktime_t t)
 
 static int locks;	/* interrupts are off while one is held */
 static void interrupts(void);
+static void interrupted(void);
 static void spin_lock(spinlock_t *l) { CHECK(!l->held); l->held = true; locks++; }
 static void spin_unlock(spinlock_t *l)
 {
@@ -109,6 +111,9 @@ static void spin_unlock(spinlock_t *l)
 #define spin_lock_irq spin_lock
 #define spin_unlock_irq spin_unlock
 #define spin_lock_irqsave(l, f) do { (f) = 1; spin_lock(l); } while (0)
+/* Something may get in between just before */
+#define local_irq_save(f) do { (f) = 1; CHECK(!locks); interrupted(); locks++; } while (0)
+#define local_irq_restore(f) do { CHECK((f) && locks == 1); locks--; interrupts(); } while (0)
 #define spin_unlock_irqrestore(l, f) do { CHECK((f) == 1); spin_unlock(l); } while (0)
 #define assert_spin_locked(l) CHECK((l)->held)
 static void mutex_init(struct mutex *m) { m->held = false; }
@@ -293,6 +298,8 @@ static bool dp_open;		/* written, and not yet handed over to the next frame */
 static bool dp_asked;		/* the next frame takes the registers over, as they are then */
 static bool dp_waiting;		/* and has not started yet */
 static bool in_commit;		/* without a new mode, which is set with the panel off */
+static bool withheld;		/* and it keeps the registers from the panel until it has written all */
+static bool turns;		/* the overlay goes to another picture, and its channel counts */
 static bool commit_asked;	/* and it has asked for the take-over: too early for all that follows */
 static bool dp_repeats;		/* every frame after that takes them over too: NXP's manual leaves that open */
 static ktime_t copies;		/* and is at it until then */
@@ -449,7 +456,7 @@ static bool blind;
 			FAIL("the driver waits in vain"); \
 		usleep_range(((sleep_us) >> 2) + 1, sleep_us); \
 	} \
-	0; })
+	(cond) ? 0 : -ETIMEDOUT; })
 /* A channel is busy from the start of its picture until it has read the end */
 static bool ipu_idmac_channel_busy(struct ipu_soc *ipu, unsigned int channel)
 {
@@ -467,6 +474,7 @@ static void hand_over(u32 mode)
 	if (!mode && time_now < copies)
 		FAIL("registers are held back while the frame takes them over");
 	dp_asked = dp_waiting = mode == DP_S_SRM_MODE_NEXT_FRAME;
+	withheld = !mode && in_commit;
 	commit_asked = dp_asked && in_commit;
 	if (mode)
 		dp_open = false;
@@ -1051,7 +1059,7 @@ static bool quick(const struct drm_plane_state *state)
 {
 	int width = drm_rect_width(&state->dst);
 
-	return width * drm_rect_height(&state->dst) < 1024 + 8 * width;
+	return width * drm_rect_height(&state->dst) < 1024 + 16 * width;
 }
 
 /* A plane's picture starts on the panel */
@@ -1131,10 +1139,10 @@ static void frame_starts(void)
 	/* a plane that goes away leaves the panel first and stops reading a frame later */
 	for (int i = 0; i < 2; i++) {
 		CHECK(channels[i].enabled == (setups[set_up % ARRAY_SIZE(setups)].planes[i].base.fb || planes[i].disabling));
-		CHECK(channels[i].enabled == fifos[i].on);
+		CHECK(channels[i].enabled == fifos[i].on || (withheld && fifos[i].on));
 		CHECK(channels[i + 2].enabled == (channels[i].enabled && channels[i].separate));
 	}
-	CHECK(!planes[0].dp || (blender && !dp_open));
+	CHECK(!planes[0].dp || (blender && (!dp_open || withheld)));
 	look(0);
 	if (!planes[0].dp || !(dp_taken[DP_COM_CONF / 4] & DP_COM_CONF_FG_EN))
 		return;
@@ -1368,6 +1376,31 @@ static void drm_atomic_helper_commit_modeset_disables(struct drm_device *d, stru
 	}
 }
 
+static int missed;		/* the driver has to wait for the channel once more */
+static void interrupted(void)
+{
+	if (rnd(8))
+		return;
+	pass(rnd(3000000));
+	missed += !ipu_idmac_channel_busy(NULL, turns ? IPUV3_CHANNEL_MEM_FG_SYNC : IPUV3_CHANNEL_MEM_BG_SYNC);
+}
+
+/*
+ * A commit that holds the blender takes its time, or something gets in its way. What it has written so far must not
+ * show. Its channel may come to its end meanwhile, and the driver has to wait for it once more.
+ */
+static bool goes_blind;	/* the channel stops, or the bit that tells what it does */
+static void work(void)
+{
+	int channel = turns ? IPUV3_CHANNEL_MEM_FG_SYNC : IPUV3_CHANNEL_MEM_BG_SYNC;
+
+	if (!withheld)
+		return;
+	blind |= goes_blind;
+	pass(rnd(rnd(16) ? 40000 : 5000000));
+	missed = !ipu_idmac_channel_busy(NULL, channel);
+}
+
 static void drm_atomic_helper_commit_planes(struct drm_device *d, struct drm_atomic_state *state, int flags)
 {
 	bool modeset = drm_atomic_crtc_needs_modeset(state->new_crtc_state);
@@ -1387,13 +1420,16 @@ static void drm_atomic_helper_commit_planes(struct drm_device *d, struct drm_ato
 
 		if (!plane)
 			continue;
+		work();
 		if (state->planes[i].new_state->crtc)
 			ipu_plane_atomic_update(plane, state);
 		else if (state->planes[i].old_state->crtc && !modeset)
 			ipu_plane_atomic_disable(plane, state);
 	}
+	work();
 	flushed = frames;
 	ipu_crtc_atomic_flush(&crtc.base, state);
+	CHECK(!withheld);
 	set_up = commits;
 	s = &setups[set_up % ARRAY_SIZE(setups)];
 	s->tint = tints[commits & 1];
@@ -1500,7 +1536,7 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	bool wrong = false, refused = false;
 	struct drm_crtc_state *old = crtc.base.state, *new = &crtc_states[++commits & 1];
 	u32 wanted[2] = { primary, overlay };
-	bool all = false, both, turns;
+	bool all = false, both;
 	ktime_t most;
 
 	/* At once after the last one, a bit later but before the next frame, when that has just started, or later */
@@ -1616,7 +1652,7 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	if (!all && state.planes[1].old_state->fb && state.planes[1].new_state->fb && !quick(state.planes[1].new_state))
 		for (int i = 0; i < state.planes[1].new_state->fb->format->num_planes; i++)
 			turns |= start_of(state.planes[1].old_state, i) != start_of(state.planes[1].new_state, i);
-	waited = 0;
+	waited = missed = 0;
 	commit_asked = false;
 	in_commit = !all;
 	imx_drm_atomic_commit_tail(&state);
@@ -1626,7 +1662,8 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	if (turns)
 		most = PERIOD - (drm_rect_height(&state.planes[1].new_state->dst) -
 				 fifo / drm_rect_width(&state.planes[1].new_state->dst)) * LINE;
-	if (waited > (all ? 0 : blind ? 50400000 : most + 5 * LINE + 400000))
+	if (waited > (all ? 0 : (blind ? 50400000 : 0) +
+			     (blind && !goes_blind ? 0 : (missed + 1) * (most + 5 * LINE + 400000))))
 		FAIL("a commit waits for %lld us", (long long)waited / 1000);
 	mode_change = connector_change = false;
 	CHECK(!new->event && !crtc.event);
@@ -2182,6 +2219,15 @@ static void blinds(void)
 		blind = true;
 		commit(true, i % 3 ? DRM_FORMAT_RGB565 : SAME, DRM_FORMAT_RGB565);
 		CHECK(waited >= 50000000);
+		frame();
+		blind = false;
+		frame();
+		/* The same, but only when the commit has begun */
+		to_x = (to_x + 1 + rnd(400)) % 480;
+		goes_blind = true;
+		commit(true, i % 3 ? DRM_FORMAT_RGB565 : SAME, DRM_FORMAT_RGB565);
+		CHECK(waited >= 50000000);
+		goes_blind = false;
 		frame();
 		blind = false;
 		frame();

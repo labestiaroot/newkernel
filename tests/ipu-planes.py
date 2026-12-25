@@ -183,7 +183,7 @@ def main():
             piece(driver / "ipuv3-plane.c", PLANE[0]) +
             piece(driver / "ipuv3-plane.c", "static inline struct ipu_plane_state *\nto_ipu_plane_state(") +
             piece(driver / "ipuv3-plane.c", "static inline struct ipu_plane *to_ipu_plane(") +
-            "".join(piece(driver / "ipuv3-plane.c", name) for name in PLANE[1:]) +
+            "".join(piece(driver / "ipuv3-plane.c", name) for name in PLANE[1:] if name in (driver / "ipuv3-plane.c").read_text()) +
             "".join(piece(driver / "ipuv3-crtc.c", name) for name in CRTC) +
             piece(driver / "imx-drm-core.c", "static void imx_drm_atomic_commit_tail("))
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
