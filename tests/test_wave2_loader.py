@@ -3848,9 +3848,10 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                     void clk_put(struct clk *clk) { (void)clk; g_clk_refs--; }
                     void udelay(unsigned long us) { (void)us; }
 
+                    static uint32_t g_mmio_usdhc[SP16_USDHC_COUNT][1024];
+
                     void *mock_ioremap(unsigned long p, size_t s)
                     {
-                        (void)s;
                         switch (p) {
                             case SP16_FEC0_PHYS:     return g_mmio_fec;
                             case SP16_USB_PHYS:      return g_mmio_usb;
@@ -3865,7 +3866,13 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                             case SP16_ANATOP_PHYS:   return g_mmio_anatop;
                             case SP16_IMX2_WDT_PHYS: return g_flash.no_wdog ? NULL : g_mmio_wdog;
                             case SP16_APBH_PHYS:     return g_mmio_apbh;
-                            default:                 return NULL;
+                            default:
+                                for (s = 0U; s < SP16_USDHC_COUNT; s++) {
+                                    if (p == SP16_USDHC_PHYS(s)) {
+                                        return g_mmio_usdhc[s];
+                                    }
+                                }
+                                return NULL;
                         }
                     }
 
@@ -3888,6 +3895,22 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                             g_sdma_reset_seen = 1;
                             *reg = 0U;
                             return;
+                        }
+                        /* Event and channel status bits are cleared by writing ones. */
+                        if (reg == &g_mmio_fec[SP16_FEC_EIR / 4U] ||
+                            reg == &g_mmio_sdma[SP16_SDMA_STATSTOP / 4U]) {
+                            *reg &= ~v;
+                            return;
+                        }
+                        /* A graceful stop is reported once the last frame is out. */
+                        if (reg == &g_mmio_fec[SP16_FEC_TCR / 4U] && (v & SP16_FEC_TCR_GTS) != 0U) {
+                            g_mmio_fec[SP16_FEC_EIR / 4U] |= SP16_FEC_EIR_GRA;
+                        }
+                        /* A flush empties the device endpoints and then clears itself. */
+                        if (reg == &g_mmio_usb[(SP16_USB_OTG_OFF + SP16_USB_ENDPTFLUSH) / 4U]) {
+                            g_mmio_usb[(SP16_USB_OTG_OFF + SP16_USB_ENDPTSTAT) / 4U] = 0U;
+                            g_mmio_usb[(SP16_USB_OTG_OFF + SP16_USB_ENDPTPRIME) / 4U] = 0U;
+                            v = 0U;
                         }
                         *reg = v;
                         if (reg == &g_mmio_ccm[SP16_CCM_CLPCR / 4U]) {
@@ -3912,6 +3935,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         memset(g_mmio_anatop, 0, sizeof(g_mmio_anatop));
                         memset(g_mmio_wdog, 0, sizeof(g_mmio_wdog));
                         memset(g_mmio_apbh, 0, sizeof(g_mmio_apbh));
+                        memset(g_mmio_usdhc, 0, sizeof(g_mmio_usdhc));
                         /* A handoff that reached the jump keeps the flash held. */
                         g_nand = NULL;
                         g_apbh_clk = NULL;
@@ -3947,6 +3971,9 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         g_mmio_fec[SP16_FEC_ECR / 4U] = 0x00000002U;
                         g_mmio_usb[(SP16_USBH1_OFF + SP16_USB_USBINTR) / 4U] = 0xFFFFFFFFU;
                         g_mmio_usb[(SP16_USBH1_OFF + SP16_USB_USBCMD) / 4U] = 0x3FU;
+                        g_mmio_usb[(SP16_USBH1_OFF + SP16_USB_USBMODE) / 4U] = SP16_USB_USBMODE_HOST;
+                        g_mmio_usb[(SP16_USB_OTG_OFF + SP16_USB_USBMODE) / 4U] = SP16_USB_USBMODE_DEVICE;
+                        g_mmio_usb[(SP16_USB_OTG_OFF + SP16_USB_ENDPTSTAT) / 4U] = 0x00010001U;
                         g_mmio_usb[(SP16_USBH1_OFF + SP16_USB_USBSTS) / 4U] = SP16_USB_USBSTS_HCH;
                         g_mmio_usb[(SP16_USB_OTG_OFF + SP16_USB_USBINTR) / 4U] = 0xFFFFFFFFU;
                         g_mmio_usb[(SP16_USB_OTG_OFF + SP16_USB_USBCMD) / 4U] = 0x3FU;
@@ -4073,9 +4100,9 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         } cases[] = {
                             { "no NAND", { .present = 0 }, -ENODEV, 0U, 0U, 0U },
                             { "DMA has work", { .present = 1, .pending = 0x00010000U }, -EBUSY, 0U, 1U, 0U },
-                            /* Asked for a watchdog whose registers did not map. */
-                            { "refused after the hold", { .present = 1, .timeout = 60U, .no_wdog = 1 },
-                              -ENOMEM, 0U, 1U, 1U },
+                            /* A block that does not map refuses before the flash is held. */
+                            { "no watchdog registers", { .present = 1, .timeout = 60U, .no_wdog = 1 },
+                              -ENOMEM, 0U, 0U, 0U },
                             { "held to the jump", { .present = 1 }, HANDOFF_REACHED_ISB, 0U, 1U, 1U },
                             { "armed and held to the jump", { .present = 1, .timeout = 60U },
                               HANDOFF_REACHED_ISB, 0U, 1U, 1U },
@@ -4198,6 +4225,7 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                         uint8_t *ram = NULL;
                         uint8_t expect[4096];
                         size_t expect_len = 0U;
+                        size_t quiesce_at = 0U;
                         uint32_t image_len = (dtb_bytes || tree_len) && img_len - header >= 40U
                                                  ? header : (uint32_t)img_len;
                         uint32_t dtb_at = ((image_len + 4095U) & ~4095U) + SIM_SCRATCH;
@@ -4290,7 +4318,13 @@ class TestWave2TrampolineAndModuleAbi(unittest.TestCase):
                             if (sp16_fdt_patch_chosen(expect, sizeof(expect), &expect_len, g_state.bootargs,
                                                       with_initrd ? SIM_LOAD + initrd_at : 0U,
                                                       with_initrd ? SIM_LOAD + initrd_at + SIM_INITRD_BYTES : 0U) != 0 ||
-                                args->r2_val != SIM_LOAD + dtb_at ||
+                                (quiesce_at = sp16_kexec_find_quiesce(expect, expect_len)) == 0U) {
+                                fprintf(stderr, "%s: no shutdown result word\\n", name);
+                                goto out;
+                            }
+                            /* Every simulated part stops, so the result is filled in as zero. */
+                            memcpy(expect + quiesce_at, "00000000", 8U);
+                            if (args->r2_val != SIM_LOAD + dtb_at ||
                                 memcmp(ram + dtb_at, expect, expect_len) != 0) {
                                 fprintf(stderr, "%s: device tree differs\\n", name);
                                 goto out;
