@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.." || exit 2
 TOP=${1:?usage: tools/runner_test.sh SCRATCH [SHELL]}; SHELL_=${2:-sh}      # a new folder; every case gets its own below it
 [ -d /proc/self ] || { echo "runner_test: needs Linux (/proc)" >&2; exit 2; }
 [ ! -e "$TOP" ] || { echo "runner_test: $TOP is there already: name a new folder" >&2; exit 2; }
-mkdir -p "$TOP"; TOP=$(cd "$TOP" && pwd); CASE=0
+mkdir -p "$TOP"; TOP=$(cd "$TOP" && pwd); CASE=0; AWK=$(command -v awk)
 PASS=0; FAILS=0
 check() { if eval "$2"; then PASS=$((PASS+1)); else FAILS=$((FAILS+1)); echo "FAIL: $1"; [ -n "$DEBUG" ] && tail -20 "$W/log"; fi; return 0; }
 wait_for() { i=0; while ! eval "$1" && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; eval "$1"; }   # at most 10 s
@@ -23,6 +23,7 @@ fresh() {   # the session's storage: internal or stick
 [ -n "$T_DEAF" ] && trap '' TERM
 [ "$(cat "$T_OUT/do" 2>/dev/null)" = off ] && { : > "$BOOTMENU_STANDBY_READY"; exit 76; }
 [ "$(cat "$T_OUT/do" 2>/dev/null)" = die ] && { mv "$T_OUT/dev/sda1" "$T_OUT/dev/gone"; exit 1; }   # the stick goes, and it with it
+[ "$(cat "$T_OUT/do" 2>/dev/null)" = kids ] && { sleep 300 & echo $! > "$T_OUT/kid"; "$T_OUT/EP085_Main_R" & echo $! > "$T_OUT/kid2"; wait; }
 while [ ! -f "$T_OUT/end" ]; do sleep 0.1; done
 exit 0
 APP
@@ -30,6 +31,7 @@ APP
   cat > "$W/bin/mount" <<'M'
 #!/bin/sh
 echo "mount $*" >> "$T_OUT/mount.args"
+[ -f "$T_OUT/nobind" ] && case "$*" in *--bind*) exit 1;; esac
 for d; do :; done
 case "$*" in *--bind*) echo "bind $d vfat rw 0 0" >> "$T_OUT/mounts";; *) echo "tmpfs $d tmpfs rw 0 0" >> "$T_OUT/mounts";; esac
 M
@@ -39,7 +41,9 @@ echo "umount $*" >> "$T_OUT/mount.args"
 for d; do :; done
 grep -v " $d " "$T_OUT/mounts" > "$T_OUT/mounts.t"; mv "$T_OUT/mounts.t" "$T_OUT/mounts"
 M
-  # the menu: each call takes the next line of <scratch>/script: in | out | out612 | none (= stock); an empty script waits
+  printf '#!/bin/sh\n[ -f "$T_OUT/blink" ] && { rm "$T_OUT/blink"; exit 1; }\nexec %s "$@"\n' "$AWK" > "$W/bin/awk"    # one look at the mounts fails
+  printf '#!/bin/sh\ntrap '"'"'echo TERM > "$T_OUT/term"'"'"' TERM\nwhile :; do sleep 0.1; done\n' > "$W/EP085_Main_R"
+  # the menu: each call takes the next line of <scratch>/script: in | out | out612 | none (= stock) | power; an empty script waits
   cat > "$S/bin/ember16boot" <<'M'
 #!/bin/sh
 case "$1" in menu|resolve) ;; *) exit 0;; esac
@@ -48,6 +52,7 @@ l=$(sed -n 1p "$T_OUT/script" 2>/dev/null); sed 1d "$T_OUT/script" > "$T_OUT/scr
 [ "$1" = resolve ] && { [ -f "$T_OUT/unknown" ] && exit 1; l=out; }
 [ -n "$l" ] || { echo idle > "$T_OUT/idle"; exec sleep 60; }
 [ "$l" = none ] && exit 1
+[ "$l" = power ] && exit 7
 f=$T_I; s=stick; k=stock; id=$l
 case "$l" in out*) id=out; f=$T_U; s=usb; [ "$l" = out612 ] && k=6.12;; esac
 [ "$T_STICK_SESSION" = 1 ] && s=stick
@@ -61,7 +66,7 @@ C
 M
   printf '#!/bin/sh\necho "$*" >> "%s/k612.args"\nexit 1\n' "$W" > "$S/launch612.sh"
   printf '#!/bin/sh\necho off >> "%s/standby.args"\necho "NOT SWITCHED OFF: A TEST" > "%s/standby.msg"\nexit 1\n' "$W" "$S" > "$S/standby.sh"
-  chmod 755 "$W/bin/mount" "$W/bin/umount" "$S/bin/ember16boot"
+  chmod 755 "$W/bin/mount" "$W/bin/umount" "$W/bin/awk" "$W/EP085_Main_R" "$S/bin/ember16boot"
   sed -e "s#/tmp/bootmenu#$S#g; s#/proc/mounts#$W/mounts#g; s#/proc/uptime#$W/uptime#g; s#/root/data#$RD#g; s#/root/pdj#$W/pdj#g; s#/dev/shm#$W/shm#g" \
       -e "s#/mnt/emmc/sp16boot#$I#g; s#/media/usb1/sda1#$U#g" boot/runner.sh > "$S/runner.sh"
   sed -e "s#/tmp/bootmenu#$S#g; s#/dev/shm#$W/shm#g; s#/mnt/emmc/sp16boot#$I#g; s#/media/usb1/sda1#$U#g" boot/ctl.sh > "$S/ctl.sh"
@@ -72,10 +77,11 @@ go() {   # the script's lines; the session starts
   T_OUT=$W T_I=$I T_U=$U PATH=$W/bin:$PATH $SHELL_ "$S/runner.sh" "$W/log" "$SESSION" > "$W/log" 2>&1 &
   RUNNER=$!
 }
-stop() { touch "$W/end"; kill -9 "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null; c=$(cat "$S/child.pid" 2>/dev/null); kill -9 $RUNNER 2>/dev/null; [ -n "$c" ] && kill -9 "$c" 2>/dev/null; wait 2>/dev/null; }
+stop() { touch "$W/end"; kill -9 "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null; c=$(cat "$S/child.pid" 2>/dev/null); kill -9 $RUNNER 2>/dev/null; [ -n "$c" ] && kill -9 "$c" 2>/dev/null; kill -9 $(cat "$W/kid" "$W/kid2" 2>/dev/null) 2>/dev/null; wait 2>/dev/null; }
 running() { [ -s "$W/env" ]; }
 at_menu() { [ -f "$W/idle" ]; }
 val() { sed -n "s/^$1=//p" "$W/env"; }
+dead() { case "$(sed -n 's/^State:[[:space:]]*\(.\).*/\1/p' "/proc/$1/status" 2>/dev/null)" in Z|"") return 0;; esac; return 1; }
 pull() { mv "$DEV" "$DEV.gone"; grep -v " $U " "$W/mounts" > "$W/mounts.p"; mv "$W/mounts.p" "$W/mounts"; }
 
 # 1. an internal session: a program on the stick has the stick as its session folder
@@ -130,7 +136,34 @@ fresh stick; T_STICK_SESSION=1; export T_STICK_SESSION; go out; wait_for running
 check "stick session: the stick is the folder" '[ "$(val STICK)" = "$U" ]'
 pull; wait_for 'grep -q "session ended" "$W/log" || [ -f "$S/stick_gone" ]'
 check "stick session, the stick pulled: the session ends" '[ -f "$S/stick_gone" ] && [ ! -f "$S/app_stick_gone" ]'
+stop
+# 7. the boot counter of the internal start: POWER in a working menu is a good start, except in a stick session
+fresh stick; echo 3 > "$I/bootfail"; go power; wait_for at_menu
+check "POWER in the menu, stick session: the counter is not touched" '[ "$(count off "$W/standby.args")" = 1 ] && [ "$(cat "$I/bootfail")" = 3 ]'
 stop; unset T_STICK_SESSION
+fresh internal; echo 2 > "$I/bootfail"; go power; wait_for at_menu
+check "POWER in the menu, internal session: the counter is 0 again" '[ "$(count off "$W/standby.args")" = 1 ] && [ "$(cat "$I/bootfail")" = 0 ]'
+stop
+fresh internal; go power; wait_for at_menu
+check "no counter: none is made" '[ "$(count off "$W/standby.args")" = 1 ] && [ ! -e "$I/bootfail" ]'
+stop
+# 8. no data folder: the program is not started, and nothing in RAM takes its place
+fresh internal; : > "$U/data"; go out; wait_for at_menu
+check "the data folder cannot be made on the stick: not started, the menu says why" '[ ! -s "$W/env" ] && ! grep -q "$RD" "$W/mount.args" 2>/dev/null && tail -1 "$W/menu.args" | grep -q "out NOT STARTED: THE STICK IS FULL OR WRITE-PROTECTED"'
+stop
+fresh internal; : > "$W/nobind"; go in; wait_for at_menu
+check "it cannot be bound, internal: the same" '[ ! -s "$W/env" ] && ! grep -q "tmpfs.*$RD" "$W/mount.args" && tail -1 "$W/menu.args" | grep -q "in NOT STARTED: THE INTERNAL STORAGE IS FULL OR WRITE-PROTECTED"'
+stop
+fresh internal; mkdir -p "$U/data/out"; chmod 555 "$U" "$U/data"; go out; wait_for running
+check "a data folder that is there on a write-protected stick: started" 'running && grep -q -- "--bind $U/data/out $RD" "$W/mount.args"'
+chmod 755 "$U" "$U/data"; stop
+# 9. the stick: one failed look is no pulled stick; what a .sh started ends with it
+fresh internal; go out; wait_for running; : > "$W/blink"; wait_for '[ ! -f "$W/blink" ]'; sleep 2.5
+check "one look at the mounts fails: the program goes on" '! at_menu && [ ! -f "$S/app_stick_gone" ] && [ -f "$S/child.pid" ]'
+stop
+fresh internal; echo kids > "$W/do"; go out; wait_for '[ -s "$W/kid2" ]'; sleep 0.5; pull; wait_for at_menu
+check "the stick pulled: what the .sh started is ended too, stock only with SIGKILL" 'at_menu && dead "$(cat "$W/kid")" && dead "$(cat "$W/kid2")" && [ ! -f "$W/term" ]'
+stop
 
 echo "runner_test ($SHELL_): $PASS passed, $FAILS failed"
 [ $FAILS = 0 ]

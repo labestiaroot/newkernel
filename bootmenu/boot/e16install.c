@@ -381,15 +381,21 @@ static int recover_tag(const char *root, const char *tag)
         || inst_of(root, tag, "old", pold, sizeof pold) || inst_of(root, tag, "del", pdel, sizeof pdel) || inst_of(root, tag, "swap", pswap, sizeof pswap))
         return 0;
     have_mk = !read_marker(pswap, mk, sizeof mk);
-    if (have_mk && !strcmp(mk, "rollback")) {
-        if (exists(pold)) {
-            if (!exists(t)) { if (!rename(pold, t)) LOG("recovery: %s: a rollback was cut short: the current version put back", tag); fixed++; }
-            else if (!exists(pprev)) { if (!rename(pold, pprev)) LOG("recovery: %s: a rollback was cut short: finished it", tag); fixed++; }
-            else { safe_rm(root, pold); fixed++; }
-        }
-    } else if (!exists(t) && (plugins ? exists(pprev) : have_mk && !strcmp(mk, "old"))) {
+    if (have_mk && !strcmp(mk, "rollback") && exists(pold)) {
+        if (!exists(t)) { if (!rename(pold, t)) LOG("recovery: %s: a rollback was cut short: the current version put back", tag); fixed++; }
+        else if (!exists(pprev)) { if (!rename(pold, pprev)) LOG("recovery: %s: a rollback was cut short: finished it", tag); fixed++; }
+        else { safe_rm(root, pold); fixed++; }
+    } else if (!exists(t) && (have_mk || plugins)) {
         if (exists(pprev)) { if (!rename(pprev, t)) LOG("recovery: %s: an update was cut short: the installed version put back", tag); fixed++; }
-        else LOG("recovery: %s: an update was cut short and no previous version is there", tag);
+        else if (have_mk && !strcmp(mk, "old")) {         /* .new was checked before the marker was written */
+            if (exists(pnew)) { if (!rename(pnew, t)) LOG("recovery: %s: an update was cut short: the new version put in place", tag); fixed++; }
+            else LOG("recovery: %s: an update was cut short and no previous version is there", tag);
+        }
+    }
+    /* it could not be put back: everything stays, the marker too, and the next start tries again */
+    if (!exists(t) && (have_mk || plugins) && (exists(pprev) || (have_mk && (exists(pold) || (!strcmp(mk, "old") && exists(pnew)))))) {
+        LOG("recovery: %s: could not be put back: left as it is for the next start", tag);
+        return fixed;
     }
     if (!have_mk && !plugins && !exists(t) && exists(pprev)) {    /* a REMOVE cut short: the backup of an app that is gone */
         LOG("recovery: %s: a removal was cut short: its backup deleted", tag);
@@ -697,11 +703,11 @@ int e16i_install_boot(const char *root, const char *stick, const char *id, char 
                 char now[64] = "", src[16] = "", ini[1100]; const char *e = strchr(q, '='); int usb;
                 if (seen) continue;
                 seen = 1; if (e) sscanf(e + 1, " %63[^ \t\r\n@]@%15[^ \t\r\n]", now, src);
-                /* the player's choice stays while that app is there (<id>@usb: on the stick); an app's older id (sp16app -> sp16app612) gives
+                /* "none" stays; the player's choice stays while that app is there (<id>@usb: on the stick); an app's older id (sp16app -> sp16app612) gives
                  * way to the newer one, and the stick's copy to the one installed now */
                 usb = !strcmp(src, "usb");
                 snprintf(apps, sizeof apps, "%s", usb ? stick : root);
-                if (snprintf(ini, sizeof ini, "%s/apps/%s/app.ini", apps, now) >= (int)sizeof ini || !now[0] || !is_reg(ini) || (!strncmp(id, now, strlen(now)) && (usb || strcmp(id, now))))
+                if (strcmp(now, "none") && (snprintf(ini, sizeof ini, "%s/apps/%s/app.ini", apps, now) >= (int)sizeof ini || !now[0] || !is_reg(ini) || (!strncmp(id, now, strlen(now)) && (usb || strcmp(id, now)))))
                     snprintf(line, sizeof line, "default=%s\n", id);
             }
             if (n + strlen(line) >= sizeof conf - 80) { fclose(f); MSG("bootmenu.conf is too long: not changed."); return -1; }
@@ -762,7 +768,7 @@ out:
 }
 int e16i_plugins_install(const char *root, const char *src, e16i_progress_fn progress, void *ctx, char *msg, size_t ml)
 {
-    char t[1100], pnew[1100], pprev[1100], inst[1100];
+    char t[1100], pnew[1100], pprev[1100], pswap[1100], inst[1100];
     list_t l = { 0 };
     struct statvfs vs;
     int64_t need = 0, freeb, cl;
@@ -772,10 +778,11 @@ int e16i_plugins_install(const char *root, const char *src, e16i_progress_fn pro
     int i, r = -1, had;
     if (e16i_root_ready(root, msg, ml)) return -1;
     if (target_of(root, E16I_PLUGINS_TAG, t, sizeof t) || inst_of(root, E16I_PLUGINS_TAG, "new", pnew, sizeof pnew)
-        || inst_of(root, E16I_PLUGINS_TAG, "prev", pprev, sizeof pprev) || jp(inst, sizeof inst, root, ".install")) { MSG("A path is too long."); return -1; }
+        || inst_of(root, E16I_PLUGINS_TAG, "prev", pprev, sizeof pprev) || inst_of(root, E16I_PLUGINS_TAG, "swap", pswap, sizeof pswap)
+        || jp(inst, sizeof inst, root, ".install")) { MSG("A path is too long."); return -1; }
     had = exists(t);
     e16i_recover(root);
-    if (!had && (exists(t) || exists(pprev))) {           /* an update was cut short: what was inside may be there and nowhere else */
+    if (!had && (exists(t) || exists(pprev) || exists(pswap))) {           /* an update was cut short: what was inside may be there and nowhere else */
         MSG(exists(t) ? "The plug-ins that were inside are back in place: nothing was installed. Choose PLUG-INS again."
                       : "The plug-ins that were inside could not be put back yet: nothing was installed. Switch the unit off and on again.");
         return -1;

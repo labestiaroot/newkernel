@@ -33,6 +33,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <signal.h>
 #include <stdint.h>
@@ -778,7 +779,8 @@ static void draw_launch(const app_t *a)
 #include "power_gate.h"
 enum { IN_NONE, IN_UP, IN_DOWN, IN_GO, IN_BACK, IN_MODE, IN_PLAY, IN_TAP, IN_PAD, IN_POWER };
 static int g_tap_x, g_tap_y, g_pad;       /* IN_TAP: screen position; IN_PAD: pad index 0.. */
-static const char *g_keys; /* host tests: comma list (up, down, push, play, back, tap:X:Y, pad:N, usb:out, usb:in) */
+static const char *g_keys; /* host tests: comma list (up, down, push, play, back, power, tap:X:Y, pad:N, usb:out,
+                            * usb:in; busy:power = POWER while an installation or another long operation runs) */
 static int host_key(void)
 {
     char k[24];
@@ -886,6 +888,46 @@ static void input_flush(void)      /* after a long copy: what was pressed meanwh
     g_touch_run = 0; g_touch_armed = 0;              /* a finger still down is not a new tap */
 }
 #endif
+/* POWER while the menu works and does not look at the panel itself (a copy, a comparison, a removal: one sync alone can take seconds):
+ * a thread of its own reads the button. A press is kept in g_power_off and the menu switches off when the work is done. */
+static int g_panel_up;
+static volatile int g_power_off;            /* POWER above the list: every screen closes, the menu ends with it */
+static void busy_power(void) { g_power_off = 1; logf_("POWER: switching off when this is done"); }
+#ifdef E16_HOST
+static void busy_key(void)
+{
+    if (g_power_off || !g_keys || strncmp(g_keys, "busy:power", 10)) return;
+    g_keys += g_keys[10] == ',' ? 11 : 10;
+    busy_power();
+}
+static void busy_begin(void) {}
+static void busy_end(void) { busy_key(); }
+#else
+static volatile int g_busy;
+static pthread_t g_busy_thr;
+static void *busy_loop(void *arg)
+{
+    panel_state_t ps;
+    (void)arg;
+    while (g_busy) {
+        panel_take(&ps);
+        if (g_btn_power >= 0 && ps.ok >= 3 && pg_feed(&g_power, ps.buttons[g_btn_power], now_ms()) && !g_612) busy_power();
+        usleep(10000);
+    }
+    return NULL;
+}
+static void busy_begin(void)
+{
+    if (!g_panel_up || g_busy) return;
+    g_busy = 1;
+    if (pthread_create(&g_busy_thr, NULL, busy_loop, NULL)) { g_busy = 0; logf_("POWER is not read while this runs"); }
+}
+static void busy_end(void)                  /* what else was pressed meanwhile is dropped */
+{
+    if (g_busy) { g_busy = 0; pthread_join(g_busy_thr, NULL); }
+    if (g_panel_up) input_flush();
+}
+#endif
 
 static long now_ms(void);
 #if !defined(E16_HOST) && !defined(E16_612)
@@ -970,7 +1012,6 @@ static long now_ms(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv
 /* the 5 s notice before every power-on auto-start (6.12 apps since 2026-12-17, all apps since 2026-12-18, user):
  * 1 = start it, 0 = the menu, -3 = POWER.
  * Any other button, pad, knob turn or touch = the menu. Host build: any --keys entry = a press; no waiting. */
-static int g_panel_up;
 static const char *g_render_notice;          /* host tests: the notice's first frame to this file */
 static void render_out(const char *path);
 static int k612_notice(const app_t *a)
@@ -1108,7 +1149,7 @@ static void install_actions(const app_t *a, acts_t *x)
         } else {
             int c;
             draw_wait("CHECKING THE FILES ...");
-            c = e16i_compare(a->dir, t);
+            busy_begin(); c = e16i_compare(a->dir, t); busy_end();
             if (c == 0) {
                 snprintf(x->info[0], sizeof x->info[0], "THE SAME VERSION IS INSTALLED%s%s", a->version[0] ? ": " : "", a->version);
                 if (x->kernel_offer) x->act[x->n++] = A_UPDATE;    /* its Linux is missing (APP ONLY, or a power cut between the two): it can still come */
@@ -1173,7 +1214,6 @@ static void draw_rows(const char *title, const char *sub, const char *i1, const 
     }
     txt("TURN TO MOVE   -   PUSH OR TAP TO CHOOSE   -   BACK: THE LIST", 0, 466, SCREEN_W, 1, 13, C_DIM);
 }
-static int g_power_off;                     /* POWER on a screen above the list: every screen closes, the menu ends with it */
 static int rows_loop(const char *title, const char *sub, const char *i1, const char *i2, const char *const *labels, int n, int cur, int danger)
 {
 #ifndef E16_HOST
@@ -1181,6 +1221,7 @@ static int rows_loop(const char *title, const char *sub, const char *i1, const c
     const long t_open = now_ms();
     if (g_panel_up) input_flush();
 #endif
+    if (g_power_off) return -1;                          /* pressed while the menu worked: no more screens */
     for (;;) {
         int ev;
         draw_rows(title, sub, i1, i2, labels, n, cur, danger);
@@ -1242,13 +1283,14 @@ static void draw_progress(const char *title, int64_t done, int64_t total, const 
         snprintf(l, sizeof l, "%s   %.1f / %.1f MB", phase, (d < 0 ? 0 : d > half ? half : d) / 1048576.0, half / 1048576.0);
     }
     txt(l, 0, 410, SCREEN_W, 1, 14, C_DIM);
-    txt("DO NOT SWITCH OFF OR PULL THE STICK", 0, 440, SCREEN_W, 1, 14, C_DIM);
+    txt(g_power_off ? "SWITCHES OFF WHEN THIS IS DONE" : "DO NOT SWITCH OFF OR PULL THE STICK", 0, 440, SCREEN_W, 1, 14, C_DIM);
 }
 static void on_progress(void *ctx, int64_t done, int64_t total, const char *phase)
 {
     progctx_t *p = ctx;
     const long t = now_ms();
 #ifdef E16_HOST
+    busy_key();
     {   /* tests: one frame at about half way */
         static int shot;
         const char *f = getenv("E16_TEST_RENDER_PROGRESS");
@@ -1259,12 +1301,6 @@ static void on_progress(void *ctx, int64_t done, int64_t total, const char *phas
     p->last = t;
     draw_progress(p->title, done, total, phase);
     present();
-}
-static void after_long_op(void)
-{
-#ifndef E16_HOST
-    if (g_panel_up) input_flush();
-#endif
 }
 /* runs one action; returns 1 = start the app (RUN), 0 = back to the list */
 static int do_action(int k, const acts_t *x, int act)
@@ -1292,16 +1328,17 @@ static int do_action(int k, const acts_t *x, int act)
         pc.title = title;
         logf_("%s %s from %s%s", act == A_INSTALL ? "install" : "update", a->id, a->dir, with_kernel ? " + the kernel" : "");
         draw_progress(title, 0, 1, "COPYING"); present();
+        busy_begin();
         if (e16i_install(g_internal, a->id, a->dir, with_kernel ? ksrc : NULL, on_progress, &pc, msg, sizeof msg)) {
-            after_long_op();
+            busy_end();
             return show_result(act == A_INSTALL ? "NOT INSTALLED" : "NOT UPDATED", msg);
         }
         if (e16i_install_boot(g_internal, x->stick_root, a->id, msg, sizeof msg)) {
             char m2[250]; snprintf(m2, sizeof m2, "%s is on the internal storage, but not its start: %s", a->name, msg);
-            after_long_op();
+            busy_end();
             return show_result("NOT FINISHED", m2);
         }
-        after_long_op();
+        busy_end();
         if (!internal_session() && internal_start_ready() == 0) {
             snprintf(msg, sizeof msg, "%s %s is on the internal storage. This unit's start script does not look there yet, so it still starts from the stick (BOOT.md, Internal).", a->name, a->version);
             return show_result("INSTALLED, ONE STEP LEFT", msg);
@@ -1318,19 +1355,23 @@ static int do_action(int k, const acts_t *x, int act)
     if (act == A_REMOVE) {
         static const char *const q[2] = { "CANCEL", "REMOVE" };
         char i1[160];
+        int r;
         snprintf(i1, sizeof i1, "REMOVE %s FROM THE INTERNAL STORAGE?", a->name);
         if (rows_loop("REMOVE?", a->version, i1, "Its data folder is kept. Its backup (ROLLBACK) goes too.", q, 2, 0, 2) != 1) return 0;
         draw_wait("REMOVING ...");
-        if (e16i_remove(g_internal, a->id, msg, sizeof msg)) return show_result("NOT REMOVED", msg);
+        busy_begin(); r = e16i_remove(g_internal, a->id, msg, sizeof msg); busy_end();
+        if (r) return show_result("NOT REMOVED", msg);
         snprintf(msg, sizeof msg, "%s was removed from the internal storage. Its data is kept.", a->name);
         return show_result("REMOVED", msg);
     }
     if (act == A_ROLLBACK) {
         char pv[24] = "", pini[600];
+        int r;
         snprintf(pini, sizeof pini, "%s/.install/%s.prev/app.ini", g_internal, a->id);
         ini_read(pini, ini_version, pv);
         draw_wait("ROLLING BACK ...");
-        if (e16i_rollback(g_internal, a->id, msg, sizeof msg)) return show_result("NOT ROLLED BACK", msg);
+        busy_begin(); r = e16i_rollback(g_internal, a->id, msg, sizeof msg); busy_end();
+        if (r) return show_result("NOT ROLLED BACK", msg);
         snprintf(msg, sizeof msg, "%s is back to %s. ROLLBACK again returns to %s.", a->name, pv[0] ? pv : "the version before",
                  a->version[0] ? a->version : "the newer one");
         return show_result("ROLLED BACK", msg);
@@ -1345,7 +1386,7 @@ static void plugins_screen(const app_t *a)
     int act[3], n = 0, same = 1, r, known = 0;
     e16i_plugins_t c = { 0 };
     plugins_at(stick_root(), src, sizeof src); plugins_at(g_internal, in, sizeof in);
-    if (a->plugins == 3) { draw_wait("CHECKING THE FILES ..."); known = !e16i_plugins_compare(src, g_internal, &c); same = known && !c.fresh && !c.differ; }
+    if (a->plugins == 3) { draw_wait("CHECKING THE FILES ..."); busy_begin(); known = !e16i_plugins_compare(src, g_internal, &c); busy_end(); same = known && !c.fresh && !c.differ; }
     if (a->plugins == 1) act[n++] = A_INSTALL;
     if (a->plugins == 3 && !same) act[n++] = A_UPDATE;
     if (a->plugins & 2) act[n++] = A_REMOVE;
@@ -1366,7 +1407,8 @@ static void plugins_screen(const app_t *a)
         logf_("plug-ins: remove? %s", i1);
         if (rows_loop("REMOVE?", "ALL PLUG-INS ON THE INTERNAL STORAGE", i1, "The stick's and your presets are kept. Projects need their plug-ins to sound.", q, 2, 0, 2) != 1) return;
         draw_wait("REMOVING ...");
-        if (e16i_plugins_remove(g_internal, msg, sizeof msg)) show_result("NOT REMOVED", msg);
+        busy_begin(); r = e16i_plugins_remove(g_internal, msg, sizeof msg); busy_end();
+        if (r) show_result("NOT REMOVED", msg);
         else show_result("REMOVED", "The plug-ins were removed from the internal storage.");
     } else {
         progctx_t pc = { 0, act[r] == A_INSTALL ? "INSTALLING THE PLUG-INS" : "UPDATING THE PLUG-INS" };
@@ -1379,8 +1421,9 @@ static void plugins_screen(const app_t *a)
             if (rows_loop("UPDATE THE PLUG-INS?", "THE ONES THAT ARE ONLY INSIDE ARE KEPT", i1, c.names, q, 2, 0, 2) != 1) return;
         }
         draw_progress(pc.title, 0, 1, "COPYING"); present();
+        busy_begin();
         bad = e16i_plugins_install(g_internal, src, on_progress, &pc, msg, sizeof msg);
-        after_long_op();
+        busy_end();
         if (bad) show_result(act[r] == A_INSTALL ? "NOT INSTALLED" : "NOT UPDATED", msg);
         else show_result(act[r] == A_INSTALL ? "INSTALLED" : "UPDATED", "The stick's plug-ins are on the internal storage now. Programs started without the stick can use them.");
     }

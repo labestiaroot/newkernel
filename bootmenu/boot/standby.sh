@@ -10,22 +10,29 @@
 R=${SB_ROOT:-}; S=${SB_STAGE:-/tmp/bootmenu}; DO=${SB_DO:-}
 say() { echo "[standby $(date '+%H:%M:%S')] $*"; }
 mounted() { grep -q " $1 " $R/proc/mounts 2>/dev/null; }
-options() { grep " $1 " $R/proc/mounts | head -1 | cut -d' ' -f4; }
+top() { grep " $1 " $R/proc/mounts | tail -1; }      # the last line is what is seen at $1 (a stick with two FAT partitions: one over the other)
+options() { top $1 | cut -d' ' -f4; }
 CHANGED=""; GONE=""
-back() {   # undo, newest first, then give up
-  echo "$GONE" | while read -r d m t o; do [ -n "$m" ] && $DO mount -t "$t" -o "$o" "$d" "$m" && say "$m mounted again"; done
+away() {   # unmounts what is seen at $1; noted, for back()
+  l=$(top $1); $DO umount "$1" 2>/dev/null || return 1
+  GONE="$(echo "$l" | cut -d' ' -f1-4)
+$GONE"
+}
+back() {   # undo, newest first, then give up. Writable first: what comes back after that goes over it
   for m in $CHANGED; do $DO mount -o remount,rw "$m" && say "$m writable again"; done
+  echo "$GONE" | while read -r d m t o; do [ -n "$m" ] && $DO mount -t "$t" -o "$o" "$d" "$m" && say "$m mounted again"; done
   echo "NOT SWITCHED OFF: $1" > $S/standby.msg
   say "not switched off: $1"
   exit 1
 }
 cd /
 rm -f $S/standby.msg
-if mounted /mnt/iso; then     # the boot image (a loop device over autoexec.bin, opened writable) would hold its drive
-  dev=$(grep " /mnt/iso " $R/proc/mounts | head -1 | cut -d' ' -f1)
+for i in 1 2 3 4; do          # the boot image (a loop device over autoexec.bin, opened writable) would hold its drive
+  mounted /mnt/iso || break
+  dev=$(top /mnt/iso | cut -d' ' -f1)
   $DO umount /mnt/iso 2>/dev/null || $DO umount -l /mnt/iso 2>/dev/null
   case "$dev" in /dev/loop*) $DO losetup -d "$dev" 2>/dev/null;; esac
-fi
+done
 holders() {   # pids with an open file, their folder or their program on $1; never init, us or the runner
   for d in $R/proc/[0-9]*; do
     p=${d##*/}
@@ -44,13 +51,12 @@ done
 [ -n "$KILLED" ] && sleep 1
 sync; sync
 for m in $DRIVES; do
-  l=$(grep " $m " $R/proc/mounts | head -1)
+  name="THE USB STICK"; [ $m = /mnt/emmc ] && name="THE INTERNAL DRIVE"
+  for i in 1 2 3 4; do [ "$(grep -c " $m " $R/proc/mounts)" -gt 1 ] && away $m; done     # the ones below are written too
+  [ "$(grep -c " $m " $R/proc/mounts)" -gt 1 ] && back "$name IS STILL IN USE"
   case ",$(options $m)," in *,ro,*) continue;; esac
   if $DO mount -o remount,ro "$m" 2>/dev/null; then CHANGED="$m $CHANGED"
-  elif $DO umount "$m" 2>/dev/null; then
-    GONE="$(echo "$l" | cut -d' ' -f1) $m $(echo "$l" | cut -d' ' -f3) $(echo "$l" | cut -d' ' -f4)
-$GONE"
-  else back "$([ $m = /mnt/emmc ] && echo THE INTERNAL DRIVE || echo THE USB STICK) IS STILL IN USE"; fi
+  elif ! away $m; then back "$name IS STILL IN USE"; fi
   mounted "$m" && case ",$(options $m)," in *,rw,*) back "$m IS STILL WRITABLE";; esac
 done
 sync

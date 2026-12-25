@@ -68,23 +68,32 @@ undo_mounts() {
   done < $S/mounts.undo
   rm -f $S/mounts.undo
 }
-bind_data() {   # $1 = data folder name in the app's session folder, or none
+bind_data() {   # $1 = data folder name in the app's session folder, or none. No other place instead: RAM would lose what the player saves
   [ "$1" = none ] && { DATA_DIR=$S; return 0; }
   DATA_DIR="$AF/$1"
-  mkdir -p "$DATA_DIR" 2>/dev/null || { DATA_DIR=$S/data/$E16_ID; mkdir -p "$DATA_DIR"; say "WARNING: data in RAM only ($DATA_DIR)"; }
-  if mount --bind "$DATA_DIR" /root/data; then echo /root/data >> $S/mounts
-  elif mount -t tmpfs -o size=16m tmpfs /root/data; then echo /root/data >> $S/mounts; say "WARNING: /root/data is a 16 MB RAM disk"
-  else say "cannot redirect /root/data: not starting $E16_ID"; return 1; fi
+  if mkdir -p "$DATA_DIR" && mount --bind "$DATA_DIR" /root/data; then echo /root/data >> $S/mounts; return 0; fi
+  w="THE STICK"; [ "$AF" = /mnt/emmc/sp16boot ] && w="THE INTERNAL STORAGE"
+  MSG="$E16_NAME NOT STARTED: $w IS FULL OR WRITE-PROTECTED"
+  say "cannot make or bind $DATA_DIR: not starting $E16_ID"; return 1
 }
 
 # ---- the USB stick watcher (only when the session folder is its own mount) ----
 mount_dev() { awk -v f="$1" '$2 == f { print $1 }' /proc/mounts | head -1; }   # the device mounted at $1
-stick_out() {   # is the stick $1 (device), mounted at $2, gone?
-  [ ! -e "$1" ] || ! awk -v f="$2" '$2 == f { found = 1 } END { exit !found }' /proc/mounts
+stick_in() { [ -e "$1" ] && awk -v f="$2" '$2 == f { found = 1 } END { exit !found }' /proc/mounts; }
+stick_out() {   # is the stick $1 (device), mounted at $2, gone? Only missing in the list: a second look a second later
+  stick_in "$1" "$2" && return 1
+  [ -e "$1" ] || return 0
+  sleep 1; ! stick_in "$1" "$2"
 }
-end_child() {   # $1 = a program whose stick is gone: 3 s to end by itself; stock: SIGKILL only
-  if [ "$(cat /proc/$1/comm 2>/dev/null)" = EP085_Main_R ]; then kill -9 $1 2>/dev/null
-  else kill $1 2>/dev/null; i=0; while kill -0 $1 2>/dev/null && [ $i -lt 3 ]; do sleep 1; i=$((i+1)); done; kill -9 $1 2>/dev/null; fi
+alive() { for p; do kill -0 $p 2>/dev/null && return 0; done; return 1; }
+end_child() {   # $1 = a program whose stick is gone: 3 s to end by itself; stock: SIGKILL only. A .sh leaves what it started: that too
+  all=$1
+  [ "$(cat /proc/$1/comm 2>/dev/null)" = sh ] && all="$1 $(grep -l "^PPid:[[:space:]]*$1\$" /proc/[0-9]*/status 2>/dev/null | cut -d/ -f3)"
+  for p in $all; do
+    if [ "$(cat /proc/$p/comm 2>/dev/null)" = EP085_Main_R ]; then kill -9 $p 2>/dev/null; else kill $p 2>/dev/null; fi
+  done
+  i=0; while alive $all && [ $i -lt 3 ]; do sleep 1; i=$((i+1)); done
+  kill -9 $all 2>/dev/null
 }
 watch_stick() {
   dev=$(mount_dev "$F")
@@ -243,6 +252,12 @@ power_off() {
   w=$(cat $S/watcher.pid 2>/dev/null)                 # it holds the log, and would take a closed stick for a pulled one
   [ -n "$w" ] && kill -9 "$w" 2>/dev/null; rm -f $S/watcher.pid
   cd /                                                # we may have started inside the boot image on /mnt/iso
+  # the menu worked: a good start. The eMMC hook writes its counter back to 0 only about half a minute after power-on, and at 3 it is
+  # off for good. Not in a stick session: a raised counter there can be an installation that really does not start
+  b=$F/bootfail
+  if [ "$F" = /mnt/emmc/sp16boot ] && [ -s $b ] && [ "$(cat $b)" != 0 ]; then
+    if echo 0 > $b.e16tmp && mv -f $b.e16tmp $b; then say "boot counter back to 0"; else rm -f $b.e16tmp; say "the boot counter could not be written"; fi
+  fi
   sync
   sh $S/standby.sh
   MSG=$(cat $S/standby.msg 2>/dev/null); [ -n "$MSG" ] || MSG="NOT SWITCHED OFF: SEE bootmenu.log"

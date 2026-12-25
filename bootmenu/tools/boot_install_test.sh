@@ -132,6 +132,20 @@ check "next menu start: the unfinished .new deleted, the old one stays" '[ ! -e 
 check "power loss in the swap: apps/ember gone, the old one in .prev" '[ ! -e $I/apps/ember ] && same $W/ember-1.1.2 $I/.install/ember.prev'
 r=$("$B" recover --internal "$I" 2>/dev/null)
 check "recovery: the old version put back, .new and the marker gone" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.new ] && [ ! -e $I/.install/ember.swap ]'
+# the installed version cannot be put back at the first try: nothing is dropped, a later start does it
+left() { rm -rf "$I/apps/ember" "$I/.install"/ember.*; cp -R "$W/ember-1.1.2" "$I/.install/ember.$1"; echo "$2" > "$I/.install/ember.swap"; }
+left prev old
+if [ "$(id -u)" != 0 ]; then
+  chmod 555 "$I/apps"; "$B" recover --internal "$I" > /dev/null 2>&1; "$B" recover --internal "$I" > /dev/null 2>&1; chmod 755 "$I/apps"
+  check "recovery that fails twice: the backup and the marker stay" 'same $W/ember-1.1.2 $I/.install/ember.prev && [ -f $I/.install/ember.swap ]'
+fi
+"$B" recover --internal "$I" > /dev/null 2>&1
+check "the next one puts it back" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.swap ]'
+left prev none; "$B" recover --internal "$I" > /dev/null 2>&1
+check "a backup without its app and with a marker is no cut REMOVE: put back" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.swap ]'
+left new old; "$B" recover --internal "$I" > /dev/null 2>&1
+check "only the new version is left of a swap: put in place, not deleted" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.swap ]'
+rm -rf "$I/apps/ember" "$I/.install"/ember.*; cp -R "$W/ember-1.1.2" "$I/apps/ember"
 # 12. power loss in a rollback
 "$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null
 cp -R "$I/apps/ember" "$W/ember-1.1.3"
@@ -272,6 +286,7 @@ echo "the menu" > "$U/autoexec.bin"; elf "$I/apps/new/new"; echo name=NEW > "$I/
 def() { printf 'default=%s\n' "$1" > "$I/bootmenu.conf"; "$B" install-boot --internal "$I" --from "$U" "$2" > /dev/null 2>&1; cat "$I/bootmenu.conf"; }
 check "another app installed: the stick's program stays the default" '[ "$(def only@usb new)" = default=only@usb ]'
 check "that program itself installed: its internal copy is the default" '[ "$(def both@usb both)" = default=both ]'
+check "default=none stays: the player wants the menu" '[ "$(def none new)" = default=none ]'
 check "a default that is on no storage gives way" '[ "$(def gone@usb new)" = default=new ] && [ "$(def gone new)" = default=new ]'
 rm -rf "$I/bootmenu.conf" "$I/autoexec.bin" "$I/bootmenu.version" "$I/apps/new"
 # POWER: every screen above the list, the wait for the stick and the countdown; 7 = the runner switches the unit off
@@ -286,6 +301,9 @@ echo both@stick > "$I/bootmenu.last"; printf 'default=default\n' > "$I/bootmenu.
 check "default=default is no app: the menu" 'cold --keys "play"; grep -q "no default app: the menu" $W/m.err && [ "$(chosen)" = both ]'; rm -f "$I/bootmenu.conf"
 check "POWER on an action screen" 'off emmc --keys "down,down,down,push,power,push,push"'
 check "POWER on a question: nothing is removed" 'off emmc --keys "push,down,push,down,power,push,push" && [ -f "$I/apps/both/app.ini" ]'
+check "POWER while it copies: finished, then off instead of the result" 'off emmc --keys "down,down,down,push,down,push,busy:power,push" && grep -q "result: INSTALLED" $W/m.err && same "$U/apps/only" "$I/apps/only"'
+"$B" remove --internal "$I" only > /dev/null 2>&1 || true; rm -f "$I/bootmenu.conf"; printf '%064d' 0 > "$U/apps/only/only.sha256"
+check "POWER while it copies, and the copy fails: off too" 'off emmc --keys "down,down,down,push,down,push,busy:power,push" && grep -q "result: NOT INSTALLED" $W/m.err && [ ! -e "$I/apps/only" ]'; rm -f "$U/apps/only/only.sha256"
 check "POWER on a result" 'off emmc --keys "down,down,down,push,down,push,power,push" && grep -q "result: " $W/m.err'; "$B" remove --internal "$I" only 2>/dev/null; rm -f "$I/bootmenu.conf" "$I/autoexec.bin" "$I/bootmenu.version"
 U=$U0; I=$I0
 
@@ -329,6 +347,8 @@ emmc --keys "down,down,push,push,down,push" || true
 check "UPDATE: the stick's are in, the one that is only inside is kept, no backup left" 'grep -q "result: UPDATED" $W/m.err && cmp -s $U/Plugins/Kerf.clap $I/Plugins/Kerf.clap && [ -f $I/Plugins/New.clap ] && [ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ "$(ls $I/Plugins | grep -ci "^kerf.clap$")" = 1 ] && [ -z "$(ls "$I/.install")" ]'
 emmc --keys "down,down,push,push,push" || true
 check "REMOVE asks first, says that one is only inside, CANCEL keeps them" '[ -f $I/Plugins/New.clap ] && grep -q "plug-ins: remove? NOT ON THE STICK: 1   -   THERE IN ANOTHER VERSION: 0" $W/m.err'
+cp -R "$I/Plugins" "$W/s3/kept"
+check "POWER while the plug-ins are compared, and while they are removed" 'off emmc --keys "down,down,push,busy:power,push" && off emmc --keys "down,down,push,push,down,push,busy:power,push" && grep -q "result: REMOVED" $W/m.err && [ ! -e $I/Plugins ]'; cp -R "$W/s3/kept" "$I/Plugins"
 check "POWER on PLUG-INS, and on its question" 'off emmc --keys "down,down,push,power,push" && off emmc --keys "down,down,push,push,down,power,push" && [ -f $I/Plugins/New.clap ]'
 # a .sha256 belongs to the copy it came with
 head -c 5000 /dev/urandom > "$U/Plugins/Sum.clap"; echo "$(sha "$U/Plugins/Sum.clap")  Sum.clap" > "$U/Plugins/Sum.clap.sha256"

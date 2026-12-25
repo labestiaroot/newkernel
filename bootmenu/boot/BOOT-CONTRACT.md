@@ -162,7 +162,8 @@ An app that already keeps its data elsewhere says so, e.g. EMBER16: `data=sp16ap
 
 The menu MUST:
 1. stop stock's application, only ever with SIGKILL;
-2. bind the app's data folder to `/root/data` while the app runs, and undo that exactly once afterwards;
+2. bind the app's data folder to `/root/data` while the app runs, and undo that exactly once afterwards. If that folder
+   cannot be made or bound, the app is not started: never a folder in RAM in its place;
 3. run `exe` with `args` and the environment below;
 4. when the app exits, show the menu again;
 5. after 3 crashes right after start in a row, start the stock software instead.
