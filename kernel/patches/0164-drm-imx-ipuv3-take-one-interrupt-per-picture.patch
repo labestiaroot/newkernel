@@ -1,0 +1,165 @@
+From: sp16 <sp16@localhost>
+Subject: drm/imx/ipuv3: take one interrupt per picture
+
+The end-of-frame interrupt stayed on for five seconds after the last
+flip: up to 300 interrupts that nobody waited for, on the SP-16 each with a
+switch to a thread and back. A program that draws 20 pictures a second took
+60 interrupts a second.
+
+Switch it off as soon as nobody waits, and at once instead of with the next
+interrupt. A picture then takes one interrupt, and a still screen none.
+
+The frame counter stands still while the interrupt is off, and DRM can
+count the frames in between only if the driver tells the time of the last
+one. The panel's clock and the processor's come from the same crystal, so
+work it out from the last interrupt and the length of a frame. The counter
+then includes the frames of every rest, where it used to lose all but those
+of the first five seconds.
+
+Take the time in the interrupt itself. The driver left that to DRM, which
+took it in the interrupt's thread, with threadirqs. A busy processor can
+delay the thread by milliseconds. Start DRM's counter with a new mode, so
+that this holds for the first frame too.
+
+A frame that ends between the set-up of a flip and the switch-on, usually
+a few microseconds, is not seen: that flip is reported with the next frame.
+The driver of the stock kernel does the same.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+@@ -11,6 +11,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/errno.h>
+ #include <linux/export.h>
++#include <linux/irq.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
+ 
+@@ -35,6 +36,7 @@ struct ipu_crtc {
+ 	/* plane[0] is the full plane, plane[1] is the partial plane */
+ 	struct ipu_plane	*plane[2];
+ 
++	atomic64_t		frame_time;	/* ns, of the last interrupt; below 0: none yet */
+ 	struct ipu_dc		*dc;
+ 	struct ipu_di		*di;
+ 	int			irq;
+@@ -86,6 +88,10 @@ static void ipu_crtc_atomic_disable(struct drm_crtc *c
+ 	struct ipu_crtc *ipu_crtc = to_ipu_crtc(crtc);
+ 	struct ipu_soc *ipu = dev_get_drvdata(ipu_crtc->dev->parent);
+ 
++	/* Count the frames so far, also if nobody waits any more */
++	if (!drm_crtc_vblank_get(crtc))
++		drm_crtc_vblank_put(crtc);
++
+ 	ipu_dc_disable_channel(ipu_crtc->dc);
+ 	ipu_di_disable(ipu_crtc->di);
+ 	/*
+@@ -161,6 +167,34 @@ static void ipu_disable_vblank(struct drm_crtc *crtc)
+ 	disable_irq_nosync(ipu_crtc->irq);
+ }
+ 
++/*
++ * The interrupt is off while nobody waits, but frames go on at a steady pace.
++ * Tell when the last one ended, so that the core can count them all.
++ */
++static bool ipu_get_vblank_timestamp(struct drm_crtc *crtc, int *max_error,
++				     ktime_t *vblank_time, bool in_vblank_irq)
++{
++	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
++	s64 time = atomic64_read(&to_ipu_crtc(crtc)->frame_time);
++	int frame = vblank->framedur_ns;
++
++	if (!frame)
++		return false;
++
++	if (time < 0) {
++		*vblank_time = -time;
++		return true;
++	}
++
++	if (!in_vblank_irq)
++		time += div_s64(ktime_get() - time, frame) * frame;
++
++	/* A late thread must not step back: that would throw the core's counter far off */
++	*vblank_time = max(time, vblank->time);
++
++	return true;
++}
++
+ static const struct drm_crtc_funcs ipu_crtc_funcs = {
+ 	.set_config = drm_atomic_helper_set_config,
+ 	.page_flip = drm_atomic_helper_page_flip,
+@@ -169,8 +203,19 @@ static const struct drm_crtc_funcs ipu_crtc_funcs = {
+ 	.atomic_destroy_state = imx_drm_crtc_destroy_state,
+ 	.enable_vblank = ipu_enable_vblank,
+ 	.disable_vblank = ipu_disable_vblank,
++	.get_vblank_timestamp = ipu_get_vblank_timestamp,
+ };
+ 
++/* In the interrupt itself, so that the time doesn't include the thread's delay */
++static irqreturn_t ipu_irq_time(int irq, void *dev_id)
++{
++	struct ipu_crtc *ipu_crtc = dev_id;
++
++	atomic64_set(&ipu_crtc->frame_time, ktime_get());
++
++	return IRQ_WAKE_THREAD;
++}
++
+ static irqreturn_t ipu_irq_handler(int irq, void *dev_id)
+ {
+ 	struct ipu_crtc *ipu_crtc = dev_id;
+@@ -241,13 +286,21 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
+ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
+ 				  struct drm_atomic_state *state)
+ {
++	/* Switch the interrupt off as soon as nobody waits for a frame */
++	static const struct drm_vblank_crtc_config config = { .offdelay_ms = -1 };
++
+ 	/*
+ 	 * Only after the CRTC was off: every call adds one to the frame
+-	 * counter and clears its time stamp. It can't wait for atomic_enable,
++	 * counter and resets its time stamp. It can't wait for atomic_enable,
+ 	 * because atomic_flush needs the vblank interrupt before that.
+ 	 */
+-	if (drm_atomic_crtc_needs_modeset(crtc->state))
+-		drm_crtc_vblank_on(crtc);
++	if (drm_atomic_crtc_needs_modeset(crtc->state)) {
++		int frame = drm_crtc_vblank_crtc(crtc)->framedur_ns;
++
++		/* Half a frame back, so that the first one counts whenever it ends */
++		atomic64_set(&to_ipu_crtc(crtc)->frame_time, frame / 2 - ktime_get());
++		drm_crtc_vblank_on_config(crtc, &config);
++	}
+ }
+ 
+ static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
+@@ -257,9 +310,10 @@ static void ipu_crtc_atomic_flush(struct drm_crtc *crt
+ 	if (crtc->state->event) {
+ 		struct ipu_crtc *ipu_crtc = to_ipu_crtc(crtc);
+ 
+-		WARN_ON(drm_crtc_vblank_get(crtc));
++		/* A frame that ends as soon as the interrupt is on counts */
+ 		ipu_crtc->event = crtc->state->event;
+ 		crtc->state->event = NULL;
++		WARN_ON(drm_crtc_vblank_get(crtc));
+ 	}
+ 	spin_unlock_irq(&crtc->dev->event_lock);
+ }
+@@ -416,8 +470,12 @@ static int ipu_drm_bind(struct device *dev, struct dev
+ 	}
+ 
+ 	ipu_crtc->irq = ipu_plane_irq(ipu_crtc->plane[0]);
+-	ret = devm_request_irq(ipu_crtc->dev, ipu_crtc->irq, ipu_irq_handler,
+-			       IRQF_NO_AUTOEN, "imx_drm", ipu_crtc);
++	/* Off means off at once, not after one more */
++	irq_set_status_flags(ipu_crtc->irq, IRQ_DISABLE_UNLAZY);
++	ret = devm_request_threaded_irq(ipu_crtc->dev, ipu_crtc->irq,
++					ipu_irq_time, ipu_irq_handler,
++					IRQF_NO_AUTOEN | IRQF_ONESHOT,
++					"imx_drm", ipu_crtc);
+ 	if (ret < 0) {
+ 		dev_err(ipu_crtc->dev, "irq request failed with %d.\n", ret);
+ 		return ret;
