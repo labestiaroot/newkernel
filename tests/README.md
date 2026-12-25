@@ -37,12 +37,12 @@ In GitHub Actions (see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
 - [`test_loader_handoff.py`](test_loader_handoff.py) (74) — The shutdown in the RAM loader that both units share, built for the SP-16 and for the DJS-1000 and run against stand-ins for the stock kernel: the order of the steps, every refusal, what it gives back and the step its log line names, the hold on the flash and the controllers that are stopped. Both builds make the same register writes, and both modules refuse another release. Linux or WSL.
 - [`test_djs_layout.py`](test_djs_layout.py) (17) — The DJS-1000 memory, shutdown and bundle checks run on synthetic captures.
 - [`test_djs_qemu.py`](test_djs_qemu.py) (7) — The DJS QEMU launcher with a simulated console.
-- [`test_djs_peripherals.py`](test_djs_peripherals.py) (69) — The DJS-1000 screen and touch strip as compiled, with the diagnostic tree and the wiring the SP-16 tree shares. Skipped unless the kernel headers (`SP16_WORK_DIR`) and `dtc` are available.
+- [`test_djs_peripherals.py`](test_djs_peripherals.py) (70) — The DJS-1000 screen and touch strip as compiled, with the diagnostic tree and the wiring the SP-16 tree shares. Skipped unless the kernel headers (`SP16_WORK_DIR`) and `dtc` are available.
 - [`test_board_image.py`](test_board_image.py) (23) — The board images: what `tools/check-board-image.py` accepts and refuses, and the launcher refusing the other unit's image, on built and compiled device trees.
 - [`test_hw_check.py`](test_hw_check.py) (48) — The guided hardware check app: `run.sh` under `sh` and BusyBox ash on a fake `/sys` and `/proc` and with only the commands the image has, the refusals of `hw-check`, when its guided flow (compiled with fake sound calls) lets sound out and drives the OUTPUT 2 mute, how it reads the pad words, its `app.ini` and the panel frames of `initramfs/djs_panel.h`. Linux or WSL.
 - The remaining `test_*.py` files hold audio route, board, kernel config, thermal and timer checks (43).
 
-**Total:** 593 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
+**Total:** 594 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
 
 ## Sandbox Isolation & Clean-Room Rules
 

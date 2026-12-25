@@ -57,6 +57,7 @@
 | `kernel/patches/0004-asoc-fsl-ssi-fixed-baudclk.patch` | `pioneer,fixed-baudclk` for `fsl_ssi`: divide the 45.1584 MHz SSI clock with PM only, never re-rate it (stock SSI1 PM=1, SSI2 PM=7) | `coreDirs` (Production) |
 | `kernel/patches/0005-asoc-fsl-add-toraiz-sp16-machine-driver.patch` | `imx-sp16` machine driver (`CONFIG_SND_SOC_IMX_SP16`): cards `ak4458audio` and `ak4452audio`, SSI3 as clock consumer of SSI2 | `coreDirs` (Production) |
 | `kernel/patches/0058-asoc-imx-sp16-add-djs1000-card.patch` | `imx-sp16` card for the DJS-1000 (`pioneer,djs1000-io-audio`): `ak4452audio` with the master output on PCM 1 | `coreDirs` (Production) |
+| `kernel/patches/0162-asoc-ak4452-swap-left-and-right-on-request.patch` | `pioneer,swap-outputs` for the AK4452: left and right trade places inside the DAC, for the DJS-1000 board that crosses them | `coreDirs` (Production) |
 | `kernel/patches/0012-usb-gadget-udc-add-epson-s1r72v27.patch` | Epson S1R72V27 USB-B device controller (`CONFIG_USB_S1R72V27=y`), adopted from PR #20 with F40 hardening (bounded IRQ budget, locked err_quiet); `&weim` enabled after the EIM HIL checks | `coreDirs` (Production) |
 | `kernel/patches/0050-usb-gadget-u_audio-larger-pcm-buffer.patch` | u_audio PCM buffer 256 KiB / 16 KiB periods (many-channel UAC2 streams) | `coreDirs` (Production) |
 | `kernel/patches/0051-usb-gadget-f_uac2-more-than-27-playback-channels.patch` | f_uac2 configfs `p_nchannels`: playback streams of more than 27 channels (`bmChannelConfig` 0) | `coreDirs` (Production) |
