@@ -37,7 +37,7 @@ WAIT=${E16K_WAIT:-60}
 FAKE=${E16K_FAKE:-0}
 S=/tmp/bootmenu
 RD=$SHM/ember16-k612
-DRY=0; F=""; ID=""; DIR=""; IMG=""; EXTRA=""; SLOG=""; SPL=""; SPLHOLD=0; FBH=""
+DRY=0; F=""; ID=""; DIR=""; IMG=""; EXTRA=""; SLOG=""; SPL=""; SPLHOLD=0; FBH=""; UBI=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1;;
@@ -128,6 +128,19 @@ case "$k" in 3.0.101*) ;; *) fail "running kernel is $k, not the stock 3.0.101";
 [ -x "$INSMOD" ] || fail "no $INSMOD"
 [ -x "$IFCONFIG" ] || fail "no $IFCONFIG"
 command -v readlink >/dev/null 2>&1 || fail "no readlink (cannot find what keeps the storage busy)"
+# The loader holds the internal flash before the jump and refuses unless it is told how many UBI devices stock has
+# attached (newkernel PR #128). Count the devices, not their volumes (ubi7, not ubi7_0). An older loader has no such
+# parameter, and the stock kernel refuses a module with an unknown one: pass it only to a loader that has it.
+if grep -q 'parm=ubi_devices:' "$KO" 2>/dev/null; then
+  n=0
+  for d in $R/sys/class/ubi/ubi[0-9]*; do
+    case "${d##*/}" in *_*) continue;; esac
+    [ -d "$d" ] && n=$((n+1))
+  done
+  [ $n -gt 0 ] || fail "no UBI device in /sys/class/ubi (the loader needs their number)"
+  UBI=ubi_devices=$n
+  say "loader: told that $n UBI devices are attached"
+fi
 
 # ---- 2. the kernel command line ----
 mac=$(tr 'A-F' 'a-f' < $R/sys/class/net/eth0/address 2>/dev/null)
@@ -253,7 +266,7 @@ if [ "$SPLHOLD" = 1 ]; then
 fi
 if [ $DRY = 1 ]; then
   echo "insmod line (dry run, not run):"
-  echo "  $INSMOD $RD/$(basename "$KO") image_path=$RD/$(basename "$IMAGE") atags_addr=0 \"cmdline=\\\"$CMD\\\"\" wdt_timeout_sec=60${FBH:+ $FBH}"
+  echo "  $INSMOD $RD/$(basename "$KO") image_path=$RD/$(basename "$IMAGE") atags_addr=0 \"cmdline=\\\"$CMD\\\"\" wdt_timeout_sec=60${UBI:+ $UBI}${FBH:+ $FBH}"
   say "DRY RUN OK"
   exit 0
 fi
@@ -351,5 +364,5 @@ sync
 # ---- 6. network down, jump ----
 ETH_DOWN=1
 act $IFCONFIG eth0 down 2>/dev/null
-act $INSMOD $KM image_path=$KI atags_addr=0 "cmdline=\"$CMD\"" wdt_timeout_sec=60 $FBH
+act $INSMOD $KM image_path=$KI atags_addr=0 "cmdline=\"$CMD\"" wdt_timeout_sec=60 $UBI $FBH
 fail "insmod returned $? (the jump did not happen)"
