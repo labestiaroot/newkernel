@@ -10,6 +10,7 @@
 #include "imx6q-pioneer-audio.dtsi"
 #include "imx6q-pioneer-midi.dtsi"
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/input/input.h>
 
@@ -581,6 +582,23 @@
 
 &reg_soc {
 	vin-supply = <&sw1c_reg>;
+};
+
+/*
+ * Cortex-A9 global timer (PERIPHBASE + 0x200, PPI 11), on the same clock as
+ * the local timers. The counter is read in the CPU private region, not over
+ * the peripheral bus like the GPT. Counter only: the local timers keep the
+ * clock events. CONFIG_SOC_IMX6Q_ARM_GLOBAL_TIMER (kernel/patches/0094).
+ */
+&soc {
+	timer@a00200 {
+		compatible = "arm,cortex-a9-global-timer";
+		reg = <0x00a00200 0x20>;
+		interrupts = <GIC_PPI 11
+			      (GIC_CPU_MASK_SIMPLE(4) | IRQ_TYPE_EDGE_RISING)>;
+		interrupt-parent = <&intc>;
+		clocks = <&clks IMX6QDL_CLK_TWD>;
+	};
 };
 
 &reg_vdd1p1 {

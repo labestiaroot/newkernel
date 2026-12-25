@@ -1,0 +1,39 @@
+Subject: ARM: imx: offer the Cortex-A9 global timer as i.MX6Q time source
+
+Every ktime_get() and sched_clock() on this board reads the GPT, a
+3 MHz counter behind the peripheral bus. The scheduler, hrtimers,
+idle entry and exit, interrupts and PCM timestamps all pay for it.
+The Cortex-A9 MPCore has a 64-bit counter in the private region next
+to the local timers, and the driver for it is already upstream.
+
+Let a machine select it. The counter runs from the same clock as the
+local timers, so it is only a time source while that clock never
+stops or changes: leave it unavailable with the i.MX6Q cpufreq driver
+or cpuidle, whose WAIT mode gates the clock. The local timers keep
+the clock events. Without a device tree node nothing changes.
+
+---
+--- a/arch/arm/mach-imx/Kconfig
++++ b/arch/arm/mach-imx/Kconfig
+@@ -143,6 +143,21 @@
+ 	help
+ 	  This enables support for Freescale i.MX6 Quad processor.
+ 
++config SOC_IMX6Q_ARM_GLOBAL_TIMER
++	bool "Use the Cortex-A9 global timer as i.MX6 Quad time source"
++	depends on SOC_IMX6Q && !CPU_IDLE && !ARM_IMX6Q_CPUFREQ
++	select ARM_GLOBAL_TIMER
++	help
++	  Read time from the counter in the Cortex-A9 private region instead
++	  of the GPT on the peripheral bus. It needs an
++	  "arm,cortex-a9-global-timer" node in the device tree. The GPT stays
++	  registered and can be selected at run time through
++	  /sys/devices/system/clocksource/clocksource0/current_clocksource.
++
++	  The counter stops or changes rate with the ARM peripheral clock, so
++	  this is not available together with cpuidle or the i.MX6 cpufreq
++	  driver.
++
+ config SOC_IMX6SL
+ 	bool "i.MX6 SoloLite support"
+ 	select ARM_ERRATA_754322

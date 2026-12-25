@@ -1,0 +1,76 @@
+Subject: clocksource/drivers/arm_global_timer: read one word on the i.MX6Q
+
+The 64-bit counter has no atomic read. The driver reads the high word, the
+low word and the high word again, for every ktime_get() and sched_clock().
+
+The i.MX6Q option only allows this timer at a fixed clock, at most 500 MHz.
+The low word then wraps after 8.6 seconds or more. sched_clock and the
+timekeeping core extend a 32-bit counter in software, as they already do for
+the GPT. Use the low word there. The comparator code keeps the 64-bit read,
+and other machines are unchanged.
+
+---
+--- a/drivers/clocksource/arm_global_timer.c	2026-12-22 17:12:26
++++ b/drivers/clocksource/arm_global_timer.c	2026-12-22 17:12:26
+@@ -88,6 +88,25 @@
+ }
+ 
+ /*
++ * The time source is read in every context switch, interrupt and timer
++ * update. With the i.MX6Q's fixed clock (at most 500 MHz) the low word alone
++ * wraps after 8.6 s or more. The timekeeping core already handles that, as it
++ * does for the 32-bit GPT, so one register read is enough.
++ */
++#ifdef CONFIG_SOC_IMX6Q_ARM_GLOBAL_TIMER
++#define GT_TIME_BITS	32
++#else
++#define GT_TIME_BITS	64
++#endif
++
++static __always_inline u64 gt_time_read(void)
++{
++	if (GT_TIME_BITS == 32)
++		return readl_relaxed(gt_base + GT_COUNTER0);
++	return _gt_counter_read();
++}
++
++/*
+  * To ensure that updates to comparator value register do not set the
+  * Interrupt Status Register proceed as follows:
+  * 1. Clear the Comp Enable bit in the Timer Control Register.
+@@ -202,7 +221,7 @@
+ 
+ static u64 gt_clocksource_read(struct clocksource *cs)
+ {
+-	return gt_counter_read();
++	return gt_time_read();
+ }
+ 
+ static void gt_resume(struct clocksource *cs)
+@@ -219,7 +238,7 @@
+ 	.name	= "arm_global_timer",
+ 	.rating	= 300,
+ 	.read	= gt_clocksource_read,
+-	.mask	= CLOCKSOURCE_MASK(64),
++	.mask	= CLOCKSOURCE_MASK(GT_TIME_BITS),
+ 	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
+ 	.resume = gt_resume,
+ };
+@@ -227,7 +246,7 @@
+ #ifdef CONFIG_CLKSRC_ARM_GLOBAL_TIMER_SCHED_CLOCK
+ static u64 notrace gt_sched_clock_read(void)
+ {
+-	return _gt_counter_read();
++	return gt_time_read();
+ }
+ #endif
+ 
+@@ -275,7 +294,7 @@
+ 	       GT_CONTROL_TIMER_ENABLE, gt_base + GT_CONTROL);
+ 
+ #ifdef CONFIG_CLKSRC_ARM_GLOBAL_TIMER_SCHED_CLOCK
+-	sched_clock_register(gt_sched_clock_read, 64, gt_target_rate);
++	sched_clock_register(gt_sched_clock_read, GT_TIME_BITS, gt_target_rate);
+ #endif
+ 	return clocksource_register_hz(&gt_clocksource, gt_target_rate);
+ }

@@ -1,0 +1,95 @@
+Subject: clocksource/drivers/arm_global_timer: let the board keep its other timer
+
+The board also has the GPT. Once sched_clock and the delay loop have taken
+the global timer, they never go back to it. clocksource= moves ktime_get()
+only, and if the counter does not run, the first udelay() never returns.
+
+Check that the counter runs before anything uses it, and leave the GPT in
+place if it does not. arm_global_timer=off keeps the GPT for everything, so
+both time sources can be compared with one image.
+
+---
+--- a/drivers/clocksource/arm_global_timer.c	2026-12-23 03:47:22
++++ b/drivers/clocksource/arm_global_timer.c	2026-12-23 04:01:22
+@@ -54,7 +54,14 @@
+ static unsigned long gt_target_rate;
+ static int gt_ppi;
+ static struct clock_event_device __percpu *gt_evt;
++static bool gt_wanted __initdata = true;
+ 
++static int __init gt_param(char *arg)
++{
++	return arg ? kstrtobool(arg, &gt_wanted) : -EINVAL;
++}
++early_param("arm_global_timer", gt_param);
++
+ /*
+  * To get the value from the Global Timer Counter register proceed as follows:
+  * 1. Read the upper 32-bit timer counter register
+@@ -283,8 +290,15 @@
+ 	register_current_timer_delay(&gt_delay_timer);
+ }
+ 
+-static int __init gt_clocksource_init(void)
++/*
++ * sched_clock and udelay() cannot leave this counter once they use it, and
++ * udelay() would never return if it stood still. Find out first.
++ */
++static int __init gt_start_counter(void)
+ {
++	unsigned int tries = 1000;
++	u32 start;
++
+ 	writel(0, gt_base + GT_CONTROL);
+ 	writel(0, gt_base + GT_COUNTER0);
+ 	writel(0, gt_base + GT_COUNTER1);
+@@ -293,6 +307,19 @@
+ 			  CONFIG_ARM_GT_INITIAL_PRESCALER_VAL - 1) |
+ 	       GT_CONTROL_TIMER_ENABLE, gt_base + GT_CONTROL);
+ 
++	start = readl_relaxed(gt_base + GT_COUNTER0);
++	while (readl_relaxed(gt_base + GT_COUNTER0) == start) {
++		if (!--tries) {
++			writel(0, gt_base + GT_CONTROL);
++			return -ENODEV;
++		}
++	}
++
++	return 0;
++}
++
++static int __init gt_clocksource_init(void)
++{
+ #ifdef CONFIG_CLKSRC_ARM_GLOBAL_TIMER_SCHED_CLOCK
+ 	sched_clock_register(gt_sched_clock_read, GT_TIME_BITS, gt_target_rate);
+ #endif
+@@ -364,6 +391,11 @@
+ 	static unsigned long gt_clk_rate;
+ 	int err;
+ 
++	if (!gt_wanted) {
++		pr_info("global-timer: switched off on the command line\n");
++		return 0;
++	}
++
+ 	/*
+ 	 * In A9 r2p0 the comparators for each processor with the global timer
+ 	 * fire when the timer value is greater than or equal to. In previous
+@@ -400,6 +432,17 @@
+ 
+ 	gt_clk_rate = clk_get_rate(gt_clk);
+ 	gt_target_rate = gt_clk_rate / CONFIG_ARM_GT_INITIAL_PRESCALER_VAL;
++
++	/*
++	 * Before the notifier: taking that back flushes work, which enables
++	 * interrupts, and it is too early for them.
++	 */
++	err = gt_start_counter();
++	if (err) {
++		pr_warn("global-timer: the counter does not run\n");
++		goto out_clk;
++	}
++
+ 	gt_clk_rate_change_nb.notifier_call =
+ 		gt_clk_rate_change_cb;
+ 	err = clk_notifier_register(gt_clk, &gt_clk_rate_change_nb);
