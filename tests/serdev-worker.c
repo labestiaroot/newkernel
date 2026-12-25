@@ -290,6 +290,7 @@ static void unbind(int i)
 			wrong++;
 	}
 	ports[i].bound = false;
+	tty_buffer_cancel_work(&ports[i].tty);	/* as tty_port_destroy() does */
 }
 
 int main(void)

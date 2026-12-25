@@ -266,16 +266,31 @@ passes the bytes on to its sequencer.
  {
  	int num_bytes;
  	struct snd_serial_generic *drvdata = container_of(work, struct snd_serial_generic,
-@@ -221,7 +222,7 @@
+@@ -180,7 +181,7 @@
+ 	if (!drvdata->filemode) {
+ 		serdev_device_close(drvdata->serdev);
+ 		/* Until now, the port could still ask for more data */
+-		cancel_work_sync(&drvdata->tx_work);
++		kthread_cancel_work_sync(&drvdata->tx_work);
+ 	}
+ 	return 0;
+ }
+@@ -224,12 +225,12 @@
  	clear_bit(SERIAL_MODE_OUTPUT_TRIGGERED, &drvdata->filemode);
  
  	/* When a program is killed, ALSA closes without a drain */
 -	cancel_work_sync(&drvdata->tx_work);
 +	kthread_cancel_work_sync(&drvdata->tx_work);
  
- 	if (!drvdata->filemode)
+ 	if (!drvdata->filemode) {
  		serdev_device_close(drvdata->serdev);
-@@ -249,7 +250,7 @@
+ 		/* Until now, the port could still ask for more data */
+-		cancel_work_sync(&drvdata->tx_work);
++		kthread_cancel_work_sync(&drvdata->tx_work);
+ 	}
+ 
+ 	return 0;
+@@ -255,7 +256,7 @@
  
  	/* Wait until the UART has sent all bytes. A flush would discard them. */
  	serdev_device_wait_until_sent(drvdata->serdev, 10 * HZ);
@@ -284,7 +299,7 @@ passes the bytes on to its sequencer.
  }
  
  static const struct snd_rawmidi_ops snd_serial_generic_output = {
-@@ -357,7 +358,7 @@
+@@ -363,7 +364,7 @@
  
  	snd_serial_generic_parse_dt(serdev, drvdata);
  
