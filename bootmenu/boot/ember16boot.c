@@ -968,8 +968,8 @@ static int panel_standby(void)
 static long now_ms(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000L + tv.tv_usec / 1000; }
 
 /* the 5 s notice before every power-on auto-start (6.12 apps since 2026-12-17, all apps since 2026-12-18, user):
- * 1 = start it, 0 = the menu.
- * Any button, pad, knob turn or touch = the menu. Host build: any --keys entry = a press; no waiting. */
+ * 1 = start it, 0 = the menu, -3 = POWER.
+ * Any other button, pad, knob turn or touch = the menu. Host build: any --keys entry = a press; no waiting. */
 static int g_panel_up;
 static const char *g_render_notice;          /* host tests: the notice's first frame to this file */
 static void render_out(const char *path);
@@ -990,7 +990,7 @@ static int k612_notice(const app_t *a)
         present();
 #ifdef E16_HOST
         if (s == 5 && g_render_notice) render_out(g_render_notice);
-        if (g_keys && *g_keys) { host_key(); return 0; }
+        if (g_keys && *g_keys) return host_key() == IN_POWER ? -3 : 0;
 #else
         {
             const long t0 = now_ms();
@@ -999,9 +999,11 @@ static int k612_notice(const app_t *a)
                 if (!g_panel_up) { usleep(20000); continue; }
                 panel_take(&ps);
                 t = now_ms();
+                /* POWER: its own rule (power_gate.h), which knows a press from the bit's resting level after a second */
+                if (g_btn_power >= 0 && ps.ok >= 3 && pg_feed(&g_power, ps.buttons[g_btn_power], t)) { logf_("notice: POWER after %ld ms", t - g.t0); return -3; }
                 /* the grace time (notice_gate.h): stale knob turns and pad hits are drained, not taken */
                 for (i = 0; i < PANEL_BUTTONS; i++)
-                    if (ng_button(&g, t, ps.buttons[i], &base[i])) { logf_("notice: button %d (%s) pressed after %ld ms: the menu", i, panel_button_name(i), t - g.t0); return 0; }
+                    if (! (i == g_btn_power && g_power.idle >= 0) && ng_button(&g, t, ps.buttons[i], &base[i])) { logf_("notice: button %d (%s) pressed after %ld ms: the menu", i, panel_button_name(i), t - g.t0); return 0; }
                 if (!ng_in_grace(&g, t)) {
                     for (i = 0; i < 7; i++) if (ps.enc_delta[i]) { logf_("notice: knob %d turned (%d) after %ld ms: the menu", i, ps.enc_delta[i], t - g.t0); return 0; }
                     for (i = 0; i < ps.n_pad_events && i < 32; i++)
@@ -1171,6 +1173,7 @@ static void draw_rows(const char *title, const char *sub, const char *i1, const 
     }
     txt("TURN TO MOVE   -   PUSH OR TAP TO CHOOSE   -   BACK: THE LIST", 0, 466, SCREEN_W, 1, 13, C_DIM);
 }
+static int g_power_off;                     /* POWER on a screen above the list: every screen closes, the menu ends with it */
 static int rows_loop(const char *title, const char *sub, const char *i1, const char *i2, const char *const *labels, int n, int cur, int danger)
 {
 #ifndef E16_HOST
@@ -1188,8 +1191,9 @@ static int rows_loop(const char *title, const char *sub, const char *i1, const c
 #else
         ev = panel_input(NULL);
         if (ev == IN_NONE) { usleep(15000); continue; }
-        if (now_ms() - t_open < 400) continue;          /* the first 400 ms: nothing is taken */
+        if (now_ms() - t_open < 400 && ev != IN_POWER) continue;   /* the first 400 ms: nothing but POWER is taken */
 #endif
+        if (ev == IN_POWER && !g_612) { g_power_off = 1; return -1; }
         if (ev == IN_PAD && danger) continue;            /* a confirm: no pads (one hit must not pass it) */
         if (ev == IN_UP && cur > 0) cur--;
         else if (ev == IN_DOWN && cur < n - 1) cur++;
@@ -1533,6 +1537,7 @@ static int menu_loop(const char *render)
             if (ev == IN_PLAY && runnable(&g_apps[cur])) return cur;    /* PLAY: start at once */
             if (g_612) return cur;                          /* [menu612] no install actions on 6.12: PUSH = start */
             if (app_screen(cur)) return cur;
+            if (g_power_off) return -3;
             if (g_host_end) return -1;
             if ((cur = relist(cur)) < 0) return -1;         /* back from an action: an app may have come or gone */
         }
@@ -1839,7 +1844,9 @@ int main(int argc, char **argv)
                 k = resolve(g_last);
             }
             if (k >= 0 && strcmp(g_apps[k].kernel, "6.12")) {      /* same 5 s notice for a stock-kernel app */
-                if (!k612_notice(&g_apps[k])) { logf_("%s: notice interrupted: the menu", g_apps[k].id); k = -2; }
+                const int nt = k612_notice(&g_apps[k]);
+                if (nt == -3) return menu_power(render);
+                if (!nt) { logf_("%s: notice interrupted: the menu", g_apps[k].id); k = -2; }
                 else logf_("%s: notice over", g_apps[k].id);
             }
             if (k >= 0 && g_apps[k].official) {                 /* after the notice: the official app draws below */
@@ -1849,12 +1856,13 @@ int main(int argc, char **argv)
             }
             if (k >= 0 && !strcmp(g_apps[k].kernel, "6.12")) {      /* restarts the unit: counter + notice */
                 const char *folder = app_folder(&g_apps[k]);
-                const int n = k612_read(folder);
+                const int n = k612_read(folder), nt = n >= K612_MAX ? 0 : k612_notice(&g_apps[k]);
+                if (nt == -3) return menu_power(render);
                 if (n >= K612_MAX) {
                     logf_("%s: %d auto-starts without a good-start confirmation: the menu", g_apps[k].id, n);
                     snprintf(g_message, sizeof g_message, "%s DID NOT CONFIRM A GOOD START %d TIMES - PICK IT AGAIN TO RETRY", g_apps[k].name, n);
                     k = -2;
-                } else if (!k612_notice(&g_apps[k])) {
+                } else if (!nt) {
                     logf_("%s: notice interrupted: the menu", g_apps[k].id);
                     k = -2;
                 } else {

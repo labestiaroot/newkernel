@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 - Start menu: with the menu on the internal storage, the programs on the stick can be started too, with the stick as their session folder (`bootmenu/boot/BOOT.md`). The list follows a stick that is put in or pulled. `bootmenu/tools/runner_test.sh` tests the session runner.
 - Start menu: PLUG-INS installs, updates and removes the shared `Plugins/` folder on the internal storage.
+- Start menu: POWER switches the unit off on every screen of the menu, also during the 5-second countdown. `bootmenu.version` is 6.
 - DJS-1000 exit codes, supported firmware and the checks that need a unit (`docs/01-bringup/DJS1000-DIAGNOSTIC.md`).
 - A second DJS-1000 device tree enables the screen, the touch strip, audio, Ethernet, USB and DIN MIDI.
 - `launch-kernel.sh --app ID` starts an app on Linux 6.12 on either unit. The DJS-1000 starts apps the way the SP-16 does, with the second device tree. DJS launch stays disabled.

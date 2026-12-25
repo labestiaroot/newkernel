@@ -270,8 +270,9 @@ check "another app installed: the stick's program stays the default" '[ "$(def o
 check "that program itself installed: its internal copy is the default" '[ "$(def both@usb both)" = default=both ]'
 check "a default that is on no storage gives way" '[ "$(def gone@usb new)" = default=new ] && [ "$(def gone new)" = default=new ]'
 rm -rf "$I/bootmenu.conf" "$I/autoexec.bin" "$I/bootmenu.version" "$I/apps/new"
-# POWER in the wait for the stick; 7 = the runner switches the unit off
+# POWER: every screen above the list, the wait for the stick and the countdown; 7 = the runner switches the unit off
 off() { r=0; "$@" || r=$?; [ $r = 7 ] && [ ! -f "$W/m.sh" ]; }
+echo both@stick > "$I/bootmenu.last"; check "POWER in the countdown" 'off cold --keys "power,push" && ! grep -q "the menu" $W/m.err'
 echo both@stick > "$I/bootmenu.last"; cold --keys "up,down,play" || true
 check "any other button in the countdown: the menu" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ]'
 echo only@usb > "$I/bootmenu.last"; mv "$U" "$U.away"
@@ -279,6 +280,9 @@ check "POWER in the wait for the stick" 'E16_TEST_USB_WAIT_MS=9000 off cold --ke
 check "any other button there: the menu, at once" 'E16_TEST_USB_WAIT_MS=9000 cold --keys "up,play"; ! grep -q "no USB stick in" $W/m.err && [ "$(chosen)" = both ]'; mv "$U.away" "$U"
 echo both@stick > "$I/bootmenu.last"; printf 'default=default\n' > "$I/bootmenu.conf"
 check "default=default is no app: the menu" 'cold --keys "play"; grep -q "no default app: the menu" $W/m.err && [ "$(chosen)" = both ]'; rm -f "$I/bootmenu.conf"
+check "POWER on an action screen" 'off emmc --keys "down,down,down,push,power,push,push"'
+check "POWER on a question: nothing is removed" 'off emmc --keys "push,down,push,down,power,push,push" && [ -f "$I/apps/both/app.ini" ]'
+check "POWER on a result" 'off emmc --keys "down,down,down,push,down,push,power,push" && grep -q "result: " $W/m.err'; "$B" remove --internal "$I" only 2>/dev/null; rm -f "$I/bootmenu.conf" "$I/autoexec.bin" "$I/bootmenu.version"
 U=$U0; I=$I0
 
 # 19. the shared plug-ins: one row, install / update / remove, what is only inside is kept
@@ -319,6 +323,7 @@ emmc --keys "down,down,push,push" || true
 check "UPDATE: the stick's are in, the one that is only inside is kept, no backup left" 'grep -q "result: UPDATED" $W/m.err && cmp -s $U/Plugins/Kerf.clap $I/Plugins/Kerf.clap && [ -f $I/Plugins/New.clap ] && [ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ "$(ls $I/Plugins | grep -ci "^kerf.clap$")" = 1 ] && [ -z "$(ls "$I/.install")" ]'
 emmc --keys "down,down,push,push,push" || true
 check "REMOVE asks first, CANCEL keeps them" '[ -f $I/Plugins/New.clap ]'
+check "POWER on PLUG-INS, and on its question" 'off emmc --keys "down,down,push,power,push" && off emmc --keys "down,down,push,push,down,power,push" && [ -f $I/Plugins/New.clap ]'
 # a .sha256 belongs to the copy it came with
 head -c 5000 /dev/urandom > "$U/Plugins/Sum.clap"; echo "$(sha "$U/Plugins/Sum.clap")  Sum.clap" > "$U/Plugins/Sum.clap.sha256"
 ins() { "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null; }

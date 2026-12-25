@@ -22,7 +22,7 @@ app folder is set up.
    - **otherwise:** starts the default app right away.
 5. To start an app, the runner stops stock's application (always with SIGKILL), points `/root/data` at the app's
    data folder and runs the app. When the app quits, the menu comes back. BACK pressed twice in the menu starts
-   the stock software.
+   the stock software. POWER on any of the menu's screens, also during the countdown, switches the unit off.
 
 **The way back is always a power cycle:** the unit boots stock and the menu again. On top of that, 3 crashes right
 after start in a row make the runner start the stock software instead of the app.
