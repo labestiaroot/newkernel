@@ -155,7 +155,6 @@ def build_synthetic_ko(
     *,
     vermagic: str = EXPECTED_VERMAGIC_EXACT,
     sampler_board: str | None = None,
-    djs_handoff: str | None = None,
     versions: list[tuple[str, int]] | None = None,
     this_module_size: int = THIS_MODULE_SIZE,
     init_offset: int = INIT_MODULE_OFFSET,
@@ -184,9 +183,6 @@ def build_synthetic_ko(
 
     if sampler_board is not None:
         modinfo_data += f"sampler_board={sampler_board}\x00".encode("ascii")
-
-    if djs_handoff is not None:
-        modinfo_data += f"djs_handoff={djs_handoff}\x00".encode("ascii")
 
     versions_buf = bytearray()
     for sym_name, crc in versions:
