@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check how a trusted Linux 6.12.120 rawmidi.c with patch 0162 takes MIDI data from a program.
+"""Check how a trusted Linux 6.12.120 rawmidi.c with patch 0166 takes MIDI data from a program.
 
 Usage: python3 tests/rawmidi-write.py [--arm] PATH/TO/rawmidi.c
 The host plays a driver that sends whatever the buffer holds, in the middle of each copy.

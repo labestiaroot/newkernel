@@ -146,4 +146,4 @@
 0159-spi-imx-access-the-fifos-without-barriers.patch
 0160-spi-go-back-to-four-chip-selects-per-device.patch
 0161-net-fec-copy-packets-into-uncached-send-buffers.patch
-0162-alsa-rawmidi-copy-the-data-before-the-driver-can-see-it.patch
+0166-alsa-rawmidi-copy-the-data-before-the-driver-can-see-it.patch
