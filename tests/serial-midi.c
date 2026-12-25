@@ -69,7 +69,7 @@ static const struct snd_rawmidi_ops *ops[2];
 static uint32_t seed = 1;
 static bool power;				/* the serial port is open */
 static void power_changed(void);
-static long nulls, lengths, old, gaps, lost;	/* faults */
+static long nulls, lengths, old, gaps, lost, stalls, leftover;	/* faults */
 static long received, sent, opens;
 
 static void other_side(void);
@@ -120,7 +120,12 @@ static int serdev_device_open(struct serdev_device *s)
 	power_changed();
 	return 0;
 }
-static void serdev_device_close(struct serdev_device *s) { power = false; power_changed(); }
+static void serdev_device_close(struct serdev_device *s)
+{
+	other_side();	/* the UART still asks for more */
+	power = false;
+	power_changed();
+}
 static unsigned int serdev_device_set_baudrate(struct serdev_device *s, unsigned int baud)
 {
 	other_side();
@@ -145,6 +150,8 @@ static int serdev_device_write_buf(struct serdev_device *s, const char *buf, siz
 	}
 	if (!power || uart > 1000)
 		return 0;
+	if (rnd() % 64 == 0)
+		return -EIO;
 	if (rnd() % 2)
 		count = rnd() % (count + 1);
 	uart += count;
@@ -261,7 +268,7 @@ static void power_changed(void)
 }
 
 static int depth;
-static bool in_program, in_port, drained;
+static bool in_program, in_port, draining, drained;
 
 /* The serial port hands over what it holds. What the driver refuses stays. */
 static void port_acts(void)
@@ -294,7 +301,7 @@ static void port_acts(void)
 		uart -= rnd() % (uart + 1);
 		snd_serial_generic_serdev_device_ops.write_wakeup(&device);
 	}
-	if (queued && !working) {
+	if (queued && !working && rnd() % 4) {	/* or a little later */
 		queued = false;
 		working = true;
 		snd_serial_generic_tx_work(&driver.tx_work);
@@ -321,14 +328,14 @@ static void program_acts(void)
 			arrived = expected = 0;
 		} else {
 			written = taken = 0;
-			drained = false;
+			draining = drained = false;
 		}
 		s->opened = true;
 		opens++;
-	} else if (side == SNDRV_RAWMIDI_STREAM_OUTPUT && !drained && rnd() % 16 == 0) {
+	} else if (side == SNDRV_RAWMIDI_STREAM_OUTPUT && !drained && rnd() % (draining ? 4096 : 16) == 0) {
 		ops[side]->trigger(s, 0);	/* the program was killed */
 		drained = true;
-	} else if (side == SNDRV_RAWMIDI_STREAM_OUTPUT && !drained && rnd() % 4) {
+	} else if (side == SNDRV_RAWMIDI_STREAM_OUTPUT && !drained && !draining && rnd() % 4) {
 		int n = 1 + rnd() % 600;
 
 		if (written + n <= (int)sizeof(output)) {
@@ -337,6 +344,7 @@ static void program_acts(void)
 			ops[side]->trigger(s, 1);
 		}
 	} else if (side == SNDRV_RAWMIDI_STREAM_OUTPUT && !drained) {
+		draining = true;	/* writes nothing more */
 		if (!working && taken == written) {	/* waits for the work */
 			ops[side]->drain(s);
 			lost += uart;	/* the port may close now */
@@ -346,6 +354,8 @@ static void program_acts(void)
 		s->opened = false;
 		other_side();
 		ops[side]->close(s);
+		if (!sides[0].opened && !sides[1].opened)	/* the driver may go now */
+			leftover += power || queued;
 		waiting |= !power;	/* until the serial port has emptied itself */
 	}
 	in_program = false;
@@ -375,14 +385,22 @@ int main(void)
 		return 1;
 	flags = midi.info_flags;
 	midi.info_flags = offsetof(struct snd_serial_generic, tx_buf);
-	for (int i = 0; i < 4000000; i++) {
+	for (int i = 0, still = 0, before = 0; i < 4000000; i++) {
 		depth = 1;
 		if (rnd() % 2 && !waiting)
 			program_acts();
 		else
 			port_acts();
+		/* Bytes wait, and nothing moves although the UART asks for more */
+		if (!sides[SNDRV_RAWMIDI_STREAM_OUTPUT].opened || drained || taken == written || taken != before)
+			still = 0;
+		else if (++still == 1000)
+			stalls++;
+		before = taken;
 	}
 	printf("Serial MIDI: %ld opens, %ld bytes received, %ld sent; faults: %ld NULL, %ld bad lengths, "
-	       "%ld old bytes, %ld wrong, %ld lost\n", opens, received, sent, nulls, lengths, old, gaps, lost);
-	return flags != 7 || nulls || lengths || old || gaps || lost || !opens || !received || !sent;
+	       "%ld old bytes, %ld wrong, %ld lost, %ld stalls, %ld left after the close\n",
+	       opens, received, sent, nulls, lengths, old, gaps, lost, stalls, leftover);
+	return flags != 7 || nulls || lengths || old || gaps || lost || stalls || leftover ||
+	       !opens || !received || !sent;
 }

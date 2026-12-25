@@ -13,7 +13,8 @@ nothing is open.
 
 When a program is killed while it writes, ALSA closes the output without a drain.
 The work that sends could then pass an error number on as a length, or go on
-after the next open. Check the number, and end the work on close.
+after the next open. Check the number, and end the work on close. The port can
+ask for more data until it is closed, so end the work once more after that.
 
 ---
 --- a/drivers/tty/serdev/serdev-ttyport.c
@@ -72,16 +73,22 @@ after the next open. Check the number, and end the work on close.
  	return 0;
  }
  
-@@ -171,8 +177,6 @@
+@@ -171,10 +177,11 @@
  	clear_bit(SERIAL_MODE_INPUT_OPEN, &drvdata->filemode);
  	clear_bit(SERIAL_MODE_INPUT_TRIGGERED, &drvdata->filemode);
  
 -	drvdata->midi_input = NULL;
 -
- 	if (!drvdata->filemode)
+-	if (!drvdata->filemode)
++	if (!drvdata->filemode) {
  		serdev_device_close(drvdata->serdev);
++		/* Until now, the port could still ask for more data */
++		cancel_work_sync(&drvdata->tx_work);
++	}
  	return 0;
-@@ -203,7 +207,6 @@
+ }
+ 
+@@ -203,7 +210,6 @@
  
  	set_bit(SERIAL_MODE_OUTPUT_OPEN, &drvdata->filemode);
  
@@ -89,22 +96,26 @@ after the next open. Check the number, and end the work on close.
  	return 0;
  };
  
-@@ -217,11 +220,12 @@
+@@ -217,11 +223,15 @@
  	clear_bit(SERIAL_MODE_OUTPUT_OPEN, &drvdata->filemode);
  	clear_bit(SERIAL_MODE_OUTPUT_TRIGGERED, &drvdata->filemode);
  
+-	if (!drvdata->filemode)
 +	/* When a program is killed, ALSA closes without a drain */
 +	cancel_work_sync(&drvdata->tx_work);
 +
- 	if (!drvdata->filemode)
++	if (!drvdata->filemode) {
  		serdev_device_close(drvdata->serdev);
++		/* Until now, the port could still ask for more data */
++		cancel_work_sync(&drvdata->tx_work);
++	}
  
 -	drvdata->midi_output = NULL;
 -
  	return 0;
  };
  
-@@ -312,6 +316,17 @@
+@@ -312,6 +322,17 @@
  	rrawmidi->info_flags = SNDRV_RAWMIDI_INFO_OUTPUT |
  			       SNDRV_RAWMIDI_INFO_INPUT |
  			       SNDRV_RAWMIDI_INFO_DUPLEX;
