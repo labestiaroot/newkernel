@@ -1,6 +1,7 @@
 #!/bin/sh
 # Hardware check for a unit running Linux 6.12, started as an app. It saves a
 # new numbered report folder in the app's data folder on the stick.
+# Arguments: the tests to run, from args= in app.ini. None or --all runs them all.
 set -u
 
 APP=${BOOTMENU_APP_DIR:?start this as an app}
@@ -11,6 +12,12 @@ n=1
 while [ -e "$HOME/report-$n" ]; do n=$((n + 1)); done
 OUT=$HOME/report-$n
 mkdir -p "$OUT" || exit 1
+
+chosen=" ${*:---all} "
+wanted() {
+    case "$chosen" in *" $1 "* | *" --all "*) return 0 ;; esac
+    return 1
+}
 
 # Hide MAC and IP addresses, also in the command line's 0x form.
 mask() {
@@ -106,7 +113,7 @@ usb_b() {
 sync
 dmesg | mask > "$OUT/dmesg-start.txt"
 sync
-section "stick write" stick_speed > "$OUT/usb.txt" 2>&1
+wanted stick && section "stick write" stick_speed > "$OUT/usb.txt" 2>&1
 sync
 
 # The DIN port is the raw MIDI card made by the serial driver.
@@ -117,13 +124,15 @@ for card in "$PROC"/asound/card[0-9]*; do
         break
     fi
 done
-"$APP/hw-check" "$BOOTMENU_UNIT" "$OUT/report.txt" "$midi"
+"$APP/hw-check" "$BOOTMENU_UNIT" "$OUT/report.txt" "$midi" "$@" 2> "$OUT/error.tmp"
 rc=$?
+cat "$OUT/error.tmp" >> "$OUT/report.txt"
+rm -f "$OUT/error.tmp"
 echo "hw-check ended with $rc" >> "$OUT/report.txt"
 sync
 # Init starts apps before the network is up, so this waits until the end.
-section "network" network > "$OUT/network.txt"
-section "usb-b" usb_b >> "$OUT/usb.txt" 2>&1
+wanted network && section "network" network > "$OUT/network.txt"
+wanted usb-b && section "usb-b" usb_b >> "$OUT/usb.txt" 2>&1
 dmesg | mask > "$OUT/dmesg-end.txt"
 section "interrupts" cat "$PROC/interrupts" > "$OUT/interrupts-end.txt"
 sync

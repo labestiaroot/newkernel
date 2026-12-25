@@ -1,0 +1,207 @@
+Subject: ARM: call the VFP code directly in a thread switch
+
+Every thread switch walks a list of listeners. In a kernel for the Cortex-A9
+the VFP code is the only one that looks at a switch. The walk costs two
+functions, their lines in the caches and an RCU section each time.
+
+Call the VFP code from __switch_to, unless something else that listens is
+built in. The other events (exec, exit, copy) still use the list.
+
+A static key keeps the call out until the VFP has been found.
+
+---
+--- a/arch/arm/include/asm/thread_notify.h
++++ b/arch/arm/include/asm/thread_notify.h
+@@ -11,6 +11,7 @@
+ 
+ #ifndef __ASSEMBLY__
+ 
++#include <linux/linkage.h>
+ #include <linux/notifier.h>
+ #include <asm/thread_info.h>
+ 
+@@ -32,6 +33,9 @@
+ 	atomic_notifier_call_chain(&thread_notify_head, rc, thread);
+ }
+ 
++/* From __switch_to, if THREAD_SWITCH_ONLY_VFP */
++asmlinkage void vfp_thread_switch(struct thread_info *next);
++
+ #endif
+ 
+ /*
+@@ -41,6 +45,19 @@
+ #define THREAD_NOTIFY_EXIT	1
+ #define THREAD_NOTIFY_SWITCH	2
+ #define THREAD_NOTIFY_COPY	3
++
++/*
++ * Nothing but the VFP code looks at a thread switch unless one of these is
++ * built in. __switch_to then calls it directly instead of through the chain.
++ * Anything new that wants THREAD_NOTIFY_SWITCH has to be named here.
++ */
++#if defined(CONFIG_VFP) && !defined(CONFIG_CPU_V7M) && \
++    !defined(CONFIG_ARM_THUMBEE) && !defined(CONFIG_PID_IN_CONTEXTIDR) && \
++    !defined(CONFIG_CPU_XSCALE) && !defined(CONFIG_CPU_XSC3) && \
++    !defined(CONFIG_CPU_MOHAWK) && !defined(CONFIG_CPU_PJ4) && \
++    !defined(CONFIG_CPU_PJ4B)
++#define THREAD_SWITCH_ONLY_VFP
++#endif
+ 
+ #endif
+ #endif
+--- a/arch/arm/kernel/entry-armv.S
++++ b/arch/arm/kernel/entry-armv.S
+@@ -541,9 +541,14 @@
+ #endif
+ 	mov	r5, r0
+ 	add	r4, r2, #TI_CPU_SAVE
++#ifdef THREAD_SWITCH_ONLY_VFP
++	mov	r0, r2
++	bl	vfp_thread_switch
++#else
+ 	ldr	r0, =thread_notify_head
+ 	mov	r1, #THREAD_NOTIFY_SWITCH
+ 	bl	atomic_notifier_call_chain
++#endif
+ #if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_SMP) && \
+     !defined(CONFIG_STACKPROTECTOR_PER_TASK)
+ 	str	r9, [r8]
+--- a/arch/arm/vfp/vfpmodule.c
++++ b/arch/arm/vfp/vfpmodule.c
+@@ -15,6 +15,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/smp.h>
+ #include <linux/init.h>
++#include <linux/jump_label.h>
+ #include <linux/uaccess.h>
+ #include <linux/user.h>
+ #include <linux/export.h>
+@@ -143,6 +144,65 @@
+ }
+ 
+ /*
++ * Runs in the middle of a thread switch, see THREAD_NOTIFY_SWITCH below.
++ */
++static __always_inline void vfp_switch(struct thread_info *thread)
++{
++	u32 fpexc;
++#ifdef CONFIG_SMP
++	unsigned int cpu;
++#endif
++
++	fpexc = fmrx(FPEXC);
++
++#ifdef CONFIG_SMP
++	cpu = thread->cpu;
++
++	/*
++	 * On SMP, if VFP is enabled, save the old state in
++	 * case the thread migrates to a different CPU. The
++	 * restoring is done lazily.
++	 */
++	if ((fpexc & FPEXC_EN) && vfp_current_hw_state[cpu])
++		vfp_save_state(vfp_current_hw_state[cpu], fpexc);
++#endif
++
++#ifdef CONFIG_SMP
++	/*
++	 * The next thread's registers may still be here, because only
++	 * threads that do not use them ran since it left this CPU. Then
++	 * give it access now. Otherwise its first VFP or NEON
++	 * instruction would trap just to do that. A pending exception
++	 * is left to that trap.
++	 */
++	if (vfp_state_in_hw(cpu, thread)) {
++		u32 next = thread->vfpstate.hard.fpexc;
++
++		if ((next & (FPEXC_EN | FPEXC_EX)) == FPEXC_EN) {
++			thread->vfpstate.hard.on_at_switch = 1;
++			fmxr(FPEXC, next);
++			return;
++		}
++	}
++#endif
++
++	/*
++	 * Disable VFP so we can lazily restore the next thread's state.
++	 */
++	fmxr(FPEXC, fpexc & ~FPEXC_EN);
++}
++
++#ifdef THREAD_SWITCH_ONLY_VFP
++static DEFINE_STATIC_KEY_FALSE(vfp_ready);
++
++asmlinkage void vfp_thread_switch(struct thread_info *next)
++{
++	if (static_branch_likely(&vfp_ready))
++		vfp_switch(next);
++}
++#endif
++
++/*
+  * When this function is called with the following 'cmd's, the following
+  * is true while this function is being run:
+  *  THREAD_NOFTIFY_SWTICH:
+@@ -164,50 +224,10 @@
+ static int vfp_notifier(struct notifier_block *self, unsigned long cmd, void *v)
+ {
+ 	struct thread_info *thread = v;
+-	u32 fpexc;
+-#ifdef CONFIG_SMP
+-	unsigned int cpu;
+-#endif
+ 
+ 	switch (cmd) {
+ 	case THREAD_NOTIFY_SWITCH:
+-		fpexc = fmrx(FPEXC);
+-
+-#ifdef CONFIG_SMP
+-		cpu = thread->cpu;
+-
+-		/*
+-		 * On SMP, if VFP is enabled, save the old state in
+-		 * case the thread migrates to a different CPU. The
+-		 * restoring is done lazily.
+-		 */
+-		if ((fpexc & FPEXC_EN) && vfp_current_hw_state[cpu])
+-			vfp_save_state(vfp_current_hw_state[cpu], fpexc);
+-#endif
+-
+-#ifdef CONFIG_SMP
+-		/*
+-		 * The next thread's registers may still be here, because only
+-		 * threads that do not use them ran since it left this CPU. Then
+-		 * give it access now. Otherwise its first VFP or NEON
+-		 * instruction would trap just to do that. A pending exception
+-		 * is left to that trap.
+-		 */
+-		if (vfp_state_in_hw(cpu, thread)) {
+-			u32 next = thread->vfpstate.hard.fpexc;
+-
+-			if ((next & (FPEXC_EN | FPEXC_EX)) == FPEXC_EN) {
+-				thread->vfpstate.hard.on_at_switch = 1;
+-				fmxr(FPEXC, next);
+-				break;
+-			}
+-		}
+-#endif
+-
+-		/*
+-		 * Disable VFP so we can lazily restore the next thread's state.
+-		 */
+-		fmxr(FPEXC, fpexc & ~FPEXC_EN);
++		vfp_switch(thread);
+ 		break;
+ 
+ 	case THREAD_NOTIFY_FLUSH:
+@@ -1038,6 +1058,9 @@
+ 
+ 	have_vfp = true;
+ 
++#ifdef THREAD_SWITCH_ONLY_VFP
++	static_branch_enable(&vfp_ready);
++#endif
+ 	register_undef_hook(&vfp_support_hook);
+ 	thread_register_notifier(&vfp_notifier_block);
+ 	vfp_pm_init();

@@ -569,6 +569,14 @@ class TestDjsAudio(AudioWiring):
         self.assertEqual(tree.named("dac@13").string("sound-name-prefix"), "Master")
         self.assertEqual(sorted(tree.named(I2C1).children), ["dac@12", "dac@13"])
 
+    def test_only_the_master_dac_swaps_left_and_right(self) -> None:
+        for name, tree, expected in (("peripherals", self.peripherals, ["dac@13"]),
+                                     ("diagnostic", self.diagnostic, []),
+                                     ("sp16", self.sp16, [])):
+            with self.subTest(tree=name):
+                self.assertEqual([p.rsplit("/", 1)[-1] for p, node in tree.nodes.items()
+                                  if "pioneer,swap-outputs" in node.props], expected)
+
     def test_clocks_run_at_half_the_sp16_rate(self) -> None:
         self.assert_clocking(self.peripherals, 22_579_200)
 

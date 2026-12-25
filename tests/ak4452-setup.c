@@ -15,6 +15,12 @@ typedef uint8_t u8;
 enum { AK4458, AK4497, AK4452 };
 enum { SND_SOC_DAIFMT_I2S, SND_SOC_DAIFMT_LEFT_J, SND_SOC_DAIFMT_RIGHT_J,
        SND_SOC_DAIFMT_DSP_B, SND_SOC_DAIFMT_PDM };
+#define SND_SOC_DAIFMT_FORMAT_MASK 0x000f
+#define SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK 0xf000
+#define SND_SOC_DAIFMT_CBP_CFP 0x1000
+#define SND_SOC_DAIFMT_CBC_CFP 0x2000
+#define SND_SOC_DAIFMT_CBP_CFC 0x3000
+#define SND_SOC_DAIFMT_CBC_CFC 0x4000
 enum { SNDRV_PCM_FORMAT_S16_LE, SNDRV_PCM_FORMAT_S20_3LE, SNDRV_PCM_FORMAT_S24_LE,
        SNDRV_PCM_FORMAT_S32_LE, SNDRV_PCM_FORMAT_DSD_U8, SNDRV_PCM_FORMAT_DSD_U16_LE,
        SNDRV_PCM_FORMAT_DSD_U16_BE, SNDRV_PCM_FORMAT_DSD_U32_LE, SNDRV_PCM_FORMAT_DSD_U32_BE };
@@ -22,7 +28,7 @@ struct ak4458_drvdata { int type; };
 struct ak4458_priv {
 	const struct ak4458_drvdata *drvdata;
 	int slots, slot_width, fmt, fs, dsd_path;
-	bool stock_setup;
+	bool stock_setup, swap_outputs;
 };
 struct snd_soc_component { struct ak4458_priv *priv; };
 struct snd_soc_dai_driver { struct { int channels_max; } playback; };
@@ -126,6 +132,42 @@ static int exercise(struct mode mode, u8 control1, u8 control5, u8 control7, int
 	return bus.writes;
 }
 
+/* The output swap is set with the format, before the reset cycle latches it. */
+static void exercise_swap(bool swap, u8 control3, int fail_at)
+{
+	const struct ak4458_drvdata data = { AK4452 };
+	struct ak4458_priv priv = { .drvdata = &data, .swap_outputs = swap };
+	struct snd_soc_component component = { &priv };
+	struct snd_soc_dai dai = { &component, NULL };
+	struct update want[4];
+	int n = 0;
+
+	want[n++] = (struct update){ 2, 0x80, 0 };
+	if (swap)
+		want[n++] = (struct update){ 2, 2, 2 };
+	want[n++] = (struct update){ 0, 1, 0 };
+	want[n++] = (struct update){ 0, 1, 1 };
+
+	memset(&bus, 0, sizeof(bus));
+	bus.regs[0] = 0x0d;
+	bus.regs[2] = control3;
+	bus.fail_at = fail_at;
+	int rc = ak4458_set_dai_fmt(&dai, SND_SOC_DAIFMT_CBC_CFC | SND_SOC_DAIFMT_I2S);
+	/* The DSD mode write's result is not checked. */
+	bool stop = fail_at > 1;
+
+	assert(rc == (stop ? (want[fail_at - 1].reg ? -ETIMEDOUT : -EIO) : 0));
+	assert(bus.count == (stop ? fail_at : n));
+	for (int i = 0; i < bus.count; i++) {
+		assert(bus.calls[i].reg == want[i].reg && bus.calls[i].mask == want[i].mask);
+		assert(bus.calls[i].bits == want[i].bits);
+	}
+	u8 moved = swap && fail_at != 2 ? 2 : 0;
+
+	/* DP was already clear in both starting values. */
+	assert(bus.regs[2] == (control3 | moved));
+}
+
 int main(void)
 {
 	const u8 cold_values[] = { 0x8d, 0x87, 0x02, 0x86, 0x87 };
@@ -157,5 +199,14 @@ int main(void)
 		for (int fault = 0; fault <= (others[i].stock ? 6 : 5); fault++)
 			exercise(others[i], 0x0d, 3, 0x0c, fault);
 	printf("AK4452 setup: %d cases including seven other modes\n", cases);
+
+	if (!BASELINE) {
+		for (int swap = 0; swap <= 1; swap++)
+			for (int fault = 0; fault <= 3 + swap; fault++) {
+				exercise_swap(swap, 0x00, fault);
+				exercise_swap(swap, 0x49, fault);
+			}
+		printf("AK4452 setup: output swap checked\n");
+	}
 	return 0;
 }
