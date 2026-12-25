@@ -1,0 +1,60 @@
+Subject: ARM: work around Cortex-A9 erratum 845369
+
+"Under very rare timing circumstances, transitioning into streaming mode might
+create data corruption" (ARM UAN 0007D, all revisions of the Cortex-A9 MPCore;
+NXP lists it for the i.MX 6Quad as ERR009604). The stock kernel sets the bits for
+errata 743622, 751472, 761320 and 794072 in the diagnostic register and this
+kernel keeps them, but neither has the one for 845369.
+
+Set bit 22 on each CPU before its caches are on, as ARM and NXP recommend. Print
+the register once, so that a log shows which workarounds are active.
+
+---
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -866,6 +866,21 @@
+ config ISA_DMA_API
+ 	bool
+ 
++config ARM_ERRATA_845369
++	bool "ARM errata: transition into streaming mode may corrupt data"
++	depends on CPU_V7 && SMP
++	help
++	  This option enables the workaround for the 845369 Cortex-A9 MPCore
++	  (all revisions) erratum. When a CPU writes several whole cache lines
++	  in a row it stops loading them into its cache first. A changed line
++	  that leaves the cache in that moment can be corrupted when another
++	  CPU accesses it, under very rare timing conditions. This workaround
++	  sets bit 22 of the diagnostic register, which keeps the CPU from
++	  changing into that mode. Large memset() and memcpy() calls may take
++	  longer.
++	  The register can only be written in the secure state. Say N for a
++	  kernel that also runs in the non-secure state.
++
+ config ARM_ERRATA_814220
+ 	bool "ARM errata: Cache maintenance by set/way operations can execute out of order"
+ 	depends on CPU_V7
+--- a/arch/arm/mach-imx/platsmp.c
++++ b/arch/arm/mach-imx/platsmp.c
+@@ -79,6 +79,7 @@
+ 	 * secondary cores when booting them.
+ 	 */
+ 	asm("mrc p15, 0, %0, c15, c0, 1" : "=r" (g_diag_reg) : : "cc");
++	pr_info("i.MX: diagnostic register %#x, copied from CPU 0 to the others\n", g_diag_reg);
+ 	sync_cache_w(&g_diag_reg);
+ }
+ 
+--- a/arch/arm/mm/proc-v7.S
++++ b/arch/arm/mm/proc-v7.S
+@@ -377,6 +377,11 @@
+ 	mcrlt	p15, 0, r0, c15, c0, 1		@ write diagnostic register
+ 1:
+ #endif
++#ifdef CONFIG_ARM_ERRATA_845369
++	mrc	p15, 0, r0, c15, c0, 1		@ read diagnostic register
++	orr	r0, r0, #1 << 22		@ set bit #22
++	mcr	p15, 0, r0, c15, c0, 1		@ write diagnostic register
++#endif
+ 	b	__errata_finish
+ 
+ __ca15_errata:

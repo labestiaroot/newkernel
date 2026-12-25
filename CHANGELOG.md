@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Sound programs can read the state and position of a stream from a page that they share with the kernel, as on a PC. `alsa-lib` used a system call each time. Programs with 32-bit time, such as those with the stock system's `alsa-lib` 1.0.25, get a page in their own layout (patch `0154`). `tests/qemu-pcm-status-page.py` compares the pages with the kernel's own answers.
 - The kernel is laid out for the Cortex-A9's cache lines of 32 bytes instead of 64. Small allocations take less memory, and copying a page prefetches every line. The kernel reports a CPU with longer lines when it starts (patch `0147`).
 - A thread that finds its NEON registers still in the CPU no longer traps into the kernel to use them. An audio thread with a CPU to itself did that after every sleep (patch `0148`). `tests/qemu-vfp-switch.py` checks that threads keep their registers.
+- The kernel works around Cortex-A9 erratum 845369, a rare data corruption while several CPUs write (patch `0145`).
 - An app that hands memory back with `madvise(MADV_FREE)` no longer holds up audio while the kernel marks the pages (patch `0139`).
 - Unmapping a shared file with many changed pages works 64 pages at a time. Audio can run in between (patch `0140`).
 - PID 1 and the tools of the start image are one program with several names, instead of seven that each carried their own C library. The start image takes 2.9 MB less memory, and the kernel image is 1.6 MB smaller.
