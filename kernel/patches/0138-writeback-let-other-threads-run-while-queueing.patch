@@ -1,0 +1,193 @@
+Subject: writeback: let other threads run while inodes are queued
+
+Before it writes files back, the kernel moves all inodes that are due from one list
+to another, with a spinlock held. No other thread runs on this CPU meanwhile. In
+QEMU, 4,000 changed files took 126,000 instructions. It holds the lock too while a
+sync of one filesystem skips the inodes of another one on the same disk: 860,000
+instructions for 8,000 files.
+
+Give up the lock when another thread waits for this CPU, or for the lock. Until it has
+the lock it spins, and nothing else runs on its CPU either. The inodes moved so far
+are on their new list by then, and marked. They are only sorted by filesystem while
+nobody waits.
+
+During such a pause, another thread can finish writing an inode, find it dirty again
+and give it a new time. A sync must not miss it, because it can still hold data from
+before the sync. So when a sync pauses the first time it queues inodes, it queues
+what is left in one go, whatever its time. That is little: only what changed since
+the sync began. It must not do that again later, or it might never end while a
+program keeps writing.
+
+The same can happen without a pause, while a sync first writes what an interrupted
+flush had left in the queue. So the time limit is taken when a work queues inodes for
+the first time, not when it begins.
+
+---
+--- a/fs/fs-writeback.c
++++ b/fs/fs-writeback.c
+@@ -1485,15 +1485,25 @@ static bool inode_dirtied_after(struct inode *inode, u
+ 	ret = ret && time_before_eq(inode->dirtied_when, jiffies);
+ #endif
+ 	return ret;
++}
++
++/* A thread waits for this CPU, or spins on another one until it gets the lock. */
++static bool wb_list_needbreak(struct bdi_writeback *wb)
++{
++	return need_resched() || spin_needbreak(&wb->list_lock);
+ }
+ 
+ /*
+  * Move expired (dirtied before dirtied_before) dirty inodes from
+  * @delaying_queue to @dispatch_queue.
++ *
++ * wb->list_lock keeps other threads off this CPU. With @paused, give it up when
++ * someone waits, and set *@paused then.
+  */
+-static int move_expired_inodes(struct list_head *delaying_queue,
++static int move_expired_inodes(struct bdi_writeback *wb,
++			       struct list_head *delaying_queue,
+ 			       struct list_head *dispatch_queue,
+-			       unsigned long dirtied_before)
++			       unsigned long dirtied_before, bool *paused)
+ {
+ 	LIST_HEAD(tmp);
+ 	struct list_head *pos, *node;
+@@ -1501,11 +1511,18 @@ static int move_expired_inodes(struct list_head *delay
+ 	struct inode *inode;
+ 	int do_sb_sort = 0;
+ 	int moved = 0;
++	bool pause;
+ 
++again:
++	pause = false;
+ 	while (!list_empty(delaying_queue)) {
+ 		inode = wb_inode(delaying_queue->prev);
+ 		if (inode_dirtied_after(inode, dirtied_before))
++			break;
++		if (paused && !list_empty(&tmp) && wb_list_needbreak(wb)) {
++			pause = true;
+ 			break;
++		}
+ 		spin_lock(&inode->i_lock);
+ 		list_move(&inode->i_io_list, &tmp);
+ 		moved++;
+@@ -1518,9 +1535,12 @@ static int move_expired_inodes(struct list_head *delay
+ 		sb = inode->i_sb;
+ 	}
+ 
+-	/* just one sb in list, splice to dispatch_queue and we're done */
+-	if (!do_sb_sort) {
+-		list_splice(&tmp, dispatch_queue);
++	/*
++	 * just one sb in list, or no time to sort: splice to dispatch_queue and
++	 * we're done
++	 */
++	if (!do_sb_sort || pause) {
++		list_splice_init(&tmp, dispatch_queue);
+ 		goto out;
+ 	}
+ 
+@@ -1536,9 +1556,20 @@ static int move_expired_inodes(struct list_head *delay
+ 			inode = wb_inode(pos);
+ 			if (inode->i_sb == sb)
+ 				list_move(&inode->i_io_list, dispatch_queue);
++			if (paused && wb_list_needbreak(wb)) {
++				pause = true;
++				list_splice_init(&tmp, dispatch_queue);
++				goto out;
++			}
+ 		}
+ 	}
+ out:
++	if (pause) {
++		*paused = true;
++		wb_io_lists_populated(wb);
++		cond_resched_lock(&wb->list_lock);
++		goto again;
++	}
+ 	return moved;
+ }
+ 
+@@ -1554,19 +1585,36 @@ static void queue_io(struct bdi_writeback *wb, struct 
+  *                                           +--> dequeue for IO
+  */
+ static void queue_io(struct bdi_writeback *wb, struct wb_writeback_work *work,
+-		     unsigned long dirtied_before)
++		     unsigned long dirtied_before, bool first)
+ {
+ 	int moved;
+ 	unsigned long time_expire_jif = dirtied_before;
++	bool paused = false;
+ 
+ 	assert_spin_locked(&wb->list_lock);
+ 	list_splice_init(&wb->b_more_io, &wb->b_io);
+-	moved = move_expired_inodes(&wb->b_dirty, &wb->b_io, dirtied_before);
++	moved = move_expired_inodes(wb, &wb->b_dirty, &wb->b_io,
++				    dirtied_before, &paused);
+ 	if (!work->for_sync)
+ 		time_expire_jif = jiffies - dirtytime_expire_interval * HZ;
+-	moved += move_expired_inodes(&wb->b_dirty_time, &wb->b_io,
+-				     time_expire_jif);
+-	if (moved)
++	moved += move_expired_inodes(wb, &wb->b_dirty_time, &wb->b_io,
++				     time_expire_jif, &paused);
++
++	/*
++	 * An inode can get a new time during a pause and still hold data from
++	 * before a sync. So queue what is left in one go, whatever its time.
++	 * Only the first time: after that, only what changed since the sync began
++	 * is left, and a sync that took that along might never end.
++	 */
++	if (paused && first && work->sync_mode == WB_SYNC_ALL) {
++		moved += move_expired_inodes(wb, &wb->b_dirty, &wb->b_io,
++					     jiffies, NULL);
++		moved += move_expired_inodes(wb, &wb->b_dirty_time, &wb->b_io,
++					     jiffies, NULL);
++	}
++
++	/* Others may have written or removed all of it during a pause. */
++	if (!list_empty(&wb->b_io))
+ 		wb_io_lists_populated(wb);
+ 	trace_writeback_queue_io(wb, work, dirtied_before, moved);
+ }
+@@ -1966,6 +2014,8 @@ static long writeback_sb_inodes(struct super_block *sb
+ 				 * to it back onto the dirty list.
+ 				 */
+ 				redirty_tail(inode, wb);
++				/* There can be thousands. */
++				cond_resched_lock(&wb->list_lock);
+ 				continue;
+ 			}
+ 
+@@ -2128,7 +2178,7 @@ static long writeback_inodes_wb(struct bdi_writeback *
+ 	blk_start_plug(&plug);
+ 	spin_lock(&wb->list_lock);
+ 	if (list_empty(&wb->b_io))
+-		queue_io(wb, &work, jiffies);
++		queue_io(wb, &work, jiffies, true);
+ 	__writeback_inodes_wb(wb, &work);
+ 	spin_unlock(&wb->list_lock);
+ 	blk_finish_plug(&plug);
+@@ -2196,15 +2246,19 @@ static long wb_writeback(struct bdi_writeback *wb,
+ 			 * to include all inodes that need writing. Livelock
+ 			 * avoidance is handled by these works yielding to any
+ 			 * other work so we are safe.
++			 *
++			 * The first time, what an earlier work left on b_io has
++			 * been written. An inode can have got a new time since
++			 * this work began, so take the time now.
+ 			 */
+ 			if (work->for_kupdate) {
+ 				dirtied_before = jiffies -
+ 					msecs_to_jiffies(dirty_expire_interval *
+ 							 10);
+-			} else if (work->for_background)
++			} else if (work->for_background || !queued)
+ 				dirtied_before = jiffies;
+ 
+-			queue_io(wb, work, dirtied_before);
++			queue_io(wb, work, dirtied_before, !queued);
+ 			queued = true;
+ 		}
+ 		if (work->sb)

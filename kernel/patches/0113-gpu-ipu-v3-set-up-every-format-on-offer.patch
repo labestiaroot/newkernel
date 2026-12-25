@@ -1,0 +1,70 @@
+From: sp16 <sp16@localhost>
+Subject: gpu: ipu-v3: set up every format on offer
+
+The planes offer XRGB1555, XBGR1555, VYUY and YVYU, but
+ipu_cpmem_set_fmt() refuses them. The plane code does not look at the
+result, so the channel starts without a pixel format.
+
+The first two have the layout of ARGB1555 and ABGR1555, which are set up
+already. Add them there and to the list of RGB formats. The IPU has no
+setting in this driver for the other two: stop offering them.
+
+The plane that bypasses the display processor offers six formats with a
+separate alpha plane, but has no channel to read it. Showing one follows
+a NULL pointer. Stop offering them there.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+@@ -58,9 +58,7 @@ static const uint32_t ipu_plane_all_formats[] = {
+ 	DRM_FORMAT_BGRA8888,
+ 	DRM_FORMAT_BGRX8888,
+ 	DRM_FORMAT_UYVY,
+-	DRM_FORMAT_VYUY,
+ 	DRM_FORMAT_YUYV,
+-	DRM_FORMAT_YVYU,
+ 	DRM_FORMAT_YUV420,
+ 	DRM_FORMAT_YVU420,
+ 	DRM_FORMAT_YUV422,
+@@ -95,12 +93,6 @@ static const uint32_t ipu_plane_rgb_formats[] = {
+ 	DRM_FORMAT_BGRA8888,
+ 	DRM_FORMAT_BGRX8888,
+ 	DRM_FORMAT_RGB565,
+-	DRM_FORMAT_RGB565_A8,
+-	DRM_FORMAT_BGR565_A8,
+-	DRM_FORMAT_RGB888_A8,
+-	DRM_FORMAT_BGR888_A8,
+-	DRM_FORMAT_RGBX8888_A8,
+-	DRM_FORMAT_BGRX8888_A8,
+ };
+ 
+ static const uint64_t ipu_format_modifiers[] = {
+diff --git a/drivers/gpu/ipu-v3/ipu-common.c b/drivers/gpu/ipu-v3/ipu-common.c
+--- a/drivers/gpu/ipu-v3/ipu-common.c
++++ b/drivers/gpu/ipu-v3/ipu-common.c
+@@ -62,7 +62,9 @@ enum ipu_color_space ipu_drm_fourcc_to_colorspace(u32 drm_fourcc)
+ {
+ 	switch (drm_fourcc) {
+ 	case DRM_FORMAT_ARGB1555:
++	case DRM_FORMAT_XRGB1555:
+ 	case DRM_FORMAT_ABGR1555:
++	case DRM_FORMAT_XBGR1555:
+ 	case DRM_FORMAT_RGBA5551:
+ 	case DRM_FORMAT_BGRA5551:
+ 	case DRM_FORMAT_RGB565:
+diff --git a/drivers/gpu/ipu-v3/ipu-cpmem.c b/drivers/gpu/ipu-v3/ipu-cpmem.c
+--- a/drivers/gpu/ipu-v3/ipu-cpmem.c
++++ b/drivers/gpu/ipu-v3/ipu-cpmem.c
+@@ -725,9 +725,11 @@ int ipu_cpmem_set_fmt(struct ipuv3_channel *ch, u32 drm_fourcc)
+ 		ipu_cpmem_set_format_rgb(ch, &def_bgr_16);
+ 		break;
+ 	case DRM_FORMAT_ARGB1555:
++	case DRM_FORMAT_XRGB1555:
+ 		ipu_cpmem_set_format_rgb(ch, &def_argb_16);
+ 		break;
+ 	case DRM_FORMAT_ABGR1555:
++	case DRM_FORMAT_XBGR1555:
+ 		ipu_cpmem_set_format_rgb(ch, &def_abgr_16);
+ 		break;
+ 	case DRM_FORMAT_RGBA5551:

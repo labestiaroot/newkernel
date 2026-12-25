@@ -1,0 +1,69 @@
+Subject: ARM: let a kernel for Cortex-A9 use its real cache line size
+
+A kernel for ARMv7 lays out its data for cache lines of 64 bytes. The
+Cortex-A9 and its L2 cache (L2C-310) have lines of 32 bytes. So every
+kmalloc() takes at least 64 bytes, per-CPU data is padded twice as much as
+needed, and copy_page() prefetches only every second line.
+
+Let the configuration choose. Nothing changes unless it does. Because DMA
+buffers must not share a line with other data, the kernel compares the
+choice with the CPU when it starts and reports a CPU with longer lines.
+
+---
+--- a/arch/arm/kernel/setup.c
++++ b/arch/arm/kernel/setup.c
+@@ -303,6 +303,21 @@
+ 	}
+ 
+ 	return aliasing_icache;
++}
++
++/*
++ * A DMA buffer from kmalloc() must not share a cache line with other data, so
++ * no line may be longer than the kernel was built for.
++ */
++static void __init check_cache_line(unsigned int ctr)
++{
++	unsigned int log2_words = (ctr >> 16) & 15;	/* DminLine */
++
++	/* The cache write-back granule, 0 if the CPU does not tell. */
++	log2_words = max(log2_words, (ctr >> 24) & 15);
++	if (4U << log2_words > ARCH_DMA_MINALIGN)
++		pr_crit("CPU: cache lines of %u bytes, but this kernel is built for %u. DMA can damage data!\n",
++			4U << log2_words, ARCH_DMA_MINALIGN);
+ }
+ 
+ static void __init cacheid_init(void)
+@@ -317,6 +332,7 @@
+ 		} else if ((cachetype & (7 << 29)) == 4 << 29) {
+ 			/* ARMv7 register format */
+ 			arch = CPU_ARCH_ARMv7;
++			check_cache_line(cachetype);
+ 			cacheid = CACHEID_VIPT_NONALIASING;
+ 			switch (cachetype & (3 << 14)) {
+ 			case (1 << 14):
+--- a/arch/arm/mm/Kconfig
++++ b/arch/arm/mm/Kconfig
+@@ -1073,11 +1073,21 @@
+ 	  This option enables the L2 cache on XScale3.
+ 
+ config ARM_L1_CACHE_SHIFT_6
+-	bool
++	bool "Allow for cache lines of 64 bytes" if CPU_V7 && EXPERT
+ 	default y if CPU_V7
+ 	help
+ 	  Setting ARM L1 cache line size to 64 Bytes.
++
++	  Cortex-A7, A8, A15 and A17 have such lines. Cortex-A5 and A9 have
++	  lines of 32 bytes. A kernel for those alone can say N here: small
++	  allocations and per-CPU data then take less memory, and copying a
++	  page prefetches every line instead of every second one.
+ 
++	  With N, DMA damages data on a CPU with longer lines. The kernel
++	  reports such a CPU when it starts.
++
++	  If unsure, say Y.
++
+ config ARM_L1_CACHE_SHIFT_7
+ 	bool
+ 	help

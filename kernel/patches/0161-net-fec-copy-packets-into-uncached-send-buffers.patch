@@ -1,0 +1,333 @@
+Subject: net: fec: copy packets into uncached send buffers
+
+The controller gets only data that starts on a 16-byte boundary. A packet from
+the network stack usually does not, so the driver copies it into the next of 1,024
+buffers of 2 KB. These were cached: each packet took other lines from the caches,
+and every line was then flushed from L1 and L2, with one slow register write per
+line for L2.
+
+Use one uncached block, allocated once with the descriptor rings. The copy goes
+straight to memory and does not have to be flushed.
+
+The TSO functions had no barrier before they hand a descriptor to the controller.
+For the data, the flush did that job. Add the barrier that the other two
+functions have. Add the one after the last descriptor too: without it, another
+processor could take an unsent packet as sent.
+
+---
+--- a/drivers/net/ethernet/freescale/fec.h
++++ b/drivers/net/ethernet/freescale/fec.h
+@@ -558,7 +558,9 @@
+ 
+ struct fec_enet_priv_tx_q {
+ 	struct bufdesc_prop bd;
+-	unsigned char *tx_bounce[TX_RING_SIZE];
++	/* Uncached: one buffer of FEC_ENET_TX_FRSIZE per descriptor */
++	void *tx_bounce;
++	dma_addr_t tx_bounce_dma;
+ 	struct fec_tx_buffer tx_buf[TX_RING_SIZE];
+ 
+ 	unsigned short tx_stop_threshold;
+--- a/drivers/net/ethernet/freescale/fec_main.c
++++ b/drivers/net/ethernet/freescale/fec_main.c
+@@ -308,6 +308,10 @@
+ 	((addr >= txq->tso_hdrs_dma) && \
+ 	(addr < txq->tso_hdrs_dma + txq->bd.ring_size * TSO_HEADER_SIZE))
+ 
++#define IS_TX_BOUNCE(txq, addr) \
++	((addr >= txq->tx_bounce_dma) && \
++	(addr < txq->tx_bounce_dma + txq->bd.ring_size * FEC_ENET_TX_FRSIZE))
++
+ static int mii_cnt;
+ 
+ static struct bufdesc *fec_enet_get_nextdesc(struct bufdesc *bdp,
+@@ -506,6 +510,30 @@
+ 	return err;
+ }
+ 
++/* Copy data that the controller cannot read in place. The buffers are uncached:
++ * nothing has to be flushed, and the copy does not take room in the caches.
++ */
++static dma_addr_t fec_enet_tx_bounce(struct fec_enet_private *fep,
++				     struct fec_enet_priv_tx_q *txq,
++				     unsigned int index, void *data, int len)
++{
++	void *buf = txq->tx_bounce + index * FEC_ENET_TX_FRSIZE;
++
++	memcpy(buf, data, len);
++	if (fep->quirks & FEC_QUIRK_SWAP_FRAME)
++		swap_buffer(buf, len);
++
++	return txq->tx_bounce_dma + index * FEC_ENET_TX_FRSIZE;
++}
++
++static void fec_enet_tx_unmap(struct fec_enet_private *fep,
++			      struct fec_enet_priv_tx_q *txq,
++			      dma_addr_t addr, int len)
++{
++	if (!IS_TSO_HEADER(txq, addr) && !IS_TX_BOUNCE(txq, addr))
++		dma_unmap_single(&fep->pdev->dev, addr, len, DMA_TO_DEVICE);
++}
++
+ static struct bufdesc *
+ fec_enet_txq_submit_frag_skb(struct fec_enet_priv_tx_q *txq,
+ 			     struct sk_buff *skb,
+@@ -559,16 +587,11 @@
+ 
+ 		index = fec_enet_get_bd_index(bdp, &txq->bd);
+ 		if (((unsigned long) bufaddr) & fep->tx_align ||
+-			fep->quirks & FEC_QUIRK_SWAP_FRAME) {
+-			memcpy(txq->tx_bounce[index], bufaddr, frag_len);
+-			bufaddr = txq->tx_bounce[index];
+-
+-			if (fep->quirks & FEC_QUIRK_SWAP_FRAME)
+-				swap_buffer(bufaddr, frag_len);
+-		}
+-
+-		addr = dma_map_single(&fep->pdev->dev, bufaddr, frag_len,
+-				      DMA_TO_DEVICE);
++			fep->quirks & FEC_QUIRK_SWAP_FRAME)
++			addr = fec_enet_tx_bounce(fep, txq, index, bufaddr, frag_len);
++		else
++			addr = dma_map_single(&fep->pdev->dev, bufaddr, frag_len,
++					      DMA_TO_DEVICE);
+ 		if (dma_mapping_error(&fep->pdev->dev, addr)) {
+ 			if (net_ratelimit())
+ 				netdev_err(ndev, "Tx DMA memory map failed\n");
+@@ -589,8 +612,8 @@
+ 	bdp = txq->bd.cur;
+ 	for (i = 0; i < frag; i++) {
+ 		bdp = fec_enet_get_nextdesc(bdp, &txq->bd);
+-		dma_unmap_single(&fep->pdev->dev, fec32_to_cpu(bdp->cbd_bufaddr),
+-				 fec16_to_cpu(bdp->cbd_datlen), DMA_TO_DEVICE);
++		fec_enet_tx_unmap(fep, txq, fec32_to_cpu(bdp->cbd_bufaddr),
++				  fec16_to_cpu(bdp->cbd_datlen));
+ 	}
+ 	return ERR_PTR(-ENOMEM);
+ }
+@@ -635,16 +658,11 @@
+ 
+ 	index = fec_enet_get_bd_index(bdp, &txq->bd);
+ 	if (((unsigned long) bufaddr) & fep->tx_align ||
+-		fep->quirks & FEC_QUIRK_SWAP_FRAME) {
+-		memcpy(txq->tx_bounce[index], skb->data, buflen);
+-		bufaddr = txq->tx_bounce[index];
+-
+-		if (fep->quirks & FEC_QUIRK_SWAP_FRAME)
+-			swap_buffer(bufaddr, buflen);
+-	}
+-
+-	/* Push the data cache so the CPM does not get stale memory data. */
+-	addr = dma_map_single(&fep->pdev->dev, bufaddr, buflen, DMA_TO_DEVICE);
++		fep->quirks & FEC_QUIRK_SWAP_FRAME)
++		addr = fec_enet_tx_bounce(fep, txq, index, bufaddr, buflen);
++	else
++		/* Push the data cache so the CPM does not get stale memory data. */
++		addr = dma_map_single(&fep->pdev->dev, bufaddr, buflen, DMA_TO_DEVICE);
+ 	if (dma_mapping_error(&fep->pdev->dev, addr)) {
+ 		dev_kfree_skb_any(skb);
+ 		if (net_ratelimit())
+@@ -655,8 +673,7 @@
+ 	if (nr_frags) {
+ 		last_bdp = fec_enet_txq_submit_frag_skb(txq, skb, ndev);
+ 		if (IS_ERR(last_bdp)) {
+-			dma_unmap_single(&fep->pdev->dev, addr,
+-					 buflen, DMA_TO_DEVICE);
++			fec_enet_tx_unmap(fep, txq, addr, buflen);
+ 			dev_kfree_skb_any(skb);
+ 			return NETDEV_TX_OK;
+ 		}
+@@ -743,15 +760,10 @@
+ 	status |= (BD_ENET_TX_TC | BD_ENET_TX_READY);
+ 
+ 	if (((unsigned long) data) & fep->tx_align ||
+-		fep->quirks & FEC_QUIRK_SWAP_FRAME) {
+-		memcpy(txq->tx_bounce[index], data, size);
+-		data = txq->tx_bounce[index];
+-
+-		if (fep->quirks & FEC_QUIRK_SWAP_FRAME)
+-			swap_buffer(data, size);
+-	}
+-
+-	addr = dma_map_single(&fep->pdev->dev, data, size, DMA_TO_DEVICE);
++		fep->quirks & FEC_QUIRK_SWAP_FRAME)
++		addr = fec_enet_tx_bounce(fep, txq, index, data, size);
++	else
++		addr = dma_map_single(&fep->pdev->dev, data, size, DMA_TO_DEVICE);
+ 	if (dma_mapping_error(&fep->pdev->dev, addr)) {
+ 		dev_kfree_skb_any(skb);
+ 		if (net_ratelimit())
+@@ -780,6 +792,8 @@
+ 			ebdp->cbd_esc |= cpu_to_fec32(BD_ENET_TX_INT);
+ 	}
+ 
++	/* The data and the rest of the descriptor must be in memory first */
++	wmb();
+ 	bdp->cbd_sc = cpu_to_fec16(status);
+ 
+ 	return 0;
+@@ -805,23 +819,9 @@
+ 	bufaddr = txq->tso_hdrs + index * TSO_HEADER_SIZE;
+ 	dmabuf = txq->tso_hdrs_dma + index * TSO_HEADER_SIZE;
+ 	if (((unsigned long)bufaddr) & fep->tx_align ||
+-		fep->quirks & FEC_QUIRK_SWAP_FRAME) {
+-		memcpy(txq->tx_bounce[index], skb->data, hdr_len);
+-		bufaddr = txq->tx_bounce[index];
++		fep->quirks & FEC_QUIRK_SWAP_FRAME)
++		dmabuf = fec_enet_tx_bounce(fep, txq, index, skb->data, hdr_len);
+ 
+-		if (fep->quirks & FEC_QUIRK_SWAP_FRAME)
+-			swap_buffer(bufaddr, hdr_len);
+-
+-		dmabuf = dma_map_single(&fep->pdev->dev, bufaddr,
+-					hdr_len, DMA_TO_DEVICE);
+-		if (dma_mapping_error(&fep->pdev->dev, dmabuf)) {
+-			dev_kfree_skb_any(skb);
+-			if (net_ratelimit())
+-				netdev_err(ndev, "Tx DMA memory map failed\n");
+-			return NETDEV_TX_OK;
+-		}
+-	}
+-
+ 	bdp->cbd_bufaddr = cpu_to_fec32(dmabuf);
+ 	bdp->cbd_datlen = cpu_to_fec16(hdr_len);
+ 
+@@ -834,6 +834,8 @@
+ 		ebdp->cbd_esc = cpu_to_fec32(estatus);
+ 	}
+ 
++	/* The data and the rest of the descriptor must be in memory first */
++	wmb();
+ 	bdp->cbd_sc = cpu_to_fec16(status);
+ 
+ 	return 0;
+@@ -908,6 +910,9 @@
+ 	txq->tx_buf[index].buf_p = skb;
+ 
+ 	skb_tx_timestamp(skb);
++
++	/* Make sure the update to bdp is performed before txq->bd.cur. */
++	wmb();
+ 	txq->bd.cur = bdp;
+ 
+ 	/* Trigger transmission start */
+@@ -926,12 +931,10 @@
+ 
+ 	while (tmp_bdp != bdp) {
+ 		/* Unmap data buffers */
+-		if (tmp_bdp->cbd_bufaddr &&
+-		    !IS_TSO_HEADER(txq, fec32_to_cpu(tmp_bdp->cbd_bufaddr)))
+-			dma_unmap_single(&fep->pdev->dev,
+-					 fec32_to_cpu(tmp_bdp->cbd_bufaddr),
+-					 fec16_to_cpu(tmp_bdp->cbd_datlen),
+-					 DMA_TO_DEVICE);
++		if (tmp_bdp->cbd_bufaddr)
++			fec_enet_tx_unmap(fep, txq,
++					  fec32_to_cpu(tmp_bdp->cbd_bufaddr),
++					  fec16_to_cpu(tmp_bdp->cbd_datlen));
+ 
+ 		/* Clear standard buffer descriptor fields */
+ 		tmp_bdp->cbd_sc = 0;
+@@ -1023,12 +1026,10 @@
+ 			/* Initialize the BD for every fragment in the page. */
+ 			bdp->cbd_sc = cpu_to_fec16(0);
+ 			if (txq->tx_buf[i].type == FEC_TXBUF_T_SKB) {
+-				if (bdp->cbd_bufaddr &&
+-				    !IS_TSO_HEADER(txq, fec32_to_cpu(bdp->cbd_bufaddr)))
+-					dma_unmap_single(&fep->pdev->dev,
+-							 fec32_to_cpu(bdp->cbd_bufaddr),
+-							 fec16_to_cpu(bdp->cbd_datlen),
+-							 DMA_TO_DEVICE);
++				if (bdp->cbd_bufaddr)
++					fec_enet_tx_unmap(fep, txq,
++							  fec32_to_cpu(bdp->cbd_bufaddr),
++							  fec16_to_cpu(bdp->cbd_datlen));
+ 				if (txq->tx_buf[i].buf_p)
+ 					dev_kfree_skb_any(txq->tx_buf[i].buf_p);
+ 			} else if (txq->tx_buf[i].type == FEC_TXBUF_T_XDP_NDO) {
+@@ -1494,12 +1495,10 @@
+ 
+ 		if (txq->tx_buf[index].type == FEC_TXBUF_T_SKB) {
+ 			skb = txq->tx_buf[index].buf_p;
+-			if (bdp->cbd_bufaddr &&
+-			    !IS_TSO_HEADER(txq, fec32_to_cpu(bdp->cbd_bufaddr)))
+-				dma_unmap_single(&fep->pdev->dev,
+-						 fec32_to_cpu(bdp->cbd_bufaddr),
+-						 fec16_to_cpu(bdp->cbd_datlen),
+-						 DMA_TO_DEVICE);
++			if (bdp->cbd_bufaddr)
++				fec_enet_tx_unmap(fep, txq,
++						  fec32_to_cpu(bdp->cbd_bufaddr),
++						  fec16_to_cpu(bdp->cbd_datlen));
+ 			bdp->cbd_bufaddr = cpu_to_fec32(0);
+ 			if (!skb)
+ 				goto tx_buf_done;
+@@ -3346,9 +3345,6 @@
+ 	for (q = 0; q < fep->num_tx_queues; q++) {
+ 		txq = fep->tx_queue[q];
+ 		for (i = 0; i < txq->bd.ring_size; i++) {
+-			kfree(txq->tx_bounce[i]);
+-			txq->tx_bounce[i] = NULL;
+-
+ 			if (!txq->tx_buf[i].buf_p) {
+ 				txq->tx_buf[i].type = FEC_TXBUF_T_SKB;
+ 				continue;
+@@ -3376,13 +3372,17 @@
+ 	int i;
+ 	struct fec_enet_priv_tx_q *txq;
+ 
+-	for (i = 0; i < fep->num_tx_queues; i++)
+-		if (fep->tx_queue[i] && fep->tx_queue[i]->tso_hdrs) {
+-			txq = fep->tx_queue[i];
++	for (i = 0; i < fep->num_tx_queues; i++) {
++		txq = fep->tx_queue[i];
++		if (txq && txq->tso_hdrs)
+ 			fec_dma_free(&fep->pdev->dev,
+ 				     txq->bd.ring_size * TSO_HEADER_SIZE,
+ 				     txq->tso_hdrs, txq->tso_hdrs_dma);
+-		}
++		if (txq && txq->tx_bounce)
++			fec_dma_free(&fep->pdev->dev,
++				     txq->bd.ring_size * FEC_ENET_TX_FRSIZE,
++				     txq->tx_bounce, txq->tx_bounce_dma);
++	}
+ 
+ 	for (i = 0; i < fep->num_rx_queues; i++)
+ 		kfree(fep->rx_queue[i]);
+@@ -3418,6 +3418,14 @@
+ 			ret = -ENOMEM;
+ 			goto alloc_failed;
+ 		}
++
++		txq->tx_bounce = fec_dma_alloc(&fep->pdev->dev,
++					txq->bd.ring_size * FEC_ENET_TX_FRSIZE,
++					&txq->tx_bounce_dma, GFP_KERNEL);
++		if (!txq->tx_bounce) {
++			ret = -ENOMEM;
++			goto alloc_failed;
++		}
+ 	}
+ 
+ 	for (i = 0; i < fep->num_rx_queues; i++) {
+@@ -3498,10 +3506,6 @@
+ 	txq = fep->tx_queue[queue];
+ 	bdp = txq->bd.base;
+ 	for (i = 0; i < txq->bd.ring_size; i++) {
+-		txq->tx_bounce[i] = kmalloc(FEC_ENET_TX_FRSIZE, GFP_KERNEL);
+-		if (!txq->tx_bounce[i])
+-			goto err_alloc;
+-
+ 		bdp->cbd_sc = cpu_to_fec16(0);
+ 		bdp->cbd_bufaddr = cpu_to_fec32(0);
+ 
+@@ -3518,10 +3522,6 @@
+ 	bdp->cbd_sc |= cpu_to_fec16(BD_SC_WRAP);
+ 
+ 	return 0;
+-
+- err_alloc:
+-	fec_enet_free_buffers(ndev);
+-	return -ENOMEM;
+ }
+ 
+ static int fec_enet_alloc_buffers(struct net_device *ndev)

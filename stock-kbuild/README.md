@@ -28,7 +28,7 @@ first command. A symbol table alone does not identify its board.
 A pass covers the module ABI only. Memory reservations, hardware shutdown
 and the DJS loader handoff require separate verification.
 
-### Prepare a DJS preflight
+### Prepare a DJS bundle
 
 Use a prepared DJS GPL tree with the matching stock configuration and release.
 Place the verified DJS `Module.symvers` at its root. Keep this tree separate
@@ -57,7 +57,7 @@ The output contains the image, module, mute helper, stock release and symbol off
 `loader.abi`, and their SHA-256 manifest. Keep the input files from one stable
 build. Digests detect accidental changes, but do not authenticate the source.
 The bundle contains no launch script and is excluded from SP-16 packaging.
-See [read-only preflight](../bootmenu-app/README.md#djs-1000).
+See [the launcher](../bootmenu-app/README.md#djs-1000).
 
 ### Check a proposed DJS memory layout
 
@@ -183,8 +183,7 @@ pins, audio, USB, display, power or stock handoff. It never touches a unit.
 
 ### DJS handoff requirements
 
-The DJS uses the [loader](../loader/README.md)'s SP-16 shutdown. Keep the DJS
-launcher guard in place until a unit has passed it. Before the module loads, all
+The DJS uses the [loader](../loader/README.md)'s SP-16 shutdown. Before the module loads, all
 inputs must be in RAM, all storage read-only, Ethernet down and CPU 0 the only
 one online. The offline commands above cannot certify a physical shutdown.
 

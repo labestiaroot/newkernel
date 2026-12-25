@@ -656,6 +656,7 @@ CONTRACT=$(sp16_cmdline_get "$CMDLINE" sp16_contract) || CONTRACT=""
 IS_DEV=0; [ -n "$DEV" ] && IS_DEV=1
 
 log "SP16_K612_INIT: init $BUILD_ID, contract ${CONTRACT:-?}, app '$APP_ID', source '$SRC', folder '$FOLDER'${DEV:+, test device ($DEV)}"
+log "SP16_K612_QUIESCE: $(sp16_quiesce_text "$CMDLINE")"
 status start
 # no splash to draw: nothing to wait for, the display can start now
 [ -n "$SPLASH" ] || display_release "no splash"
