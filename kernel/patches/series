@@ -14,6 +14,7 @@
 0030-dma-imx-sdma-check-active-cookie-first.patch
 0007-asoc-ak4458-cap-ak4452-regmap.patch
 0080-asoc-ak4452-combine-sp16-clock-and-format.patch
+0162-asoc-ak4452-swap-left-and-right-on-request.patch
 0032-asoc-fsl-ssi-guard-duplex-prefill.patch
 0008-asoc-imx-sp16-constrain-44100-and-cleanup.patch
 0036-dma-imx-sdma-use-housekeeping-workers-on-sp16.patch
@@ -136,4 +137,14 @@
 0139-mm-madvise-let-other-threads-run-while-freeing.patch
 0140-mm-unmap-changed-shared-pages-in-turns.patch
 0144-hid-make-the-files-in-debugfs-optional.patch
+0147-arm-allow-32-byte-cache-lines-on-armv7.patch
+0148-arm-vfp-no-trap-when-registers-are-still-loaded.patch
+0153-arm-call-vfp-directly-in-a-thread-switch.patch
+0149-kernel-align-scheduler-timer-and-interrupt-code.patch
+0155-arm-imx6-keep-gpc-interrupt-masks-in-memory.patch
+0154-alsa-pcm-map-status-page-with-32-bit-time-on-arm.patch
+0156-alsa-pcm-put-the-fields-of-every-period-together.patch
+0159-spi-imx-access-the-fifos-without-barriers.patch
+0160-spi-go-back-to-four-chip-selects-per-device.patch
+0161-net-fec-copy-packets-into-uncached-send-buffers.patch
 0145-arm-work-around-cortex-a9-erratum-845369.patch

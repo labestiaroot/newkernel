@@ -1,0 +1,58 @@
+Subject: ASoC: ak4452: swap left and right for boards that cross them
+
+The DJS-1000 crosses the two sides of its main output after the DAC, so
+left came out on the right. With MONO1 = 0, SELLR1 = 1 sends each input
+channel to the other output (AK4452 datasheet 015002211-E-03, table 21).
+
+Set the bit with the format when the board has "pioneer,swap-outputs".
+The register cache restores it after the chip powers up again. Codecs
+without the property keep the bit as it was.
+
+---
+diff --git a/sound/soc/codecs/ak4458.c b/sound/soc/codecs/ak4458.c
+--- a/sound/soc/codecs/ak4458.c
++++ b/sound/soc/codecs/ak4458.c
+@@ -26,6 +26,9 @@
+ 
+ /* Control 5 (0x07) D0: output-phase SYNC mode enable (chip default 1) */
+ #define AK4458_SYNCE_MASK	BIT(0)
++
++/* Control 3 (0x02) D1: with MONO1 = 0, L and R trade places (AK4452) */
++#define AK4452_SELLR_MASK	BIT(1)
+ 
+ #define AK4458_NUM_SUPPLIES 2
+ static const char *ak4458_supply_names[AK4458_NUM_SUPPLIES] = {
+@@ -61,6 +64,7 @@
+ 	int slot_width;
+ 	u32 dsd_path;    /* For ak4497 */
+ 	bool stock_setup; /* "pioneer,stock-codec-setup" */
++	bool swap_outputs; /* "pioneer,swap-outputs" */
+ };
+ 
+ static const struct reg_default ak4458_reg_defaults[] = {
+@@ -626,6 +630,15 @@
+ 				      ak4458->fmt == SND_SOC_DAIFMT_PDM ?
+ 				      AK4458_DP_MASK : 0);
+ 
++	if (ak4458->swap_outputs) {
++		ret = snd_soc_component_update_bits(component,
++						    AK4458_02_CONTROL3,
++						    AK4452_SELLR_MASK,
++						    AK4452_SELLR_MASK);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	ret = ak4458_rstn_control(component, 0);
+ 	if (ret)
+ 		return ret;
+@@ -981,6 +994,9 @@
+ 
+ 	ak4458->stock_setup = of_property_read_bool(i2c->dev.of_node,
+ 						    "pioneer,stock-codec-setup");
++	ak4458->swap_outputs = ak4458->drvdata->type == AK4452 &&
++			       of_property_read_bool(i2c->dev.of_node,
++						     "pioneer,swap-outputs");
+ 	comp_drv = ak4458->drvdata->comp_drv;
+ 	dai_drv = ak4458->drvdata->dai_drv;
+ 	if (ak4458->stock_setup && ak4458->drvdata->type == AK4458) {
