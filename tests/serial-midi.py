@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check the serial MIDI driver of a trusted Linux 6.12.120 tree with patches 0167 and 0168.
+"""Check the serial MIDI driver of a trusted Linux 6.12.120 tree with patches 0167 to 0169.
 
 Usage: python3 tests/serial-midi.py [--arm] PATH/TO/linux-6.12.120
 The driver and the serial port's receive function run unchanged. The host plays ALSA and

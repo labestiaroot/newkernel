@@ -69,7 +69,7 @@ static const struct snd_rawmidi_ops *ops[2];
 static uint32_t seed = 1;
 static bool power;				/* the serial port is open */
 static void power_changed(void);
-static long nulls, lengths, old, gaps, lost;	/* faults */
+static long nulls, lengths, old, gaps, lost, slow;	/* faults */
 static long received, sent, opens;
 
 static void other_side(void);
@@ -104,8 +104,8 @@ static bool test_and_set_bit(int bit, unsigned long *p)
 
 /* The work runs later. Cancelling it waits until it has ended. */
 static bool queued, working, waiting;
-#define schedule_work(w) ((void)(w), queued = true)
-#define kthread_queue_work(k, w) ((void)(k), (void)(w), queued = true)
+#define schedule_work(w) ((void)(w), slow++, queued = true)
+#define kthread_queue_work(k, w) ((void)(w), nulls += !(k), queued = true)
 #define cancel_work_sync(w) ((void)(w), queued = false, waiting |= working)
 #define kthread_cancel_work_sync cancel_work_sync
 
@@ -238,7 +238,8 @@ static void snd_rawmidi_set_ops(struct snd_rawmidi *m, int stream, const struct 
 #include "serial-under-test.h"
 
 static struct snd_serial_generic driver;
-static struct serdev_controller controller;
+static struct kthread_worker worker;
+static struct serdev_controller controller = { .worker = &worker };
 static struct serdev_device device = { .ctrl = &controller, .data = &driver };
 
 /* The serial port between the UART and the driver, with its own receive function */
@@ -383,6 +384,7 @@ int main(void)
 			port_acts();
 	}
 	printf("Serial MIDI: %ld opens, %ld bytes received, %ld sent; faults: %ld NULL, %ld bad lengths, "
-	       "%ld old bytes, %ld wrong, %ld lost\n", opens, received, sent, nulls, lengths, old, gaps, lost);
-	return flags != 7 || nulls || lengths || old || gaps || lost || !opens || !received || !sent;
+	       "%ld old bytes, %ld wrong, %ld lost, %ld on an ordinary worker\n",
+	       opens, received, sent, nulls, lengths, old, gaps, lost, slow);
+	return flags != 7 || nulls || lengths || old || gaps || lost || slow || !opens || !received || !sent;
 }
