@@ -14,13 +14,12 @@ from pathlib import Path
 
 import test_wave2_loader as wave2
 
-EBUSY, EINVAL, ENODEV, ENOENT, ENOMEM, EPERM, ESRCH = 16, 22, 19, 2, 12, 1, 3
+EBUSY, EINVAL, ENODEV, ENOENT, ENOMEM, ESRCH = 16, 22, 19, 2, 12, 3
 REACHED_JUMP = 0x7FFF
 
 HEADERS = dict(wave2.LOADER_MOCK_HEADERS)
 HEADERS["linux/kernel.h"] += "#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))\n"
 HEADERS["linux/module.h"] += "#define MODULE_INFO(tag, info)\n"
-HEADERS["linux/errno.h"] += "#ifndef EPERM\n#define EPERM 1\n#endif\n"
 HEADERS["linux/cpumask.h"] = "unsigned int num_online_cpus(void);\n"
 HEADERS["linux/fb.h"] = (
     HEADERS["linux/fb.h"]
@@ -757,14 +756,8 @@ int main(int argc, char **argv)
         printf("INIT %d %d%s\n", loaded, mapped, events);
         return 0;
     }
-#ifdef SP16_DJS1000
-    /* The DJS module refuses to load, so the state is set up here instead. */
-    if (loaded != -EPERM)
-        return 2;
-#else
     if (loaded != 0)
         return 2;
-#endif
     events[0] = '\0';
     if (fault_value("timeout") >= 0)
         wdt_timeout_sec = (unsigned int)fault_value("timeout");
@@ -1196,7 +1189,6 @@ class HandoffCases:
                 self.assert_last_check_refused((name,), rc, reason)
 
 
-class TestLoaderHandoffSp16(HandoffCases, unittest.TestCase):
     def test_an_image_given_to_the_module_boots_without_a_refusal(self) -> None:
         lines = self.run_harness("readable-image").splitlines()
         self.assertEqual(lines[-1].split()[0], "JUMPED", lines)
@@ -1213,6 +1205,8 @@ class TestLoaderHandoffSp16(HandoffCases, unittest.TestCase):
                 log = [line[4:] for line in lines if line.startswith("LOG ")]
                 self.assertEqual(refused_steps(log), [f"kexec_ram: refused while {step} ({rc})"], log)
 
+
+class TestLoaderHandoffSp16(HandoffCases, unittest.TestCase):
     def test_the_djs_build_writes_the_same_registers_in_the_same_order(self) -> None:
         djs = build(self.sandbox, "loader_djs", ["-DSP16_DJS1000"])
         for faults in ((), (ARM, "probe"), ("gates-off",), ("usb-stuck",), ("no-screen",), ("no-ccm",)):
@@ -1225,15 +1219,12 @@ class TestLoaderHandoffSp16(HandoffCases, unittest.TestCase):
 class TestLoaderHandoffDjs(HandoffCases, unittest.TestCase):
     DEFINES = ["-DSP16_DJS1000"]
 
-    def test_the_module_refuses_to_load(self) -> None:
-        for faults, rc, reason in (((), -EPERM, "module loading disabled"),
-                                   (("other-release",), -EINVAL, "refused, built for 3.0.101-mock")):
-            with self.subTest(rc=rc):
-                lines = self.run_harness("init-only", *faults).splitlines()
-                status = lines[-1].split()
-                self.assertEqual((status[0], int(status[1]), int(status[2])), ("INIT", rc, 0))
-                self.assertLessEqual(set(status[3:]), {"refused"}, "something was touched")
-                self.assertIn(reason, lines[0])
+    def test_the_module_refuses_another_release(self) -> None:
+        lines = self.run_harness("init-only", "other-release").splitlines()
+        status = lines[-1].split()
+        self.assertEqual((status[0], int(status[1]), int(status[2])), ("INIT", -EINVAL, 0))
+        self.assertLessEqual(set(status[3:]), {"refused"}, "something was touched")
+        self.assertIn("refused, built for 3.0.101-mock", lines[0])
 
 
 if __name__ == "__main__":

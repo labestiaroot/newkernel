@@ -2191,17 +2191,22 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
         return proc, calls
 
     def test_unit_and_uname_guards_exit_1_with_zero_mutations(self) -> None:
-        for bad_unit in ("djs1000", ""):
+        # A DJS with only the SP-16's bundle has no helper of its own to run.
+        for bad_unit, options, reason in (
+            ("djs1000", {"image_name": "", "uname_r": self.DJS_RELEASE}, "djs1000/panel-mute"),
+            ("", {}, "unsupported BOOTMENU_UNIT"),
+        ):
             with self.subTest(bootmenu_unit=bad_unit):
                 with robust_tempdir() as tmpdir:
                     paths = self._create_sandbox(Path(tmpdir))
                     before_app = snapshot_tree(paths["app"])
                     before_stick = snapshot_tree(paths["stick"])
 
-                    proc, calls = self._run_launch(paths, unit=bad_unit)
+                    proc, calls = self._run_launch(paths, unit=bad_unit, **options)
 
                     self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
-                    self.assertEqual(calls, [])
+                    self.assertIn(reason, proc.stderr)
+                    self.assertEqual([c for c in calls if c != "uname -r"], [])
                     self.assertFalse(paths["stage"].exists())
                     self.assertEqual(before_app, snapshot_tree(paths["app"]))
                     self.assertEqual(before_stick, snapshot_tree(paths["stick"]))
@@ -2298,13 +2303,13 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
             live = symbols.read_text(encoding="ascii")
 
             def check(ok: bool = False, *, unit: str = "djs1000", uname: str = release,
-                      launch: bool = False, image: str = "", **overrides: str) -> None:
+                      image: str = "", **overrides: str) -> None:
                 paths["log"].write_bytes(b"")
                 before = snapshot_tree(disk)
                 listing = sorted(disk.rglob("*"))
                 proc, calls = self._run_launch(
                     paths, unit=unit, uname_r=uname, image_name=image, overrides=overrides,
-                    args=[] if launch else ["--preflight-only"],
+                    args=["--preflight-only"],
                 )
                 self.assertEqual(snapshot_tree(disk), before)
                 self.assertEqual(sorted(disk.rglob("*")), listing)
@@ -2314,7 +2319,6 @@ class TestWave2LaunchKernelSandbox(unittest.TestCase):
                 self.assertEqual(proc.returncode == 0, ok, msg=proc.stdout + proc.stderr)
 
             check(True)
-            check(launch=True)
             check(unit="sp16")
             check(uname=release.split("-svn")[0])
             check(uname="6.12.0", SP16_UNAME_R=release)

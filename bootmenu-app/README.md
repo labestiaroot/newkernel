@@ -3,7 +3,7 @@
 > **Governance:** `coreDirs` (Production) · [`ADR-001`](../docs/00-inception/ADR-001-strategy-a-zero-flash-ram-kexec.md) · [`LOADER-ABI-CONTRACT.md`](../docs/00-inception/LOADER-ABI-CONTRACT.md)
 
 ## Charter & Scope
-Packages `projects/newkernel` as a non-destructive `bootmenu 1.3.0` folder application (`apps/newkernel/app.ini` + `launch-kernel.sh`) runnable directly from a FAT32 USB stick on stock TORAIZ SP-16 (`v1.60`). The DJS-1000 uses the same launcher, with preflight only for now.
+Packages `projects/newkernel` as a non-destructive `bootmenu 1.3.0` folder application (`apps/newkernel/app.ini` + `launch-kernel.sh`) runnable directly from a FAT32 USB stick on stock TORAIZ SP-16 (`v1.60`). The DJS-1000 uses the same launcher with its own bundle.
 
 ## DJS-1000
 
@@ -11,7 +11,7 @@ Both units use the same launch path. The DJS differs only in what its hardware
 and stock kernel need:
 
 - **Bundle.** The launcher takes the
-  [DJS bundle](../stock-kbuild/README.md#prepare-a-djs-preflight) in `djs1000/`
+  [DJS bundle](../stock-kbuild/README.md#prepare-a-djs-bundle) in `djs1000/`
   inside the app directory and checks the digest of every file it uses.
 - **Stock kernel check.** The bundle's `loader.abi` holds the stock release, the
   two loader lookups and three text offsets. They must match the running kernel.
@@ -25,10 +25,8 @@ and stock kernel need:
 - **No overrides.** Every `SP16_*` override the launcher knows is refused,
   including the paths.
 
-`--preflight-only` makes all the checks and changes nothing. Plain launch is
-disabled by `DJS_LAUNCH_APPROVED=0` in the launcher. The environment cannot
-change it, and the DJS module also refuses insertion. A pass cannot establish
-that controllers are idle or authorize a kernel jump. See the
+`--preflight-only` makes all the checks and changes nothing. A pass cannot
+establish that controllers are idle. See the
 [handoff constraints](../docs/01-bringup/DJS1000-DIAGNOSTIC.md).
 
 [`panel-mute`](panel-mute/panel-mute.c) is a mute helper for `SP16_MUTE_TOOL`. It

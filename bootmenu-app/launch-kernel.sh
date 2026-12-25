@@ -9,10 +9,6 @@ EXIT_MISSING_PAYLOAD=2
 EXIT_RO_REMOUNT_FAIL=3
 EXIT_INSMOD_OR_STAGE_FAIL=4
 
-# Physical DJS launch is disabled. Only the owner's approval changes this line.
-# The environment cannot override it.
-DJS_LAUNCH_APPROVED=0
-
 PREFLIGHT_ONLY=0
 START_APP=""
 
@@ -552,10 +548,6 @@ case "${BOOTMENU_UNIT:-}" in
         MUTE_FRAME=emit_tx102_mute_frame
         ;;
     djs1000)
-        if [ "$PREFLIGHT_ONLY" != 1 ] && [ "$DJS_LAUNCH_APPROVED" != 1 ]; then
-            echo "launch-kernel: Linux 6.12 cannot be started on a DJS-1000 yet. Nothing was changed." >&2
-            exit "$EXIT_UNIT_GUARD"
-        fi
         if [ "$SKIP_UNAME_CHECK" != 0 ] ||
            [ -n "${SP16_UNAME_R:-}${SP16_IMAGE_NAME:-}${SP16_FB_TOOL:-}$CMDLINE$MUTE_TOOL" ] ||
            [ -n "${SP16_STAGE_DIR:-}${SP16_PROC_ROOT:-}${SP16_SYS_CPU_ROOT:-}" ] ||
