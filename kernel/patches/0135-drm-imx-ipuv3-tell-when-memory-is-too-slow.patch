@@ -1,0 +1,186 @@
+From: sp16 <sp16@localhost>
+Subject: drm/imx: ipuv3: tell when memory is too slow for the screen
+
+If memory does not deliver the next pixels in time, the picture shifts or
+tears, and nothing tells. The IPU has two errors for it: the panel wanted
+a pixel that was not there, and a frame started before the last one had
+been read. The stock kernel listens to both, this driver to neither.
+
+Listen to them. They can come with every pixel, so switch both off at the
+first one and on again a second later. That is at most two interrupts a
+second, and none while all is well. The kernel log gets a line at the
+first, second, fourth, eighth ... such second, with their number.
+
+Switching the screen on or off changes its clocks and can raise false
+ones. Start a second after it is on, and drop what came in the last second
+before it goes off: the encoder's clock changes before this driver is told.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+@@ -11,9 +11,12 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/errno.h>
+ #include <linux/export.h>
++#include <linux/interrupt.h>
+ #include <linux/irq.h>
++#include <linux/log2.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/workqueue.h>
+ 
+ #include <video/imx-ipu-v3.h>
+ 
+@@ -43,6 +46,14 @@ struct ipu_crtc {
+ 	struct drm_pending_vblank_event *event;
+ 	atomic_t		ended;		/* frames, as the interrupt saw them */
+ 	int			event_set;	/* so many had ended then */
++
++	/* The two errors that tell of a memory too slow for the screen */
++	int			late_irq[2];
++	bool			late_wanted;
++	int			late_armed;
++	const char		*late_seen;
++	unsigned int		late_count;
++	struct delayed_work	late_work;
+ };
+ 
+ static inline struct ipu_crtc *to_ipu_crtc(struct drm_crtc *crtc)
+@@ -50,6 +61,73 @@ static inline struct ipu_crtc *to_ipu_crtc(struct drm_
+ 	return container_of(crtc, struct ipu_crtc, base);
+ }
+ 
++/*
++ * If memory does not deliver in time, the picture shifts or tears, and only
++ * two errors tell. They can come with every pixel, so listen for one, then
++ * rest for a second. Switching the screen on or off changes its clocks and can
++ * raise false ones: begin with a rest, and forget what came just before the end.
++ */
++static irqreturn_t ipu_late_irq_handler(int irq, void *dev_id)
++{
++	struct ipu_crtc *ipu_crtc = dev_id;
++
++	if (!xchg(&ipu_crtc->late_armed, 0))
++		return IRQ_HANDLED;
++
++	disable_irq_nosync(ipu_crtc->late_irq[0]);
++	disable_irq_nosync(ipu_crtc->late_irq[1]);
++
++	WRITE_ONCE(ipu_crtc->late_seen,
++		   irq == ipu_crtc->late_irq[0] ? "pixel" : "frame");
++	queue_delayed_work(system_unbound_wq, &ipu_crtc->late_work, HZ);
++
++	return IRQ_HANDLED;
++}
++
++static void ipu_late_work(struct work_struct *work)
++{
++	struct ipu_crtc *ipu_crtc = container_of(to_delayed_work(work),
++						 struct ipu_crtc, late_work);
++	const char *seen = xchg(&ipu_crtc->late_seen, NULL);
++
++	if (!READ_ONCE(ipu_crtc->late_wanted))
++		return;
++
++	if (seen && is_power_of_2(++ipu_crtc->late_count))
++		dev_warn(ipu_crtc->dev,
++			 "memory was too slow for the screen (late %s), %u times so far\n",
++			 seen, ipu_crtc->late_count);
++
++	if (xchg(&ipu_crtc->late_armed, 1))
++		return;
++
++	enable_irq(ipu_crtc->late_irq[0]);
++	enable_irq(ipu_crtc->late_irq[1]);
++}
++
++static void ipu_late_start(struct ipu_crtc *ipu_crtc)
++{
++	WRITE_ONCE(ipu_crtc->late_wanted, true);
++	queue_delayed_work(system_unbound_wq, &ipu_crtc->late_work, HZ);
++}
++
++static void ipu_late_stop(struct ipu_crtc *ipu_crtc)
++{
++	WRITE_ONCE(ipu_crtc->late_wanted, false);
++	cancel_delayed_work_sync(&ipu_crtc->late_work);
++
++	if (xchg(&ipu_crtc->late_armed, 0)) {
++		disable_irq_nosync(ipu_crtc->late_irq[0]);
++		disable_irq_nosync(ipu_crtc->late_irq[1]);
++	}
++
++	/* A handler that was still running can have queued the work again. */
++	synchronize_irq(ipu_crtc->late_irq[0]);
++	synchronize_irq(ipu_crtc->late_irq[1]);
++	cancel_delayed_work_sync(&ipu_crtc->late_work);
++	ipu_crtc->late_seen = NULL;
++}
++
+ static void ipu_crtc_atomic_enable(struct drm_crtc *crtc,
+ 				   struct drm_atomic_state *state)
+ {
+@@ -60,6 +138,7 @@ static void ipu_crtc_atomic_enable(struct drm_crtc *cr
+ 	ipu_dc_enable(ipu);
+ 	ipu_dc_enable_channel(ipu_crtc->dc);
+ 	ipu_di_enable(ipu_crtc->di);
++	ipu_late_start(ipu_crtc);
+ }
+ 
+ static void ipu_crtc_disable_planes(struct ipu_crtc *ipu_crtc,
+@@ -94,6 +173,7 @@ static void ipu_crtc_atomic_disable(struct drm_crtc *c
+ 	if (!drm_crtc_vblank_get(crtc))
+ 		drm_crtc_vblank_put(crtc);
+ 
++	ipu_late_stop(ipu_crtc);
+ 	ipu_dc_disable_channel(ipu_crtc->dc);
+ 	ipu_di_disable(ipu_crtc->di);
+ 	/*
+@@ -460,7 +540,7 @@ static int ipu_drm_bind(struct device *dev, struct dev
+ 	struct ipu_crtc *ipu_crtc;
+ 	struct drm_crtc *crtc;
+ 	int dp = -EINVAL;
+-	int ret;
++	int ret, i;
+ 
+ 	if (pdata->dp >= 0)
+ 		dp = IPU_DP_FLOW_SYNC_BG;
+@@ -509,6 +589,24 @@ static int ipu_drm_bind(struct device *dev, struct dev
+ 	if (ret < 0) {
+ 		dev_err(ipu_crtc->dev, "irq request failed with %d.\n", ret);
+ 		return ret;
++	}
++
++	INIT_DELAYED_WORK(&ipu_crtc->late_work, ipu_late_work);
++	ipu_crtc->late_irq[0] = ipu_map_irq(ipu, pdata->di ?
++					    IPU_IRQ_DI1_SYNC_DISP_ERR :
++					    IPU_IRQ_DI0_SYNC_DISP_ERR);
++	ipu_crtc->late_irq[1] = ipu_idmac_channel_irq(ipu, primary_plane->ipu_ch,
++						      IPU_IRQ_NFB4EOF);
++	for (i = 0; i < ARRAY_SIZE(ipu_crtc->late_irq); i++) {
++		ret = devm_request_irq(ipu_crtc->dev, ipu_crtc->late_irq[i],
++				       ipu_late_irq_handler,
++				       IRQF_NO_AUTOEN | IRQF_NO_THREAD,
++				       "imx_drm late", ipu_crtc);
++		if (ret < 0) {
++			dev_err(ipu_crtc->dev, "irq request failed with %d.\n",
++				ret);
++			return ret;
++		}
+ 	}
+ 
+ 	return 0;
+diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
+--- a/include/video/imx-ipu-v3.h
++++ b/include/video/imx-ipu-v3.h
+@@ -190,6 +190,9 @@ bool ipu_idmac_irq_pending(struct ipuv3_channel *chann
+ bool ipu_idmac_irq_pending(struct ipuv3_channel *channel,
+ 			   enum ipu_channel_irq irq);
+ 
++/* The panel wanted a pixel that was not there */
++#define IPU_IRQ_DI0_SYNC_DISP_ERR	(288 + 19)
++#define IPU_IRQ_DI1_SYNC_DISP_ERR	(288 + 20)
+ #define IPU_IRQ_DP_SF_START		(448 + 2)
+ #define IPU_IRQ_DP_SF_END		(448 + 3)
+ #define IPU_IRQ_BG_SF_END		IPU_IRQ_DP_SF_END,

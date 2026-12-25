@@ -5,6 +5,14 @@
  */
 
 / {
+	/*
+	 * The panel is on the first output. The other three have no connector,
+	 * and without them the panel gets the whole display FIFO.
+	 */
+	display-subsystem {
+		ports = <&ipu1_di0>;
+	};
+
 	pwm_backlight: pwm-backlight {
 		compatible = "pwm-backlight";
 		brightness-levels = <0 19 44 91 158 248>;
