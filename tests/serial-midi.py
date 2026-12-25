@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Check a trusted Linux 6.12.120 serial-generic.c with patches 0163 and 0164.
+"""Check a trusted Linux 6.12.120 serial-generic.c with patches 0167 and 0168.
 
 Usage: python3 tests/serial-midi.py [--arm] PATH/TO/serial-generic.c
 The host plays ALSA and the serial port. At each step of the driver, the other side may act.
