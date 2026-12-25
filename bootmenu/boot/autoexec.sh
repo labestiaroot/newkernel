@@ -28,6 +28,7 @@ WAITER=0
 if [ "$1" = --wait ]; then WAITER=1; shift; IMG=$W; else IMG=$(pwd); fi
 F=${1%/}
 LOG="$F/bootmenu.log"
+( : >> "$LOG" ) 2>/dev/null || LOG=$T/bootmenu.log   # a write-protected stick gets its menu too: what cannot write its log is not run
 
 alive() { r=$(cat $S/runner.pid 2>/dev/null); [ -n "$r" ] && kill -0 "$r" 2>/dev/null; }
 say() { echo "autoexec $(date '+%H:%M:%S'): $*" >> "$LOG" 2>/dev/null; }   # one line at a time: no open file on the stick

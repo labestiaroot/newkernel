@@ -33,6 +33,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <signal.h>
 #include <stdint.h>
@@ -93,8 +94,9 @@ typedef struct {
     char needs[128];                                         /* needs=: informational (shared contract 0.1) */
     char splash[448];                                        /* splash=: full path; "" = none or not usable */
     int official, hidden, script, bad;                       /* bad: a value did not fit or is not allowed */
-    int where;                                               /* 0 = the session folder (runnable); 1 = the other storage
-                                                              * (source usb | internal): install / remove only */
+    int where;                                               /* 0 = the session folder; 1 = the other storage: source usb
+                                                              * (runnable, see runnable()) | internal (install / remove only) */
+    int plugins;                                             /* the PLUG-INS row, no app: 1 = on the stick, 2 = inside, 3 = both */
     long size, mtime;
 } app_t;
 
@@ -253,6 +255,13 @@ static void upper_prefix(app_t *a)
     snprintf(a->prefix, sizeof a->prefix, "%s_", a->id);
     for (p = a->prefix; *p; p++) *p = (char)toupper((unsigned char)*p);
 }
+/* An internal session also starts the programs on the stick (source usb). The stick is then that program's session folder:
+ * its data, <id>.conf, kernel/, k612.boots and bootmenu.next are the stick's, as when the stick's own menu starts it. The
+ * session itself (log, bootmenu.conf, bootmenu.last) stays on the internal storage. */
+static int from_usb(const app_t *a) { return !strcmp(a->source, "usb"); }
+static int runnable(const app_t *a) { return !a->where || from_usb(a); }
+static const char *app_folder(const app_t *a) { return from_usb(a) ? g_usb : g_folder; }
+static int resolve(const char *spec);
 static image_t *splash_load(const char *path, char *why, size_t wl);
 static void scan_folder(const char *apps, const char *source)
 {
@@ -283,8 +292,8 @@ static void scan_folder(const char *apps, const char *source)
         if (!a->data[0]) {                                   /* contract 0.2: data/<id>; an existing <id>-data (older */
             char old[512];                                   /* menus' default) is kept when data/<id> is not there yet */
             struct stat so, sn;
-            snprintf(old, sizeof old, "%s/%s-data", g_folder, a->id);
-            snprintf(ini, sizeof ini, "%s/data/%s", g_folder, a->id);
+            snprintf(old, sizeof old, "%s/%s-data", app_folder(a), a->id);
+            snprintf(ini, sizeof ini, "%s/data/%s", app_folder(a), a->id);
             if (!stat(old, &so) && S_ISDIR(so.st_mode) && stat(ini, &sn)) {
                 snprintf(a->data, sizeof a->data, "%s-data", a->id);
                 logf_("%s: no data= in app.ini: keeps its existing %s-data folder", a->id, a->id);
@@ -326,10 +335,57 @@ static int same_path(const char *a, const char *b)
     return n == m && !strncmp(a, b, n);
 }
 static int internal_session(void) { return g_internal[0] && same_path(g_folder, g_internal); }
+/* an internal session: is a stick with programs in just now? */
+static int usb_in(void)
+{
+    char p[420];
+    struct stat st;
+    if (!g_usb[0] || !internal_session()) return 0;
+    snprintf(p, sizeof p, "%s/apps", g_usb);
+    return !stat(p, &st) && S_ISDIR(st.st_mode);
+}
+static int g_usb_listed;                   /* usb_state() when the list was read */
+static int g_plugins_row;                  /* the menu on stock: the shared plug-ins have a row (never in list / resolve) */
+#define PLUGINS "Plugins"                  /* <session folder>/Plugins: every program's plug-ins (CLAP, LV2) */
+static const char *stick_root(void) { return internal_session() ? g_usb : g_folder; }
+static int plugins_at(const char *root, char *p, size_t n)       /* 1 = there is a Plugins folder with something in it */
+{
+    DIR *d;
+    struct dirent *e;
+    int any = 0;
+    if (!root[0] || snprintf(p, n, "%s/" PLUGINS, root) >= (int)n || !(d = opendir(p))) return 0;
+    while (!any && (e = readdir(d)) != NULL) any = e->d_name[0] != '.';
+    closedir(d);
+    return any;
+}
+static int usb_state(void)                 /* an internal session: what the stick has now, 1 = programs, 2 = plug-ins */
+{
+    char p[420];
+    return !internal_session() ? 0 : usb_in() | plugins_at(g_usb, p, sizeof p) << 1;
+}
+/* the last row: install, update or remove the shared plug-ins inside. Only when something is installed there: a player who
+ * runs everything from the stick has no use for it */
+static void add_plugins_row(void)
+{
+    app_t *a = &g_apps[g_napps];
+    char p[420];
+    int i, inside = internal_session(), has;
+    if (!g_plugins_row || !g_internal[0] || g_napps >= E16_MAX_APPS) return;
+    for (i = 0; i < g_napps; i++) inside |= !strcmp(g_apps[i].source, "internal");
+    has = plugins_at(stick_root(), p, sizeof p) | plugins_at(g_internal, p, sizeof p) << 1;
+    if (!(has & 2) && !(has && inside)) return;
+    memset(a, 0, sizeof *a);
+    snprintf(a->id, sizeof a->id, "@plugins");              /* never an app id: nothing resolves to it */
+    snprintf(a->name, sizeof a->name, "PLUG-INS");
+    snprintf(a->desc, sizeof a->desc, "For every program: install, update or remove");
+    a->plugins = has; a->where = 1;
+    g_napps++;
+}
 static void discover(void)
 {
     char p[512];
     g_napps = 0;
+    g_usb_listed = usb_state();
     /* the official software, first. [menu612] on 6.12 stock's program is not mounted: listed anyway (it restarts) */
     if (g_show_official && (g_612 || is_elf_arm(STOCK_EXE, NULL, NULL))) {
         app_t *a = &g_apps[g_napps++];
@@ -350,33 +406,33 @@ static void discover(void)
         snprintf(p, sizeof p, "%s/apps", g_folder);
         scan_folder(p, "stick");
         if (g_embedded[0]) scan_folder(g_embedded, "embedded");
-        /* the other storage (install / update / remove; user 2026-12-19): the internal apps in a stick session, the
-         * stick's apps in an internal session. Listed, never started from here (their paths belong to the other
-         * session folder). */
+        /* the other storage (install / update / remove; user 2026-12-19): the internal apps in a stick session (listed,
+         * never started from here), the stick's apps in an internal session (started with the stick as their folder). */
         if (internal_session()) { if (g_usb[0] && !same_path(g_usb, g_folder)) { snprintf(p, sizeof p, "%s/apps", g_usb); scan_folder(p, "usb"); } }
         else if (g_internal[0]) { snprintf(p, sizeof p, "%s/apps", g_internal); scan_folder(p, "internal"); }
         qsort(g_apps + first, (size_t)(g_napps - first), sizeof g_apps[0], cmp_app);   /* apps by name */
         {   /* the default app first among the apps (Ember16 on top, the tools after it) */
-            int d = -1, k;
-            for (k = first; k < g_napps; k++) if (g_default[0] && !g_apps[k].where && !strncmp(g_apps[k].id, g_default, strcspn(g_default, "@"))
-                                                  && strlen(g_apps[k].id) == strcspn(g_default, "@")) { d = k; break; }
+            const int d = resolve("default");
             if (d > first) { app_t t = g_apps[d]; memmove(&g_apps[first + 1], &g_apps[first], sizeof(app_t) * (size_t)(d - first)); g_apps[first] = t; }
         }
     }
+    add_plugins_row();
 }
-/* spec: <id>[@<source>] | default; returns the index or -1 */
+/* spec: <id>[@<source>] | default; returns the index or -1. Without a source the session folder's own copy comes first,
+ * then the stick's */
 static int resolve(const char *spec)
 {
     char id[64], src[16] = "";
     const char *at;
-    int i;
+    int i, usb;
     if (!spec || !*spec || !strcmp(spec, "none")) return -1;
-    if (!strcmp(spec, "default")) return g_default[0] ? resolve(g_default) : -1;
+    if (!strcmp(spec, "default")) return g_default[0] && strcmp(g_default, "default") ? resolve(g_default) : -1;
     at = strchr(spec, '@');
     snprintf(id, sizeof id, "%.*s", at ? (int)(at - spec) : (int)strlen(spec), spec);
     if (at) snprintf(src, sizeof src, "%s", at + 1);
-    for (i = 0; i < g_napps; i++)          /* the other storage's apps are never started from here */
-        if (!g_apps[i].where && !strcmp(g_apps[i].id, id) && (!src[0] || !strcmp(g_apps[i].source, src))) return i;
+    for (usb = 0; usb < 2; usb++)
+        for (i = 0; i < g_napps; i++)
+            if (runnable(&g_apps[i]) && from_usb(&g_apps[i]) == usb && !strcmp(g_apps[i].id, id) && (!src[0] || !strcmp(g_apps[i].source, src))) return i;
     return -1;
 }
 
@@ -397,6 +453,7 @@ static int write_choice(int i)
         if (!(f = fopen(tmp, "w"))) { logf_("cannot write %s: %s", tmp, strerror(errno)); return -1; }
         shq(f, "E16_KIND", a->official && !strcmp(a->source, "official") ? "official" : "app");
         shq(f, "E16_ID", a->id); shq(f, "E16_NAME", a->name); shq(f, "E16_SOURCE", a->source);
+        shq(f, "E16_FOLDER", app_folder(a));                 /* the app's session folder: the stick for source usb */
         shq(f, "E16_EXE", a->exe); shq(f, "E16_DIR", a->dir); shq(f, "E16_ARGS", a->args);
         shq(f, "E16_DATA", a->data); shq(f, "E16_CONF", a->conf); shq(f, "E16_PREFIX", a->prefix);
         shq(f, "E16_RUN_FROM", a->run_from); shq(f, "E16_ENV", a->env); shq(f, "E16_PRELOAD", a->preload);
@@ -418,19 +475,19 @@ static int write_choice(int i)
     return 0;
 }
 
-/* ---------- the 6.12 auto-start counter (BOOT_SPEC 14.6): <session>/k612.boots, ASCII decimal + newline ----------
+/* ---------- the 6.12 auto-start counter (BOOT_SPEC 14.6): <the app's session folder>/k612.boots, ASCII decimal + newline ----------
  * +1 (synced) right before each power-on auto-start of a kernel=6.12 app; 0 after a manual pick in the menu; the 6.12
  * side writes 0 once its app started well. 3 or more = no auto-start. Missing, empty or garbage = 0. Its own file:
  * never the eMMC hook's bootfail. */
 #define K612_BOOTS "k612.boots"
 #define K612_MAX 3
-static int k612_read(void)
+static int k612_read(const char *folder)
 {
     char p[420], b[32] = "";
     FILE *f;
     long n;
     char *end;
-    snprintf(p, sizeof p, "%s/" K612_BOOTS, g_folder);
+    snprintf(p, sizeof p, "%s/" K612_BOOTS, folder);
     if (!(f = fopen(p, "r"))) return 0;
     if (!fgets(b, sizeof b, f)) b[0] = 0;
     fclose(f);
@@ -439,12 +496,12 @@ static int k612_read(void)
     if (!b[0] || *end || n < 0 || n > 1000) return 0;
     return (int)n;
 }
-static int k612_write(int n)
+static int k612_write(const char *folder, int n)
 {
     char p[420], t[430];
     FILE *f;
-    if (!g_folder[0]) return -1;
-    snprintf(p, sizeof p, "%s/" K612_BOOTS, g_folder);
+    if (!folder[0]) return -1;
+    snprintf(p, sizeof p, "%s/" K612_BOOTS, folder);
     snprintf(t, sizeof t, "%s.tmp", p);
     if (!(f = fopen(t, "w"))) { logf_("cannot write %s: %s", t, strerror(errno)); return -1; }
     fprintf(f, "%d\n", n);
@@ -457,14 +514,13 @@ static int k612_write(int n)
 /* <session>/bootmenu.next: "menu" or an app id, one line, at most 64 bytes. Returns the app's index, or -1 (then
  * *want_menu = 1 when the file was there: "menu", empty, unknown or junk all mean the menu). Always deleted + synced. */
 #define NEXT_MAX 64
-static int resolve(const char *spec);
-static int take_next(int *want_menu)
+static int take_next_in(const char *folder, int *want_menu)
 {
-    char p[420], b[NEXT_MAX + 4] = "";
+    char p[420], b[NEXT_MAX + 4] = "", usb[NEXT_MAX + 8];
     FILE *f;
     size_t n;
     int k = -1, extra = 0;
-    snprintf(p, sizeof p, "%s/bootmenu.next", g_folder);
+    snprintf(p, sizeof p, "%s/bootmenu.next", folder);
     if (!(f = fopen(p, "r"))) return -1;
     n = fread(b, 1, sizeof b - 1, f);
     b[n] = 0;
@@ -476,31 +532,51 @@ static int take_next(int *want_menu)
     b[strcspn(b, "\r\n")] = 0;
     if (extra || strlen(b) > NEXT_MAX) { logf_("bootmenu.next: longer than %d bytes: the menu", NEXT_MAX); return -1; }
     if (!strcmp(b, "menu")) { logf_("bootmenu.next: menu"); *want_menu = 2; return -1; }   /* 2 = an app quit: countdown */
-    if (!b[0] || !id_ok(b) || (k = resolve(b)) < 0) { logf_("bootmenu.next: '%s' is not an app here: the menu", b); return -1; }
+    snprintf(usb, sizeof usb, "%s@usb", b);
+    if (b[0] && id_ok(b) && !same_path(folder, g_folder)) k = resolve(usb);      /* asked on the stick: the stick's copy first */
+    if (!b[0] || !id_ok(b) || (k < 0 && (k = resolve(b)) < 0)) { logf_("bootmenu.next: '%s' is not an app here: the menu", b); return -1; }
     *want_menu = 0;
     return k;
+}
+/* The stick's program that ran last in an internal session: Linux 6.12 had the stick as its session folder, so what it left
+ * for the menu (bootmenu.next, bootmenu.stay) is there. Another stick's files are never followed: only after "<id>@usb". */
+static int last_on_usb(void)
+{
+    const size_t n = strlen(g_last);
+    return g_usb[0] && internal_session() && n > 4 && !strcmp(g_last + n - 4, "@usb");
+}
+static int take_next(int *want_menu)
+{
+    const int k = take_next_in(g_folder, want_menu);
+    return k < 0 && !*want_menu && last_on_usb() ? take_next_in(g_usb, want_menu) : k;
 }
 /* <session>/bootmenu.stay (OURS, not the shared contract; BOOT_SPEC decision 34, user 2026-12-20): an empty one-shot
  * marker an app writes (and syncs) right before a deliberate quit to the menu. Read on every menu start (not list /
  * resolve), deleted + synced whatever happens next; it only counts together with bootmenu.next=menu (an app quit): then
  * the menu waits instead of the 5 s countdown. A marker without that (stale: power loss, a stock-session quit) is just
  * removed. Returns 1 when it was there. */
-static int take_stay(void)
+static int take_stay_in(const char *folder)
 {
     char p[420];
     struct stat st;
-    snprintf(p, sizeof p, "%s/bootmenu.stay", g_folder);
+    snprintf(p, sizeof p, "%s/bootmenu.stay", folder);
     if (lstat(p, &st)) return 0;
     if (remove(p)) logf_("bootmenu.stay: cannot delete it (%s)", strerror(errno));
     sync();
     return 1;
 }
-static void k612_manual_pick(void)          /* a pick in the menu: the counter back to 0 (only when there is one) */
+static int take_stay(void)
 {
+    const int here = take_stay_in(g_folder);
+    return (last_on_usb() && take_stay_in(g_usb)) || here;
+}
+static void k612_manual_pick(int k)         /* a pick in the menu: the counter back to 0 (only when there is one) */
+{
+    const char *folder = app_folder(&g_apps[k]);
     char p[420];
     struct stat st;
-    snprintf(p, sizeof p, "%s/" K612_BOOTS, g_folder);
-    if (!stat(p, &st) && k612_read() != 0) k612_write(0);
+    snprintf(p, sizeof p, "%s/" K612_BOOTS, folder);
+    if (!stat(p, &st) && k612_read(folder) != 0) k612_write(folder, 0);
 }
 
 /* ---------- stock: SIGKILL only (the user's rule; spec 3.1) ---------- */
@@ -604,7 +680,8 @@ static void draw_menu(int cur, int top, const char *msg)
             if (nx < 520) txt(a->version, nx, y + 23, 540 - nx, 0, 13, sub);
         }
         txt(a->desc, 44, y + 42, 500, 0, 13, sub);
-        snprintf(tag, sizeof tag, "%s%s", !strcmp(a->source, "official") ? "PIONEER"
+        snprintf(tag, sizeof tag, "%s%s", a->plugins ? (a->plugins == 3 ? "USB STICK + INTERNAL" : a->plugins == 2 ? "INTERNAL" : "USB STICK")
+                 : !strcmp(a->source, "official") ? "PIONEER"
                  : g_612 && !strcmp(a->source, "stick") ? (g_612_usb ? "USB STICK" : "INTERNAL") : !strcmp(a->source, "embedded") ? "BUILT IN"
                  : !strcmp(a->source, "usb") ? "USB STICK" : !strcmp(a->source, "internal") ? "INTERNAL"
                  : internal_session() ? "INTERNAL" : (g_internal[0] || strstr(g_folder, "/media/")) ? "USB STICK" : "INTERNAL",
@@ -702,7 +779,8 @@ static void draw_launch(const app_t *a)
 #include "power_gate.h"
 enum { IN_NONE, IN_UP, IN_DOWN, IN_GO, IN_BACK, IN_MODE, IN_PLAY, IN_TAP, IN_PAD, IN_POWER };
 static int g_tap_x, g_tap_y, g_pad;       /* IN_TAP: screen position; IN_PAD: pad index 0.. */
-static const char *g_keys; /* host tests: comma list (up, down, push, play, back, tap:X:Y, pad:N) */
+static const char *g_keys; /* host tests: comma list (up, down, push, play, back, power, tap:X:Y, pad:N, usb:out,
+                            * usb:in; busy:power = POWER while an installation or another long operation runs) */
 static int host_key(void)
 {
     char k[24];
@@ -711,6 +789,11 @@ static int host_key(void)
     while (*g_keys && *g_keys != ',' && n < 23) k[n++] = *g_keys++;
     k[n] = 0;
     if (*g_keys == ',') g_keys++;
+    if (!strncmp(k, "usb:", 4)) {                         /* the stick pulled / put in again while the menu waits */
+        char out[400];
+        snprintf(out, sizeof out, "%s.out", g_usb);
+        if (strcmp(k, "usb:in") ? rename(g_usb, out) : rename(out, g_usb)) logf_("TEST: %s failed", k);
+    }
     if (sscanf(k, "tap:%d:%d", &g_tap_x, &g_tap_y) == 2) return IN_TAP;
     if (sscanf(k, "pad:%d", &g_pad) == 1) return IN_PAD;
     return !strcmp(k, "up") ? IN_UP : !strcmp(k, "down") ? IN_DOWN : !strcmp(k, "push") ? IN_GO : !strcmp(k, "play") ? IN_PLAY
@@ -805,6 +888,46 @@ static void input_flush(void)      /* after a long copy: what was pressed meanwh
     g_touch_run = 0; g_touch_armed = 0;              /* a finger still down is not a new tap */
 }
 #endif
+/* POWER while the menu works and does not look at the panel itself (a copy, a comparison, a removal: one sync alone can take seconds):
+ * a thread of its own reads the button. A press is kept in g_power_off and the menu switches off when the work is done. */
+static int g_panel_up;
+static volatile int g_power_off;            /* POWER above the list: every screen closes, the menu ends with it */
+static void busy_power(void) { g_power_off = 1; logf_("POWER: switching off when this is done"); }
+#ifdef E16_HOST
+static void busy_key(void)
+{
+    if (g_power_off || !g_keys || strncmp(g_keys, "busy:power", 10)) return;
+    g_keys += g_keys[10] == ',' ? 11 : 10;
+    busy_power();
+}
+static void busy_begin(void) {}
+static void busy_end(void) { busy_key(); }
+#else
+static volatile int g_busy;
+static pthread_t g_busy_thr;
+static void *busy_loop(void *arg)
+{
+    panel_state_t ps;
+    (void)arg;
+    while (g_busy) {
+        panel_take(&ps);
+        if (g_btn_power >= 0 && ps.ok >= 3 && pg_feed(&g_power, ps.buttons[g_btn_power], now_ms()) && !g_612) busy_power();
+        usleep(10000);
+    }
+    return NULL;
+}
+static void busy_begin(void)
+{
+    if (!g_panel_up || g_busy) return;
+    g_busy = 1;
+    if (pthread_create(&g_busy_thr, NULL, busy_loop, NULL)) { g_busy = 0; logf_("POWER is not read while this runs"); }
+}
+static void busy_end(void)                  /* what else was pressed meanwhile is dropped */
+{
+    if (g_busy) { g_busy = 0; pthread_join(g_busy_thr, NULL); }
+    if (g_panel_up) input_flush();
+}
+#endif
 
 static long now_ms(void);
 #if !defined(E16_HOST) && !defined(E16_612)
@@ -887,9 +1010,8 @@ static int panel_standby(void)
 static long now_ms(void) { struct timeval tv; gettimeofday(&tv, NULL); return tv.tv_sec * 1000L + tv.tv_usec / 1000; }
 
 /* the 5 s notice before every power-on auto-start (6.12 apps since 2026-12-17, all apps since 2026-12-18, user):
- * 1 = start it, 0 = the menu.
- * Any button, pad, knob turn or touch = the menu. Host build: any --keys entry = a press; no waiting. */
-static int g_panel_up;
+ * 1 = start it, 0 = the menu, -3 = POWER.
+ * Any other button, pad, knob turn or touch = the menu. Host build: any --keys entry = a press; no waiting. */
 static const char *g_render_notice;          /* host tests: the notice's first frame to this file */
 static void render_out(const char *path);
 static int k612_notice(const app_t *a)
@@ -909,7 +1031,7 @@ static int k612_notice(const app_t *a)
         present();
 #ifdef E16_HOST
         if (s == 5 && g_render_notice) render_out(g_render_notice);
-        if (g_keys && *g_keys) { host_key(); return 0; }
+        if (g_keys && *g_keys) return host_key() == IN_POWER ? -3 : 0;
 #else
         {
             const long t0 = now_ms();
@@ -918,9 +1040,11 @@ static int k612_notice(const app_t *a)
                 if (!g_panel_up) { usleep(20000); continue; }
                 panel_take(&ps);
                 t = now_ms();
+                /* POWER: its own rule (power_gate.h), which knows a press from the bit's resting level after a second */
+                if (g_btn_power >= 0 && ps.ok >= 3 && pg_feed(&g_power, ps.buttons[g_btn_power], t)) { logf_("notice: POWER after %ld ms", t - g.t0); return -3; }
                 /* the grace time (notice_gate.h): stale knob turns and pad hits are drained, not taken */
                 for (i = 0; i < PANEL_BUTTONS; i++)
-                    if (ng_button(&g, t, ps.buttons[i], &base[i])) { logf_("notice: button %d (%s) pressed after %ld ms: the menu", i, panel_button_name(i), t - g.t0); return 0; }
+                    if (! (i == g_btn_power && g_power.idle >= 0) && ng_button(&g, t, ps.buttons[i], &base[i])) { logf_("notice: button %d (%s) pressed after %ld ms: the menu", i, panel_button_name(i), t - g.t0); return 0; }
                 if (!ng_in_grace(&g, t)) {
                     for (i = 0; i < 7; i++) if (ps.enc_delta[i]) { logf_("notice: knob %d turned (%d) after %ld ms: the menu", i, ps.enc_delta[i], t - g.t0); return 0; }
                     for (i = 0; i < ps.n_pad_events && i < 32; i++)
@@ -974,10 +1098,10 @@ typedef struct {
 } acts_t;
 static int g_host_end;         /* host tests: the keys ran out inside an action screen: no choice at all */
 static const char *g_render_action;   /* host tests: each action screen's last frame to this file */
-static const char *act_label(int a)
+static const char *act_label(const app_t *a, int act)
 {
-    switch (a) {
-    case A_RUN: return internal_session() ? "RUN" : "RUN FROM USB";
+    switch (act) {
+    case A_RUN: return internal_session() && !from_usb(a) ? "RUN" : "RUN FROM USB";
     case A_INSTALL: return "INSTALL TO INTERNAL";
     case A_UPDATE: return "UPDATE FROM USB";
     case A_REMOVE: return "REMOVE";
@@ -1025,7 +1149,7 @@ static void install_actions(const app_t *a, acts_t *x)
         } else {
             int c;
             draw_wait("CHECKING THE FILES ...");
-            c = e16i_compare(a->dir, t);
+            busy_begin(); c = e16i_compare(a->dir, t); busy_end();
             if (c == 0) {
                 snprintf(x->info[0], sizeof x->info[0], "THE SAME VERSION IS INSTALLED%s%s", a->version[0] ? ": " : "", a->version);
                 if (x->kernel_offer) x->act[x->n++] = A_UPDATE;    /* its Linux is missing (APP ONLY, or a power cut between the two): it can still come */
@@ -1053,7 +1177,7 @@ static void app_actions(int k, acts_t *x)
 {
     const app_t *a = &g_apps[k];
     memset(x, 0, sizeof *x);
-    snprintf(x->stick_root, sizeof x->stick_root, "%s", internal_session() ? g_usb : g_folder);
+    snprintf(x->stick_root, sizeof x->stick_root, "%s", stick_root());
     if (!a->where) {
         x->act[x->n++] = A_RUN;
         if (a->official || !strcmp(a->source, "embedded") || !g_internal[0]) return;   /* RUN only: PUSH starts it */
@@ -1061,9 +1185,9 @@ static void app_actions(int k, acts_t *x)
         else {
             install_actions(a, x);
         }
-    } else if (!strcmp(a->source, "usb")) {
-        install_actions(a, x);                       /* its paths belong to the stick session: no RUN here */
-        if (!x->info[1][0]) snprintf(x->info[1], sizeof x->info[1], "THE INTERNAL MENU DOES NOT RUN APPS FROM THE STICK: INSTALL IT TO RUN IT");
+    } else if (from_usb(a)) {
+        x->act[x->n++] = A_RUN;
+        install_actions(a, x);
     } else internal_actions(a, x);
     x->act[x->n++] = A_BACK;
 }
@@ -1097,6 +1221,7 @@ static int rows_loop(const char *title, const char *sub, const char *i1, const c
     const long t_open = now_ms();
     if (g_panel_up) input_flush();
 #endif
+    if (g_power_off) return -1;                          /* pressed while the menu worked: no more screens */
     for (;;) {
         int ev;
         draw_rows(title, sub, i1, i2, labels, n, cur, danger);
@@ -1107,8 +1232,9 @@ static int rows_loop(const char *title, const char *sub, const char *i1, const c
 #else
         ev = panel_input(NULL);
         if (ev == IN_NONE) { usleep(15000); continue; }
-        if (now_ms() - t_open < 400) continue;          /* the first 400 ms: nothing is taken */
+        if (now_ms() - t_open < 400 && ev != IN_POWER) continue;   /* the first 400 ms: nothing but POWER is taken */
 #endif
+        if (ev == IN_POWER && !g_612) { g_power_off = 1; return -1; }
         if (ev == IN_PAD && danger) continue;            /* a confirm: no pads (one hit must not pass it) */
         if (ev == IN_UP && cur > 0) cur--;
         else if (ev == IN_DOWN && cur < n - 1) cur++;
@@ -1157,13 +1283,14 @@ static void draw_progress(const char *title, int64_t done, int64_t total, const 
         snprintf(l, sizeof l, "%s   %.1f / %.1f MB", phase, (d < 0 ? 0 : d > half ? half : d) / 1048576.0, half / 1048576.0);
     }
     txt(l, 0, 410, SCREEN_W, 1, 14, C_DIM);
-    txt("DO NOT SWITCH OFF OR PULL THE STICK", 0, 440, SCREEN_W, 1, 14, C_DIM);
+    txt(g_power_off ? "SWITCHES OFF WHEN THIS IS DONE" : "DO NOT SWITCH OFF OR PULL THE STICK", 0, 440, SCREEN_W, 1, 14, C_DIM);
 }
 static void on_progress(void *ctx, int64_t done, int64_t total, const char *phase)
 {
     progctx_t *p = ctx;
     const long t = now_ms();
 #ifdef E16_HOST
+    busy_key();
     {   /* tests: one frame at about half way */
         static int shot;
         const char *f = getenv("E16_TEST_RENDER_PROGRESS");
@@ -1174,12 +1301,6 @@ static void on_progress(void *ctx, int64_t done, int64_t total, const char *phas
     p->last = t;
     draw_progress(p->title, done, total, phase);
     present();
-}
-static void after_long_op(void)
-{
-#ifndef E16_HOST
-    if (g_panel_up) input_flush();
-#endif
 }
 /* runs one action; returns 1 = start the app (RUN), 0 = back to the list */
 static int do_action(int k, const acts_t *x, int act)
@@ -1207,45 +1328,105 @@ static int do_action(int k, const acts_t *x, int act)
         pc.title = title;
         logf_("%s %s from %s%s", act == A_INSTALL ? "install" : "update", a->id, a->dir, with_kernel ? " + the kernel" : "");
         draw_progress(title, 0, 1, "COPYING"); present();
+        busy_begin();
         if (e16i_install(g_internal, a->id, a->dir, with_kernel ? ksrc : NULL, on_progress, &pc, msg, sizeof msg)) {
-            after_long_op();
+            busy_end();
             return show_result(act == A_INSTALL ? "NOT INSTALLED" : "NOT UPDATED", msg);
         }
         if (e16i_install_boot(g_internal, x->stick_root, a->id, msg, sizeof msg)) {
             char m2[250]; snprintf(m2, sizeof m2, "%s is on the internal storage, but not its start: %s", a->name, msg);
-            after_long_op();
+            busy_end();
             return show_result("NOT FINISHED", m2);
         }
-        after_long_op();
+        busy_end();
         if (!internal_session() && internal_start_ready() == 0) {
             snprintf(msg, sizeof msg, "%s %s is on the internal storage. This unit's start script does not look there yet, so it still starts from the stick (BOOT.md, Internal).", a->name, a->version);
             return show_result("INSTALLED, ONE STEP LEFT", msg);
         }
-        snprintf(msg, sizeof msg, "%s %s is on the internal storage now%s.%s", a->name, a->version, with_kernel ? ", with the Linux 6.12 kernel" : "",
-                 act == A_UPDATE ? " The version before is kept for ROLLBACK." : "");
+        {
+            char p[420];
+            const int left = plugins_at(x->stick_root, p, sizeof p) && !plugins_at(g_internal, p, sizeof p);
+            snprintf(msg, sizeof msg, "%s %s is on the internal storage now%s.%s%s", a->name, a->version, with_kernel ? ", with the Linux 6.12 kernel" : "",
+                     act == A_UPDATE ? " The version before is kept for ROLLBACK." : "",
+                     left ? " The stick's plug-ins are not: PLUG-INS in the list installs them." : "");
+        }
         return show_result(act == A_INSTALL ? "INSTALLED" : "UPDATED", msg);
     }
     if (act == A_REMOVE) {
         static const char *const q[2] = { "CANCEL", "REMOVE" };
         char i1[160];
+        int r;
         snprintf(i1, sizeof i1, "REMOVE %s FROM THE INTERNAL STORAGE?", a->name);
         if (rows_loop("REMOVE?", a->version, i1, "Its data folder is kept. Its backup (ROLLBACK) goes too.", q, 2, 0, 2) != 1) return 0;
         draw_wait("REMOVING ...");
-        if (e16i_remove(g_internal, a->id, msg, sizeof msg)) return show_result("NOT REMOVED", msg);
+        busy_begin(); r = e16i_remove(g_internal, a->id, msg, sizeof msg); busy_end();
+        if (r) return show_result("NOT REMOVED", msg);
         snprintf(msg, sizeof msg, "%s was removed from the internal storage. Its data is kept.", a->name);
         return show_result("REMOVED", msg);
     }
     if (act == A_ROLLBACK) {
         char pv[24] = "", pini[600];
+        int r;
         snprintf(pini, sizeof pini, "%s/.install/%s.prev/app.ini", g_internal, a->id);
         ini_read(pini, ini_version, pv);
         draw_wait("ROLLING BACK ...");
-        if (e16i_rollback(g_internal, a->id, msg, sizeof msg)) return show_result("NOT ROLLED BACK", msg);
+        busy_begin(); r = e16i_rollback(g_internal, a->id, msg, sizeof msg); busy_end();
+        if (r) return show_result("NOT ROLLED BACK", msg);
         snprintf(msg, sizeof msg, "%s is back to %s. ROLLBACK again returns to %s.", a->name, pv[0] ? pv : "the version before",
                  a->version[0] ? a->version : "the newer one");
         return show_result("ROLLED BACK", msg);
     }
     return 0;
+}
+/* PUSH on PLUG-INS. The stick's go in beside what is there already; the stick stays as it is */
+static void plugins_screen(const app_t *a)
+{
+    char src[420], in[420], msg[256] = "", i1[160];
+    const char *labels[3];
+    int act[3], n = 0, same = 1, r, known = 0;
+    e16i_plugins_t c = { 0 };
+    plugins_at(stick_root(), src, sizeof src); plugins_at(g_internal, in, sizeof in);
+    if (a->plugins == 3) { draw_wait("CHECKING THE FILES ..."); busy_begin(); known = !e16i_plugins_compare(src, g_internal, &c); busy_end(); same = known && !c.fresh && !c.differ; }
+    if (a->plugins == 1) act[n++] = A_INSTALL;
+    if (a->plugins == 3 && !same) act[n++] = A_UPDATE;
+    if (a->plugins & 2) act[n++] = A_REMOVE;
+    act[n++] = A_BACK;
+    for (r = 0; r < n; r++) labels[r] = act_label(a, act[r]);
+    snprintf(i1, sizeof i1, "%s", a->plugins == 1 ? "NOT ON THE INTERNAL STORAGE YET" : a->plugins == 2 ? "THE STICK IS NOT IN, OR HAS NO PLUG-INS"
+             : same ? "THE STICK'S PLUG-INS ARE ALL INSIDE" : "THE STICK HAS PLUG-INS THAT ARE NOT INSIDE, OR OTHER VERSIONS");
+    logf_("plug-ins: %s%s%s%s%s | %s", labels[0], n > 1 ? " / " : "", n > 1 ? labels[1] : "", n > 2 ? " / " : "", n > 2 ? labels[2] : "", i1);
+    r = rows_loop("PLUG-INS", "THE Plugins FOLDER, SHARED BY EVERY PROGRAM", i1, "WITH THE STICK IN, PROGRAMS CAN ALSO USE THEM FROM THE STICK.", labels, n, 0, 0);
+    if (r < 0 || act[r] == A_BACK) return;
+    e16i_log = logf_;
+    if (act[r] == A_REMOVE) {
+        static const char *const q[2] = { "CANCEL", "REMOVE" };
+        if (a->plugins == 2) snprintf(i1, sizeof i1, "THE STICK IS NOT IN, OR HAS NO PLUG-INS: THESE ARE THE ONLY COPIES THE MENU CAN SEE");
+        else if (!known) snprintf(i1, sizeof i1, "THE FILES COULD NOT BE COMPARED: SOME MAY NOT BE ON THE STICK");
+        else if (c.inside || c.differ) snprintf(i1, sizeof i1, "NOT ON THE STICK: %d   -   THERE IN ANOTHER VERSION: %d", c.inside, c.differ);
+        else snprintf(i1, sizeof i1, "ALL OF THEM ARE ON THE STICK TOO");
+        logf_("plug-ins: remove? %s", i1);
+        if (rows_loop("REMOVE?", "ALL PLUG-INS ON THE INTERNAL STORAGE", i1, "The stick's and your presets are kept. Projects need their plug-ins to sound.", q, 2, 0, 2) != 1) return;
+        draw_wait("REMOVING ...");
+        busy_begin(); r = e16i_plugins_remove(g_internal, msg, sizeof msg); busy_end();
+        if (r) show_result("NOT REMOVED", msg);
+        else show_result("REMOVED", "The plug-ins were removed from the internal storage.");
+    } else {
+        progctx_t pc = { 0, act[r] == A_INSTALL ? "INSTALLING THE PLUG-INS" : "UPDATING THE PLUG-INS" };
+        int bad;
+        if (act[r] == A_UPDATE && (!known || c.differ)) {
+            static const char *const q[2] = { "CANCEL", "UPDATE" };
+            if (known) snprintf(i1, sizeof i1, "%d FILE%s INSIDE WILL BE REPLACED BY THE STICK'S. NO BACKUP IS KEPT.", c.differ, c.differ == 1 ? "" : "S");
+            else snprintf(i1, sizeof i1, "THE FILES COULD NOT BE COMPARED. THE STICK'S REPLACE THOSE INSIDE. NO BACKUP IS KEPT.");
+            logf_("plug-ins: update? %s %s", i1, c.names);
+            if (rows_loop("UPDATE THE PLUG-INS?", "THE ONES THAT ARE ONLY INSIDE ARE KEPT", i1, c.names, q, 2, 0, 2) != 1) return;
+        }
+        draw_progress(pc.title, 0, 1, "COPYING"); present();
+        busy_begin();
+        bad = e16i_plugins_install(g_internal, src, on_progress, &pc, msg, sizeof msg);
+        busy_end();
+        if (bad) show_result(act[r] == A_INSTALL ? "NOT INSTALLED" : "NOT UPDATED", msg);
+        else show_result(act[r] == A_INSTALL ? "INSTALLED" : "UPDATED", "The stick's plug-ins are on the internal storage now. Programs started without the stick can use them.");
+    }
 }
 /* PUSH on an app: its action screen (or RUN at once when that is all there is). 1 = start it, 0 = the list */
 static int app_screen(int k)
@@ -1255,22 +1436,23 @@ static int app_screen(int k)
     char sub[160];
     int i, r;
     const app_t *a = &g_apps[k];
+    if (a->plugins) { plugins_screen(a); return 0; }
     app_actions(k, &x);
     if (x.n == 1 && x.act[0] == A_RUN) return 1;
     {
         char all[200] = "";
         for (i = 0; i < x.n; i++) {
-            labels[i] = act_label(x.act[i]);
+            labels[i] = act_label(a, x.act[i]);
             snprintf(all + strlen(all), sizeof all - strlen(all), "%s%s", i ? " / " : "", labels[i]);
         }
         logf_("%s@%s: actions %s%s%s%s%s", a->id, a->source, all, x.info[0][0] ? " | " : "", x.info[0], x.info[1][0] ? " | " : "", x.info[1]);
     }
     snprintf(sub, sizeof sub, "%s%s%s%s", a->version[0] ? "VERSION " : "", a->version, a->version[0] ? "   -   " : "",
-             !strcmp(a->source, "usb") ? "ON THE USB STICK" : !strcmp(a->source, "internal") ? "ON THE INTERNAL STORAGE"
+             from_usb(a) ? "ON THE USB STICK" : !strcmp(a->source, "internal") ? "ON THE INTERNAL STORAGE"
              : internal_session() ? "ON THE INTERNAL STORAGE" : "ON THE USB STICK");
     r = rows_loop(a->name, sub, x.info[0], x.info[1], labels, x.n, 0, 0);
     if (r < 0) return 0;
-    logf_("%s@%s: %s", a->id, a->source, act_label(x.act[r]));
+    logf_("%s@%s: %s", a->id, a->source, act_label(a, x.act[r]));
     return do_action(k, &x, x.act[r]);
 }
 
@@ -1300,10 +1482,74 @@ static void menu612_beat(void)
     fclose(f);
     rename(t, g_beat);
 }
+/* the list again, read afresh, the cursor on the same row when it is still there; -1 = nothing left to list */
+static int relist(int cur)
+{
+    char id[48], src[16];
+    int j;
+    snprintf(id, sizeof id, "%s", g_apps[cur].id); snprintf(src, sizeof src, "%s", g_apps[cur].source);
+    discover();
+    for (j = 0; j < g_napps; j++) if (!strcmp(g_apps[j].id, id) && !strcmp(g_apps[j].source, src)) return j;
+    return cur < g_napps ? cur : g_napps - 1;
+}
+/* Power-on, the program to start is on the stick and the stick is not mounted yet: it gets a few seconds. (Also with
+ * default=none: what a 6.12 program left for the menu, bootmenu.next, is on that stick.) 1 = go on, 0 = a button was pressed
+ * meanwhile: the menu, -3 = POWER */
+#define USB_WAIT_MS 6000
+static int wait_for_usb(void)
+{
+    const char *at = strchr(g_default, '@');
+    long t0 = now_ms(), max = USB_WAIT_MS;
+#ifndef E16_HOST
+    uint8_t held[PANEL_BUTTONS] = { 0 };
+#endif
+    if (!g_usb[0] || !internal_session() || usb_in() || !(last_on_usb() || (at && !strcmp(at, "@usb")))) return 1;
+#ifdef E16_HOST
+    max = getenv("E16_TEST_USB_WAIT_MS") ? atol(getenv("E16_TEST_USB_WAIT_MS")) : 0;
+#else
+    if (g_panel_up) { input_flush(); memcpy(held, g_prev, sizeof held); }
+#endif
+    logf_("%s is on the USB stick: waiting for the stick", last_on_usb() ? g_last : g_default);
+    draw_boot("WAITING FOR THE USB STICK   -   PRESS ANY BUTTON FOR THE MENU");
+    present();
+    while (!usb_in() && now_ms() - t0 < max) {
+#ifdef E16_HOST
+        if (g_keys && *g_keys) return host_key() == IN_POWER ? -3 : 0;
+#else
+        if (g_panel_up) {                                   /* every button, also one that does nothing in the list */
+            const int ev = panel_input(NULL);
+            int i, hit = ev != IN_NONE;
+            if (ev == IN_POWER) return -3;
+            for (i = 0; i < PANEL_BUTTONS; i++) {
+                if (i != g_btn_power && g_prev[i] && !held[i]) hit = 1;
+                held[i] = g_prev[i];
+            }
+            if (hit) { logf_("the wait for the stick: a button: the menu"); return 0; }
+        }
+#endif
+        usleep(10000);
+    }
+    if (usb_in()) { logf_("the USB stick is in after %ld ms", now_ms() - t0); discover(); }
+    else {
+        logf_("no USB stick in %ld ms", now_ms() - t0);
+        if (strcmp(g_default, "none"))
+            snprintf(g_message, sizeof g_message, "THE LAST PROGRAM IS ON THE USB STICK: PUT IT IN, OR CHOOSE ANOTHER");
+    }
+    return 1;
+}
+/* POWER: the picture, and the exit code with which the runner closes the drives and switches the unit off */
+static int menu_power(const char *render)
+{
+    logf_("POWER: switching off");
+    draw_boot("SWITCHING OFF"); present();
+    if (render) render_out(render);
+    return 7;
+}
 /* the interactive part: returns the chosen index, -1 = give back to stock, -2 = the session folder went away, -3 = POWER */
 static int menu_loop(const char *render)
 {
     int cur = 0, top = 0, back_armed = 0, d = resolve("default");
+    long usb_t = now_ms();
     if (d >= 0) cur = d;
     if (g_cur0 >= 0 && g_cur0 < g_napps) cur = g_cur0;   /* [menu612] the app that quit */
     for (;;) {
@@ -1317,11 +1563,24 @@ static int menu_loop(const char *render)
 #ifdef E16_HOST
         ev = host_key();
         if (ev < 0) { if (render) render_out(render); return cur; }
+        if (ev == IN_NONE) usb_t = 0;
 #else
         (void)render;
         ev = panel_input(NULL);
-        if (ev == IN_NONE) { usleep(15000); menu612_beat(); if (g_folder[0] && stat(g_folder, &st)) return -2; continue; }
+        if (ev == IN_NONE) { usleep(15000); menu612_beat(); if (g_folder[0] && stat(g_folder, &st)) return -2; }
 #endif
+        if (ev == IN_NONE) {                                /* a stick put in or pulled: its programs come and go */
+            if (now_ms() - usb_t >= 500) {
+                usb_t = now_ms();
+                const int now_in = usb_state();
+                if (now_in != g_usb_listed) {
+                    back_armed = 0; g_message[0] = 0;
+                    logf_("the USB stick %s: the list again", now_in ? "is in" : "is out");
+                    if ((cur = relist(cur)) < 0) return -1;
+                }
+            }
+            continue;
+        }
         if (ev == IN_UP && cur > 0) { cur--; back_armed = 0; }
         else if (ev == IN_DOWN && cur < g_napps - 1) { cur++; back_armed = 0; }
         else if (ev == IN_GO || ev == IN_PLAY || ev == IN_TAP) {
@@ -1331,19 +1590,12 @@ static int menu_loop(const char *render)
                 if (r < 0 || r >= g_napps) continue;
                 if (r != cur) { cur = r; continue; }
             }
-            if (ev == IN_PLAY && !g_apps[cur].where) return cur;    /* PLAY: start at once */
+            if (ev == IN_PLAY && runnable(&g_apps[cur])) return cur;    /* PLAY: start at once */
             if (g_612) return cur;                          /* [menu612] no install actions on 6.12: PUSH = start */
             if (app_screen(cur)) return cur;
+            if (g_power_off) return -3;
             if (g_host_end) return -1;
-            {   /* back from an action: the list again, read afresh (an app may have come or gone) */
-                char id[48], src[16];
-                int j;
-                snprintf(id, sizeof id, "%s", g_apps[cur].id); snprintf(src, sizeof src, "%s", g_apps[cur].source);
-                discover();
-                if (g_napps == 0) return -1;
-                for (j = 0; j < g_napps; j++) if (!strcmp(g_apps[j].id, id) && !strcmp(g_apps[j].source, src)) break;
-                cur = j < g_napps ? j : cur < g_napps ? cur : g_napps - 1;
-            }
+            if ((cur = relist(cur)) < 0) return -1;         /* back from an action: an app may have come or gone */
         }
         else if (ev == IN_POWER && !g_612) return -3;      /* the runner closes the drives, then the unit goes off */
         else if (ev == IN_BACK) {                         /* BACK twice: the official software */
@@ -1420,7 +1672,7 @@ static int menu612_run(const char *render, const char *font)
         return k == -2 ? 6 : 1;
     }
     if (take_stay()) logf_("menu612: bootmenu.stay removed");
-    k612_manual_pick();
+    k612_manual_pick(k);
     write_choice(k);                                      /* bootmenu.last (no --choice file on 6.12) */
     if (!strcmp(g_apps[k].kernel, "6.12")) show_launch(k);   /* the init may start it in place: its splash */
     else { draw_restart(&g_apps[k]); present(); if (g_render_launch) render_out(g_render_launch); }
@@ -1441,6 +1693,7 @@ static void usage(void)
           "       [--message TEXT] [--keep-stock] [--always-menu] [--internal DIR] [--usb DIR] [SPEC]\n"
           "       ember16boot install --internal DIR --from APPDIR [--kernel KDIR] ID\n"
           "       ember16boot remove|rollback --internal DIR ID;  recover --internal DIR;  sha256 FILE\n"
+          "       ember16boot plugins-install --internal DIR --from STICK/Plugins;  plugins-remove --internal DIR\n"
           "       ember16boot compare --from DIR_A DIR_B;  kernel-offer --internal DIR --kernel KDIR\n", stderr);
 }
 
@@ -1486,13 +1739,15 @@ int main(int argc, char **argv)
             if (e16i_install(g_internal, spec, from, kdir, NULL, NULL, msg, sizeof msg)) { printf("%s\n", msg); return 1; }
             return 0;
         }
+        if (!strcmp(cmd, "plugins-install") && g_internal[0] && from) { const int r = e16i_plugins_install(g_internal, from, NULL, NULL, msg, sizeof msg); if (r) printf("%s\n", msg); return r ? 1 : 0; }
+        if (!strcmp(cmd, "plugins-remove") && g_internal[0]) { const int r = e16i_plugins_remove(g_internal, msg, sizeof msg); if (r) printf("%s\n", msg); return r ? 1 : 0; }
         if ((!strcmp(cmd, "remove") || !strcmp(cmd, "rollback")) && g_internal[0] && spec) {
             const int r = !strcmp(cmd, "remove") ? e16i_remove(g_internal, spec, msg, sizeof msg) : e16i_rollback(g_internal, spec, msg, sizeof msg);
             if (r) printf("%s\n", msg);
             return r ? 1 : 0;
         }
         if (!strcmp(cmd, "sha256") || !strcmp(cmd, "compare") || !strcmp(cmd, "kernel-offer") || !strcmp(cmd, "recover")
-            || !strcmp(cmd, "install") || !strcmp(cmd, "remove") || !strcmp(cmd, "rollback")) { usage(); return 2; }
+            || !strcmp(cmd, "plugins-install") || !strcmp(cmd, "plugins-remove") || !strcmp(cmd, "install") || !strcmp(cmd, "remove") || !strcmp(cmd, "rollback")) { usage(); return 2; }
     }
 #ifndef E16_HOST
     if (!strcmp(cmd, "screen-off")) return gpufb_restore_screen(1) == 0 ? 0 : 1;   /* the overlay cleared + off */
@@ -1540,6 +1795,7 @@ int main(int argc, char **argv)
         const int n = e16i_recover(g_internal);
         if (n) logf_("install recovery: %d fixes in %s/.install", n, g_internal);
     }
+    g_plugins_row = !g_612 && !strcmp(cmd, "menu");
     discover();
     if (g_612) return menu612_run(render, font);
     if (!strcmp(cmd, "list")) {
@@ -1602,6 +1858,11 @@ int main(int argc, char **argv)
             }
         }
 #endif
+        if (!held && !always_menu) {
+            const int w = wait_for_usb();
+            if (w == -3) return menu_power(render);
+            held = !w;
+        }
         /* bootmenu.next (shared contract 2.3): a one-shot request left by an app (6.12 writes it before its restart).
          * Read once, deleted + synced whatever it says; MODE held still wins. */
         const int stay = take_stay();                        /* always taken away, whatever follows */
@@ -1612,7 +1873,7 @@ int main(int argc, char **argv)
             if (held) { if (nk >= 0 || want_menu) logf_("bootmenu.next: MODE held, the menu"); }
             else if (nk >= 0) {
                 logf_("bootmenu.next: %s, as if picked by hand", g_apps[nk].id);
-                k612_manual_pick();
+                k612_manual_pick(nk);
                 if (g_apps[nk].official) {
 #ifndef E16_HOST
                     gpufb_restore_screen(1);
@@ -1639,7 +1900,9 @@ int main(int argc, char **argv)
                 k = resolve(g_last);
             }
             if (k >= 0 && strcmp(g_apps[k].kernel, "6.12")) {      /* same 5 s notice for a stock-kernel app */
-                if (!k612_notice(&g_apps[k])) { logf_("%s: notice interrupted: the menu", g_apps[k].id); k = -2; }
+                const int nt = k612_notice(&g_apps[k]);
+                if (nt == -3) return menu_power(render);
+                if (!nt) { logf_("%s: notice interrupted: the menu", g_apps[k].id); k = -2; }
                 else logf_("%s: notice over", g_apps[k].id);
             }
             if (k >= 0 && g_apps[k].official) {                 /* after the notice: the official app draws below */
@@ -1648,19 +1911,21 @@ int main(int argc, char **argv)
 #endif
             }
             if (k >= 0 && !strcmp(g_apps[k].kernel, "6.12")) {      /* restarts the unit: counter + notice */
-                const int n = k612_read();
+                const char *folder = app_folder(&g_apps[k]);
+                const int n = k612_read(folder), nt = n >= K612_MAX ? 0 : k612_notice(&g_apps[k]);
+                if (nt == -3) return menu_power(render);
                 if (n >= K612_MAX) {
                     logf_("%s: %d auto-starts without a good-start confirmation: the menu", g_apps[k].id, n);
                     snprintf(g_message, sizeof g_message, "%s DID NOT CONFIRM A GOOD START %d TIMES - PICK IT AGAIN TO RETRY", g_apps[k].name, n);
                     k = -2;
-                } else if (!k612_notice(&g_apps[k])) {
+                } else if (!nt) {
                     logf_("%s: notice interrupted: the menu", g_apps[k].id);
                     k = -2;
                 } else {
                     show_launch(k);                              /* the countdown is over: the app's splash */
-                    if (k612_write(n + 1)) logf_("cannot count the auto-start in " K612_BOOTS ": the menu");
+                    if (k612_write(folder, n + 1)) logf_("cannot count the auto-start in " K612_BOOTS ": the menu");
                     else logf_(K612_BOOTS " %d -> %d", n, n + 1);
-                    if (k612_read() != n + 1) k = -2;            /* never auto-start what could not be counted */
+                    if (k612_read(folder) != n + 1) k = -2;            /* never auto-start what could not be counted */
                 }
             }
             if (k >= 0) {
@@ -1674,12 +1939,7 @@ int main(int argc, char **argv)
     }
     {
         const int k = g_napps > 0 ? menu_loop(render) : -1;
-        if (k == -3) {
-            logf_("POWER: switching off");
-            draw_boot("SWITCHING OFF"); present();
-            if (render) render_out(render);
-            return 7;
-        }
+        if (k == -3) return menu_power(render);
         /* the official software draws underneath the overlay: take our picture away before handing over (an app
          * takes the overlay over itself) */
         const int off = k < 0 || g_apps[k].official;
@@ -1689,7 +1949,7 @@ int main(int argc, char **argv)
         (void)off;
         if (k == -2) return 6;
         if (k < 0) return 1;
-        k612_manual_pick();                                  /* a pick by hand: the 6.12 auto-start counter to 0 */
+        k612_manual_pick(k);                                 /* a pick by hand: the 6.12 auto-start counter to 0 */
         if (!off) show_launch(k);                            /* the app's splash until it draws itself */
         return write_choice(k) ? 1 : 0;
     }

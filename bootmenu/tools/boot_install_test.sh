@@ -5,7 +5,8 @@
 # Without a binary it builds the Mac menu (with the sanitizers). Covers: install, update, same version, rollback,
 # remove (with cancel), out of space, a corrupt copy (bad .sha256 and a byte flipped after the copy), power loss mid-copy
 # / mid-swap / mid-rollback (start-up recovery), a folder without app.ini left alone, the shared kernel copy, the
-# countdown never firing on an action screen, touch and pads, and nothing outside apps/<id>, kernel/, .install/ changed.
+# countdown never firing on an action screen, touch and pads, the stick's programs in an internal session, and nothing outside
+# apps/<id>, kernel/, .install/ changed.
 set -e
 cd "$(dirname "$0")/.."
 W=${1:?usage: tools/boot_install_test.sh <scratch> [binary]}
@@ -13,8 +14,8 @@ mkdir -p "$W"; W=$(cd "$W" && pwd)
 B=$2
 if [ -z "$B" ]; then
   SAN=${SAN:--fsanitize=address,undefined}
-  cc -O1 -g $SAN -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function -DE16_HOST -I/opt/homebrew/include/freetype2 \
-     -o "$W/ember16boot_host" boot/ember16boot.c boot/e16install.c src/gfx.c src/png.c src/text.c -L/opt/homebrew/lib -lfreetype -lz
+  cc -O1 -g $SAN -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function -DE16_HOST -I/opt/homebrew/include/freetype2 -I/usr/include/freetype2 \
+     -o "$W/ember16boot_host" boot/ember16boot.c boot/e16install.c src/gfx.c src/png.c src/text.c -L/opt/homebrew/lib -lfreetype -lz -lm
   B=$W/ember16boot_host
 fi
 PASS=0; FAILS=0
@@ -90,14 +91,14 @@ cp -R "$I/apps/ember" "$W/ember-1.1.2"
 # 6. ROLLBACK from the internal session (actions RUN / ROLLBACK / REMOVE / BACK)
 emmc --keys "push" || true
 check "internal app: RUN / ROLLBACK / REMOVE / BACK" 'grep -q "ember@stick: actions RUN / ROLLBACK / REMOVE / BACK" $W/m.err'
-check "internal session lists the stick apps (install only)" '"$B" list --folder $I --internal $I --usb $U 2>/dev/null | grep -q "^k612@usb	"'
+check "internal session lists the stick apps" '"$B" list --folder $I --internal $I --usb $U 2>/dev/null | grep -q "^k612@usb	"'
 emmc --keys "push,down,push" || true
 check "rollback: 1.1.1 back in place, 1.1.2 is the backup" 'same $W/ember-1.1.1 $I/apps/ember && same $W/ember-1.1.2 $I/.install/ember.prev && grep -q "result: ROLLED BACK" $W/m.err'
 emmc --keys "push,down,push" || true
 check "rollback again: back to 1.1.2" 'same $W/ember-1.1.2 $I/apps/ember && same $W/ember-1.1.1 $I/.install/ember.prev'
 # 7. the internal session sees the stick: same version -> info, nothing to do
 emmc --keys "down,push" || true
-check "internal session: the stick's copy, same version: info, no RUN" 'grep -q "ember@usb: actions BACK | THE SAME VERSION IS INSTALLED: 1.1.2" $W/m.err'
+check "internal session: the stick's copy, same version: RUN FROM USB and the info" 'grep -q "ember@usb: actions RUN FROM USB / BACK | THE SAME VERSION IS INSTALLED: 1.1.2" $W/m.err'
 emmc --keys "play" || true
 check "PLAY starts the internal app at once" '[ "$(chosen)" = ember ]'
 stick --keys "down,down,play" || true   # rows: EMBER16 (stick), EMBER16 (internal), K612 APP
@@ -131,6 +132,20 @@ check "next menu start: the unfinished .new deleted, the old one stays" '[ ! -e 
 check "power loss in the swap: apps/ember gone, the old one in .prev" '[ ! -e $I/apps/ember ] && same $W/ember-1.1.2 $I/.install/ember.prev'
 r=$("$B" recover --internal "$I" 2>/dev/null)
 check "recovery: the old version put back, .new and the marker gone" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.new ] && [ ! -e $I/.install/ember.swap ]'
+# the installed version cannot be put back at the first try: nothing is dropped, a later start does it
+left() { rm -rf "$I/apps/ember" "$I/.install"/ember.*; cp -R "$W/ember-1.1.2" "$I/.install/ember.$1"; echo "$2" > "$I/.install/ember.swap"; }
+left prev old
+if [ "$(id -u)" != 0 ]; then
+  chmod 555 "$I/apps"; "$B" recover --internal "$I" > /dev/null 2>&1; "$B" recover --internal "$I" > /dev/null 2>&1; chmod 755 "$I/apps"
+  check "recovery that fails twice: the backup and the marker stay" 'same $W/ember-1.1.2 $I/.install/ember.prev && [ -f $I/.install/ember.swap ]'
+fi
+"$B" recover --internal "$I" > /dev/null 2>&1
+check "the next one puts it back" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.swap ]'
+left prev none; "$B" recover --internal "$I" > /dev/null 2>&1
+check "a backup without its app and with a marker is no cut REMOVE: put back" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.swap ]'
+left new old; "$B" recover --internal "$I" > /dev/null 2>&1
+check "only the new version is left of a swap: put in place, not deleted" 'same $W/ember-1.1.2 $I/apps/ember && [ ! -e $I/.install/ember.swap ]'
+rm -rf "$I/apps/ember" "$I/.install"/ember.*; cp -R "$W/ember-1.1.2" "$I/apps/ember"
 # 12. power loss in a rollback
 "$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null
 cp -R "$I/apps/ember" "$W/ember-1.1.3"
@@ -193,6 +208,10 @@ head -c 700000 /dev/urandom > "$U/kernel/zImage-sp16-dtb"   # its .sha256 is now
 sed -i '' 's/0.7/0.8/' "$U/apps/k612/app.ini"; cp -R "$I/kernel" "$W/kernel-2"; cp -R "$I/apps/k612" "$W/k612-07"
 r=$("$B" install --internal "$I" --from "$U/apps/k612" --kernel "$U/kernel" k612 2>/dev/null) || true
 check "a kernel that fails its .sha256: nothing changed (app and kernel)" 'echo "$r" | grep -q "zImage-sp16-dtb does not match its .sha256" && same $W/kernel-2 $I/kernel && same $W/k612-07 $I/apps/k612'
+cp "$U/kernel/zImage-sp16-dtb" "$W/zimage"; cp "$I/kernel/zImage-sp16-dtb" "$U/kernel/"; head -c 9000 /dev/urandom > "$U/kernel/kexec_ram.ko"; mv "$U/kernel/kexec_ram.ko.sha256" "$W/ko.sha256"
+r=$("$B" install --internal "$I" --from "$U/apps/k612" --kernel "$U/kernel" k612 2>/dev/null) || true
+check "a new kernel file without its .sha256: refused, the internal one keeps its own" 'echo "$r" | grep -q "kexec_ram.ko does not match its .sha256" && same $W/kernel-2 $I/kernel && same $W/k612-07 $I/apps/k612'
+cp "$W/zimage" "$U/kernel/zImage-sp16-dtb"; mv "$W/ko.sha256" "$U/kernel/kexec_ram.ko.sha256"
 
 # 16. the internal storage not mounted
 r=$(E16_TEST_NOT_MOUNTED=1 "$B" install --internal "$I" --from "$U/apps/ember" ember 2>/dev/null) || true
@@ -210,7 +229,183 @@ check "countdown interrupted, then an action screen: no auto-start, no choice" '
 rm -f "$U/bootmenu.last" "$U/bootmenu.conf"
 check "without --internal: PUSH starts at once (as before)" '"$B" menu --folder "$U" --choice "$W/m.sh" --always-menu --keys "push" 2>/dev/null; [ "$(chosen)" = ember ]'
 
-# 18. nothing outside apps/<id>, kernel/, .install/ changed
+# 18. an internal session starts the programs on the stick: the stick is their session folder
+var() { sed -n "s/^$1='\(.*\)'$/\1/p" "$W/m.sh" 2>/dev/null; }
+S2=$W/s2; rm -rf "$S2"; mkdir -p "$S2/usb/apps" "$S2/emmc/sp16boot/apps"
+U0=$U; I0=$I; U=$S2/usb; I=$S2/emmc/sp16boot
+elf "$U/apps/both/both"; printf 'name=BOTH\nversion=2\n' > "$U/apps/both/app.ini"
+elf "$I/apps/both/both"; printf 'name=BOTH\nversion=1\n' > "$I/apps/both/app.ini"
+elf "$U/apps/only/only"; printf 'name=ONLY\nversion=1\n' > "$U/apps/only/app.ini"
+mkdir -p "$U/apps/k612"; echo '#!/bin/sh' > "$U/apps/k612/run.sh"; printf 'name=K612 APP\nkernel=6.12\nexe=run.sh\n' > "$U/apps/k612/app.ini"
+mkdir -p "$U/only-data"                                     # an older menu's data folder, on the stick only
+res() { rm -f "$W/m.sh"; "$B" resolve --no-last --folder "$1" --internal "$I" --usb "$U" --choice "$W/m.sh" "$2" 2>/dev/null; }
+cold() { rm -f "$W/m.sh"; "$B" menu --folder "$I" --internal "$I" --usb "$U" --choice "$W/m.sh" "$@" 2> "$W/m.err"; }   # power-on
+# rows: BOTH (internal), BOTH (stick), K612 APP (stick), ONLY (stick)
+emmc --keys "down,down,down,push" || true
+check "a stick-only app offers RUN FROM USB, then INSTALL" 'grep -q "only@usb: actions RUN FROM USB / INSTALL TO INTERNAL / BACK" $W/m.err'
+emmc --keys "down,down,down,push,push" || true
+check "RUN FROM USB: chosen, the stick is its session folder" '[ "$(chosen)" = only ] && [ "$(var E16_SOURCE)" = usb ] && [ "$(var E16_FOLDER)" = "$U" ] && [ "$(var E16_DIR)" = "$U/apps/only" ]'
+check "its data folder is looked up on the stick" '[ "$(var E16_DATA)" = only-data ]'
+check "the last choice is kept on the internal storage, with its source" '[ "$(cat $I/bootmenu.last)" = only@usb ] && [ ! -e $U/bootmenu.last ]'
+emmc --keys "down,play" || true
+check "PLAY starts a stick app at once" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ]'
+res "$I" both; check "both have it: the internal copy, in its own folder" '[ "$(var E16_SOURCE)" = stick ] && [ "$(var E16_FOLDER)" = "$I" ]'
+res "$I" both@usb; check "both have it: @usb names the stick's" '[ "$(var E16_DIR)" = "$U/apps/both" ]'
+res "$I" only; check "only the stick has it: found without a source" '[ "$(var E16_SOURCE)" = usb ]'
+check "a stick session never starts an internal app" '! res "$U" both@internal && res "$U" both && [ "$(var E16_FOLDER)" = "$U" ]'
+# the next power-on
+echo only@usb > "$I/bootmenu.last"; cold || true
+check "power-on: the stick app that ran last starts again" '[ "$(chosen)" = only ] && [ "$(var E16_SOURCE)" = usb ]'
+printf 'default=both@usb\n' > "$I/bootmenu.conf"; cold || true
+check "default=<id>@usb starts the stick's copy" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ]'; rm -f "$I/bootmenu.conf"
+echo only@usb > "$I/bootmenu.last"; mv "$U" "$U.away"; cold --keys "up" || true
+check "power-on without the stick: the menu, with the reason" 'grep -q "only@usb is on the USB stick: waiting" $W/m.err && grep -q "no USB stick in" $W/m.err && [ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = stick ]'
+echo only@usb > "$I/bootmenu.last"; ( sleep 1; mv "$U.away" "$U" ) & E16_TEST_USB_WAIT_MS=8000 cold || true; wait
+check "power-on, the stick is mounted a second later: it starts" 'grep -q "the USB stick is in after" $W/m.err && [ "$(chosen)" = only ]'
+echo both@stick > "$I/bootmenu.last"; mv "$U" "$U.away"; cold || true; mv "$U.away" "$U"
+check "power-on, the last app is inside: no wait for a stick" '! grep -q "waiting for the stick" $W/m.err && [ "$(chosen)" = both ]'
+# the stick pulled and put in again while the list is on the screen
+emmc --keys "down,down,down,usb:out,play" || true; [ -d "$U.out" ] && mv "$U.out" "$U"
+check "the stick pulled at the list: its programs go, the cursor stays on a program that is there" 'grep -q "the USB stick is out: the list again" $W/m.err && [ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = stick ]'
+emmc --keys "usb:out,usb:in,down,down,down,play" || true; [ -d "$U.out" ] && mv "$U.out" "$U"
+check "put in again: listed again" 'grep -q "the USB stick is in: the list again" $W/m.err && [ "$(chosen)" = only ]'
+# Linux 6.12 had the stick as its session folder: the counter and its requests are on the stick
+echo 2 > "$U/k612.boots"; echo 1 > "$I/k612.boots"
+emmc --keys "down,down,play" || true
+check "a 6.12 app from the stick: its own counter reset, the internal one untouched" '[ "$(chosen)" = k612 ] && [ "$(cat $U/k612.boots)" = 0 ] && [ "$(cat $I/k612.boots)" = 1 ]'
+echo k612@usb > "$I/bootmenu.last"; echo 2 > "$U/k612.boots"; cold || true
+check "its automatic start is counted on the stick" '[ "$(cat $U/k612.boots)" = 3 ] && [ "$(cat $I/k612.boots)" = 1 ]'
+echo k612@usb > "$I/bootmenu.last"; echo menu > "$U/bootmenu.next"; : > "$U/bootmenu.stay"; cold --keys "down,play" || true
+check "a quit on 6.12 to the menu (bootmenu.next + .stay on the stick): the menu waits" 'grep -q "after a deliberate quit" $W/m.err && [ ! -e $U/bootmenu.next ] && [ ! -e $U/bootmenu.stay ]'
+echo k612@usb > "$I/bootmenu.last"; echo both > "$U/bootmenu.next"; cold || true
+check "an app asked for on 6.12: the stick's copy" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ] && [ ! -e $U/bootmenu.next ]'
+echo both@stick > "$I/bootmenu.last"; echo only > "$U/bootmenu.next"; cold || true
+check "a request on some stick is not followed when the last app was inside" '[ "$(chosen)" = both ] && [ -f $U/bootmenu.next ]'
+# default=<id>@usb and an installation
+echo "the menu" > "$U/autoexec.bin"; elf "$I/apps/new/new"; echo name=NEW > "$I/apps/new/app.ini"
+def() { printf 'default=%s\n' "$1" > "$I/bootmenu.conf"; "$B" install-boot --internal "$I" --from "$U" "$2" > /dev/null 2>&1; cat "$I/bootmenu.conf"; }
+check "another app installed: the stick's program stays the default" '[ "$(def only@usb new)" = default=only@usb ]'
+check "that program itself installed: its internal copy is the default" '[ "$(def both@usb both)" = default=both ]'
+check "default=none stays: the player wants the menu" '[ "$(def none new)" = default=none ]'
+check "a default that is on no storage gives way" '[ "$(def gone@usb new)" = default=new ] && [ "$(def gone new)" = default=new ]'
+rm -rf "$I/bootmenu.conf" "$I/autoexec.bin" "$I/bootmenu.version" "$I/apps/new"
+# POWER: every screen above the list, the wait for the stick and the countdown; 7 = the runner switches the unit off
+off() { r=0; "$@" || r=$?; [ $r = 7 ] && [ ! -f "$W/m.sh" ]; }
+echo both@stick > "$I/bootmenu.last"; check "POWER in the countdown" 'off cold --keys "power,push" && ! grep -q "the menu" $W/m.err'
+echo both@stick > "$I/bootmenu.last"; cold --keys "up,down,play" || true
+check "any other button in the countdown: the menu" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ]'
+echo only@usb > "$I/bootmenu.last"; mv "$U" "$U.away"
+check "POWER in the wait for the stick" 'E16_TEST_USB_WAIT_MS=9000 off cold --keys "power,push" && grep -q "waiting for the stick" $W/m.err && ! grep -q "no USB stick in" $W/m.err'
+check "any other button there: the menu, at once" 'E16_TEST_USB_WAIT_MS=9000 cold --keys "up,play"; ! grep -q "no USB stick in" $W/m.err && [ "$(chosen)" = both ]'; mv "$U.away" "$U"
+echo both@stick > "$I/bootmenu.last"; printf 'default=default\n' > "$I/bootmenu.conf"
+check "default=default is no app: the menu" 'cold --keys "play"; grep -q "no default app: the menu" $W/m.err && [ "$(chosen)" = both ]'; rm -f "$I/bootmenu.conf"
+check "POWER on an action screen" 'off emmc --keys "down,down,down,push,power,push,push"'
+check "POWER on a question: nothing is removed" 'off emmc --keys "push,down,push,down,power,push,push" && [ -f "$I/apps/both/app.ini" ]'
+check "POWER while it copies: finished, then off instead of the result" 'off emmc --keys "down,down,down,push,down,push,busy:power,push" && grep -q "result: INSTALLED" $W/m.err && same "$U/apps/only" "$I/apps/only"'
+"$B" remove --internal "$I" only > /dev/null 2>&1 || true; rm -f "$I/bootmenu.conf"; printf '%064d' 0 > "$U/apps/only/only.sha256"
+check "POWER while it copies, and the copy fails: off too" 'off emmc --keys "down,down,down,push,down,push,busy:power,push" && grep -q "result: NOT INSTALLED" $W/m.err && [ ! -e "$I/apps/only" ]'; rm -f "$U/apps/only/only.sha256"
+check "POWER on a result" 'off emmc --keys "down,down,down,push,down,push,power,push" && grep -q "result: " $W/m.err'; "$B" remove --internal "$I" only 2>/dev/null; rm -f "$I/bootmenu.conf" "$I/autoexec.bin" "$I/bootmenu.version"
+U=$U0; I=$I0
+
+# 19. the shared plug-ins: one row, install / update / remove, what is only inside is kept
+P3=$W/s3; rm -rf "$P3"; mkdir -p "$P3/usb/apps" "$P3/emmc/sp16boot"; U=$P3/usb; I=$P3/emmc/sp16boot
+echo "the menu" > "$U/autoexec.bin"
+elf "$U/apps/one/one"; printf 'name=ONE\nversion=1\n' > "$U/apps/one/app.ini"
+stick --keys "down,push" || true
+check "no plug-ins on the stick: no row" '! grep -q "plug-ins:" $W/m.err'
+mkdir -p "$U/Plugins/Set.lv2"; head -c 400000 /dev/urandom > "$U/Plugins/Kerf.clap"; echo ttl > "$U/Plugins/Set.lv2/manifest.ttl"; echo mac > "$U/Plugins/._Kerf.clap"
+stick --keys "down,push" || true
+check "nothing installed inside: no row either (everything runs from the stick)" '! grep -q "plug-ins:" $W/m.err'
+stick --keys "push,down,push" || true
+check "an app installed: the result says that the plug-ins are not inside" 'grep -q "result: INSTALLED: .*PLUG-INS in the list installs them" $W/m.err'
+stick --keys "down,down,push" || true
+check "then the row is there: INSTALL TO INTERNAL" 'grep -q "plug-ins: INSTALL TO INTERNAL / BACK | NOT ON THE INTERNAL STORAGE YET" $W/m.err'
+stick --keys "down,down,play,push" || true
+check "PLAY opens it too, nothing is started; installed, without the Mac's own files" '[ ! -f $W/m.sh ] && grep -q "result: INSTALLED" $W/m.err && cmp -s $U/Plugins/Kerf.clap $I/Plugins/Kerf.clap && [ -f $I/Plugins/Set.lv2/manifest.ttl ] && [ ! -e $I/Plugins/._Kerf.clap ]'
+check "never in list, never an app" '! "$B" list --folder $U --internal $I 2>/dev/null | grep -qi "plug" && ! "$B" resolve --no-last --folder $U --internal $I --choice $W/r.sh @plugins 2>/dev/null'
+echo mine > "$I/Plugins/Mine.clap"
+if [ -f "$I/Plugins/kerf.clap" ]; then mv "$I/Plugins/Kerf.clap" "$I/Plugins/x"; mv "$I/Plugins/x" "$I/Plugins/kerf.clap"; fi   # a disk that ignores case, as FAT does
+emmc --keys "down,down,push" || true      # rows: ONE (internal), ONE (stick), PLUG-INS
+check "all inside (another case of a name is the same file on FAT; one more inside): REMOVE only" 'grep -q "plug-ins: REMOVE / BACK | THE STICK.S PLUG-INS ARE ALL INSIDE" $W/m.err'
+head -c 400000 /dev/urandom > "$U/Plugins/Kerf.clap"; echo new > "$U/Plugins/New.clap"
+emmc --keys "down,down,push" || true
+check "a changed one, the same size: UPDATE FROM USB" 'grep -q "plug-ins: UPDATE FROM USB / REMOVE / BACK" $W/m.err'
+cp -R "$I/Plugins" "$W/s3/before"
+r=$(E16_TEST_FREE_MB=12 "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null) || true
+check "out of space: a plain message, nothing changed" 'echo "$r" | grep -q "^Not enough space: needs" && same $W/s3/before $I/Plugins && [ ! -e "$I/.install/@plugins.new" ]'
+r=$(E16_TEST_CORRUPT=New.clap "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null) || true
+check "a bad copy: refused, nothing changed" 'echo "$r" | grep -q "reads back different" && same $W/s3/before $I/Plugins'
+( E16_TEST_DIE_AFTER=2 "$B" plugins-install --internal "$I" --from "$U/Plugins" > /dev/null 2>&1 ) || true
+check "power lost in the copy: the installed ones in place" '[ -d "$I/.install/@plugins.new" ] && same $W/s3/before $I/Plugins'
+( E16_TEST_DIE_AT=swap "$B" plugins-install --internal "$I" --from "$U/Plugins" > /dev/null 2>&1 ) || true
+check "power lost in the swap: gone for a moment" '[ ! -e $I/Plugins ]'
+"$B" recover --internal "$I" > /dev/null 2>&1
+check "the next start puts them back" 'same $W/s3/before $I/Plugins && [ -z "$(ls "$I/.install")" ]'
+emmc --keys "down,down,push,push,push" || true
+check "UPDATE asks first, with the name of what it replaces; CANCEL changes nothing" 'grep -q "plug-ins: update? 1 FILE INSIDE WILL BE REPLACED BY THE STICK.S. NO BACKUP IS KEPT. Kerf.clap$" $W/m.err && same $W/s3/before $I/Plugins'
+emmc --keys "down,down,push,push,down,push" || true
+check "UPDATE: the stick's are in, the one that is only inside is kept, no backup left" 'grep -q "result: UPDATED" $W/m.err && cmp -s $U/Plugins/Kerf.clap $I/Plugins/Kerf.clap && [ -f $I/Plugins/New.clap ] && [ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ "$(ls $I/Plugins | grep -ci "^kerf.clap$")" = 1 ] && [ -z "$(ls "$I/.install")" ]'
+emmc --keys "down,down,push,push,push" || true
+check "REMOVE asks first, says that one is only inside, CANCEL keeps them" '[ -f $I/Plugins/New.clap ] && grep -q "plug-ins: remove? NOT ON THE STICK: 1   -   THERE IN ANOTHER VERSION: 0" $W/m.err'
+cp -R "$I/Plugins" "$W/s3/kept"
+check "POWER while the plug-ins are compared, and while they are removed" 'off emmc --keys "down,down,push,busy:power,push" && off emmc --keys "down,down,push,push,down,push,busy:power,push" && grep -q "result: REMOVED" $W/m.err && [ ! -e $I/Plugins ]'; cp -R "$W/s3/kept" "$I/Plugins"
+check "POWER on PLUG-INS, and on its question" 'off emmc --keys "down,down,push,power,push" && off emmc --keys "down,down,push,push,down,power,push" && [ -f $I/Plugins/New.clap ]'
+# a .sha256 belongs to the copy it came with
+head -c 5000 /dev/urandom > "$U/Plugins/Sum.clap"; echo "$(sha "$U/Plugins/Sum.clap")  Sum.clap" > "$U/Plugins/Sum.clap.sha256"
+ins() { "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null; }
+check "a plug-in with its .sha256" 'ins && [ -f $I/Plugins/Sum.clap.sha256 ]'
+head -c 5000 /dev/urandom > "$U/Plugins/Sum.clap"; r=$(ins) || true
+check "a wrong .sha256 beside it on the stick: refused" 'echo "$r" | grep -q "Sum.clap does not match its .sha256" && ! cmp -s $U/Plugins/Sum.clap $I/Plugins/Sum.clap'
+rm "$U/Plugins/Sum.clap.sha256"; r=$(ins) || true
+check "a newer one without: installed, the old .sha256 inside goes" '[ -z "$r" ] && cmp -s $U/Plugins/Sum.clap $I/Plugins/Sum.clap && [ ! -e $I/Plugins/Sum.clap.sha256 ]'
+mkdir "$I/Plugins/Swap"; echo old > "$I/Plugins/Swap/x"; echo file > "$U/Plugins/Swap"; mkdir "$U/Plugins/Fold"; echo new > "$U/Plugins/Fold/y"; echo old > "$I/Plugins/Fold"; r=$(ins) || true
+check "a file where a folder was, a folder where a file was: the stick's" '[ -z "$r" ] && [ "$(cat $I/Plugins/Swap)" = file ] && [ "$(cat $I/Plugins/Fold/y)" = new ]'
+mkdir "$I/Plugins/Lock"; chmod 000 "$I/Plugins/Lock"; r=$(ins) || true; chmod 755 "$I/Plugins/Lock"
+[ "$(id -u)" = 0 ] || check "a folder inside that cannot be read: refused, nothing lost" 'echo "$r" | grep -q "Cannot read the internal" && [ -f $I/Plugins/Mine.clap ]'
+rm -rf "$U/Plugins/Sum.clap" "$U/Plugins/Swap" "$U/Plugins/Fold"
+# what UPDATE asks: only new ones: nothing; a .clap folder is one name, a .sha256 none; an empty file replaces nothing
+echo more > "$U/Plugins/More.clap"; emmc --keys "down,down,push,push" || true
+check "only new ones on the stick: UPDATE without a question" 'grep -q "result: UPDATED" $W/m.err && ! grep -q "update?" $W/m.err && [ -f $I/Plugins/More.clap ]'
+for d in "$U" "$I"; do mkdir -p "$d/Plugins/Fold.clap/res"; for f in Fold.clap/a Fold.clap/res/b Sum.clap Sum.clap.sha256; do echo "$d" > "$d/Plugins/$f"; done; done
+emmc --keys "down,down,push,push,push" || true
+check "a changed .clap folder is one name, a .sha256 is none" 'grep -q "plug-ins: update? 2 FILES INSIDE WILL BE REPLACED BY THE STICK.S. NO BACKUP IS KEPT. Fold.clap, Sum.clap$" $W/m.err'
+for i in 1 2 3 4 5 6 7 8 9; do echo "$i" > "$U/Plugins/Zz Long Name $i.clap"; echo old > "$I/Plugins/Zz Long Name $i.clap"; done
+emmc --keys "down,down,push,push,push" || true
+check "more names than fit: the first ones" 'grep -q "update? 11 FILES INSIDE .* Fold.clap, Sum.clap, Zz Long Name 1.clap, .*, \.\.\.$" $W/m.err'
+rm -rf "$U"/Plugins/Zz* "$I"/Plugins/Zz* "$U"/Plugins/Fold.clap "$I"/Plugins/Fold.clap "$U"/Plugins/Sum* "$I"/Plugins/Sum*
+: > "$U/Plugins/More.clap"; echo newer > "$U/Plugins/New.clap"; rm -rf "$W/s3/before"; cp -R "$I/Plugins" "$W/s3/before"
+emmc --keys "down,down,push,push,down,push" || true
+check "an empty file on the stick: refused with its name, nothing changed" 'grep -q "result: NOT UPDATED: More.clap on the stick is empty: nothing was changed." $W/m.err && same $W/s3/before $I/Plugins'
+: > "$I/Plugins/More.clap"; r=$(ins) || true
+check "empty on both sides: no reason to refuse" '[ -z "$r" ] && [ "$(cat $I/Plugins/New.clap)" = newer ]'
+rm -f "$U/Plugins/More.clap" "$I/Plugins/More.clap"
+# the installed ones could not be put back after a power cut: they are the only copy of what was only inside
+mine() { rm -rf "$I/Plugins" "$I/.install"/*; mkdir "$I/.install/@plugins.prev"; echo mine > "$I/.install/@plugins.prev/Mine.clap"; }
+mine; "$B" recover --internal "$I" > /dev/null 2>&1
+check "their .prev without Plugins is never taken for a removal: put back" '[ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ -z "$(ls "$I/.install")" ]'
+mine; echo old > "$I/.install/@plugins.swap"; r=$(ins) || true
+check "back in place during an installation: nothing is copied over them" 'echo "$r" | grep -q "are back in place: nothing was installed" && [ "$(cat $I/Plugins/Mine.clap)" = mine ]'
+if [ "$(id -u)" != 0 ]; then
+  mine; echo old > "$I/.install/@plugins.swap"; chmod 555 "$I"; "$B" recover --internal "$I" > /dev/null 2>&1; r=$(ins) || true; r=$(ins) || true; chmod 755 "$I"
+  check "they cannot be put back yet: nothing installed, nothing dropped" 'echo "$r" | grep -q "could not be put back yet: nothing was installed" && [ ! -e $I/Plugins ] && [ "$(cat "$I/.install/@plugins.prev/Mine.clap")" = mine ]'
+  "$B" recover --internal "$I" > /dev/null 2>&1; check "the next start puts them back after all" '[ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ -z "$(ls "$I/.install")" ]'
+fi
+rm -rf "$I/Plugins" "$I/.install"/*; cp -R "$W/s3/before" "$I/Plugins"
+# a stick that only brings plug-ins
+mv "$U/apps" "$P3/apps.away"; emmc --keys "usb:out,down,push" || true; [ -d "$U.out" ] && mv "$U.out" "$U"
+check "a stick with plug-ins only, pulled: the list follows" 'grep -q "the USB stick is out: the list again" $W/m.err && grep -q "plug-ins: REMOVE / BACK | THE STICK IS NOT IN" $W/m.err'
+emmc --keys "usb:out,usb:in,down,push" || true; [ -d "$U.out" ] && mv "$U.out" "$U"; mv "$P3/apps.away" "$U/apps"
+check "and put in again" 'grep -q "the USB stick is in: the list again" $W/m.err && grep -q "plug-ins: .*REMOVE / BACK" $W/m.err && ! grep -q "THE STICK IS NOT IN" $W/m.err'
+mv "$U" "$U.away"; emmc --keys "down,push" || true
+check "without the stick: REMOVE only" 'grep -q "plug-ins: REMOVE / BACK | THE STICK IS NOT IN" $W/m.err'
+emmc --keys "down,push,push,down,push" || true; mv "$U.away" "$U"
+check "without the stick, REMOVE says that they are the only copies" 'grep -q "plug-ins: remove? THE STICK IS NOT IN, OR HAS NO PLUG-INS: THESE ARE THE ONLY COPIES THE MENU CAN SEE" $W/m.err'
+check "REMOVE: gone inside, the stick's and the app untouched" 'grep -q "result: REMOVED" $W/m.err && [ ! -e $I/Plugins ] && [ -f $U/Plugins/New.clap ] && [ -f $I/apps/one/one ] && [ -z "$(ls "$I/.install")" ]'
+r=$(E16_TEST_NOT_MOUNTED=1 "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null) || true
+check "the internal storage not mounted: refused" 'echo "$r" | grep -q "not ready" && [ ! -e $I/Plugins ]'
+U=$U0; I=$I0
+
+# 20. nothing outside apps/<id>, kernel/, .install/ changed
 check "user data, other apps, PIONEER DJ SAMPLER untouched" '[ "$(outside)" = "$BEFORE" ]'
 
 echo "boot_install_test: $PASS passed, $FAILS failed"
