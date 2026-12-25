@@ -56,6 +56,8 @@ static unsigned int cases, completions, irq_reads, status_reads, acks, before_pe
 #define ACTIVE engine.regs[SDMA_H_STATSTOP]
 #define BIT(n) (1UL << (n))
 #define unlikely(x) (x)
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, value) (*(volatile __typeof__(x) *)&(x) = (value))
 #define fls(x) (32 - __builtin_clz((u32)(x)))
 #define __clear_bit(n, p) (*(p) &= ~BIT(n))
 #define spin_lock(l) do { CHECK(!*(l)); *(l) = true; } while (0)
@@ -109,7 +111,7 @@ static void arm(struct stream *s, unsigned int channel, unsigned int n, unsigned
 	*c = (struct sdma_channel){ .desc = &s->d, .sdma = &engine, .channel = channel,
 				    .flags = IMX_DMA_SG_LOOP, .peripheral_type = IMX_DMATYPE_SSI_SP };
 	for (unsigned int i = 0; i < n; i++)
-		s->bd[i].mode.status = BD_DONE;
+		s->bd[i].mode = (struct sdma_mode_count){ .count = 128, .status = BD_DONE };
 	ACTIVE |= BIT(channel);
 }
 
@@ -130,7 +132,7 @@ static void complete(struct stream *s)
 
 	CHECK(!d->sdmac->vc.lock && rmb == wmb + 1);
 	CHECK(d->buf_ptail == index && d->buf_tail == (index + 1) % d->num_bd);
-	CHECK(!(s->bd[index].mode.status & BD_DONE) && s->bd[index].mode.count == d->period_len);
+	CHECK(!(s->bd[index].mode.status & BD_DONE));
 	s->calls++;
 	CHECK(d->chn_real_count == s->calls);
 	if (s == &peer && peer.calls == 1)
@@ -266,9 +268,9 @@ static void run(enum scenario scenario, unsigned int n, unsigned int first, bool
 	CHECK(wmb == rmb && rmb == busy.calls + peer.calls);
 	CHECK(engine.cyclic_restarts == (test == STOPPED) && (ACTIVE & BIT(active)));
 	for (unsigned int i = 0; i < n; i++)
-		CHECK(busy.bd[i].mode.status & BD_DONE);
+		CHECK((busy.bd[i].mode.status & BD_DONE) && busy.bd[i].mode.count == 128);
 	for (unsigned int i = 0; i < peer.d.num_bd; i++)
-		CHECK(peer.bd[i].mode.status & BD_DONE);
+		CHECK((peer.bd[i].mode.status & BD_DONE) && peer.bd[i].mode.count == 128);
 }
 
 int main(void)

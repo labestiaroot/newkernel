@@ -1,0 +1,22 @@
+Subject: drm/etnaviv: keep the idle wait at 30 us when the GPU is cooled
+
+With no work the front end looks for more every fe_waitcycles, meant to
+be about 30 us. Each cooling level halves the clock, but the shift
+doubles the cycles instead of halving them. New work then waits up to
+122 us at level 1, 488 us at level 2 and 8 ms at level 6.
+
+Shift the other way. Level 0, the normal state, does not change.
+
+---
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+@@ -514,7 +514,7 @@ static void etnaviv_gpu_update_clock(struct etnaviv_gpu *gpu)
+ 	 * until new work is picked up by the FE when it polls in the idle loop.
+ 	 * If the GPU base frequency is unknown use 200 wait cycles.
+ 	 */
+-	gpu->fe_waitcycles = clamp(gpu->base_rate_core >> (15 - gpu->freq_scale),
++	gpu->fe_waitcycles = clamp(gpu->base_rate_core >> (15 + gpu->freq_scale),
+ 				   200UL, 0xffffUL);
+ }
+ 

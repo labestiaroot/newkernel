@@ -80,67 +80,55 @@ mkdir -p \
 chmod 1777 "$ROOTFS_DIR/tmp"
 chmod 0700 "$ROOTFS_DIR/root/.ssh"
 
-# 1. Compile static PID 1 /init (reusing fb_postcode library)
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    -I"$SCRIPT_DIR" \
-    "$SCRIPT_DIR/stage3_init.c" \
-    "$SCRIPT_DIR/fb_postcode/fb_postcode.c" \
-    -o "$ROOTFS_DIR/init"
+# 1. Compile PID 1 and the command-line tools into one static program
+TOOLS_DIR="$INITRAMFS_WORK/tools"
+mkdir -p "$TOOLS_DIR"
+find "$TOOLS_DIR" -mindepth 1 -delete
+
+# compile SOURCE OBJECT [FLAG...]
+compile() {
+    c_source="$SCRIPT_DIR/$1"
+    c_object="$TOOLS_DIR/$2"
+    shift 2
+    "$CC" -std=c99 -Wall -Wextra -Werror "$CFLAGS" "$@" \
+        -I"$SCRIPT_DIR" -I"$SCRIPT_DIR/fb_postcode" \
+        -I"$SCRIPT_DIR/ramoops" -I"$SCRIPT_DIR/rt_audio" \
+        -c "$c_source" -o "$c_object"
+}
+
+compile sp16-tools.c sp16-tools.o
+compile stage3_init.c init.o -Dmain=init_main
+compile fb_postcode/sp16-fb-postcode.c sp16-fb-postcode.o -Dmain=fb_postcode_main
+compile ramoops/sp16-ramoops-probe.c sp16-ramoops-probe.o -Dmain=ramoops_probe_main
+compile rt_audio/sp16-rt-tune.c sp16-rt-tune.o -Dmain=rt_tune_main
+compile rt_audio/sp16-dsf-probe.c sp16-dsf-probe.o -Dmain=dsf_probe_main
+# Boot contract 0.2 app start: WDOG1 keeper and splash (BMP -> /dev/fb0)
+compile sp16_wdog/sp16-wdog.c sp16-wdog.o -Dmain=wdog_main
+compile splash/sp16-splash.c sp16-splash.o -Dmain=splash_main
+# What several of them share
+compile fb_postcode/fb_postcode.c fb_postcode.o
+compile ramoops/sp16_ramoops.c sp16_ramoops.o
+compile rt_audio/sp16_rt_guard.c sp16_rt_guard.o
+
+"$CC" -static -s "$TOOLS_DIR"/*.o -o "$ROOTFS_DIR/init"
 chmod 0755 "$ROOTFS_DIR/init"
 
-# 2. Compile static diagnostic CLI utilities into /bin
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    -I"$SCRIPT_DIR/fb_postcode" \
-    "$SCRIPT_DIR/fb_postcode/fb_postcode.c" \
-    "$SCRIPT_DIR/fb_postcode/sp16-fb-postcode.c" \
-    -o "$ROOTFS_DIR/bin/sp16-fb-postcode"
-chmod 0755 "$ROOTFS_DIR/bin/sp16-fb-postcode"
-
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    -I"$SCRIPT_DIR/ramoops" \
-    "$SCRIPT_DIR/ramoops/sp16_ramoops.c" \
-    "$SCRIPT_DIR/ramoops/sp16-ramoops-probe.c" \
-    -o "$ROOTFS_DIR/bin/sp16-ramoops-probe"
-chmod 0755 "$ROOTFS_DIR/bin/sp16-ramoops-probe"
-cp "$SCRIPT_DIR/rt_audio/sp16-timer-snapshot" "$ROOTFS_DIR/bin/"
-chmod 0755 "$ROOTFS_DIR/bin/sp16-timer-snapshot"
-
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    -I"$SCRIPT_DIR/rt_audio" \
-    "$SCRIPT_DIR/rt_audio/sp16_rt_guard.c" \
-    "$SCRIPT_DIR/rt_audio/sp16-rt-tune.c" \
-    -o "$ROOTFS_DIR/bin/sp16-rt-tune"
-chmod 0755 "$ROOTFS_DIR/bin/sp16-rt-tune"
-cp "$SCRIPT_DIR/rt_audio/sp16-audio-snapshot" "$ROOTFS_DIR/bin/"
-chmod 0755 "$ROOTFS_DIR/bin/sp16-audio-snapshot"
-
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    -I"$SCRIPT_DIR/rt_audio" \
-    "$SCRIPT_DIR/rt_audio/sp16_rt_guard.c" \
-    "$SCRIPT_DIR/rt_audio/sp16-dsf-probe.c" \
-    -o "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
-chmod 0755 "$ROOTFS_DIR/usr/bin/sp16-dsf-probe"
-
-cp "$SCRIPT_DIR/rt_audio/sp16-audio-irqs" "$ROOTFS_DIR/bin/sp16-audio-irqs"
-chmod 0755 "$ROOTFS_DIR/bin/sp16-audio-irqs"
-
-# Boot contract 0.2 app start: WDOG1 keeper and splash (BMP -> /dev/fb0)
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" \
-    -o "$ROOTFS_DIR/bin/sp16-wdog"
-chmod 0755 "$ROOTFS_DIR/bin/sp16-wdog"
-
-"$CC" -static -std=c99 -Wall -Wextra -Werror "$CFLAGS" \
-    "$SCRIPT_DIR/splash/sp16-splash.c" \
-    -o "$ROOTFS_DIR/bin/sp16-splash"
-chmod 0755 "$ROOTFS_DIR/bin/sp16-splash"
+# 2. Give it every other name too. Hard links: the archive holds the program once.
+for f in bin/sp16-fb-postcode bin/sp16-ramoops-probe bin/sp16-rt-tune \
+    usr/bin/sp16-dsf-probe bin/sp16-wdog bin/sp16-splash; do
+    ln "$ROOTFS_DIR/init" "$ROOTFS_DIR/$f"
+done
+for f in sp16-timer-snapshot sp16-audio-snapshot sp16-audio-irqs; do
+    cp "$SCRIPT_DIR/rt_audio/$f" "$ROOTFS_DIR/bin/"
+    chmod 0755 "$ROOTFS_DIR/bin/$f"
+done
 
 # 3. Stage optional validated ARMv7 userspace binaries (BusyBox / Dropbear)
 if [ -n "$SP16_ARM_BUSYBOX" ]; then
     verify_arm32_binary "$SP16_ARM_BUSYBOX" "SP16_ARM_BUSYBOX"
     cp "$SP16_ARM_BUSYBOX" "$ROOTFS_DIR/bin/busybox"
     chmod 0755 "$ROOTFS_DIR/bin/busybox"
-    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir sync \
+    for app in sh cat sleep awk sed ls dmesg mount cp chmod mkdir rmdir sync \
         umount mv rm ln grep tr cut head tail wc tee date uptime printf \
         kill ps setsid readlink dirname basename touch sort uniq stat df \
         free top env test expr seq timeout vi less hexdump sha256sum md5sum \
@@ -184,7 +172,7 @@ mkdir -p "$ROOTFS_DIR/mnt"
 # build id: the init scripts' content hash (printed at start, to tell images apart)
 cat "$SCRIPT_DIR/init" "$SCRIPT_DIR/sp16-app-init.sh" "$SCRIPT_DIR/sp16-bootlib.sh" \
     "$SCRIPT_DIR/sp16-udhcpc.sh" "$SCRIPT_DIR/sp16-status.cgi" "$SCRIPT_DIR/stage3_init.c" \
-    "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" "$SCRIPT_DIR/splash/sp16-splash.c" \
+    "$SCRIPT_DIR/djs_panel.h" "$SCRIPT_DIR/sp16_wdog/sp16-wdog.c" "$SCRIPT_DIR/splash/sp16-splash.c" \
     | sha256sum | cut -c1-12 > "$ROOTFS_DIR/etc/sp16-build-id"
 
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOTFS_DIR/etc/passwd"

@@ -1,0 +1,103 @@
+Subject: usb: core: unmap storage reads in the waiting task
+
+A finished USB read is unmapped before its completion runs. On this
+controller that means invalidating every cache line of the buffer, in L1
+and L2. For a USB stick that is up to 120 KB, 3840 lines, per transfer by
+default. It happens in softirq context on the CPU that serves USB, where
+nothing else can be scheduled. With threadirqs and the default interrupt
+placement the audio DMA thread runs on the same CPU at the same priority
+and waits.
+
+The task that started the transfer sleeps in usb_sg_wait() at that moment
+and can be preempted at any time. Let it do the unmapping. The mapping
+itself is already done in that task. The work stays the same.
+
+This covers requests that go to the controller as one scatter list, which
+is what usb-storage uses. With usbmon the old order stays, because usbmon
+reads the data in the completion.
+
+---
+--- a/drivers/usb/core/hcd.c
++++ b/drivers/usb/core/hcd.c
+@@ -1334,6 +1334,12 @@
+ 		usb_hcd_unmap_urb_for_dma(hcd, urb);
+ }
+ 
++/* Unmap a URB that was given back with URB_UNMAP_LATER. */
++void usb_hcd_unmap_urb_later(struct usb_hcd *hcd, struct urb *urb)
++{
++	unmap_urb_for_dma(hcd, urb);
++}
++
+ void usb_hcd_unmap_urb_for_dma(struct usb_hcd *hcd, struct urb *urb)
+ {
+ 	enum dma_data_direction dir;
+@@ -1630,7 +1636,8 @@
+ 	    !status))
+ 		status = -EREMOTEIO;
+ 
+-	unmap_urb_for_dma(hcd, urb);
++	if (!(urb->transfer_flags & URB_UNMAP_LATER))
++		unmap_urb_for_dma(hcd, urb);
+ 	usbmon_urb_complete(&hcd->self, urb, status);
+ 	usb_anchor_suspend_wakeups(anchor);
+ 	usb_unanchor_urb(urb);
+--- a/drivers/usb/core/message.c
++++ b/drivers/usb/core/message.c
+@@ -616,6 +616,15 @@
+ 			urb->transfer_buffer = NULL;
+ 			urb->num_sgs = nents;
+ 
++			/*
++			 * Unmapping a large read invalidates its cache lines
++			 * one by one. Do that in usb_sg_wait(), which can be
++			 * preempted, and not in the completion, which cannot.
++			 * usbmon reads the data before that.
++			 */
++			if (!IS_ENABLED(CONFIG_USB_MON))
++				urb->transfer_flags |= URB_UNMAP_LATER;
++
+ 			/* A length of zero means transfer the whole sg list */
+ 			len = length;
+ 			if (len == 0) {
+@@ -763,6 +772,9 @@
+ 	 * solve neither problem than to solve both!
+ 	 */
+ 	wait_for_completion(&io->complete);
++
++	if (io->urbs[0]->transfer_flags & URB_UNMAP_LATER)
++		usb_hcd_unmap_urb_later(bus_to_hcd(io->dev->bus), io->urbs[0]);
+ 
+ 	sg_clean(io);
+ }
+--- a/drivers/usb/core/urb.c
++++ b/drivers/usb/core/urb.c
+@@ -505,7 +505,7 @@
+ 
+ 	/* Check against a simple/standard policy */
+ 	allowed = (URB_NO_TRANSFER_DMA_MAP | URB_NO_INTERRUPT | URB_DIR_MASK |
+-			URB_FREE_BUFFER);
++			URB_FREE_BUFFER | URB_UNMAP_LATER);
+ 	switch (xfertype) {
+ 	case USB_ENDPOINT_XFER_BULK:
+ 	case USB_ENDPOINT_XFER_INT:
+--- a/include/linux/usb/hcd.h
++++ b/include/linux/usb/hcd.h
+@@ -435,6 +435,7 @@
+ 		gfp_t mem_flags);
+ extern void usb_hcd_unmap_urb_setup_for_dma(struct usb_hcd *, struct urb *);
+ extern void usb_hcd_unmap_urb_for_dma(struct usb_hcd *, struct urb *);
++extern void usb_hcd_unmap_urb_later(struct usb_hcd *hcd, struct urb *urb);
+ extern void usb_hcd_flush_endpoint(struct usb_device *udev,
+ 		struct usb_host_endpoint *ep);
+ extern void usb_hcd_disable_endpoint(struct usb_device *udev,
+--- a/include/linux/usb.h
++++ b/include/linux/usb.h
+@@ -1389,6 +1389,7 @@
+ #define URB_SETUP_MAP_LOCAL	0x00200000	/* HCD-local setup packet */
+ #define URB_DMA_SG_COMBINED	0x00400000	/* S-G entries were combined */
+ #define URB_ALIGNED_TEMP_BUFFER	0x00800000	/* Temp buffer was alloc'd */
++#define URB_UNMAP_LATER		0x01000000	/* usb_sg_wait() unmaps it */
+ 
+ struct usb_iso_packet_descriptor {
+ 	unsigned int offset;

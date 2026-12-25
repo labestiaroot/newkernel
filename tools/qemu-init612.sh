@@ -70,7 +70,7 @@ mmd $M ::/sp16boot ::/sp16boot/apps ::/sp16boot/apps/demo
 mcopy $M "$T/s/sp16boot/apps/demo/app.ini" "$T/s/sp16boot/apps/demo/run.sh" ::/sp16boot/apps/demo/
 mcopy $M "$T/s/sp16boot/k612.boots" ::/sp16boot/
 
-CMD="console=ttymxc0,115200 earlycon panic=10 nohz_full=3 rcu_nocbs=3 sp16_ip=192.0.2.16/24 sp16_app=demo sp16_source=usb sp16_folder=sp16boot sp16_contract=0.2"
+CMD="console=ttymxc0,115200 earlycon=ec_imx6q,0x02020000 panic=10 nohz_full=3 rcu_nocbs=3 sp16_ip=192.0.2.16/24 sp16_app=demo sp16_source=usb sp16_folder=sp16boot sp16_contract=0.2"
 [ "$FALLBACK" = 1 ] && CMD="$CMD SP16_REBOOT_CMD=true"
 CMD="$CMD ${QEMU_EXTRA:-}"
 START=$(date +%s)

@@ -1,0 +1,54 @@
+Subject: drm/etnaviv: hold the module clocks on while the clock scale changes
+
+The cooling device can change the scale of the core clock while the GPU
+works. The vendor driver has a function for the same purpose
+(gckHARDWARE_SetFscaleValue). It keeps all modules from gating their
+clocks while the new value loads, and then puts the gating back.
+etnaviv changes the scale with the gating on.
+
+Follow the vendor. What goes wrong otherwise is not documented and was
+not seen here.
+
+---
+diff --git a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+--- a/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
++++ b/drivers/gpu/drm/etnaviv/etnaviv_gpu.c
+@@ -479,6 +479,24 @@ static void etnaviv_gpu_load_clock(struct etnaviv_gpu *gpu, u32 clock)
+ 	gpu_write(gpu, VIVS_HI_CLOCK_CONTROL, clock);
+ }
+ 
++/* All modules whose clock gating the vendor driver holds off for this */
++#define ETNAVIV_FSCALE_MODULES	0x00000bff
++
++/* No module may gate its clock while the scaler takes a new value */
++static void etnaviv_gpu_load_fscale(struct etnaviv_gpu *gpu, unsigned int fscale)
++{
++	u32 gating = gpu_read_power(gpu, VIVS_PM_MODULE_CONTROLS);
++	u32 clock = gpu_read(gpu, VIVS_HI_CLOCK_CONTROL);
++
++	clock &= ~VIVS_HI_CLOCK_CONTROL_FSCALE_VAL__MASK;
++	clock |= VIVS_HI_CLOCK_CONTROL_FSCALE_VAL(fscale);
++
++	gpu_write_power(gpu, VIVS_PM_MODULE_CONTROLS,
++			gating | ETNAVIV_FSCALE_MODULES);
++	etnaviv_gpu_load_clock(gpu, clock);
++	gpu_write_power(gpu, VIVS_PM_MODULE_CONTROLS, gating);
++}
++
+ static void etnaviv_gpu_update_clock(struct etnaviv_gpu *gpu)
+ {
+ 	if (gpu->identity.minor_features2 &
+@@ -488,12 +506,7 @@ static void etnaviv_gpu_update_clock(struct etnaviv_gpu *gpu)
+ 		clk_set_rate(gpu->clk_shader,
+ 			     gpu->base_rate_shader >> gpu->freq_scale);
+ 	} else {
+-		unsigned int fscale = 1 << (6 - gpu->freq_scale);
+-		u32 clock = gpu_read(gpu, VIVS_HI_CLOCK_CONTROL);
+-
+-		clock &= ~VIVS_HI_CLOCK_CONTROL_FSCALE_VAL__MASK;
+-		clock |= VIVS_HI_CLOCK_CONTROL_FSCALE_VAL(fscale);
+-		etnaviv_gpu_load_clock(gpu, clock);
++		etnaviv_gpu_load_fscale(gpu, 1 << (6 - gpu->freq_scale));
+ 	}
+ 
+ 	/*

@@ -30,7 +30,7 @@ We stopped GPU tests if the reading rose well above the stock range; our cap was
 
 | Fact | How we know | Date |
 | :--- | :--- | :--- |
-| `imx_thermal` defines a passive trip (10 °C under the grade maximum) and a critical trip (5 °C under). Its only cooling device is a cpufreq cooling device, registered only with a cpufreq policy; with `CPU_FREQ` off nothing is bound to the passive trip, so **only the critical trip (shutdown) acts**. | 6.12 src | 2026-12-18 |
+| `imx_thermal` defines a passive trip (10 °C under the grade maximum) and a critical trip (5 °C under). It binds **every** cooling device in the system to the passive trip (`imx_should_bind`). Its own cpufreq device needs a cpufreq policy, so `CPU_FREQ` off leaves it out, but **etnaviv registers one for each GPU core**: from the passive trip on, the GPU clock is halved step by step, once a second. The CPU has no such step; above that only the critical trip (shutdown) acts. An earlier version of this note said that nothing is bound to the passive trip. To check on a unit: `ls /sys/class/thermal/thermal_zone0/cdev*`. | 6.12 src | 2026-12-23 |
 | With `CPU_FREQ` on, `imx_thermal` waits for a cpufreq policy before it registers (the repo's config note); with it off, tempmon probes and `/sys/class/thermal/thermal_zone0/temp` works. | repo + measured | 2026-12-17 |
 
 ## 3. Why no cpuidle, why no cpufreq

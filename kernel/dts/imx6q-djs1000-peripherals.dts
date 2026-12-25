@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * DJS-1000 with the screen, touch strip, audio, Ethernet, USB and MIDI enabled.
- * Apps start on this tree. Never booted on a unit. The diagnostic tree keeps
- * them off, so boot that one first.
+ * Apps start on this tree. The diagnostic tree keeps them off, so boot that
+ * one first on a new unit.
  *
  * Wiring from Pioneer's GPL 3.0.101 board file and drivers.
  */
@@ -110,7 +110,7 @@
 
 /*
  * Stock declares 22.5792 MHz here, half the SP-16's rate, and divides by half
- * as much (PM=3), for the same 44.1 kHz. Not measured on a unit.
+ * as much (PM=3), for the same 44.1 kHz.
  */
 &anaclk1 {
 	clock-frequency = <22579200>;
@@ -118,6 +118,8 @@
 
 &ak4452_b {
 	sound-name-prefix = "Master";
+	/* The board crosses left and right after this DAC. */
+	pioneer,swap-outputs;
 };
 
 &ssi2 {

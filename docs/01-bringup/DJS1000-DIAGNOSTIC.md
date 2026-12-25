@@ -1,7 +1,8 @@
 # DJS-1000 diagnostic boot
 
-This is a review build. Physical launch is blocked. The stock preflight
-checks a candidate without inserting the module or starting Linux 6.12.
+This build shows that Linux 6.12 starts on a DJS-1000 and starts no app. It has
+run on one unit. The launcher's preflight checks a bundle without inserting the
+module or starting Linux 6.12.
 
 ## Reproduce the emulated boot
 
@@ -50,8 +51,10 @@ reply, stops the indication. Standby and updater commands are never sent.
 
 The indication starts in Stage 3. It cannot distinguish a failure before
 PID 1 from a controller or panel communication failure. QEMU skips panel
-traffic. The protocol and chip selection still need physical validation
-before relying on this indication.
+traffic. On a unit, the two pads alternate in green as described.
+
+Nothing drives the display in this tree, so the picture breaks up after a
+while. Cut the power once the pads are read.
 
 ## Power during diagnostics
 
@@ -115,10 +118,10 @@ Open items that only a unit can answer:
   loader ABI. Confirm live symbol offsets on the exact stock release.
 - Review the muted panel indication and its wiring. The stock
   picture can stay on screen after handoff, and the board UART is disabled.
-- Review a launch from a bootmenu 1.3.0 session and the watchdog state before
-  changing the launch guard. Obtain owner approval for the unit test.
+- Review a launch from a bootmenu 1.3.0 session and the watchdog state. Obtain
+  the unit owner's approval for the test.
 
-## Recovery and acceptance for a future unit test
+## Recovery and acceptance for a unit test
 
 On a failed preflight stay on stock and record the failing check. After a
 handoff timeout or unexpected reset, stop testing. Once safe to power down,
@@ -144,13 +147,13 @@ message is in its log on the stick.
 
 | Code | Meaning | What to do |
 |---|---|---|
-| 1 | Wrong unit, release, symbols, watchdog state or option. A plain DJS launch always ends here. | Read the log. Nothing was changed. |
+| 1 | Wrong unit, release, symbols, watchdog state or option. | Read the log. Nothing was changed. |
 | 2 | A file is missing or fails its checksum, or the image was not built for this unit. | Copy the whole bundle again. Do not mix files from two builds. |
 | 3 | Storage could not be made read-only, its mounts could not be read, or swap is in use. | The stock system is already stopped. Switch off and on. |
 | 4 | The RAM copy, the mute or the module load failed, or the stock software did not stop. | Switch off and on, then check free memory. The log covers only the RAM copy. |
 
-`--preflight-only` can end only with 0, 1 or 2. Codes 3 and 4 need a launch,
-which stays disabled on a DJS. The log on the stick stops just before the
+`--preflight-only` can end only with 0, 1 or 2. Codes 3 and 4 need a launch.
+The log on the stick stops just before the
 mute, so a later failure shows nothing there.
 
 ## Checks that need a unit
@@ -165,7 +168,7 @@ the unit:
    and the multimedia clocks.
 
 For check 1, install the [app folder](../../bootmenu-app/README.md)
-on the stick with the [DJS bundle](../../stock-kbuild/README.md#prepare-a-djs-preflight)
+on the stick with the [DJS bundle](../../stock-kbuild/README.md#prepare-a-djs-bundle)
 in its `djs1000/` subfolder. In its `app.ini`, set `exe=/bin/sh` and
 `args=launch-kernel.sh --preflight-only`, because bootmenu 1.3.0 does not list
 an app whose `exe` is a script. Start it from the menu, then read
