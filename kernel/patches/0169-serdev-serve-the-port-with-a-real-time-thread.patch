@@ -1,0 +1,310 @@
+Subject: serdev: serve the port with a real-time thread
+
+A byte from the DIN MIDI port went from the interrupt thread to a workqueue and
+from there to the program, and a byte to the port took the same way back. The
+workqueue runs with ordinary priority. When other programs compute, the byte
+waited for them, even if the program that needed it has real-time priority.
+
+Give each serial port with a device behind it a thread with the priority of the
+interrupt threads. It hands over the received data, and the MIDI driver sends
+from it. All other serial ports keep the workqueue, and so does ALSA when it
+passes the bytes on to its sequencer.
+
+---
+--- a/drivers/tty/serdev/serdev-ttyport.c
++++ b/drivers/tty/serdev/serdev-ttyport.c
+@@ -3,10 +3,12 @@
+  * Copyright (C) 2016-2017 Linaro Ltd., Rob Herring <robh@kernel.org>
+  */
+ #include <linux/kernel.h>
++#include <linux/kthread.h>
+ #include <linux/serdev.h>
+ #include <linux/tty.h>
+ #include <linux/tty_driver.h>
+ #include <linux/poll.h>
++#include "../tty.h"
+ 
+ #define SERPORT_ACTIVE		1
+ 
+@@ -295,6 +297,15 @@
+ 
+ 	ctrl->ops = &ctrl_ops;
+ 
++	/* The interrupt threads have this priority, and this work continues theirs */
++	ctrl->worker = kthread_create_worker(0, "serdev%d", ctrl->nr);
++	if (IS_ERR(ctrl->worker)) {
++		ret = PTR_ERR(ctrl->worker);
++		goto err_put;
++	}
++	sched_set_fifo(ctrl->worker->task);
++
++	tty_buffer_set_worker(port, ctrl->worker);
+ 	port->client_ops = &client_ops;
+ 	port->client_data = ctrl;
+ 
+@@ -308,6 +319,9 @@
+ err_reset_data:
+ 	port->client_data = NULL;
+ 	port->client_ops = &tty_port_default_client_ops;
++	port->buf.worker = NULL;
++	kthread_destroy_worker(ctrl->worker);
++err_put:
+ 	serdev_controller_put(ctrl);
+ 
+ 	return ERR_PTR(ret);
+@@ -324,6 +338,8 @@
+ 	serdev_controller_remove(ctrl);
+ 	port->client_data = NULL;
+ 	port->client_ops = &tty_port_default_client_ops;
++	port->buf.worker = NULL;
++	kthread_destroy_worker(ctrl->worker);
+ 	serdev_controller_put(ctrl);
+ 
+ 	return 0;
+--- a/drivers/tty/tty.h
++++ b/drivers/tty/tty.h
+@@ -77,6 +77,7 @@
+ void tty_buffer_flush(struct tty_struct *tty, struct tty_ldisc *ld);
+ void tty_buffer_init(struct tty_port *port);
+ void tty_buffer_set_lock_subclass(struct tty_port *port);
++void tty_buffer_set_worker(struct tty_port *port, struct kthread_worker *worker);
+ bool tty_buffer_restart_work(struct tty_port *port);
+ bool tty_buffer_cancel_work(struct tty_port *port);
+ void tty_buffer_flush_work(struct tty_port *port);
+--- a/drivers/tty/tty_buffer.c
++++ b/drivers/tty/tty_buffer.c
+@@ -40,6 +40,14 @@
+ 
+ #define TTY_BUFFER_PAGE	(((PAGE_SIZE - sizeof(struct tty_buffer)) / 2) & ~TTYB_ALIGN_MASK)
+ 
++static bool tty_buffer_queue_work(struct tty_bufhead *buf)
++{
++	if (buf->worker)
++		return kthread_queue_work(buf->worker, &buf->kwork);
++
++	return queue_work(system_unbound_wq, &buf->work);
++}
++
+ /**
+  * tty_buffer_lock_exclusive	-	gain exclusive access to buffer
+  * @port: tty port owning the flip buffer
+@@ -76,7 +84,7 @@
+ 	mutex_unlock(&buf->lock);
+ 
+ 	if (restart)
+-		queue_work(system_unbound_wq, &buf->work);
++		tty_buffer_queue_work(buf);
+ }
+ EXPORT_SYMBOL_GPL(tty_buffer_unlock_exclusive);
+ 
+@@ -459,9 +467,8 @@
+  *
+  * Locking: takes buffer lock to ensure single-threaded flip buffer 'consumer'.
+  */
+-static void flush_to_ldisc(struct work_struct *work)
++static void __flush_to_ldisc(struct tty_port *port)
+ {
+-	struct tty_port *port = container_of(work, struct tty_port, buf.work);
+ 	struct tty_bufhead *buf = &port->buf;
+ 
+ 	mutex_lock(&buf->lock);
+@@ -507,6 +514,16 @@
+ 
+ }
+ 
++static void flush_to_ldisc(struct work_struct *work)
++{
++	__flush_to_ldisc(container_of(work, struct tty_port, buf.work));
++}
++
++static void flush_to_ldisc_kthread(struct kthread_work *work)
++{
++	__flush_to_ldisc(container_of(work, struct tty_port, buf.kwork));
++}
++
+ static inline void tty_flip_buffer_commit(struct tty_buffer *tail)
+ {
+ 	/*
+@@ -531,7 +548,7 @@
+ 	struct tty_bufhead *buf = &port->buf;
+ 
+ 	tty_flip_buffer_commit(buf->tail);
+-	queue_work(system_unbound_wq, &buf->work);
++	tty_buffer_queue_work(buf);
+ }
+ EXPORT_SYMBOL(tty_flip_buffer_push);
+ 
+@@ -561,7 +578,7 @@
+ 		tty_flip_buffer_commit(buf->tail);
+ 	spin_unlock_irqrestore(&port->lock, flags);
+ 
+-	queue_work(system_unbound_wq, &buf->work);
++	tty_buffer_queue_work(buf);
+ 
+ 	return size;
+ }
+@@ -585,6 +602,7 @@
+ 	atomic_set(&buf->mem_used, 0);
+ 	atomic_set(&buf->priority, 0);
+ 	INIT_WORK(&buf->work, flush_to_ldisc);
++	buf->worker = NULL;
+ 	buf->mem_limit = TTYB_DEFAULT_MEM_LIMIT;
+ }
+ 
+@@ -612,17 +630,33 @@
+ 	lockdep_set_subclass(&port->buf.lock, TTY_LOCK_SLAVE);
+ }
+ 
++/*
++ * Call this before the port can receive. The work remembers the last worker it
++ * ran on, and that one may be gone, so prepare the work again.
++ */
++void tty_buffer_set_worker(struct tty_port *port, struct kthread_worker *worker)
++{
++	kthread_init_work(&port->buf.kwork, flush_to_ldisc_kthread);
++	port->buf.worker = worker;
++}
++
+ bool tty_buffer_restart_work(struct tty_port *port)
+ {
+-	return queue_work(system_unbound_wq, &port->buf.work);
++	return tty_buffer_queue_work(&port->buf);
+ }
+ 
+ bool tty_buffer_cancel_work(struct tty_port *port)
+ {
++	if (port->buf.worker)
++		return kthread_cancel_work_sync(&port->buf.kwork);
++
+ 	return cancel_work_sync(&port->buf.work);
+ }
+ 
+ void tty_buffer_flush_work(struct tty_port *port)
+ {
+-	flush_work(&port->buf.work);
++	if (port->buf.worker)
++		kthread_flush_work(&port->buf.kwork);
++	else
++		flush_work(&port->buf.work);
+ }
+--- a/include/linux/serdev.h
++++ b/include/linux/serdev.h
+@@ -12,6 +12,7 @@
+ #include <linux/termios.h>
+ #include <linux/delay.h>
+ 
++struct kthread_worker;
+ struct serdev_controller;
+ struct serdev_device;
+ 
+@@ -104,6 +105,8 @@
+  * @nr:		number identifier for this controller/bus.
+  * @serdev:	Pointer to slave device for this controller.
+  * @ops:	Controller operations.
++ * @worker:	Real-time thread that hands over the received data. The device
++ *		driver may queue its own work there.
+  */
+ struct serdev_controller {
+ 	struct device		dev;
+@@ -111,6 +114,7 @@
+ 	unsigned int		nr;
+ 	struct serdev_device	*serdev;
+ 	const struct serdev_controller_ops *ops;
++	struct kthread_worker	*worker;
+ };
+ 
+ static inline struct serdev_controller *to_serdev_controller(struct device *d)
+--- a/include/linux/tty_buffer.h
++++ b/include/linux/tty_buffer.h
+@@ -3,6 +3,7 @@
+ #define _LINUX_TTY_BUFFER_H
+ 
+ #include <linux/atomic.h>
++#include <linux/kthread.h>
+ #include <linux/llist.h>
+ #include <linux/mutex.h>
+ #include <linux/workqueue.h>
+@@ -42,6 +43,9 @@
+ 	atomic_t	   mem_used;    /* In-use buffers excluding free list */
+ 	int		   mem_limit;
+ 	struct tty_buffer *tail;	/* Active buffer */
++	/* With a worker, its thread flushes the buffer and not a workqueue */
++	struct kthread_worker *worker;
++	struct kthread_work kwork;
+ };
+ 
+ /*
+--- a/sound/drivers/serial-generic.c
++++ b/sound/drivers/serial-generic.c
+@@ -15,6 +15,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/ioport.h>
++#include <linux/kthread.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/serdev.h>
+@@ -50,7 +51,7 @@
+ 	unsigned int baudrate;
+ 
+ 	unsigned long filemode;		/* open status of file */
+-	struct work_struct tx_work;
++	struct kthread_work tx_work;
+ 	unsigned long tx_state;
+ 
+ 	char tx_buf[INTERNAL_BUF_SIZE];
+@@ -61,10 +62,10 @@
+ 	if (test_and_set_bit(SERIAL_TX_STATE_ACTIVE, &drvdata->tx_state))
+ 		set_bit(SERIAL_TX_STATE_WAKEUP, &drvdata->tx_state);
+ 
+-	schedule_work(&drvdata->tx_work);
++	kthread_queue_work(drvdata->serdev->ctrl->worker, &drvdata->tx_work);
+ }
+ 
+-static void snd_serial_generic_tx_work(struct work_struct *work)
++static void snd_serial_generic_tx_work(struct kthread_work *work)
+ {
+ 	int num_bytes;
+ 	struct snd_serial_generic *drvdata = container_of(work, struct snd_serial_generic,
+@@ -180,7 +181,7 @@
+ 	if (!drvdata->filemode) {
+ 		serdev_device_close(drvdata->serdev);
+ 		/* Until now, the port could still ask for more data */
+-		cancel_work_sync(&drvdata->tx_work);
++		kthread_cancel_work_sync(&drvdata->tx_work);
+ 	}
+ 	return 0;
+ }
+@@ -224,12 +225,12 @@
+ 	clear_bit(SERIAL_MODE_OUTPUT_TRIGGERED, &drvdata->filemode);
+ 
+ 	/* When a program is killed, ALSA closes without a drain */
+-	cancel_work_sync(&drvdata->tx_work);
++	kthread_cancel_work_sync(&drvdata->tx_work);
+ 
+ 	if (!drvdata->filemode) {
+ 		serdev_device_close(drvdata->serdev);
+ 		/* Until now, the port could still ask for more data */
+-		cancel_work_sync(&drvdata->tx_work);
++		kthread_cancel_work_sync(&drvdata->tx_work);
+ 	}
+ 
+ 	return 0;
+@@ -255,7 +256,7 @@
+ 
+ 	/* Wait until the UART has sent all bytes. A flush would discard them. */
+ 	serdev_device_wait_until_sent(drvdata->serdev, 10 * HZ);
+-	cancel_work_sync(&drvdata->tx_work);
++	kthread_cancel_work_sync(&drvdata->tx_work);
+ }
+ 
+ static const struct snd_rawmidi_ops snd_serial_generic_output = {
+@@ -363,7 +364,7 @@
+ 
+ 	snd_serial_generic_parse_dt(serdev, drvdata);
+ 
+-	INIT_WORK(&drvdata->tx_work, snd_serial_generic_tx_work);
++	kthread_init_work(&drvdata->tx_work, snd_serial_generic_tx_work);
+ 
+ 	err = snd_serial_generic_rmidi(drvdata, 1, 1, &drvdata->rmidi);
+ 	if (err < 0)

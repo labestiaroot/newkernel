@@ -149,3 +149,7 @@
 0159-spi-imx-access-the-fifos-without-barriers.patch
 0160-spi-go-back-to-four-chip-selects-per-device.patch
 0161-net-fec-copy-packets-into-uncached-send-buffers.patch
+0166-alsa-rawmidi-copy-the-data-before-the-driver-can-see-it.patch
+0167-alsa-serial-generic-send-the-last-bytes-before-close.patch
+0168-alsa-serial-generic-drop-bytes-that-no-program-listens-to.patch
+0169-serdev-serve-the-port-with-a-real-time-thread.patch
