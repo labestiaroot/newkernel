@@ -27,9 +27,10 @@ lines, 1.4 ms on this panel, and for an overlay that gets another picture
 in the same commit up to its next start. The chip tells with a bit per
 channel. For an overlay look at the picture below too, as an overlay that
 was just switched on may be read ahead of its first frame. Look again
-before the hand-over, as the channel may have come to its end meanwhile, and keep interrupts off from that look to
-the last of the few writes. Only a commit that changes more than the
-pictures waits. All others go on as before.
+before the hand-over, as the channel may have come to its end meanwhile,
+and keep interrupts off from that look to the last of the few writes. Only
+a commit that changes more than the pictures waits. All others go on as
+before.
 
 Two things remain. The channel can still come to its end within those few
 writes. And an overlay of fewer than 1024 pixels plus 16 lines, such as a
