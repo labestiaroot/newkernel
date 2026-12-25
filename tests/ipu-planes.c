@@ -301,6 +301,8 @@ static bool in_commit;		/* without a new mode, which is set with the panel off *
 static bool withheld;		/* and it keeps the registers from the panel until it has written all */
 static bool turns;		/* the overlay goes to another picture, and its channel counts */
 static bool commit_asked;	/* and it has asked for the take-over: too early for all that follows */
+static bool fills_early;	/* an overlay is read ahead as soon as its channel starts. The manual doesn't say. */
+static bool fills;		/* that has happened, but no frame has shown it */
 static bool dp_repeats;		/* every frame after that takes them over too: NXP's manual leaves that open */
 static ktime_t copies;		/* and is at it until then */
 /* What comes next, or 0: */
@@ -461,7 +463,7 @@ static bool blind;
 static bool ipu_idmac_channel_busy(struct ipu_soc *ipu, unsigned int channel)
 {
 	CHECK(channel == IPUV3_CHANNEL_MEM_BG_SYNC || channel == IPUV3_CHANNEL_MEM_FG_SYNC);
-	return !blind && (channel == IPUV3_CHANNEL_MEM_FG_SYNC ? overlay_reads : ends && !starts);
+	return !blind && (channel == IPUV3_CHANNEL_MEM_FG_SYNC ? overlay_reads || fills : ends && !starts);
 }
 #include "chip.h"
 
@@ -572,6 +574,7 @@ static void ipu_idmac_select_buffer(struct ipuv3_channel *ch, int n)
 static void ipu_idmac_enable_channel(struct ipuv3_channel *ch)
 {
 	ch->enabled = true;
+	fills |= fills_early && screen && ch->num == IPUV3_CHANNEL_MEM_FG_SYNC;
 	ch->fresh[0] = ch->fresh[1] = false;
 }
 static struct ipu_plane planes[2];
@@ -582,6 +585,7 @@ static void ipu_idmac_disable_channel(struct ipuv3_channel *ch)
 		FAIL("the overlay is switched off, and the blender still wants it");
 	if (screen && !ch->idle && (ch == planes[0].ipu_ch || ch == planes[1].ipu_ch))
 		FAIL("channel %d is switched off in the middle of a frame", ch->num);
+	fills &= ch->num != IPUV3_CHANNEL_MEM_FG_SYNC;
 	ch->enabled = ch->idle = false;
 }
 static int ipu_idmac_wait_busy(struct ipuv3_channel *ch, int ms)
@@ -1155,8 +1159,9 @@ static void frame_starts(void)
 static void overlay_begins(void)
 {
 	overlay_reads = true;
-	if (turn_at_start)
+	if (turn_at_start && !fills)	/* else with the picture that it had when it started */
 		turn(1);
+	fills = false;
 	look(1);
 }
 
@@ -2574,6 +2579,7 @@ int main(int argc, char **argv)
 		for (seed_now = 1; seed_now <= runs; seed_now++) {
 			lottery = seed_now * 2654435761u;
 			turn_at_start = seed_now & 4;
+			fills_early = seed_now & 64;
 			dp_repeats = seed_now & 8;
 			fifo = seed_now & 32 ? 512 : 1024;
 			start();
@@ -2586,9 +2592,10 @@ int main(int argc, char **argv)
 	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
 		if (strcmp(test_case, cases[i].name))
 			continue;
-		for (seed_now = last = 0; seed_now < 4; seed_now++) {
+		for (seed_now = last = 0; seed_now < 8; seed_now++) {
 			lottery = seed_now + 1;
 			turn_at_start = seed_now & 1;
+			fills_early = seed_now & 4;
 			dp_repeats = seed_now & 2;
 			fifo = seed_now % 3 ? 512 : 1024;
 			start();
@@ -2596,7 +2603,7 @@ int main(int argc, char **argv)
 			frame();
 			last = commits;
 		}
-		printf("%s: ok, four times %u commits\n", test_case, last);
+		printf("%s: ok, eight times %u commits\n", test_case, last);
 		return 0;
 	}
 	FAIL("no such case");

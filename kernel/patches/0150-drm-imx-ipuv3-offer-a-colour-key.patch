@@ -177,7 +177,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h b/drivers/gpu/drm/imx/ipuv3
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -222,8 +222,9 @@ static void ipu_dp_update(struct ipu_flow *flow, bool
+@@ -232,8 +232,9 @@ static void ipu_dp_update(struct ipu_flow *flow, bool
  		ipu_srm_dp_update(flow->priv->ipu, sync);
  }
  
@@ -188,7 +188,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  {
  	struct ipu_flow *flow = to_flow(dp);
  	struct ipu_dp_priv *priv = flow->priv;
-@@ -231,18 +232,21 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
+@@ -241,18 +242,21 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  
  	mutex_lock(&priv->mutex);
  
@@ -216,7 +216,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	writel(reg, flow->base + DP_COM_CONF);
  
  	ipu_dp_update(flow, true);
-@@ -514,7 +518,8 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
+@@ -524,7 +528,8 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
  	if (csc == DP_COM_CONF_CSC_DEF_BOTH || csc == DP_COM_CONF_CSC_DEF_BG)
  		reg |= DP_COM_CONF_CSC_DEF_BG;
  

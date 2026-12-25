@@ -100,7 +100,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  #define IPUV3_NUM_FLOWS		3
  
-@@ -459,6 +461,67 @@ void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *m
+@@ -469,6 +471,67 @@ void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *m
  }
  EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
  

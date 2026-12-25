@@ -25,8 +25,9 @@ turns.
 So a commit may have to wait. For the picture below it takes the blank
 lines, 1.4 ms on this panel, and for an overlay that gets another picture
 in the same commit up to its next start. The chip tells with a bit per
-channel. Look at it again before the hand-over, as the channel may have
-come to its end in the meantime, and keep interrupts off from that look to
+channel. For an overlay look at the picture below too, as an overlay that
+was just switched on may be read ahead of its first frame. Look again
+before the hand-over, as the channel may have come to its end meanwhile, and keep interrupts off from that look to
 the last of the few writes. Only a commit that changes more than the
 pictures waits. All others go on as before.
 
@@ -274,17 +275,27 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  };
  
  struct ipu_dp_priv {
-@@ -78,6 +91,135 @@ static inline struct ipu_flow *to_flow(struct ipu_dp *
+@@ -78,6 +91,145 @@ static inline struct ipu_flow *to_flow(struct ipu_dp *
  		return container_of(dp, struct ipu_flow, background);
  }
  
++/*
++ * An overlay that was just switched on may fill its FIFO before the first
++ * frame that shows it, so its channel alone doesn't tell enough.
++ */
++static bool ipu_dp_reads(struct ipu_soc *ipu, int channel)
++{
++	return ipu_idmac_channel_busy(ipu, IPUV3_CHANNEL_MEM_BG_SYNC) &&
++	       ipu_idmac_channel_busy(ipu, channel);
++}
++
 +static bool ipu_dp_wait_until_read(struct ipu_flow *flow)
 +{
 +	struct ipu_soc *ipu = flow->priv->ipu;
 +	bool reads;
 +
-+	if (!read_poll_timeout(ipu_idmac_channel_busy, reads, reads, 200, 50000,
-+			       false, ipu, flow->channel))
++	if (!read_poll_timeout(ipu_dp_reads, reads, reads, 200, 50000, false,
++			       ipu, flow->channel))
 +		return true;
 +
 +	dev_dbg(ipu->dev, "channel %d does not read\n", flow->channel);
@@ -383,7 +394,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 +			flow->blind = !ipu_dp_wait_until_read(flow);
 +
 +		local_irq_save(flags);
-+		if (flow->blind || ipu_idmac_channel_busy(ipu, flow->channel)) {
++		if (flow->blind || ipu_dp_reads(ipu, flow->channel)) {
 +			for (turn = flow->turn;
 +			     turn < flow->turn + flow->turns; turn++)
 +				if (turn->start)
@@ -410,7 +421,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable,
  		u8 alpha, bool bg_chan)
  {
-@@ -93,7 +235,6 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
+@@ -93,7 +245,6 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  			     flow->base + DP_GRAPH_WIND_CTRL);
  	}
  
@@ -418,7 +429,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	reg = readl(flow->base + DP_COM_CONF);
  	reg &= ~(DP_COM_CONF_GWSEL | DP_COM_CONF_GWAM);
  	if (!bg_chan)
-@@ -102,7 +243,7 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
+@@ -102,7 +253,7 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  		reg |= DP_COM_CONF_GWAM;
  	writel(reg, flow->base + DP_COM_CONF);
  
@@ -427,7 +438,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	mutex_unlock(&priv->mutex);
  
-@@ -113,11 +254,10 @@ EXPORT_SYMBOL_GPL(ipu_dp_set_global_alpha);
+@@ -113,11 +264,10 @@ EXPORT_SYMBOL_GPL(ipu_dp_set_global_alpha);
  int ipu_dp_set_window_pos(struct ipu_dp *dp, u16 x_pos, u16 y_pos)
  {
  	struct ipu_flow *flow = to_flow(dp);
@@ -440,7 +451,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	return 0;
  }
-@@ -222,7 +362,7 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -222,7 +372,7 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
  	}
  
@@ -449,7 +460,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	mutex_unlock(&priv->mutex);
  
-@@ -262,7 +402,7 @@ int ipu_dp_enable_channel(struct ipu_dp *dp)
+@@ -262,7 +412,7 @@ int ipu_dp_enable_channel(struct ipu_dp *dp)
  	reg |= DP_COM_CONF_FG_EN;
  	writel(reg, flow->base + DP_COM_CONF);
  
@@ -458,7 +469,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	mutex_unlock(&priv->mutex);
  
-@@ -293,7 +433,7 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
+@@ -293,7 +443,7 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sy
  	writel(reg, flow->base + DP_COM_CONF);
  
  	writel(0, flow->base + DP_FG_POS);
