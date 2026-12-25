@@ -1,0 +1,134 @@
+Subject: ALSA: rawmidi: copy the data before the driver can see it
+
+A write to a MIDI port took its place in the buffer first and copied the bytes
+from the program after that, without the lock. A driver that was still sending
+could take the place before the copy: it sent old bytes. After an invalid
+address, it sent them as well.
+
+Copy the bytes from the program first, and add them to the buffer under the
+lock. Writes of up to 64 bytes use the stack, and larger ones go in
+pieces of up to a page. With O_APPEND, a message now also
+stays whole at the end of the buffer, where the lock was dropped in between.
+
+---
+--- a/sound/core/rawmidi.c
++++ b/sound/core/rawmidi.c
+@@ -1519,16 +1519,14 @@
+ EXPORT_SYMBOL(snd_rawmidi_proceed);
+ 
+ static long snd_rawmidi_kernel_write1(struct snd_rawmidi_substream *substream,
+-				      const unsigned char __user *userbuf,
+ 				      const unsigned char *kernelbuf,
+ 				      long count)
+ {
+ 	unsigned long flags;
+ 	long count1, result;
+ 	struct snd_rawmidi_runtime *runtime = substream->runtime;
+-	unsigned long appl_ptr;
+ 
+-	if (!kernelbuf && !userbuf)
++	if (!kernelbuf)
+ 		return -EINVAL;
+ 	if (snd_BUG_ON(!runtime->buffer))
+ 		return -EINVAL;
+@@ -1541,7 +1539,6 @@
+ 			return -EAGAIN;
+ 		}
+ 	}
+-	snd_rawmidi_buffer_ref(runtime);
+ 	while (count > 0 && runtime->avail > 0) {
+ 		count1 = runtime->buffer_size - runtime->appl_ptr;
+ 		if (count1 > count)
+@@ -1549,41 +1546,64 @@
+ 		if (count1 > (long)runtime->avail)
+ 			count1 = runtime->avail;
+ 
+-		/* update runtime->appl_ptr before unlocking for userbuf */
+-		appl_ptr = runtime->appl_ptr;
++		memcpy(runtime->buffer + runtime->appl_ptr,
++		       kernelbuf + result, count1);
+ 		runtime->appl_ptr += count1;
+ 		runtime->appl_ptr %= runtime->buffer_size;
+ 		runtime->avail -= count1;
+-
+-		if (kernelbuf)
+-			memcpy(runtime->buffer + appl_ptr,
+-			       kernelbuf + result, count1);
+-		else if (userbuf) {
+-			spin_unlock_irqrestore(&substream->lock, flags);
+-			if (copy_from_user(runtime->buffer + appl_ptr,
+-					   userbuf + result, count1)) {
+-				spin_lock_irqsave(&substream->lock, flags);
+-				result = result > 0 ? result : -EFAULT;
+-				goto __end;
+-			}
+-			spin_lock_irqsave(&substream->lock, flags);
+-		}
+ 		result += count1;
+ 		count -= count1;
+ 	}
+-      __end:
+ 	count1 = runtime->avail < runtime->buffer_size;
+-	snd_rawmidi_buffer_unref(runtime);
+ 	spin_unlock_irqrestore(&substream->lock, flags);
+ 	if (count1)
+ 		snd_rawmidi_output_trigger(substream, 1);
+ 	return result;
+ }
+ 
++/*
++ * The driver may still be sending, and it takes what is in the buffer at any
++ * time. So get the bytes from the program first and then add them.
++ */
++static long snd_rawmidi_user_write1(struct snd_rawmidi_substream *substream,
++				    const unsigned char __user *userbuf,
++				    long count)
++{
++	unsigned char small[64], *copy = small;
++	long size = sizeof(small), result = 0, count1, written;
++
++	if (count > size) {
++		/* With append, others write here too, and the message stays whole */
++		size = substream->append ? count : min_t(long, count, PAGE_SIZE);
++		copy = kvmalloc(size, GFP_KERNEL);
++		if (!copy)
++			return -ENOMEM;
++	}
++	while (count > 0) {
++		count1 = min(count, size);
++		if (copy_from_user(copy, userbuf + result, count1))
++			written = -EFAULT;
++		else
++			written = snd_rawmidi_kernel_write1(substream, copy, count1);
++		if (written < 0) {
++			if (!result)
++				result = written;
++			break;
++		}
++		result += written;
++		count -= written;
++		if (written < count1)
++			break;
++	}
++	if (copy != small)
++		kvfree(copy);
++	return result;
++}
++
+ long snd_rawmidi_kernel_write(struct snd_rawmidi_substream *substream,
+ 			      const unsigned char *buf, long count)
+ {
+-	return snd_rawmidi_kernel_write1(substream, NULL, buf, count);
++	return snd_rawmidi_kernel_write1(substream, buf, count);
+ }
+ EXPORT_SYMBOL(snd_rawmidi_kernel_write);
+ 
+@@ -1629,7 +1649,7 @@
+ 			}
+ 		}
+ 		spin_unlock_irq(&substream->lock);
+-		count1 = snd_rawmidi_kernel_write1(substream, buf, NULL, count);
++		count1 = snd_rawmidi_user_write1(substream, buf, count);
+ 		if (count1 < 0)
+ 			return result > 0 ? result : count1;
+ 		result += count1;
