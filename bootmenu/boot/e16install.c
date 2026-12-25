@@ -234,11 +234,11 @@ static int list_add(list_t *l, const char *rel, int64_t size, int dir, int from)
     l->n++;
     return 0;
 }
-static int list_has(const list_t *l, const char *rel)       /* FAT: Kerf.clap and kerf.clap are one file */
+static ent_t *list_find(const list_t *l, const char *rel)    /* FAT: Kerf.clap and kerf.clap are one file */
 {
     int i;
-    for (i = 0; i < l->n; i++) if (!strcasecmp(l->e[i].rel, rel)) return 1;
-    return 0;
+    for (i = 0; i < l->n; i++) if (!strcasecmp(l->e[i].rel, rel)) return &l->e[i];
+    return NULL;
 }
 /* regular files and folders; links and special files are skipped (a FAT stick has none) */
 static int scan(list_t *l, const char *base, const char *rel, int from, const list_t *skip, int depth)
@@ -250,17 +250,28 @@ static int scan(list_t *l, const char *base, const char *rel, int from, const li
     if (depth > 16) return -1;
     if (rel[0] ? jp(p, sizeof p, base, rel) : (snprintf(p, sizeof p, "%s", base) >= (int)sizeof p)) return -1;
     if (!(d = opendir(p))) return -1;
-    while ((e = readdir(d)) != NULL && !bad) {
+    while (!bad) {
         char r[600], q[1100];
         struct stat st;
+        const ent_t *there;
+        errno = 0;
+        if (!(e = readdir(d))) { bad = errno != 0; break; }  /* a folder that cannot be read to its end is not a shorter one */
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         /* a Mac leaves these beside every file it copies to a FAT stick: not ours, and "._x.sha256" is no SHA-256 */
         if (!strncmp(e->d_name, "._", 2) || !strcmp(e->d_name, ".DS_Store")) continue;
         if (snprintf(r, sizeof r, "%s%s%s", rel, rel[0] ? "/" : "", e->d_name) >= (int)sizeof r || jp(q, sizeof q, base, r)) { bad = 1; break; }
         if (lstat(q, &st)) { bad = 1; break; }
-        if (skip && list_has(skip, r)) {                 /* already there from the first source: its folder's */
-            if (S_ISDIR(st.st_mode) && scan(l, base, r, from, skip, depth + 1)) bad = 1;   /* other files still count */
+        if (skip && (there = list_find(skip, r))) {      /* already there from the first source: its folder's */
+            if (S_ISDIR(st.st_mode) && there->dir && scan(l, base, r, from, skip, depth + 1)) bad = 1;   /* other files still count */
             continue;
+        }
+        if (skip && S_ISREG(st.st_mode)) {               /* the .sha256 of a file that the first source replaces goes with it */
+            const size_t n = strlen(r);
+            char of[600];
+            if (n > 7 && !strcasecmp(r + n - 7, ".sha256")) {
+                snprintf(of, sizeof of, "%.*s", (int)(n - 7), r);
+                if ((there = list_find(skip, of)) && there->from != from) continue;
+            }
         }
         if (S_ISDIR(st.st_mode)) { if (list_add(l, r, 0, 1, from) || scan(l, base, r, from, skip, depth + 1)) bad = 1; }
         else if (S_ISREG(st.st_mode)) { if (list_add(l, r, (int64_t)st.st_size, 0, from)) bad = 1; }
@@ -504,6 +515,7 @@ static int verify(const char *dst, list_t *l, prog_t *pg, char *msg, size_t ml)
 #endif
     for (i = 0; i < l->n; i++) {
         char p[1100], h[65], want[65], sp[1100];
+        const ent_t *side;
         struct stat st;
         if (l->e[i].dir) continue;
         if (jp(p, sizeof p, dst, l->e[i].rel)) return -1;
@@ -514,7 +526,8 @@ static int verify(const char *dst, list_t *l, prog_t *pg, char *msg, size_t ml)
             MSG("Copy check failed (%s reads back different): nothing was changed.", l->e[i].rel); return -1;
         }
         snprintf(sp, sizeof sp, "%s.sha256", l->e[i].rel);
-        if (list_has(l, sp)) {
+        side = list_find(l, sp);
+        if (side && side->from == l->e[i].from) {         /* (one that came with another copy says nothing about this one) */
             if (e16i_want_sha(p, want)) { MSG("Copy check failed (%s.sha256 is not a SHA-256): nothing was changed.", l->e[i].rel); return -1; }
             if (strcmp(want, h)) { MSG("Copy check failed (%s does not match its .sha256): nothing was changed.", l->e[i].rel); return -1; }
         }
@@ -665,7 +678,7 @@ static int put_file(const char *dst, const char *src, const char *text, size_t n
 }
 int e16i_install_boot(const char *root, const char *stick, const char *id, char *msg, size_t ml)
 {
-    char s[1100], d[1100], prev[1100], conf[8192], line[1024]; size_t n = 0; int seen = 0, vs, vi; FILE *f;
+    char s[1100], d[1100], prev[1100], conf[8192], line[1024], apps[1100]; size_t n = 0; int seen = 0, vs, vi; FILE *f;
     if (!id_ok(id)) { MSG("%s is not an app id.", id); return -1; }
     if (jp(s, sizeof s, stick, "autoexec.bin") || jp(d, sizeof d, root, "autoexec.bin") || jp(prev, sizeof prev, root, "autoexec.bin.prev")) { MSG("A path is too long."); return -1; }
     vs = read_num(stick, "bootmenu.version"); vi = read_num(root, "bootmenu.version");
@@ -680,11 +693,14 @@ int e16i_install_boot(const char *root, const char *stick, const char *id, char 
         while (fgets(line, sizeof line, f)) {
             const char *q = line; while (*q == ' ' || *q == '\t') q++;
             if (!strncmp(q, "default", 7) && strchr(" \t=", q[7])) {
-                char now[64] = "", ini[1100]; const char *e = strchr(q, '=');
+                char now[64] = "", src[16] = "", ini[1100]; const char *e = strchr(q, '='); int usb;
                 if (seen) continue;
-                seen = 1; if (e) sscanf(e + 1, " %63[^ \t\r\n@]", now);
-                /* the player's choice stays while that app is there; an app's older id (sp16app -> sp16app612) gives way to the newer one */
-                if (snprintf(ini, sizeof ini, "%s/apps/%s/app.ini", root, now) >= (int)sizeof ini || !now[0] || !is_reg(ini) || (!strncmp(id, now, strlen(now)) && strcmp(id, now)))
+                seen = 1; if (e) sscanf(e + 1, " %63[^ \t\r\n@]@%15[^ \t\r\n]", now, src);
+                /* the player's choice stays while that app is there (<id>@usb: on the stick); an app's older id (sp16app -> sp16app612) gives
+                 * way to the newer one, and the stick's copy to the one installed now */
+                usb = !strcmp(src, "usb");
+                snprintf(apps, sizeof apps, "%s", usb ? stick : root);
+                if (snprintf(ini, sizeof ini, "%s/apps/%s/app.ini", apps, now) >= (int)sizeof ini || !now[0] || !is_reg(ini) || (!strncmp(id, now, strlen(now)) && (usb || strcmp(id, now))))
                     snprintf(line, sizeof line, "default=%s\n", id);
             }
             if (n + strlen(line) >= sizeof conf - 80) { fclose(f); MSG("bootmenu.conf is too long: not changed."); return -1; }
@@ -727,12 +743,13 @@ int e16i_plugins_install(const char *root, const char *src, e16i_progress_fn pro
     int64_t need = 0, freeb, cl;
     prog_t pg = { progress, ctx, 0, 0 };
     const char *base[2];
+    struct stat old;
     int i, r = -1;
     if (e16i_root_ready(root, msg, ml)) return -1;
     e16i_recover(root);
     if (target_of(root, E16I_PLUGINS_TAG, t, sizeof t) || inst_of(root, E16I_PLUGINS_TAG, "new", pnew, sizeof pnew)
         || inst_of(root, E16I_PLUGINS_TAG, "prev", pprev, sizeof pprev) || jp(inst, sizeof inst, root, ".install")) { MSG("A path is too long."); return -1; }
-    if (exists(t) && !is_dir(t)) { MSG("The internal Plugins is not a folder: not touched."); return -1; }
+    if (lstat(t, &old) ? errno != ENOENT : !S_ISDIR(old.st_mode)) { MSG("The internal Plugins cannot be read, or is not a folder: not touched."); return -1; }
     if (!is_dir(src) || scan(&l, src, "", 0, NULL, 0)) { MSG("Cannot read the Plugins folder on the stick."); goto out; }
     if (!l.n) { MSG("The Plugins folder on the stick is empty: nothing was changed."); goto out; }
     if (is_dir(t) && scan(&l, t, "", 1, &l, 0)) { MSG("Cannot read the internal Plugins folder."); goto out; }        /* kept */

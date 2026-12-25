@@ -343,7 +343,7 @@ static int usb_in(void)
     snprintf(p, sizeof p, "%s/apps", g_usb);
     return !stat(p, &st) && S_ISDIR(st.st_mode);
 }
-static int g_usb_listed;                   /* usb_in() when the list was read */
+static int g_usb_listed;                   /* usb_state() when the list was read */
 static int g_plugins_row;                  /* the menu on stock: the shared plug-ins have a row (never in list / resolve) */
 #define PLUGINS "Plugins"                  /* <session folder>/Plugins: every program's plug-ins (CLAP, LV2) */
 static const char *stick_root(void) { return internal_session() ? g_usb : g_folder; }
@@ -356,6 +356,11 @@ static int plugins_at(const char *root, char *p, size_t n)       /* 1 = there is
     while (!any && (e = readdir(d)) != NULL) any = e->d_name[0] != '.';
     closedir(d);
     return any;
+}
+static int usb_state(void)                 /* an internal session: what the stick has now, 1 = programs, 2 = plug-ins */
+{
+    char p[420];
+    return !internal_session() ? 0 : usb_in() | plugins_at(g_usb, p, sizeof p) << 1;
 }
 /* the last row: install, update or remove the shared plug-ins inside. Only when something is installed there: a player who
  * runs everything from the stick has no use for it */
@@ -379,7 +384,7 @@ static void discover(void)
 {
     char p[512];
     g_napps = 0;
-    g_usb_listed = usb_in();
+    g_usb_listed = usb_state();
     /* the official software, first. [menu612] on 6.12 stock's program is not mounted: listed anyway (it restarts) */
     if (g_show_official && (g_612 || is_elf_arm(STOCK_EXE, NULL, NULL))) {
         app_t *a = &g_apps[g_napps++];
@@ -420,7 +425,7 @@ static int resolve(const char *spec)
     const char *at;
     int i, usb;
     if (!spec || !*spec || !strcmp(spec, "none")) return -1;
-    if (!strcmp(spec, "default")) return g_default[0] ? resolve(g_default) : -1;
+    if (!strcmp(spec, "default")) return g_default[0] && strcmp(g_default, "default") ? resolve(g_default) : -1;
     at = strchr(spec, '@');
     snprintf(id, sizeof id, "%.*s", at ? (int)(at - spec) : (int)strlen(spec), spec);
     if (at) snprintf(src, sizeof src, "%s", at + 1);
@@ -1427,34 +1432,58 @@ static int relist(int cur)
     for (j = 0; j < g_napps; j++) if (!strcmp(g_apps[j].id, id) && !strcmp(g_apps[j].source, src)) return j;
     return cur < g_napps ? cur : g_napps - 1;
 }
-/* Power-on, the program to start is on the stick and the stick is not mounted yet: it gets a few seconds. 0 = a button was
- * pressed meanwhile: the menu */
+/* Power-on, the program to start is on the stick and the stick is not mounted yet: it gets a few seconds. (Also with
+ * default=none: what a 6.12 program left for the menu, bootmenu.next, is on that stick.) 1 = go on, 0 = a button was pressed
+ * meanwhile: the menu, -3 = POWER */
 #define USB_WAIT_MS 6000
 static int wait_for_usb(void)
 {
     const char *at = strchr(g_default, '@');
     long t0 = now_ms(), max = USB_WAIT_MS;
+#ifndef E16_HOST
+    uint8_t held[PANEL_BUTTONS] = { 0 };
+#endif
     if (!g_usb[0] || !internal_session() || usb_in() || !(last_on_usb() || (at && !strcmp(at, "@usb")))) return 1;
 #ifdef E16_HOST
     max = getenv("E16_TEST_USB_WAIT_MS") ? atol(getenv("E16_TEST_USB_WAIT_MS")) : 0;
 #else
-    if (g_panel_up) input_flush();
+    if (g_panel_up) { input_flush(); memcpy(held, g_prev, sizeof held); }
 #endif
     logf_("%s is on the USB stick: waiting for the stick", last_on_usb() ? g_last : g_default);
     draw_boot("WAITING FOR THE USB STICK   -   PRESS ANY BUTTON FOR THE MENU");
     present();
     while (!usb_in() && now_ms() - t0 < max) {
-#ifndef E16_HOST
-        if (g_panel_up && panel_input(NULL) != IN_NONE) { logf_("the wait for the stick: a button: the menu"); return 0; }
+#ifdef E16_HOST
+        if (g_keys && *g_keys) return host_key() == IN_POWER ? -3 : 0;
+#else
+        if (g_panel_up) {                                   /* every button, also one that does nothing in the list */
+            const int ev = panel_input(NULL);
+            int i, hit = ev != IN_NONE;
+            if (ev == IN_POWER) return -3;
+            for (i = 0; i < PANEL_BUTTONS; i++) {
+                if (i != g_btn_power && g_prev[i] && !held[i]) hit = 1;
+                held[i] = g_prev[i];
+            }
+            if (hit) { logf_("the wait for the stick: a button: the menu"); return 0; }
+        }
 #endif
-        usleep(50000);
+        usleep(10000);
     }
     if (usb_in()) { logf_("the USB stick is in after %ld ms", now_ms() - t0); discover(); }
     else {
         logf_("no USB stick in %ld ms", now_ms() - t0);
-        snprintf(g_message, sizeof g_message, "THE LAST PROGRAM IS ON THE USB STICK: PUT IT IN, OR CHOOSE ANOTHER");
+        if (strcmp(g_default, "none"))
+            snprintf(g_message, sizeof g_message, "THE LAST PROGRAM IS ON THE USB STICK: PUT IT IN, OR CHOOSE ANOTHER");
     }
     return 1;
+}
+/* POWER: the picture, and the exit code with which the runner closes the drives and switches the unit off */
+static int menu_power(const char *render)
+{
+    logf_("POWER: switching off");
+    draw_boot("SWITCHING OFF"); present();
+    if (render) render_out(render);
+    return 7;
 }
 /* the interactive part: returns the chosen index, -1 = give back to stock, -2 = the session folder went away, -3 = POWER */
 static int menu_loop(const char *render)
@@ -1483,9 +1512,10 @@ static int menu_loop(const char *render)
         if (ev == IN_NONE) {                                /* a stick put in or pulled: its programs come and go */
             if (now_ms() - usb_t >= 500) {
                 usb_t = now_ms();
-                if (usb_in() != g_usb_listed) {
+                const int now_in = usb_state();
+                if (now_in != g_usb_listed) {
                     back_armed = 0; g_message[0] = 0;
-                    logf_("the USB stick %s: the list again", g_usb_listed ? "is out" : "is in");
+                    logf_("the USB stick %s: the list again", now_in ? "is in" : "is out");
                     if ((cur = relist(cur)) < 0) return -1;
                 }
             }
@@ -1767,7 +1797,11 @@ int main(int argc, char **argv)
             }
         }
 #endif
-        if (!held && !always_menu && !wait_for_usb()) held = 1;
+        if (!held && !always_menu) {
+            const int w = wait_for_usb();
+            if (w == -3) return menu_power(render);
+            held = !w;
+        }
         /* bootmenu.next (shared contract 2.3): a one-shot request left by an app (6.12 writes it before its restart).
          * Read once, deleted + synced whatever it says; MODE held still wins. */
         const int stay = take_stay();                        /* always taken away, whatever follows */
@@ -1841,12 +1875,7 @@ int main(int argc, char **argv)
     }
     {
         const int k = g_napps > 0 ? menu_loop(render) : -1;
-        if (k == -3) {
-            logf_("POWER: switching off");
-            draw_boot("SWITCHING OFF"); present();
-            if (render) render_out(render);
-            return 7;
-        }
+        if (k == -3) return menu_power(render);
         /* the official software draws underneath the overlay: take our picture away before handing over (an app
          * takes the overlay over itself) */
         const int off = k < 0 || g_apps[k].official;

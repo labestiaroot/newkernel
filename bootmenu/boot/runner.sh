@@ -178,6 +178,11 @@ run_app() {
   done
   wait $c; rc=$?
   rm -f $S/child.pid
+  # a program can end by itself when its stick is pulled, before the look above: no crash of the program
+  if [ -n "$USB_DEV" ] && [ ! -f $S/app_stick_gone ]; then
+    stick_out "$USB_DEV" "$AF" || { [ $rc -ne 0 ] && sleep 1; }
+    stick_out "$USB_DEV" "$AF" && { touch $S/app_stick_gone; say "the USB stick is gone"; }
+  fi
   undo_mounts
   secs=$(( $(date +%s) - t0 ))
   say "$E16_ID ended: rc=$rc after ${secs}s"
@@ -308,7 +313,10 @@ while :; do
       state run
       if $S/bin/ember16boot resolve --folder "$F" --embedded $S/apps $PLACES --choice $S/choice.sh "$SPEC"; then
         . $S/choice.sh; next_for_choice
-      else say "run $SPEC: not found"; NEXT=idle; fi
+      else
+        say "run $SPEC: not found"; NEXT=menu_list      # not idle: stock is away by now, and only the menu reads POWER
+        case "$SPEC" in *@usb) MSG="NOT ON THE USB STICK, OR THE STICK IS NOT IN: ${SPEC%@usb}";; *) MSG="NOT FOUND: $SPEC";; esac
+      fi
       ;;
     app) run_app || NEXT=menu_list;;
     k612) run_k612;;

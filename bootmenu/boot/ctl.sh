@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (C) 2026 the EMBER16 authors
 # Ember16 boot: control the session over ssh / telnet (docs/BOOT_SPEC.md 5.2). Our own script.
-#   ctl status | menu | run ID[@stick|@usb|@embedded] | start | official | stop | update [ID] < BIN | list | log [N] | follow
+#   ctl status | menu | run ID[@stick|@usb|@embedded] | start | official | stop | update [ID[@usb]] < BIN | list | log [N] | follow
 #       | check ID      (a kernel=6.12 app: every launch check, no change to the unit; prints the insmod line)
 # A child that is the stock application is only ever stopped with SIGKILL.
 S=/tmp/bootmenu
-PLACES="--internal /mnt/emmc/sp16boot --usb /media/usb1/sda1"
+U=/media/usb1/sda1
+PLACES="--internal /mnt/emmc/sp16boot --usb $U"
 LOG=$(cat $S/log.path 2>/dev/null); F=$(cat $S/usb.path 2>/dev/null)
 die() { echo "ctl: $*" >&2; exit 1; }
 alive() { r=$(cat $S/runner.pid 2>/dev/null); [ -n "$r" ] && kill -0 "$r" 2>/dev/null; }
@@ -41,17 +42,20 @@ case "$1" in
   stop) request stop;;
   update)
     [ -t 0 ] && die "send the program on stdin: ssh UNIT ctl update [ID] < app"
-    id=${2:-$(sed 's/@.*//' "$F/bootmenu.last" 2>/dev/null)}
+    id=${2:-$(cat "$F/bootmenu.last" 2>/dev/null)}
+    # <id>@usb, also as the last app: the stick's copy in an internal session, never the internal one
+    case "$id" in *@usb) A=$U; src=usb;; *) A=$F; src=stick;; esac
+    id=${id%%@*}
     [ -n "$id" ] && [ "$id" != official ] || die "name the app: ctl update ID < app"
-    [ -d "$F/apps/$id" ] || die "no app folder $F/apps/$id"
+    [ -d "$A/apps/$id" ] || die "no app folder $A/apps/$id"
     new=/dev/shm/ctl_update.$$
     cat > "$new" || { rm -f "$new"; die "upload failed"; }
     dd if="$new" bs=4 count=1 2>/dev/null | grep -q ELF || { rm -f "$new"; die "not a program (no ELF header)"; }
-    t="$F/apps/$id/$id"
+    t="$A/apps/$id/$id"
     cp "$new" "$t.new" && mv -f "$t.new" "$t" || { rm -f "$new" "$t.new"; die "cannot write $t"; }
     rm -f "$new"; sync
     echo "ctl: $(wc -c < "$t") bytes -> $t"
-    request run "$id@stick"
+    request run "$id@$src"
     ;;
   list) $S/bin/ember16boot list --folder "$F" --embedded $S/apps $PLACES;;
   check)

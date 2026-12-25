@@ -22,6 +22,7 @@ fresh() {   # the session's storage: internal or stick
 { echo "STICK=$BOOTMENU_STICK"; echo "HOME=$HOME"; echo "WHERE=$OUT_WHERE$IN_WHERE"; echo "MINE=$MINE"; } > "$T_OUT/env"
 [ -n "$T_DEAF" ] && trap '' TERM
 [ "$(cat "$T_OUT/do" 2>/dev/null)" = off ] && { : > "$BOOTMENU_STANDBY_READY"; exit 76; }
+[ "$(cat "$T_OUT/do" 2>/dev/null)" = die ] && { mv "$T_OUT/dev/sda1" "$T_OUT/dev/gone"; exit 1; }   # the stick goes, and it with it
 while [ ! -f "$T_OUT/end" ]; do sleep 0.1; done
 exit 0
 APP
@@ -44,7 +45,7 @@ M
 case "$1" in menu|resolve) ;; *) exit 0;; esac
 echo "$*" >> "$T_OUT/menu.args"
 l=$(sed -n 1p "$T_OUT/script" 2>/dev/null); sed 1d "$T_OUT/script" > "$T_OUT/script.t" 2>/dev/null; mv "$T_OUT/script.t" "$T_OUT/script" 2>/dev/null
-[ "$1" = resolve ] && l=out
+[ "$1" = resolve ] && { [ -f "$T_OUT/unknown" ] && exit 1; l=out; }
 [ -n "$l" ] || { echo idle > "$T_OUT/idle"; exec sleep 60; }
 [ "$l" = none ] && exit 1
 f=$T_I; s=stick; k=stock; id=$l
@@ -100,6 +101,9 @@ stop
 fresh internal; T_DEAF=1; export T_DEAF; go out in; wait_for running; mv "$W/env" "$W/env.1"; pull; wait_for running; unset T_DEAF
 check "a program that ignores the end is killed; an internal one starts after it" '[ "$(val STICK)" = "$I" ]'
 stop
+fresh internal; echo die > "$W/do"; go out; wait_for at_menu
+check "a program that dies with its stick: no crash of the program" 'tail -1 "$W/menu.args" | grep -q "THE USB STICK WAS PULLED: out WAS STOPPED" && [ "$(cat "$S/crashes")" = 0 ] && grep -q "umount -l $RD" "$W/mount.args"'
+stop
 # 4. the stick is not in
 fresh internal; pull; go out; wait_for at_menu
 check "no stick: not started, stock left alone, the menu says why" '[ ! -s "$W/env" ] && ! grep -q -- --bind "$W/mount.args" 2>/dev/null && tail -1 "$W/menu.args" | grep -q "out IS ON THE USB STICK, AND THE STICK IS NOT IN"'
@@ -113,6 +117,13 @@ check "a 6.12 program on the stick: the stick is the folder 6.12 gets" 'grep -q 
 stop
 fresh internal; go; wait_for at_menu; PATH=$W/bin:$PATH $SHELL_ "$S/ctl.sh" run out@usb > "$W/ctl.args" 2>&1; wait_for running
 check "ctl run <id>@usb: looked up on both storages, started from the stick" 'grep -q "resolve .*--internal $I --usb $U .*out@usb" "$W/menu.args" && [ "$(val STICK)" = "$U" ]'
+stop
+fresh internal; go; wait_for at_menu; rm "$W/idle"; touch "$W/unknown"; PATH=$W/bin:$PATH $SHELL_ "$S/ctl.sh" run out@usb > "$W/ctl.args" 2>&1; wait_for at_menu
+check "ctl run <id>@usb without the stick: the menu, which says so (and reads POWER)" 'at_menu && tail -1 "$W/menu.args" | grep -q "NOT ON THE USB STICK, OR THE STICK IS NOT IN: out"'
+stop
+fresh internal; mkdir -p "$I/apps/out"; echo inside > "$I/apps/out/out"; echo out@usb > "$I/bootmenu.last"; go; wait_for at_menu
+printf '\177ELF new' > "$W/new.bin"; PATH=$W/bin:$PATH $SHELL_ "$S/ctl.sh" update < "$W/new.bin" > "$W/ctl.args" 2>&1; wait_for running
+check "ctl update after <id>@usb: the stick's copy, not the internal one" 'cmp -s "$W/new.bin" "$U/apps/out/out" && [ "$(cat "$I/apps/out/out")" = inside ] && grep -q "resolve .*out@usb" "$W/menu.args"'
 stop
 # 6. a stick session: as before
 fresh stick; T_STICK_SESSION=1; export T_STICK_SESSION; go out; wait_for running

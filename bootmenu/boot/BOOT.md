@@ -50,14 +50,17 @@ programs in the stick's `apps/`, tagged USB STICK. They run from the stick (RUN 
 session folder: `BOOTMENU_STICK`, the data folder, `<id>.conf`, `kernel/`, `k612.boots` and `bootmenu.next` are the stick's, exactly as
 when the stick's own menu starts them. So nothing has to be installed to be used, and nothing is written to the internal storage
 except the menu's own log and `bootmenu.last`, which then reads `<id>@usb`. INSTALL TO INTERNAL stays a choice.
-- At power-on after `<id>@usb`, the menu gives the stick up to 6 seconds to be mounted. Without it the list comes up and says so.
+- At power-on after `<id>@usb`, the menu gives the stick up to 6 seconds to be mounted, any button skips it. Without the stick the
+  list comes up and says so. (With `default=none` too: a 6.12 program leaves its `bootmenu.next` on the stick.)
 - A stick put in or pulled while the list is on the screen: the list follows.
 - The stick pulled while one of its programs runs: that program is ended and the list comes back. The internal session goes on.
 - A program that is in both places is listed twice. `<id>` alone means the internal copy, `<id>@usb` the stick's.
+  INSTALL TO INTERNAL makes the internal copy the default when `default=` named the stick's.
 
 **Plug-ins.** Once something is installed inside, the list ends with PLUG-INS. INSTALL TO INTERNAL and UPDATE FROM USB copy the
 stick's `Plugins/` to `/mnt/emmc/sp16boot/Plugins/` the way an app is installed: a finished copy, every file checked by SHA-256,
-then swapped in, and put right at the next start if the power goes. Plug-ins that are only inside are kept. REMOVE deletes the
+then swapped in, and put right at the next start if the power goes. Plug-ins that are only inside are kept. A plug-in that the stick
+replaces takes its `.sha256` with it. REMOVE deletes the
 internal folder, never the stick's. `ember16boot plugins-install` and `plugins-remove` do the same without a screen.
 
 `bootmenu.conf` (one `key=value` per line, `#` comments):
@@ -91,7 +94,8 @@ folder). When the app exits, the menu comes back.
 ## 4. Control over the network
 
 `ctl` (in `/tmp/bootmenu/bin`) talks to the running session:
-`ctl status | menu | run ID[@stick|@usb|@embedded] | start | official | stop | update [ID] < BIN | list | log [N] | follow`.
+`ctl status | menu | run ID[@stick|@usb|@embedded] | start | official | stop | update [ID[@usb]] < BIN | list | log [N] | follow`.
+A program that `run` or `start` does not find brings up the menu.
 
 ## 5. Building the image
 

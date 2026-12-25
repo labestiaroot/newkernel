@@ -263,6 +263,22 @@ echo k612@usb > "$I/bootmenu.last"; echo both > "$U/bootmenu.next"; cold || true
 check "an app asked for on 6.12: the stick's copy" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ] && [ ! -e $U/bootmenu.next ]'
 echo both@stick > "$I/bootmenu.last"; echo only > "$U/bootmenu.next"; cold || true
 check "a request on some stick is not followed when the last app was inside" '[ "$(chosen)" = both ] && [ -f $U/bootmenu.next ]'
+# default=<id>@usb and an installation
+echo "the menu" > "$U/autoexec.bin"; elf "$I/apps/new/new"; echo name=NEW > "$I/apps/new/app.ini"
+def() { printf 'default=%s\n' "$1" > "$I/bootmenu.conf"; "$B" install-boot --internal "$I" --from "$U" "$2" > /dev/null 2>&1; cat "$I/bootmenu.conf"; }
+check "another app installed: the stick's program stays the default" '[ "$(def only@usb new)" = default=only@usb ]'
+check "that program itself installed: its internal copy is the default" '[ "$(def both@usb both)" = default=both ]'
+check "a default that is on no storage gives way" '[ "$(def gone@usb new)" = default=new ] && [ "$(def gone new)" = default=new ]'
+rm -rf "$I/bootmenu.conf" "$I/autoexec.bin" "$I/bootmenu.version" "$I/apps/new"
+# POWER in the wait for the stick; 7 = the runner switches the unit off
+off() { r=0; "$@" || r=$?; [ $r = 7 ] && [ ! -f "$W/m.sh" ]; }
+echo both@stick > "$I/bootmenu.last"; cold --keys "up,down,play" || true
+check "any other button in the countdown: the menu" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ]'
+echo only@usb > "$I/bootmenu.last"; mv "$U" "$U.away"
+check "POWER in the wait for the stick" 'E16_TEST_USB_WAIT_MS=9000 off cold --keys "power,push" && grep -q "waiting for the stick" $W/m.err && ! grep -q "no USB stick in" $W/m.err'
+check "any other button there: the menu, at once" 'E16_TEST_USB_WAIT_MS=9000 cold --keys "up,play"; ! grep -q "no USB stick in" $W/m.err && [ "$(chosen)" = both ]'; mv "$U.away" "$U"
+echo both@stick > "$I/bootmenu.last"; printf 'default=default\n' > "$I/bootmenu.conf"
+check "default=default is no app: the menu" 'cold --keys "play"; grep -q "no default app: the menu" $W/m.err && [ "$(chosen)" = both ]'; rm -f "$I/bootmenu.conf"
 U=$U0; I=$I0
 
 # 19. the shared plug-ins: one row, install / update / remove, what is only inside is kept
@@ -303,6 +319,24 @@ emmc --keys "down,down,push,push" || true
 check "UPDATE: the stick's are in, the one that is only inside is kept, no backup left" 'grep -q "result: UPDATED" $W/m.err && cmp -s $U/Plugins/Kerf.clap $I/Plugins/Kerf.clap && [ -f $I/Plugins/New.clap ] && [ "$(cat $I/Plugins/Mine.clap)" = mine ] && [ "$(ls $I/Plugins | grep -ci "^kerf.clap$")" = 1 ] && [ -z "$(ls "$I/.install")" ]'
 emmc --keys "down,down,push,push,push" || true
 check "REMOVE asks first, CANCEL keeps them" '[ -f $I/Plugins/New.clap ]'
+# a .sha256 belongs to the copy it came with
+head -c 5000 /dev/urandom > "$U/Plugins/Sum.clap"; echo "$(sha "$U/Plugins/Sum.clap")  Sum.clap" > "$U/Plugins/Sum.clap.sha256"
+ins() { "$B" plugins-install --internal "$I" --from "$U/Plugins" 2>/dev/null; }
+check "a plug-in with its .sha256" 'ins && [ -f $I/Plugins/Sum.clap.sha256 ]'
+head -c 5000 /dev/urandom > "$U/Plugins/Sum.clap"; r=$(ins) || true
+check "a wrong .sha256 beside it on the stick: refused" 'echo "$r" | grep -q "Sum.clap does not match its .sha256" && ! cmp -s $U/Plugins/Sum.clap $I/Plugins/Sum.clap'
+rm "$U/Plugins/Sum.clap.sha256"; r=$(ins) || true
+check "a newer one without: installed, the old .sha256 inside goes" '[ -z "$r" ] && cmp -s $U/Plugins/Sum.clap $I/Plugins/Sum.clap && [ ! -e $I/Plugins/Sum.clap.sha256 ]'
+mkdir "$I/Plugins/Swap"; echo old > "$I/Plugins/Swap/x"; echo file > "$U/Plugins/Swap"; mkdir "$U/Plugins/Fold"; echo new > "$U/Plugins/Fold/y"; echo old > "$I/Plugins/Fold"; r=$(ins) || true
+check "a file where a folder was, a folder where a file was: the stick's" '[ -z "$r" ] && [ "$(cat $I/Plugins/Swap)" = file ] && [ "$(cat $I/Plugins/Fold/y)" = new ]'
+mkdir "$I/Plugins/Lock"; chmod 000 "$I/Plugins/Lock"; r=$(ins) || true; chmod 755 "$I/Plugins/Lock"
+[ "$(id -u)" = 0 ] || check "a folder inside that cannot be read: refused, nothing lost" 'echo "$r" | grep -q "Cannot read the internal" && [ -f $I/Plugins/Mine.clap ]'
+rm -rf "$U/Plugins/Sum.clap" "$U/Plugins/Swap" "$U/Plugins/Fold"
+# a stick that only brings plug-ins
+mv "$U/apps" "$P3/apps.away"; emmc --keys "usb:out,down,push" || true; [ -d "$U.out" ] && mv "$U.out" "$U"
+check "a stick with plug-ins only, pulled: the list follows" 'grep -q "the USB stick is out: the list again" $W/m.err && grep -q "plug-ins: REMOVE / BACK | THE STICK IS NOT IN" $W/m.err'
+emmc --keys "usb:out,usb:in,down,push" || true; [ -d "$U.out" ] && mv "$U.out" "$U"; mv "$P3/apps.away" "$U/apps"
+check "and put in again" 'grep -q "the USB stick is in: the list again" $W/m.err && grep -q "plug-ins: .*REMOVE / BACK" $W/m.err && ! grep -q "THE STICK IS NOT IN" $W/m.err'
 mv "$U" "$U.away"; emmc --keys "down,push" || true
 check "without the stick: REMOVE only" 'grep -q "plug-ins: REMOVE / BACK | THE STICK IS NOT IN" $W/m.err'
 emmc --keys "down,push,push,down,push" || true; mv "$U.away" "$U"
