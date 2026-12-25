@@ -19,6 +19,7 @@ mkunit() {
   echo ${MA}5E:10:AA:01 > "$R/sys/class/net/eth0/address"
   for c in 0 1 2 3; do mkdir -p "$R/sys/devices/system/cpu/cpu$c"; echo 1 > "$R/sys/devices/system/cpu/cpu$c/online"; done
   echo 0-3 > "$R/sys/devices/system/cpu/online"
+  mkdir -p "$R/sys/class/ubi/ubi7" "$R/sys/class/ubi/ubi7_0" "$R/sys/class/ubi/ubi11" "$R/sys/class/ubi/ubi11_0"; echo 1 > "$R/sys/class/ubi/version"
   cat > "$R/proc/mounts" <<EOF
 rootfs / rootfs rw 0 0
 ubi7:data /root/data ubifs rw,relatime 0 0
@@ -119,6 +120,19 @@ cp $FS/kernel/kexec_ram.ko $W/ko.bak; cp $FS/kernel/kexec_ram.ko.sha256 $W/ko.sh
 printf 'parm=fb_handover:copy fb1\n' >> $FS/kernel/kexec_ram.ko; sha "$FS/kernel/kexec_ram.ko" > "$FS/kernel/kexec_ram.ko.sha256"
 run $LA --dry-run --splash $FS/apps/live612/splash.bmp; check "a loader with fb_handover and a splash: fb_handover=1" 'grep -q "wdt_timeout_sec=60 fb_handover=1" $W/out'
 run $LA --dry-run; check "a loader with fb_handover, no splash: not passed" '! grep -q "fb_handover=1" $W/out'
+cp $W/ko.bak $FS/kernel/kexec_ram.ko; cp $W/ko.sha2 $FS/kernel/kexec_ram.ko.sha256
+# a loader that holds the internal flash refuses the jump without the number of attached UBI devices
+check "old loader (no ubi_devices): not passed" '! grep -q "ubi_devices" $W/out'
+printf 'parm=ubi_devices:Number of attached UBI devices\n' >> $FS/kernel/kexec_ram.ko; sha "$FS/kernel/kexec_ram.ko" > "$FS/kernel/kexec_ram.ko.sha256"
+run $LA --dry-run; check "a loader with ubi_devices: the devices are counted, not their volumes" '[ $RC = 0 ] && grep -q "wdt_timeout_sec=60 ubi_devices=2$" $W/out'
+rm -f $W/insmod.args $W/shm/ember16-k612/launch.log; cp $R/proc/mounts $W/m2; sed 's/ vfat rw,/ vfat ro,/' $W/m2 > $R/proc/mounts; echo 0 > $R/sys/devices/system/cpu/online
+run env E16K_FAKE=1 $LA; check "a loader with ubi_devices: the jump gets the number too" 'grep -q "would run: .*insmod .* wdt_timeout_sec=60 ubi_devices=2$" $W/shm/ember16-k612/launch.log'
+cp $W/m2 $R/proc/mounts; echo 0-3 > $R/sys/devices/system/cpu/online
+printf 'parm=fb_handover:copy fb1\n' >> $FS/kernel/kexec_ram.ko; sha "$FS/kernel/kexec_ram.ko" > "$FS/kernel/kexec_ram.ko.sha256"
+run $LA --dry-run --splash $FS/apps/live612/splash.bmp; check "a loader with both: both are passed" 'grep -q "wdt_timeout_sec=60 ubi_devices=2 fb_handover=1$" $W/out'
+mv $R/sys/class/ubi $R/sys/class/ubi.away
+rm -f $W/shm/ember16-k612/launch.log; run env E16K_FAKE=1 $LA; check "no UBI device found: refused before anything is done" '[ $RC = 1 ] && grep -q "ABORT: no UBI device" $W/shm/ember16-k612/launch.log && ! grep -q "would " $W/shm/ember16-k612/launch.log'
+mv $R/sys/class/ubi.away $R/sys/class/ubi
 cp $W/ko.bak $FS/kernel/kexec_ram.ko; cp $W/ko.sha2 $FS/kernel/kexec_ram.ko.sha256
 run $LA --dry-run --splash /elsewhere/x.bmp; check "a splash outside the session folder is not passed" '! grep -q "sp16_splash=" $W/out'
 run $LA --dry-run --image ../../kernel/zImage-sp16-dtb; check "image=.. refused" '[ $RC = 1 ] && grep -q "not allowed" $W/out'
