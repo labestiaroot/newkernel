@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Keep the boot picture until the init draws (opt-in, `kernel/patches/0090`-`0092`, `initramfs/`):** with `imx_ipu_v3.boot_display_hold_ms=N` on the command line, the display the previous kernel left running stays on until the init's first frame (or N ms). `sp16-splash --release` and `sp16-app-init.sh` end the hold. Default 0: nothing changes. On an SP-16 (2026-12-20, min config, on the main of that day) there was no black gap and the init's splash was on at 0.68 s instead of 1.85 s; a short colour flash and a backlight jump remained.
 
 ### Changed
+- The display takes one interrupt for each new picture. Until now the end-of-frame interrupt stayed on for five seconds after every picture, 60 times a second. The interrupt goes off at once when nobody waits. The frame counter now also counts the frames of a longer rest, and its time stamps no longer include the delay of the interrupt's thread (patch `0164`). `tests/ipu-planes.py` runs the driver's code against a model of the controller. Not run on a unit.
 - The DIN MIDI port sends all bytes before it closes (patch `0167`). Before, it discarded what the UART had not sent yet, so a last "all notes off" could be lost. `tests/qemu-midi-close.py` checks it in QEMU.
 - The SPI driver no longer drains the buffers of the L2 cache for every word it sends. A panel exchange did that 39 times and now does it 7 times (patch `0159`).
 - The kernel prepares for four chip selects per SPI device instead of 16, as mainline does again. It goes through all of them several times for each message (patch `0160`).
@@ -137,6 +138,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **`.github/CODEOWNERS` removed:** eliminated automatic visual "Review requested" noise on core devteam Draft-to-Ready PRs while preserving devteam-only write/merge permissions, the active `main-protection` Repository Ruleset (`CI Gate` required, `require_extra_approval_for_unattributed_changes: true`), and `fork-pr-contributor-approval = all_external_contributors`.
 
 ### Fixed
+- A program is no longer told a frame early that the panel shows its picture. That could happen when the display's interrupt or its thread was late, and the program could then draw into the picture that was still on the panel (patch `0165`).
 - When the Ethernet PHY does not answer, the controller is stopped before its receive buffers are freed. Until then it could write packets into memory that was already in use for something else (patch `0129`).
 - The kernel no longer stops all four CPUs when it switches one of its static keys, for example when the random number generator becomes ready or the first socket asks for receive timestamps. Each switch did so once per patched place, ahead of real-time threads (patch `0106`). A Thumb-2 kernel still stops them.
 - `sched_rt_runtime_us = -1` (`sp16-rt-tune --unthrottle-rt`) now also switches off the fair server. It could take up to 50 ms in a second from a real-time thread that needs about 95 % of a CPU or more, although that setting asks for no limit (patch `0104`).

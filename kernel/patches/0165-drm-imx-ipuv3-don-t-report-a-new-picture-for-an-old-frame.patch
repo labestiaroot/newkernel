@@ -1,0 +1,132 @@
+From: sp16 <sp16@localhost>
+Subject: drm/imx/ipuv3: don't report a new picture for an old frame
+
+The interrupt's thread reports a flip as soon as it finds one. If the flip
+was set up while the thread still had the frame before to handle, it was
+reported at once, a frame before the panel shows it. The program may then
+draw into the picture that is still on the panel.
+
+Count the frames in the interrupt itself, and note the count when a flip
+is set up. The thread then reports a flip only after another frame has
+ended.
+
+The interrupt can be late too, if it is on for somebody else: another
+processor has interrupts off, or the thread is still busy with the frame
+before. The IPU remembers a frame's end until the interrupt is
+acknowledged, so look there for one that is not counted yet, and wait for
+an interrupt that is just being handled.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
+@@ -41,6 +41,8 @@ struct ipu_crtc {
+ 	struct ipu_di		*di;
+ 	int			irq;
+ 	struct drm_pending_vblank_event *event;
++	atomic_t		ended;		/* frames, as the interrupt saw them */
++	int			event_set;	/* so many had ended then */
+ };
+ 
+ static inline struct ipu_crtc *to_ipu_crtc(struct drm_crtc *crtc)
+@@ -212,6 +214,7 @@ static irqreturn_t ipu_irq_time(int irq, void *dev_id)
+ 	struct ipu_crtc *ipu_crtc = dev_id;
+ 
+ 	atomic64_set(&ipu_crtc->frame_time, ktime_get());
++	atomic_inc(&ipu_crtc->ended);
+ 
+ 	return IRQ_WAKE_THREAD;
+ }
+@@ -220,6 +223,7 @@ static irqreturn_t ipu_irq_handler(int irq, void *dev_
+ {
+ 	struct ipu_crtc *ipu_crtc = dev_id;
+ 	struct drm_crtc *crtc = &ipu_crtc->base;
++	int ended = atomic_read(&ipu_crtc->ended);
+ 	unsigned long flags;
+ 	int i;
+ 
+@@ -238,9 +242,12 @@ static irqreturn_t ipu_irq_handler(int irq, void *dev_
+ 
+ 		if (i == ARRAY_SIZE(ipu_crtc->plane)) {
+ 			spin_lock_irqsave(&crtc->dev->event_lock, flags);
+-			drm_crtc_send_vblank_event(crtc, ipu_crtc->event);
+-			ipu_crtc->event = NULL;
+-			drm_crtc_vblank_put(crtc);
++			/* This may still be the thread's run for an older frame */
++			if (ended - ipu_crtc->event_set > 0) {
++				drm_crtc_send_vblank_event(crtc, ipu_crtc->event);
++				ipu_crtc->event = NULL;
++				drm_crtc_vblank_put(crtc);
++			}
+ 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+ 		}
+ 	}
+@@ -303,6 +310,28 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
+ 	}
+ }
+ 
++/* The frames that have ended. The interrupt may still have to tell of the last. */
++static int ipu_frames_ended(struct ipu_crtc *ipu_crtc)
++{
++	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(&ipu_crtc->base);
++	int before = atomic_read(&ipu_crtc->ended);
++	int after;
++
++	/*
++	 * While it is off, frames leave their mark too, but switching it on
++	 * wipes that. Who does so right now has raised refcount first.
++	 */
++	if ((atomic_read(&vblank->refcount) || READ_ONCE(vblank->enabled)) &&
++	    ipu_idmac_irq_pending(ipu_crtc->plane[0]->ipu_ch, IPU_IRQ_EOF))
++		before++;
++
++	/* Or it has wiped the mark, and is about to count */
++	synchronize_hardirq(ipu_crtc->irq);
++	after = atomic_read(&ipu_crtc->ended);
++
++	return after - before > 0 ? after : before;
++}
++
+ static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
+ 				  struct drm_atomic_state *state)
+ {
+@@ -311,6 +340,7 @@ static void ipu_crtc_atomic_flush(struct drm_crtc *crt
+ 		struct ipu_crtc *ipu_crtc = to_ipu_crtc(crtc);
+ 
+ 		/* A frame that ends as soon as the interrupt is on counts */
++		ipu_crtc->event_set = ipu_frames_ended(ipu_crtc);
+ 		ipu_crtc->event = crtc->state->event;
+ 		crtc->state->event = NULL;
+ 		WARN_ON(drm_crtc_vblank_get(crtc));
+diff --git a/drivers/gpu/ipu-v3/ipu-common.c b/drivers/gpu/ipu-v3/ipu-common.c
+--- a/drivers/gpu/ipu-v3/ipu-common.c
++++ b/drivers/gpu/ipu-v3/ipu-common.c
+@@ -1063,6 +1063,16 @@ EXPORT_SYMBOL_GPL(ipu_idmac_channel_irq);
+ }
+ EXPORT_SYMBOL_GPL(ipu_idmac_channel_irq);
+ 
++/* Has it come since it was last acknowledged? */
++bool ipu_idmac_irq_pending(struct ipuv3_channel *channel,
++			   enum ipu_channel_irq irq_type)
++{
++	int irq = irq_type + channel->num;
++
++	return ipu_cm_read(channel->ipu, IPU_INT_STAT(irq / 32)) & BIT(irq % 32);
++}
++EXPORT_SYMBOL_GPL(ipu_idmac_irq_pending);
++
+ static void ipu_submodules_exit(struct ipu_soc *ipu)
+ {
+ 	ipu_smfc_exit(ipu);
+diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
+--- a/include/video/imx-ipu-v3.h
++++ b/include/video/imx-ipu-v3.h
+@@ -187,6 +187,8 @@ int ipu_idmac_channel_irq(struct ipu_soc *ipu, struct 
+ int ipu_map_irq(struct ipu_soc *ipu, int irq);
+ int ipu_idmac_channel_irq(struct ipu_soc *ipu, struct ipuv3_channel *channel,
+ 		enum ipu_channel_irq irq);
++bool ipu_idmac_irq_pending(struct ipuv3_channel *channel,
++			   enum ipu_channel_irq irq);
+ 
+ #define IPU_IRQ_DP_SF_START		(448 + 2)
+ #define IPU_IRQ_DP_SF_END		(448 + 3)
