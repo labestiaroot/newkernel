@@ -13,6 +13,7 @@ from pathlib import Path
 
 import test_panel_mute as panel_mute
 import test_wave2_loader as wave2
+import test_wave9_boot_contract_init as wave9
 
 POSIX = wave2.POSIX
 DJS_RELEASE = wave2.TestWave2LaunchKernelSandbox.DJS_RELEASE
@@ -30,6 +31,8 @@ HARMLESS = (
 ).split()
 STOCK_APPS = ("EP085_Main_R", "EP113_Main_R")
 BOARDS = ("djs1000", "sp16")
+# How long the new kernel keeps the display running for the app's first picture.
+BOOT_HOLD = "imx_ipu_v3.boot_display_hold_ms"
 # The stock layout behind the one volume that may stay writable. Loop 3 is unused.
 VOLUME = "/root/squash_misc"
 MISC = f"0:15 {VOLUME} ubifs ubi11:misc"
@@ -1050,10 +1053,13 @@ class TestAppStart(unittest.TestCase):
         return insmod[0][len(head):].strip()
 
     @staticmethod
-    def expected(board: str, source: str, folder: str, extra: str = "", app: str = "demo") -> str:
+    def expected(board: str, source: str, folder: str, extra: str = "", app: str = "demo",
+                 splash: str = "", quiet: bool = True) -> str:
         line = (f'cmdline="{RT_ARGS} panic=10 sp16_app={app} sp16_source={source} '
-                f'sp16_folder={folder} sp16_contract=0.2{extra}"')
-        return line + (" wdt_timeout_sec=60" if board == "djs1000" else "")
+                f'sp16_folder={folder} sp16_contract=0.2{f" sp16_splash={splash}" if splash else ""}'
+                f'{f" {BOOT_HOLD}=5000" if quiet else ""}{extra}"')
+        return (line + (" wdt_timeout_sec=60" if board == "djs1000" else "")
+                + (" bands=0" if quiet else ""))
 
     def refused(self, unit: Unit, board: str, code: int, *args: str,
                 env: dict[str, str | None] | None = None) -> str:
@@ -1249,7 +1255,64 @@ class TestAppStart(unittest.TestCase):
         self.mounts(unit, ("/dev/sda1", unit.paths["stick"]))
         args = self.launch(unit, "sp16", "--app", "demo", env={"SP16_CMDLINE": "quiet my_sp16_app=x"})
         self.assertEqual(args, 'cmdline="quiet my_sp16_app=x panic=10 sp16_app=demo sp16_source=usb '
-                               'sp16_folder= sp16_contract=0.2"')
+                               f'sp16_folder= sp16_contract=0.2 {BOOT_HOLD}=5000" bands=0')
+
+    def test_bands_on_request_leaves_the_display_alone(self) -> None:
+        for board in BOARDS:
+            for args in (("--app", "demo", "--bands"), ("--bands", "--app", "demo")):
+                with self.subTest(board=board, args=args):
+                    unit = self.fresh()
+                    self.mounts(unit, ("/dev/sda1", unit.paths["stick"]))
+                    self.assertEqual(self.launch(unit, board, *args),
+                                     self.expected(board, "usb", "", quiet=False))
+
+    def test_an_app_named_by_the_given_command_line_starts_quietly_too(self) -> None:
+        for given, passed in (
+            ("sp16_app=demo", f'cmdline="sp16_app=demo {BOOT_HOLD}=5000" bands=0'),
+            (f"sp16_app=demo {BOOT_HOLD}=100", f'cmdline="sp16_app=demo {BOOT_HOLD}=100" bands=0'),
+            ("sp16_app=demo sp16_dev=ssh", 'cmdline="sp16_app=demo sp16_dev=ssh"'),
+            ("sp16_dev=ssh sp16_app=demo", 'cmdline="sp16_dev=ssh sp16_app=demo"'),
+        ):
+            with self.subTest(given=given):
+                unit = self.fresh()
+                self.assertEqual(self.launch(unit, "sp16", env={"SP16_CMDLINE": given}), passed)
+
+    def test_the_splash_is_named_only_when_the_app_has_one(self) -> None:
+        for board in BOARDS:
+            for folder in ("", "sp16boot"):
+                for kind in ("file", "folder", "another app's", "none"):
+                    with self.subTest(board=board, folder=folder, splash=kind):
+                        unit = self.fresh()
+                        session = unit.paths["stick"] / folder
+                        self.app(session)
+                        self.app(session, "other")
+                        picture = session / "apps" / ("other" if kind == "another app's" else "demo") / "splash.bmp"
+                        if kind == "folder":
+                            picture.mkdir()
+                        elif kind != "none":
+                            picture.write_bytes(b"BM")
+                        self.mounts(unit, ("/dev/sda1", unit.paths["stick"]))
+                        args = self.launch(unit, board, "--app", "demo",
+                                           env={"BOOTMENU_STICK": POSIX.to_posix(session)})
+                        self.assertEqual(args, self.expected(board, "usb", folder,
+                                                             splash="apps/demo/splash.bmp" if kind == "file" else ""))
+
+    def test_the_app_start_finds_the_splash_the_launcher_names(self) -> None:
+        unit = self.fresh()
+        session = unit.paths["stick"] / "sp16boot"
+        self.app(session)
+        (session / "apps" / "demo" / "splash.bmp").write_bytes(b"BM")
+        self.mounts(unit, ("/dev/mmcblk0p1", unit.paths["stick"]))
+        args = self.launch(unit, "sp16", "--app", "demo", env={"BOOTMENU_STICK": POSIX.to_posix(session)})
+        # Hand that command line to the app start of the new kernel.
+        start = wave9.Wave9AppSandboxMixin()
+        with wave9.robust_tempdir() as root:
+            case = start.make_case(root, cmdline=args.split('"')[1])
+            picture = case["app_dir"] / "splash.bmp"
+            picture.write_bytes(b"BM")
+            start.run_init(case)
+            shown = [line for line in start.calls(case) if line.endswith("splash.bmp")]
+            self.assertEqual([line.split()[-1] for line in shown], [POSIX.to_posix(picture)])
 
     def test_the_network_address_and_framebuffer_follow_the_app(self) -> None:
         paddr = "sp16_fb_paddr=0x1a2b3c4d"

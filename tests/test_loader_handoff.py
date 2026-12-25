@@ -28,6 +28,9 @@ HEADERS["linux/fb.h"] = (
     .replace("static int fb_lock_ok = 1;\n", "")
     .replace("static inline void unlock_fb_info(struct fb_info *i) { (void)i; }",
              "void unlock_fb_info(struct fb_info *i);")
+    .replace("static inline int fb_pan_display(struct fb_info *i, struct fb_var_screeninfo *v) "
+             "{ (void)i; (void)v; return 0; }",
+             "int fb_pan_display(struct fb_info *i, struct fb_var_screeninfo *v);")
 )
 # 16-bit writes reach the harness, which keeps and logs the watchdog's.
 _COUNTING_WRITEW = (
@@ -177,14 +180,18 @@ static const char *bank_of(const volatile void *p, unsigned int *offset)
     return NULL;
 }
 
+static unsigned long amber_pixels;
+
 void writew(u16 v, volatile void *p)
 {
     uintptr_t offset = (uintptr_t)p - (uintptr_t)bank_wdog;
     char full[64];
 
     /* The loader also paints the screen, which is only a stand-in here. */
-    if (offset >= sizeof(bank_wdog))
+    if (offset >= sizeof(bank_wdog)) {
+        amber_pixels += v == 0xFC00U;
         return;
+    }
     *(volatile u16 *)p = v;
     snprintf(full, sizeof(full), "wdog+%u=%04x", (unsigned int)offset, (unsigned int)v);
     event(full);
@@ -370,6 +377,15 @@ int lock_fb_info(struct fb_info *i)
     return 1;
 }
 void unlock_fb_info(struct fb_info *i) { (void)i; fb_locked--; event("fb_unlock"); }
+int fb_pan_display(struct fb_info *i, struct fb_var_screeninfo *v)
+{
+    char full[64];
+
+    i->var = *v;
+    snprintf(full, sizeof(full), "pan:%u,%u", (unsigned int)v->xoffset, (unsigned int)v->yoffset);
+    event(full);
+    return 0;
+}
 
 unsigned int num_online_cpus(void) { return fault("two-cpus") ? 2U : 1U; }
 
@@ -738,6 +754,10 @@ int main(int argc, char **argv)
     registered_fb[0] = &screen_info;
     if (fault("no-screen"))
         num_registered_fb = 0;
+    if (fault("panned"))
+        screen_info.var.yoffset = SP16_FB0_HEIGHT;
+    if (fault_value("bands") >= 0)
+        bands = (unsigned int)fault_value("bands");
 
     if (fault("bad-option"))
         wdt_timeout_sec = 9U;
@@ -810,6 +830,7 @@ int main(int argc, char **argv)
         event("LOCK_WRONG");
     if (rcu_depth)
         event("RCU_HELD");
+    printf("\nAMBER %lu\nBOOTARGS %s", amber_pixels, g_state.bootargs);
     printf("\nRESULT %d %d %d %lu%s\n", rc, mapped, leaked, relaxes, events);
     return 0;
 }
@@ -857,6 +878,8 @@ class Outcome:
         self.events = fields[5:]
         self.log = [line[4:] for line in lines if line.startswith("LOG ")]
         self.writes = [tuple(line.split()[1:]) for line in lines if line.startswith("W ")]
+        self.amber = next(int(line[6:]) for line in lines if line.startswith("AMBER "))
+        self.bootargs = next(line[9:] for line in lines if line.startswith("BOOTARGS "))
 
 
 def refused_steps(log: list[str]) -> list[str]:
@@ -944,6 +967,18 @@ class HandoffCases:
         self.assert_jumps((ARM,), jump(armed=True))
         self.assert_jumps((ARM, "probe"), jump(armed=True, marker=MARKER))
         self.assert_jumps((ARM, "probe", "no-ramoops"), jump(armed=True, marker=["warn"]))
+
+    def test_bands_0_paints_nothing_and_still_pans_and_names_the_screen(self) -> None:
+        # The trampoline gets the framebuffer's address only to paint its band.
+        for faults, amber, painted_at in (((), 64000, "0x18000000"), (("bands-0",), 0, "0x00000000")):
+            with self.subTest(faults=faults):
+                outcome = self.handoff("panned", *faults)
+                self.assertEqual(outcome.rc, REACHED_JUMP, outcome.log)
+                self.assertEqual(outcome.amber, amber)
+                self.assertIn("pan:0,0", outcome.events)
+                self.assertIn("sp16_fb_paddr=0x18000000", outcome.bootargs)
+                handoff = [line for line in outcome.log if line.startswith("kexec_ram: handoff")]
+                self.assertTrue(handoff[0].endswith(f" fb={painted_at}"), handoff)
 
     def test_both_usb_controllers_and_the_other_dma_engines_are_stopped(self) -> None:
         writes = self.handoff().writes
