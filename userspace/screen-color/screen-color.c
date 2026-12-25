@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Changes the colours of the whole screen in the display hardware (kernel patches 0143 and 0149). No pixel is
+ * Changes the colours of the whole screen in the display hardware (kernel patches 0143 and 0151). No pixel is
  * redrawn, and it stays until the next call, also when this program or the one that draws has ended.
  *
  * screen-color normal
