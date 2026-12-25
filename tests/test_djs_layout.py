@@ -574,19 +574,14 @@ class TestDjsLoaderBundle(unittest.TestCase):
                 self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
                 return proc.stdout + proc.stderr
 
-            def write_module(board: str | None = "djs1000", handoff: str | None = "blocked",
-                             magic: str = vermagic) -> None:
+            def write_module(board: str | None = "djs1000", magic: str = vermagic) -> None:
                 module.write_bytes(build_synthetic_ko(
-                    vermagic=magic, sampler_board=board, djs_handoff=handoff, versions=versions,
+                    vermagic=magic, sampler_board=board, versions=versions,
                 ))
 
             for board in (None, "sp16"):
                 write_module(board=board)
                 check()
-            for handoff in (None, "enabled"):
-                with self.subTest(handoff=handoff):
-                    write_module(handoff=handoff)
-                    check()
             write_module(magic=EXPECTED_VERMAGIC_EXACT)
             check()
             write_module()

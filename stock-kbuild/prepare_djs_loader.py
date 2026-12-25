@@ -1,4 +1,4 @@
-"""Prepare a private, read-only DJS preflight from a verified stock build."""
+"""Prepare the private DJS bundle for the launcher from a verified stock build."""
 import argparse
 import hashlib
 import json
@@ -18,8 +18,6 @@ def loader_profile(args):
     metadata = module.modinfo_dict()
     if metadata.get("sampler_board") != abi.board:
         raise ValueError("module was not built with DJS shutdown support")
-    if metadata.get("djs_handoff") != "blocked":
-        raise ValueError("DJS preflight requires a module with handoff blocked")
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     if manifest["board"] != abi.board or manifest["vermagic"].rstrip() != abi.vermagic.rstrip():
         raise ValueError("stock export manifest belongs to another board or release")
@@ -114,9 +112,9 @@ def main():
     try:
         prepare(args)
     except (OSError, ValueError, KeyError, AttributeError, TypeError, struct.error, SymversError) as exc:
-        print(f"Rejected DJS preflight: {exc}", file=sys.stderr)
+        print(f"Rejected DJS bundle: {exc}", file=sys.stderr)
         return 1
-    print("DJS preflight files prepared. Live handoff remains disabled.")
+    print("DJS bundle prepared.")
     return 0
 
 
