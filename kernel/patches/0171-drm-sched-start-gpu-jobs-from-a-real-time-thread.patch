@@ -1,0 +1,293 @@
+From: sp16 <sp16@localhost>
+Subject: drm/sched: start GPU jobs from a real-time thread
+
+The scheduler handed each GPU job to an ordinary worker. When programs keep
+the processor busy, a job can wait for milliseconds while the GPU has
+nothing to do, however urgent the program that sent it.
+
+Up to Linux 6.7 this was a thread of its own with the lowest real-time
+priority. Use such a thread again if the driver brings no workqueue. It
+takes the place of the workqueue's rescue thread, so there are as many
+threads as before, and jobs still start and end one after the other. It
+comes after sound and the interrupt threads, and stays on the CPUs that
+take interrupts.
+
+---
+diff --git a/drivers/gpu/drm/scheduler/sched_main.c b/drivers/gpu/drm/scheduler/sched_main.c
+--- a/drivers/gpu/drm/scheduler/sched_main.c
++++ b/drivers/gpu/drm/scheduler/sched_main.c
+@@ -72,6 +72,7 @@
+  * limit.
+  */
+ 
++#include <linux/interrupt.h>
+ #include <linux/wait.h>
+ #include <linux/sched.h>
+ #include <linux/completion.h>
+@@ -87,12 +88,6 @@
+ #define CREATE_TRACE_POINTS
+ #include "gpu_scheduler_trace.h"
+ 
+-#ifdef CONFIG_LOCKDEP
+-static struct lockdep_map drm_sched_lockdep_map = {
+-	.name = "drm_sched_lockdep_map"
+-};
+-#endif
+-
+ #define to_drm_sched_job(sched_job)		\
+ 		container_of((sched_job), struct drm_sched_job, queue_node)
+ 
+@@ -365,6 +360,15 @@ drm_sched_rq_select_entity_fifo(struct drm_gpu_schedul
+ 	return rb ? rb_entry(rb, struct drm_sched_entity, rb_tree_node) : NULL;
+ }
+ 
++static void drm_sched_queue(struct drm_gpu_scheduler *sched,
++			    struct work_struct *work, struct kthread_work *kwork)
++{
++	if (sched->submit_worker)
++		kthread_queue_work(sched->submit_worker, kwork);
++	else
++		queue_work(sched->submit_wq, work);
++}
++
+ /**
+  * drm_sched_run_job_queue - enqueue run-job work
+  * @sched: scheduler instance
+@@ -372,7 +376,7 @@ static void drm_sched_run_job_queue(struct drm_gpu_sch
+ static void drm_sched_run_job_queue(struct drm_gpu_scheduler *sched)
+ {
+ 	if (!READ_ONCE(sched->pause_submit))
+-		queue_work(sched->submit_wq, &sched->work_run_job);
++		drm_sched_queue(sched, &sched->work_run_job, &sched->kwork_run_job);
+ }
+ 
+ /**
+@@ -382,7 +386,7 @@ static void __drm_sched_run_free_queue(struct drm_gpu_
+ static void __drm_sched_run_free_queue(struct drm_gpu_scheduler *sched)
+ {
+ 	if (!READ_ONCE(sched->pause_submit))
+-		queue_work(sched->submit_wq, &sched->work_free_job);
++		drm_sched_queue(sched, &sched->work_free_job, &sched->kwork_free_job);
+ }
+ 
+ /**
+@@ -1151,15 +1155,9 @@ EXPORT_SYMBOL(drm_sched_pick_best);
+ }
+ EXPORT_SYMBOL(drm_sched_pick_best);
+ 
+-/**
+- * drm_sched_free_job_work - worker to call free_job
+- *
+- * @w: free job work
+- */
+-static void drm_sched_free_job_work(struct work_struct *w)
++/* Call free_job once */
++static void drm_sched_free_one_job(struct drm_gpu_scheduler *sched)
+ {
+-	struct drm_gpu_scheduler *sched =
+-		container_of(w, struct drm_gpu_scheduler, work_free_job);
+ 	struct drm_sched_job *job;
+ 
+ 	if (READ_ONCE(sched->pause_submit))
+@@ -1173,15 +1171,19 @@ static void drm_sched_free_job_work(struct work_struct
+ 	drm_sched_run_job_queue(sched);
+ }
+ 
+-/**
+- * drm_sched_run_job_work - worker to call run_job
+- *
+- * @w: run job work
+- */
+-static void drm_sched_run_job_work(struct work_struct *w)
++static void drm_sched_free_job_work(struct work_struct *w)
+ {
+-	struct drm_gpu_scheduler *sched =
+-		container_of(w, struct drm_gpu_scheduler, work_run_job);
++	drm_sched_free_one_job(container_of(w, struct drm_gpu_scheduler, work_free_job));
++}
++
++static void drm_sched_free_job_kwork(struct kthread_work *w)
++{
++	drm_sched_free_one_job(container_of(w, struct drm_gpu_scheduler, kwork_free_job));
++}
++
++/* Call run_job once */
++static void drm_sched_run_one_job(struct drm_gpu_scheduler *sched)
++{
+ 	struct drm_sched_entity *entity;
+ 	struct dma_fence *fence;
+ 	struct drm_sched_fence *s_fence;
+@@ -1232,6 +1234,16 @@ static void drm_sched_run_job_work(struct work_struct 
+ 	drm_sched_run_job_queue(sched);
+ }
+ 
++static void drm_sched_run_job_work(struct work_struct *w)
++{
++	drm_sched_run_one_job(container_of(w, struct drm_gpu_scheduler, work_run_job));
++}
++
++static void drm_sched_run_job_kwork(struct kthread_work *w)
++{
++	drm_sched_run_one_job(container_of(w, struct drm_gpu_scheduler, kwork_run_job));
++}
++
+ /**
+  * drm_sched_init - Init a gpu scheduler instance
+  *
+@@ -1268,21 +1280,22 @@ int drm_sched_init(struct drm_gpu_scheduler *sched, co
+ 		return 0;
+ 	}
+ 
+-	if (args->submit_wq) {
+-		sched->submit_wq = args->submit_wq;
+-		sched->own_submit_wq = false;
+-	} else {
+-#ifdef CONFIG_LOCKDEP
+-		sched->submit_wq = alloc_ordered_workqueue_lockdep_map(args->name,
+-								       WQ_MEM_RECLAIM,
+-								       &drm_sched_lockdep_map);
+-#else
+-		sched->submit_wq = alloc_ordered_workqueue(args->name, WQ_MEM_RECLAIM);
+-#endif
+-		if (!sched->submit_wq)
+-			return -ENOMEM;
++	sched->submit_wq = args->submit_wq;
++	sched->submit_worker = NULL;
++	if (!args->submit_wq) {
++		struct kthread_worker *worker;
+ 
+-		sched->own_submit_wq = true;
++		/*
++		 * An ordinary worker can wait for milliseconds behind other
++		 * threads while the GPU has nothing to do. Stay on the CPUs
++		 * that take interrupts: the others may be kept for sound.
++		 */
++		worker = kthread_create_worker(0, "%s", args->name);
++		if (IS_ERR(worker))
++			return PTR_ERR(worker);
++		set_cpus_allowed_ptr(worker->task, irq_default_affinity);
++		sched_set_fifo_low(worker->task);
++		sched->submit_worker = worker;
+ 	}
+ 
+ 	sched->sched_rq = kmalloc_array(args->num_rqs, sizeof(*sched->sched_rq),
+@@ -1304,6 +1317,8 @@ int drm_sched_init(struct drm_gpu_scheduler *sched, co
+ 	INIT_DELAYED_WORK(&sched->work_tdr, drm_sched_job_timedout);
+ 	INIT_WORK(&sched->work_run_job, drm_sched_run_job_work);
+ 	INIT_WORK(&sched->work_free_job, drm_sched_free_job_work);
++	kthread_init_work(&sched->kwork_run_job, drm_sched_run_job_kwork);
++	kthread_init_work(&sched->kwork_free_job, drm_sched_free_job_kwork);
+ 	atomic_set(&sched->_score, 0);
+ 	atomic64_set(&sched->job_id_count, 0);
+ 	sched->pause_submit = false;
+@@ -1317,8 +1332,8 @@ Out_check_own:
+ 	kfree(sched->sched_rq);
+ 	sched->sched_rq = NULL;
+ Out_check_own:
+-	if (sched->own_submit_wq)
+-		destroy_workqueue(sched->submit_wq);
++	if (sched->submit_worker)
++		kthread_destroy_worker(sched->submit_worker);
+ 	drm_err(sched, "%s: Failed to setup GPU scheduler--out of memory\n", __func__);
+ 	return -ENOMEM;
+ }
+@@ -1359,8 +1374,8 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
+ 	/* Confirm no work left behind accessing device structures */
+ 	cancel_delayed_work_sync(&sched->work_tdr);
+ 
+-	if (sched->own_submit_wq)
+-		destroy_workqueue(sched->submit_wq);
++	if (sched->submit_worker)
++		kthread_destroy_worker(sched->submit_worker);
+ 	sched->ready = false;
+ 	kfree(sched->sched_rq);
+ 	sched->sched_rq = NULL;
+@@ -1431,6 +1446,11 @@ void drm_sched_wqueue_stop(struct drm_gpu_scheduler *s
+ void drm_sched_wqueue_stop(struct drm_gpu_scheduler *sched)
+ {
+ 	WRITE_ONCE(sched->pause_submit, true);
++	if (sched->submit_worker) {
++		kthread_cancel_work_sync(&sched->kwork_run_job);
++		kthread_cancel_work_sync(&sched->kwork_free_job);
++		return;
++	}
+ 	cancel_work_sync(&sched->work_run_job);
+ 	cancel_work_sync(&sched->work_free_job);
+ }
+@@ -1444,7 +1464,7 @@ void drm_sched_wqueue_start(struct drm_gpu_scheduler *
+ void drm_sched_wqueue_start(struct drm_gpu_scheduler *sched)
+ {
+ 	WRITE_ONCE(sched->pause_submit, false);
+-	queue_work(sched->submit_wq, &sched->work_run_job);
+-	queue_work(sched->submit_wq, &sched->work_free_job);
++	drm_sched_queue(sched, &sched->work_run_job, &sched->kwork_run_job);
++	drm_sched_queue(sched, &sched->work_free_job, &sched->kwork_free_job);
+ }
+ EXPORT_SYMBOL(drm_sched_wqueue_start);
+diff --git a/include/drm/gpu_scheduler.h b/include/drm/gpu_scheduler.h
+--- a/include/drm/gpu_scheduler.h
++++ b/include/drm/gpu_scheduler.h
+@@ -27,6 +27,7 @@
+ #include <drm/spsc_queue.h>
+ #include <linux/dma-fence.h>
+ #include <linux/completion.h>
++#include <linux/kthread.h>
+ #include <linux/xarray.h>
+ #include <linux/workqueue.h>
+ 
+@@ -503,10 +504,14 @@ struct drm_sched_backend_ops {
+  *                 waits on this wait queue until all the scheduled jobs are
+  *                 finished.
+  * @job_id_count: used to assign unique id to the each job.
+- * @submit_wq: workqueue used to queue @work_run_job and @work_free_job
++ * @submit_wq: workqueue used to queue @work_run_job and @work_free_job, or NULL
++ * @submit_worker: real-time thread for @kwork_run_job and @kwork_free_job if
++ *                 there is no @submit_wq
+  * @timeout_wq: workqueue used to queue @work_tdr
+  * @work_run_job: work which calls run_job op of each scheduler.
+  * @work_free_job: work which calls free_job op of each scheduler.
++ * @kwork_run_job: the same as @work_run_job, for @submit_worker
++ * @kwork_free_job: the same as @work_free_job, for @submit_worker
+  * @work_tdr: schedules a delayed call to @drm_sched_job_timedout after the
+  *            timeout interval is over.
+  * @pending_list: the list of jobs which are currently in the job queue.
+@@ -518,7 +523,6 @@ struct drm_sched_backend_ops {
+  * @ready: marks if the underlying HW is ready to work
+  * @free_guilty: A hit to time out handler to free the guilty job.
+  * @pause_submit: pause queuing of @work_run_job on @submit_wq
+- * @own_submit_wq: scheduler owns allocation of @submit_wq
+  * @dev: system &struct device
+  *
+  * One scheduler is implemented for each hardware ring.
+@@ -534,9 +538,12 @@ struct drm_gpu_scheduler {
+ 	wait_queue_head_t		job_scheduled;
+ 	atomic64_t			job_id_count;
+ 	struct workqueue_struct		*submit_wq;
++	struct kthread_worker		*submit_worker;
+ 	struct workqueue_struct		*timeout_wq;
+ 	struct work_struct		work_run_job;
+ 	struct work_struct		work_free_job;
++	struct kthread_work		kwork_run_job;
++	struct kthread_work		kwork_free_job;
+ 	struct delayed_work		work_tdr;
+ 	struct list_head		pending_list;
+ 	spinlock_t			job_list_lock;
+@@ -546,7 +553,6 @@ struct drm_gpu_scheduler {
+ 	bool				ready;
+ 	bool				free_guilty;
+ 	bool				pause_submit;
+-	bool				own_submit_wq;
+ 	struct device			*dev;
+ };
+ 
+@@ -554,8 +560,8 @@ struct drm_gpu_scheduler {
+  * struct drm_sched_init_args - parameters for initializing a DRM GPU scheduler
+  *
+  * @ops: backend operations provided by the driver
+- * @submit_wq: workqueue to use for submission. If NULL, an ordered wq is
+- *	       allocated and used.
++ * @submit_wq: workqueue to use for submission. If NULL, a real-time thread is
++ *	       created and used.
+  * @num_rqs: Number of run-queues. This may be at most DRM_SCHED_PRIORITY_COUNT,
+  *	     as there's usually one run-queue per priority, but may be less.
+  * @credit_limit: the number of credits this scheduler can hold from all jobs
