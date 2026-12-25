@@ -705,6 +705,57 @@ class TestWave9AppStart(Wave9AppSandboxMixin, unittest.TestCase):
             self.assertEqual(self.next_of(c), "menu")
 
 
+class TestWave9QuiesceText(Wave9AppSandboxMixin, unittest.TestCase):
+    """sp16_quiesce_text: the loader's shutdown result in words."""
+
+    def text(self, cmdline: str) -> tuple[str, int]:
+        script = '. "$1"; sp16_quiesce_text "$2"; echo "status $?"'
+        lib = POSIX.to_posix(INITRAMFS_DIR / "sp16-bootlib.sh")
+        proc = run_bounded(["sh", "-c", script, "sh", lib, cmdline], {"PATH": "/usr/bin:/bin"})
+        self.assertEqual(proc.returncode, 0, msg=_combined(proc))
+        said, status = proc.stdout.splitlines()
+        return said, int(status.split()[1])
+
+    def test_each_result_is_put_into_words(self) -> None:
+        none = ("no shutdown result from the loader", 1)
+        partly = "not confirmed stopped: "
+        cases = {
+            "sp16_quiesce=0x00000000": ("every controller confirmed its stop", 0),
+            "sp16_quiesce=0x00000001": (partly + "Ethernet (0x00000001)", 1),
+            "sp16_quiesce=0x00000002": (partly + "USB-host (0x00000002)", 1),
+            "sp16_quiesce=0x00000004": (partly + "USB-OTG (0x00000004)", 1),
+            "sp16_quiesce=0x00000008": (partly + "SDMA (0x00000008)", 1),
+            "sp16_quiesce=0x00000010": (partly + "SD/eMMC (0x00000010)", 1),
+            "sp16_quiesce=0x00000020": (partly + "GPU/VPU (0x00000020)", 1),
+            "sp16_quiesce=0x0000003f": (
+                partly + "Ethernet USB-host USB-OTG SDMA SD/eMMC GPU/VPU (0x0000003f)", 1),
+            "sp16_quiesce=0x00000040": (partly + "unknown (0x00000040)", 1),
+            "sp16_quiesce=0xffffffff": none,
+            "console=ttymxc0": none,
+            "sp16_quiesce=": none,
+            "sp16_quiesce=0": none,
+            "sp16_quiesce=0x0": none,
+            "sp16_quiesce=00000000": none,
+            "sp16_quiesce=0x000000000": none,
+            "sp16_quiesce=0x0000000g": none,
+            # The loader's own word is the last one.
+            "sp16_quiesce=0x00000000 quiet sp16_quiesce=0x00000002": (
+                partly + "USB-host (0x00000002)", 1),
+        }
+        for cmdline, expected in cases.items():
+            with self.subTest(cmdline=cmdline):
+                self.assertEqual(self.text(cmdline), expected)
+
+    def test_the_app_start_logs_the_result(self) -> None:
+        with robust_tempdir() as root:
+            c = self.make_case(root, cmdline=BASE_CMDLINE + " sp16_quiesce=0x00000008",
+                               ini="name=D\nexe=quit\nkernel=6.12\n", exe="#!/bin/sh\nexit 0\n",
+                               exe_name="quit")
+            proc = self.run_init(c, SP16_RESTART_STEP_SEC="1")
+            self.assertEqual(proc.returncode, 0, msg=_combined(proc))
+            self.assertIn("SP16_K612_QUIESCE: not confirmed stopped: SDMA (0x00000008)", _combined(proc))
+
+
 class TestWave9SelfTest(unittest.TestCase):
     """initramfs/selftest-init612.sh: the parsers, every app-start case and the
     C tools (sp16-splash, sp16-wdog incl. the restart order and the CPU watch)."""
