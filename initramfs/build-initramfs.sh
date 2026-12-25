@@ -9,6 +9,7 @@ CC="${CROSS_COMPILE}gcc"
 CFLAGS=${CFLAGS:--O2}
 SP16_ARM_BUSYBOX=${SP16_ARM_BUSYBOX:-}
 SP16_ARM_DROPBEAR=${SP16_ARM_DROPBEAR:-}
+SP16_ARM_FSCK_FAT=${SP16_ARM_FSCK_FAT:-}
 SP16_DROPBEAR_KEYS=${SP16_DROPBEAR_KEYS:-}
 
 INITRAMFS_WORK="$WORK_DIR/initramfs"
@@ -145,6 +146,14 @@ if [ -n "$SP16_ARM_DROPBEAR" ]; then
     verify_arm32_binary "$SP16_ARM_DROPBEAR" "SP16_ARM_DROPBEAR"
     cp "$SP16_ARM_DROPBEAR" "$ROOTFS_DIR/usr/sbin/dropbear"
     chmod 0755 "$ROOTFS_DIR/usr/sbin/dropbear"
+fi
+
+# Optional static fsck.fat (dosfstools; initramfs/fsck_fat/build-fsck-fat.sh):
+# the init's one-shot FAT dirty-flag repair (fat_check_repair) uses it.
+if [ -n "$SP16_ARM_FSCK_FAT" ]; then
+    verify_arm32_binary "$SP16_ARM_FSCK_FAT" "SP16_ARM_FSCK_FAT"
+    cp "$SP16_ARM_FSCK_FAT" "$ROOTFS_DIR/sbin/fsck.fat"
+    chmod 0755 "$ROOTFS_DIR/sbin/fsck.fat"
 fi
 
 if [ -n "$SP16_DROPBEAR_KEYS" ]; then

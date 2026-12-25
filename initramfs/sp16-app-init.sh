@@ -26,7 +26,7 @@
 # SP16_RUN_DIR, SP16_MNT, SP16_FB_DEV, SP16_FB_TOOL, SP16_SPLASH_TOOL,
 # SP16_IP_CMD, SP16_DROPBEAR_BIN, SP16_DROPBEAR_KEYS, SP16_APP_GOOD_SEC,
 # SP16_REBOOT_CMD, SP16_EMMC_DEV, SP16_FSYNC_CMD, SP16_RESTART_STEP_SEC,
-# SP16_APP_EXIT_SEC.
+# SP16_APP_EXIT_SEC, SP16_FSCK_FAT.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
@@ -45,7 +45,7 @@ if [ "$$" = 1 ]; then
     for v in SP16_SANDBOX_MODE SP16_PROC_ROOT SP16_SYS_ROOT SP16_RUN_DIR SP16_MNT SP16_FB_DEV \
         SP16_FB_TOOL SP16_SPLASH_TOOL SP16_WDOG_TOOL SP16_IP_CMD SP16_DROPBEAR_BIN \
         SP16_DROPBEAR_KEYS SP16_UDHCPC_SCRIPT SP16_CGI_SRC SP16_EMMC_DEV SP16_APP_GOOD_SEC \
-        SP16_BOOTLIB SP16_FSYNC_CMD SP16_RESTART_STEP_SEC SP16_APP_EXIT_SEC; do
+        SP16_BOOTLIB SP16_FSYNC_CMD SP16_RESTART_STEP_SEC SP16_APP_EXIT_SEC SP16_FSCK_FAT; do
         unset "$v"
     done
     [ "${SP16_REBOOT_CMD:-}" = true ] || unset SP16_REBOOT_CMD
@@ -69,6 +69,8 @@ EMMC_DEV=${SP16_EMMC_DEV:-/dev/mmcblk0p1}
 GOOD_SEC=${SP16_APP_GOOD_SEC:-10}
 REBOOT_CMD=${SP16_REBOOT_CMD:-reboot -f}
 FSYNC_CMD=${SP16_FSYNC_CMD:-$WDOG_TOOL --flush}
+FSCK_FAT=${SP16_FSCK_FAT:-/sbin/fsck.fat}    # optional (SP16_ARM_FSCK_FAT at build time)
+FAT_REQ_NAME=fat-repair.request              # one-shot: <session>/fat-repair.request
 STEP_SEC=${SP16_RESTART_STEP_SEC:-3}
 EXIT_SEC=${SP16_APP_EXIT_SEC:-10}
 [ "$SANDBOX" = 1 ] && STEP_SEC=${SP16_RESTART_STEP_SEC:-0}
@@ -94,6 +96,7 @@ NET_BG=0           # 1: net_up runs as a background job (no fb0 band from it)
 NET_PID=""         # that job
 EARLY_CIDR=""      # sp16_ip= put on eth0 before the app (net_early)
 FINISHING=0
+FAT_REQ_DONE=0    # 1: a fat-repair.request was handled before the mount (remove it)
 DEADLINE_ARMED=0
 APP_STUCK=0
 APP_FAILED=0      # 1: the app crashed (rc not 0) before GOOD_SEC: the red band
@@ -271,38 +274,82 @@ stop_app() {
     reap_app >/dev/null 2>&1
     return 0
 }
-# kill whatever still has a file open for writing on the mount (not us, not the keeper)
+# every mount point of the session volume's device, $MNT first. The app
+# bind-mounts the volume at the stock place too (/mnt/emmc or
+# /media/usb1/sda1): same superblock, so a file open for writing there blocks
+# the read-only remount of $MNT as much as one under $MNT does.
+vol_mounts() {
+    echo "$MNT"
+    [ -n "$MNT_DEV" ] || return 0
+    awk -v d="$MNT_DEV" -v m="$MNT" '$1 == d && $2 != m { print $2 }' "$PROC_ROOT/mounts" 2>/dev/null
+}
+# 0 when no mount of the device is read-write any more (or none is left)
+vol_readonly() {
+    ! awk -v d="$MNT_DEV" '$1 == d { n = split($4, o, ","); for (i = 1; i <= n; i++) if (o[i] == "rw") rw = 1 } END { exit rw ? 0 : 1 }' "$PROC_ROOT/mounts" 2>/dev/null
+}
+# kill whatever still has a file open on the volume, under any of its mount
+# points (not us, not the keeper)
 kill_holders() {
     kh_keep=$(cat "$WDOG_PIDFILE" 2>/dev/null)
+    kh_mnts=$(vol_mounts)
     for kh_d in "$PROC_ROOT"/[0-9]*; do
         kh_p=${kh_d##*/}
         [ "$kh_p" = 1 ] || [ "$kh_p" = $$ ] || [ "$kh_p" = "$kh_keep" ] && continue
+        kh_hit=""
         for kh_f in "$kh_d"/fd/*; do
-            case "$(readlink "$kh_f" 2>/dev/null)" in
-                "$MNT"|"$MNT"/*)
-                    log "storage busy: pid $kh_p ($(cat "$kh_d/comm" 2>/dev/null)): SIGKILL"
-                    kill -KILL "$kh_p" 2>/dev/null
-                    break
-                    ;;
-            esac
+            kh_l=$(readlink "$kh_f" 2>/dev/null) || continue
+            for kh_m in $kh_mnts; do
+                case "$kh_l" in "$kh_m"|"$kh_m"/*) kh_hit=$kh_l; break ;; esac
+            done
+            [ -n "$kh_hit" ] && break
         done
+        if [ -n "$kh_hit" ]; then
+            klog "storage busy: pid $kh_p ($(cat "$kh_d/comm" 2>/dev/null)) has $kh_hit open: SIGKILL"
+            kill -KILL "$kh_p" 2>/dev/null
+        fi
     done
 }
+# The result lines go to the kernel log (klog) as well as RAM: the session log
+# is closed here. Neither survives the restart on this unit (pstore comes back
+# empty after the stock boot and kexec), so the durable record of whether this
+# session ended read-only is the NEXT boot's SP16_K612_FAT line (copied into
+# k612-init.log): "dirty" after a clean volume means this exit failed. An
+# unclean end leaves the FAT dirty bit set, and Linux then never clears it by
+# itself (see fat_state).
 make_readonly() {
     [ "$MOUNTED" = 1 ] || return 0
     SESS_LOG=""
     sync
     if [ "$SANDBOX" = 1 ]; then log "sandbox: would remount $MNT read-only"; return 0; fi
-    mount -o remount,ro "$MNT" 2>/dev/null && { log "$MNT read-only"; return 0; }
+    if mount -o remount,ro "$MNT" 2>/dev/null && vol_readonly; then
+        klog "SP16_K612_RO: $MNT read-only"; fat_exit_state; return 0
+    fi
     kill_holders
     sleep 1
     sync
-    mount -o remount,ro "$MNT" 2>/dev/null && { log "$MNT read-only"; return 0; }
-    umount "$MNT" 2>/dev/null && { log "$MNT unmounted"; return 0; }
-    log "cannot make $MNT read-only: emergency remount (sysrq u)"
+    if mount -o remount,ro "$MNT" 2>/dev/null && vol_readonly; then
+        klog "SP16_K612_RO: $MNT read-only (after closing holders)"; fat_exit_state; return 0
+    fi
+    # unmount: the other mount points (the app's bind) first, or the
+    # superblock stays read-write behind them and "unmounted" would be false
+    for mr_m in $(vol_mounts | sed '1d') "$MNT"; do
+        umount "$mr_m" 2>/dev/null || klog "cannot unmount $mr_m"
+    done
+    if vol_readonly; then
+        klog "SP16_K612_RO: $MNT unmounted (no read-write mount of $MNT_DEV left)"
+        return 0
+    fi
+    klog "SP16_K612_RO_FAIL: cannot make $MNT read-only: emergency remount (sysrq u)"
     echo u > "$PROC_ROOT/sysrq-trigger" 2>/dev/null
     sleep 1
+    vol_readonly && klog "SP16_K612_RO: read-only after sysrq u"
     return 0
+}
+# the boot sector's state after the read-only switch (informational: when the
+# volume was already dirty at mount, Linux leaves the bit set on purpose)
+fat_exit_state() {
+    [ -n "$MNT_DEV" ] && [ -b "$MNT_DEV" ] || return 0
+    klog "SP16_K612_FAT_EXIT: $MNT_DEV boot sector $(fat_state "$MNT_DEV")"
 }
 # the keeper's pid when it is running, else nothing
 keeper_pid() {
@@ -469,6 +516,63 @@ find_usb_disk() {   # the first USB disk's name (sda, ...)
     done
     return 1
 }
+# FAT "volume dirty" flag in the boot sector, bit 0 of byte 0x41 (FAT32) or
+# 0x25 (FAT12/16). Linux sets it at a read-write mount and clears it at a
+# read-only remount or unmount, but only when it was clear at mount time
+# (fs/fat/inode.c fat_set_state: sbi->dirty). So once ONE session ends with
+# the volume read-write (power cut, hang, reset before make_readonly), the bit
+# stays set for good: stock 3.0 never touches it, and every 6.12 mount then
+# warns "Volume was not properly unmounted". Prints clean, dirty or unknown.
+fat_state() {
+    if [ "$(dd if="$1" bs=1 skip=82 count=5 2>/dev/null)" = FAT32 ]; then fs_off=65
+    elif [ "$(dd if="$1" bs=1 skip=54 count=3 2>/dev/null)" = FAT ]; then fs_off=37
+    else echo unknown; return 0; fi
+    fs_b=$(dd if="$1" bs=1 skip=$fs_off count=1 2>/dev/null | hexdump -C | head -n 1 | cut -c11-12)
+    case "$fs_b" in
+        [0-9a-f][13579bdf]) echo dirty ;;
+        [0-9a-f][02468ace]) echo clean ;;
+        *) echo unknown ;;
+    esac
+}
+# Before the read-write mount (nothing has the volume mounted): log the flag,
+# and clear it once, on request only (<session>/fat-repair.request, a
+# one-shot file read from a read-only mount and removed after the mount), and
+# only when a read-only check (fsck.fat -n) finds nothing but that flag. Any
+# other finding is logged and left alone: no automatic repair of real damage.
+# 0 = the device is not mounted on return.
+fat_check_repair() {
+    fr_dev=$1
+    fr_st=$(fat_state "$fr_dev")
+    klog "SP16_K612_FAT: $fr_dev boot sector $fr_st"
+    [ "$fr_st" = dirty ] || return 0
+    klog "SP16_K612_FAT: a read-write session before ended without the read-only switch; Linux keeps the flag set until a check clears it"
+    [ -x "$FSCK_FAT" ] || { klog "SP16_K612_FAT: no $FSCK_FAT here: left as is"; return 0; }
+    mount -t vfat -o ro "$fr_dev" "$MNT" 2>/dev/null || return 0
+    fr_req=0
+    [ -f "$MNT/${FOLDER%/}/$FAT_REQ_NAME" ] && fr_req=1
+    umount "$MNT" 2>/dev/null || { klog "SP16_K612_FAT: cannot unmount the read-only check mount"; return 1; }
+    [ "$fr_req" = 1 ] || { klog "SP16_K612_FAT: no $FAT_REQ_NAME in the session folder: left as is"; return 0; }
+    FAT_REQ_DONE=1
+    fr_out=$(timeout 120 "$FSCK_FAT" -n "$fr_dev" 2>&1); fr_rc=$?
+    # the lines a volume with nothing wrong but the flag gives (4.2 wording;
+    # 65:01/00 = the same flag, the backup boot sector never gets it)
+    fr_other=$(printf '%s\n' "$fr_out" | grep -v \
+        -e '^fsck\.fat [0-9]' -e '^Cannot initialize conversion' -e '^Using internal CP850' \
+        -e '^There are differences between boot sector and its backup\.$' \
+        -e '^This is mostly harmless\. Differences: (offset:original/backup)$' \
+        -e '^  65:01/00$' -e '^  Not automatically fixing this\.$' \
+        -e '^Dirty bit is set\. Fs was not properly unmounted and some data may be corrupt\.$' \
+        -e '^ Automatically removing dirty bit\.$' -e '^Leaving filesystem unchanged\.$' \
+        -e ': [0-9]* files, [0-9]*/[0-9]* clusters$' -e '^$')
+    if [ "$fr_rc" -gt 1 ] || [ -n "$fr_other" ]; then
+        klog "SP16_K612_FAT: fsck.fat -n rc $fr_rc found more than the flag: NOT repaired; first lines:"
+        printf '%s\n' "$fr_other" | head -n 8 | while IFS= read -r fr_l; do klog "  $fr_l"; done
+        return 0
+    fi
+    fr_out=$(timeout 120 "$FSCK_FAT" -a "$fr_dev" 2>&1); fr_rc=$?
+    klog "SP16_K612_FAT_REPAIR: fsck.fat -a rc $fr_rc, boot sector now $(fat_state "$fr_dev")"
+    return 0
+}
 mount_storage() {
     if [ "$SANDBOX" = 1 ]; then
         [ -d "$MNT" ] || return 1
@@ -484,6 +588,7 @@ mount_storage() {
     ms_end=$(( $(now_s) + 15 ))
     ms_disk_at=""
     ms_last=""
+    ms_checked=""
     while :; do
         ms_dev=""
         if [ "$SRC" = emmc ]; then
@@ -497,6 +602,10 @@ mount_storage() {
             fi
         fi
         if [ -n "$ms_dev" ]; then
+            if [ "$ms_dev" != "$ms_checked" ]; then
+                ms_checked=$ms_dev
+                fat_check_repair "$ms_dev" || umount "$MNT" 2>/dev/null
+            fi
             if mount -t vfat -o rw,noatime,umask=022 "$ms_dev" "$MNT" 2>/dev/null; then
                 MOUNTED=1
                 MNT_DEV=$ms_dev
@@ -694,6 +803,9 @@ if [ -n "$FOLDER" ]; then SESSION=$MNT/$FOLDER; else SESSION=$MNT; fi
 [ -d "$SESSION" ] || finish menu "no session folder $SESSION" 1
 open_session_log
 log "session folder $SESSION"
+if [ "$FAT_REQ_DONE" = 1 ]; then
+    rm -f "$SESSION/$FAT_REQ_NAME" 2>/dev/null && log "SP16_K612_FAT: $FAT_REQ_NAME handled and removed"
+fi
 
 if [ -n "$SPLASH" ]; then
     if sp16_valid_relpath "$SPLASH" && [ -f "$SESSION/$SPLASH" ]; then
