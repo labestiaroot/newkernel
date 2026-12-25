@@ -40,7 +40,7 @@ the register once, so that a log shows which workarounds are active.
  	 * secondary cores when booting them.
  	 */
  	asm("mrc p15, 0, %0, c15, c0, 1" : "=r" (g_diag_reg) : : "cc");
-+	pr_info("i.MX: diagnostic register %#x on all CPUs\n", g_diag_reg);
++	pr_info("i.MX: diagnostic register %#x, copied from CPU 0 to the others\n", g_diag_reg);
  	sync_cache_w(&g_diag_reg);
  }
  
