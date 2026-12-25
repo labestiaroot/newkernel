@@ -11,8 +11,7 @@ model checks the addresses, sizes, pixel layouts, colour conversion, colour
 matrix, colour key and blending that the driver has set up, and that the app
 hears of its picture neither early nor late. Nothing here says how the real controller answers.
 Not covered: bursts, how the FIFOs fill, panel and clock set-up, the tiling units of
-newer chips, work on two processors at once, a frame that ends while the
-interrupt is being handled, and system suspend.
+newer chips, most work on two processors at once, and system suspend.
 """
 import argparse
 import subprocess
@@ -86,12 +85,14 @@ CRTC = (
     "static void ipu_crtc_atomic_disable(",
     "static int ipu_enable_vblank(",
     "static void ipu_disable_vblank(",
+    "static bool ipu_get_vblank_timestamp(",
+    "static irqreturn_t ipu_irq_time(",
     "static irqreturn_t ipu_irq_handler(",
     "static int ipu_crtc_atomic_check(",
     "static void ipu_crtc_set_colours(",
     "static void ipu_crtc_hold_blender(",
     "static void ipu_crtc_atomic_begin(",
-    "static void ipu_crtc_atomic_flush(",
+    "static int ipu_frames_ended(", "static void ipu_crtc_atomic_flush(",
 )
 CHIP = (
     "void mask_irq(",
@@ -103,8 +104,8 @@ CHIP = (
     "void irq_enable(",
     "void handle_level_irq(",
 )
-CASES = ("flips", "ask", "restart", "rest", "alpha", "blend", "move", "pan", "size", "edge", "blind", "colour", "formats", "matrix", "tint",
-         "curve", "key", "random")
+CASES = ("flips", "ask", "restart", "rest", "mode", "late", "race", "twice", "close", "told", "alpha", "blend", "move", "pan", "size", "edge",
+         "blind", "colour", "formats", "matrix", "tint", "curve", "key", "random")
 
 
 def piece(path, first, last=None):
@@ -162,6 +163,7 @@ def main():
         (root / "irq.h").write_text(
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_CTRL(", "\n") +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_STAT(", "\n") +
+            piece(headers / "video/imx-ipu-v3.h", "enum ipu_channel_irq {", "\n};") +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_SRM_PRI2", "\n") +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_SRM_STAT", "\n") +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_STAT", "\n") +
@@ -172,8 +174,10 @@ def main():
             "".join(piece(linux / "kernel/irq/chip.c", name) for name in CHIP) +
             piece(linux / "kernel/irq/resend.c", "int check_irq_resend(") +
             "".join(piece(common, name) for name in
-                    ("void ipu_srm_dp_update(", "void ipu_srm_dp_hold(", "static void ipu_irq_handle(", "static void ipu_irq_enable(", "static int ipu_irq_init(")
+                    ("void ipu_srm_dp_update(", "void ipu_srm_dp_hold(", "bool ipu_idmac_irq_pending(",
+                     "static void ipu_irq_handle(", "static void ipu_irq_enable(", "static int ipu_irq_init(")
                     if name in common.read_text()))
+        (root / "request.h").write_text(piece(driver / "ipuv3-crtc.c", "\tirq_set_status_flags(", "\n"))
         (root / "driver.h").write_text(
             piece(driver / "ipuv3-plane.c", "#define IPU_COLORKEY_ON", "\n") +
             piece(driver / "ipuv3-plane.c", PLANE[0]) +
@@ -182,7 +186,7 @@ def main():
             "".join(piece(driver / "ipuv3-plane.c", name) for name in PLANE[1:]) +
             "".join(piece(driver / "ipuv3-crtc.c", name) for name in CRTC) +
             piece(driver / "imx-drm-core.c", "static void imx_drm_atomic_commit_tail("))
-        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+        subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                         "-Wno-unused-function", "-Wno-sign-compare", "-Wno-missing-field-initializers",
                         "-Wno-unused-const-variable", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         "-I", root, "-I", linux / "include/uapi/drm",

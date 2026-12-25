@@ -26,7 +26,7 @@ on a panel is not measured yet.
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
-@@ -18,6 +18,7 @@
+@@ -19,6 +19,7 @@
  
  #include <drm/drm_atomic.h>
  #include <drm/drm_atomic_helper.h>
@@ -34,7 +34,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  #include <drm/drm_gem_dma_helper.h>
  #include <drm/drm_managed.h>
  #include <drm/drm_probe_helper.h>
-@@ -231,13 +232,41 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
+@@ -283,13 +284,41 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
  	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state,
  									  crtc);
  	u32 primary_plane_mask = drm_plane_mask(crtc->primary);
@@ -76,7 +76,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  /* If a commit changes more than the pictures, all of it has to come at once */
  static void ipu_crtc_hold_blender(struct ipu_crtc *ipu_crtc,
  				  struct drm_atomic_state *state)
-@@ -245,7 +274,7 @@ static void ipu_crtc_hold_blender(struct ipu_crtc *ipu
+@@ -297,7 +326,7 @@ static void ipu_crtc_hold_blender(struct ipu_crtc *ipu
  	struct drm_plane_state *old_state, *new_state;
  	struct drm_crtc *crtc = &ipu_crtc->base;
  	struct drm_plane *plane;
@@ -85,9 +85,9 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  	bool turns = false;
  	int i;
  
-@@ -276,6 +305,11 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
- 		drm_crtc_vblank_on(crtc);
- 	else if (ipu_crtc->plane[0]->dp)
+@@ -334,6 +363,11 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
+ 		drm_crtc_vblank_on_config(crtc, &config);
+ 	} else if (ipu_crtc->plane[0]->dp)
  		ipu_crtc_hold_blender(ipu_crtc, state);
 +
 +	if (ipu_crtc->plane[0]->dp &&
@@ -96,8 +96,8 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 +		ipu_crtc_set_matrix(ipu_crtc);
  }
  
- static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
-@@ -428,6 +462,8 @@ static int ipu_drm_bind(struct device *dev, struct dev
+ /* The frames that have ended. The interrupt may still have to tell of the last. */
+@@ -510,6 +544,8 @@ static int ipu_drm_bind(struct device *dev, struct dev
  	crtc = &ipu_crtc->base;
  	crtc->port = pdata->of_node;
  	drm_crtc_helper_add(crtc, &ipu_helper_funcs);
@@ -284,7 +284,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -335,6 +335,8 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -337,6 +337,8 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  int ipu_dp_setup_channel(struct ipu_dp *dp,
  		enum drm_color_encoding ycbcr_enc, enum drm_color_range range,
  		enum ipu_color_space in, enum ipu_color_space out);

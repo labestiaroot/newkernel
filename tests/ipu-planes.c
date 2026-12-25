@@ -66,12 +66,14 @@ static unsigned int seed_now;
 #define DRM_FORMAT_MAX_PLANES 4u
 #define PAGE_SIZE 4096
 #define IRQ_HANDLED 1
+#define IRQ_WAKE_THREAD 2
 #define HZ 100
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#define div_s64(a, b) ((a) / (b))
 #define DRM_TIMESTAMP_MAXRETRIES 3
 #define DRIVER_MODESET 1
 #define DRIVER_ATOMIC 2
 #define min(a, b) ({ __typeof__(a) a_ = (a), b_ = (b); a_ < b_ ? a_ : b_; })
-#define max(a, b) ({ __typeof__(a) a_ = (a), b_ = (b); a_ > b_ ? a_ : b_; })
 #define mul_u32_u32(a, b) ((u64)(a) * (b))
 #define DIV_ROUND_UP_ULL(a, b) (((a) + (b) - 1) / (b))
 #define DIV_ROUND_DOWN_ULL(a, b) ((a) / (b))
@@ -122,6 +124,7 @@ static void mutex_unlock(struct mutex *m) { CHECK(m->held); m->held = false; }
 #define atomic_add_return(n, a) ((a)->counter += (n))
 #define atomic_dec_and_test(a) (--(a)->counter == 0)
 #define atomic64_read(a) ((a)->counter)
+#define atomic64_set(a, n) ((a)->counter = (n))
 #define atomic64_add(n, a) ((a)->counter += (n))
 #define wake_up(q) ((void)(q))
 
@@ -270,6 +273,7 @@ struct dmfc_channel { bool on; };
 struct ipuv3_channel;
 #include "plane.h"
 struct ipuv3_channel {
+	struct ipu_soc *ipu;
 	int num;
 	bool enabled, separate, idle;
 	u32 buffer[2];
@@ -297,10 +301,16 @@ static ktime_t starts;		/* the next frame, while the panel is between two */
 static ktime_t overlay_starts;	/* the overlay in this frame, one line early */
 static ktime_t overlay_ends;	/* and its last line */
 static ktime_t ends;		/* this frame */
+static ktime_t irq_comes, thread_comes;	/* after its end */
 static bool overlay_reads;
-#define LINE 31744			/* ns */
+static int line_ns, next_line;	/* of this mode, and of the next one */
+static bool stays;		/* somebody waits, also over a mode set */
+static bool unknown_length;	/* the mode has no clock */
+#define LINE line_ns			/* ns */
 #define BLANK (45 * LINE)		/* from the end of a picture to the next frame */
-#define PERIOD 16806723
+#define FRAME (525 * LINE)		/* by the panel's timing */
+static ktime_t drift;			/* that a frame really takes longer */
+#define PERIOD (FRAME + drift)
 static void check_within_commit(void);
 
 static u32 readl(void *address) { return *(u32 *)address; }
@@ -338,6 +348,11 @@ static void ipu_dc_disable(struct ipu_soc *i) { controller = false; }
 #define ipu_dc_disable_channel(dc) CHECK(controller)
 static void ipu_di_enable(struct ipu_di *di) { CHECK(controller); screen = true; }
 static void ipu_di_disable(struct ipu_di *di) { screen = false; }
+
+/* The report of a late memory has its own test, ipu-screen-data.py */
+struct delayed_work { int unused; };
+#define ipu_late_start(crtc) CHECK((crtc) && screen)
+#define ipu_late_stop(crtc) CHECK((crtc) && screen)
 
 /* The end-of-frame interrupt: a status bit that every frame sets, and Linux's handling of it */
 #define IPU_CM_REG(offset) (offset)
@@ -396,7 +411,15 @@ static int irq_sw_resend(struct irq_desc *desc) { desc->resend = true; return 0;
 #define irq_domain_remove(d) ((void)(d))
 #define irq_get_domain_generic_chip(d, irq) ((void)(d), &chips[(irq) / 32])
 #define irq_set_chained_handler_and_data(...) ((void)0)
-#define generic_handle_domain_irq(d, irq) do { CHECK((irq) == END_OF_FRAME); handle_level_irq(&end_of_frame); } while (0)
+static unsigned int irqs;
+#define generic_handle_domain_irq(d, irq) do { \
+	unsigned int before = irqs; \
+	CHECK((irq) == END_OF_FRAME); \
+	handle_level_irq(&end_of_frame); \
+	if (irqs == before) \
+		FAIL("an interrupt that nobody waits for"); \
+} while (0)
+#define irq_set_status_flags(irq, some) ((void)(irq), (void)(end_of_frame.flags |= (some)))
 #define for_each_set_bit(bit, bits, size) for (bit = 0; bit < (size); bit++) if (*(bits) & BIT(bit))
 #include "irq.h"
 
@@ -455,12 +478,15 @@ static void hand_over(u32 mode)
 }
 
 /* Whatever waits, as soon as the processor takes interrupts */
+static bool elsewhere;		/* another processor takes the interrupt, whatever this one has locked */
+static bool held_off;		/* by the other processor */
+static void (*switched_on)(void);	/* on another processor, before DRM knows that it is on */
 static void interrupts(void)
 {
 	static const int group = 0;
 	static bool busy;
 
-	if (busy || locks)
+	if (busy || held_off || (locks && !elsewhere))
 		return;
 	busy = true;
 	while (cm_registers[IPU_INT_STAT(0) / 4] & cm_registers[IPU_INT_CTRL(0) / 4] || end_of_frame.resend) {
@@ -487,8 +513,17 @@ static void enable_irq(int irq)
 		CHECK((cm_registers[IPU_INT_STAT(0) / 4] & OTHERS) == others);
 	}
 	raw_spin_unlock(&end_of_frame.lock);
+	if (switched_on) {
+		void (*what)(void) = switched_on;
+
+		switched_on = NULL;
+		what();
+	}
 }
 
+static void irq_thread(void);
+static bool synchronize_hardirq(int irq);
+static void synchronize_irq(int irq) { irq_thread(); }
 static void disable_irq_nosync(int irq)
 {
 	raw_spin_lock(&end_of_frame.lock);
@@ -502,7 +537,7 @@ static void ipu_cpmem_zero(struct ipuv3_channel *ch)
 	if (!ch)
 		FAIL("a separate alpha on a plane without a channel for it");
 	CHECK(!ch->enabled);
-	*ch = (struct ipuv3_channel){ .num = ch->num };
+	*ch = (struct ipuv3_channel){ .ipu = &ipu, .num = ch->num };
 }
 static void ipu_ch_param_write_field(struct ipuv3_channel *ch, u32 field, u32 value)
 {
@@ -517,12 +552,14 @@ static void ipu_cpmem_set_buffer(struct ipuv3_channel *ch, int n, u32 address)
 	ch->buffer[n] = address;
 	ch->fresh[n] = true;
 }
+static void step(void);
 static int ipu_idmac_get_current_buffer(struct ipuv3_channel *ch) { return ch->current; }
 static void ipu_idmac_select_buffer(struct ipuv3_channel *ch, int n)
 {
 	CHECK(ch->fresh[n]);
 	ch->fresh[n] = false;
 	ch->ready[n] = true;
+	step();
 }
 static void ipu_idmac_enable_channel(struct ipuv3_channel *ch)
 {
@@ -586,7 +623,14 @@ static int drm_atomic_helper_check_plane_state(struct drm_plane_state *state, co
 	state->visible = drm_rect_clip_scaled(&state->src, &state->dst, &panel);
 	return can_position || !memcmp(&state->dst, &panel, sizeof(panel)) ? 0 : -EINVAL;
 }
+/* Other things can happen in these places of the driver */
+static bool handle_vblank_then(struct drm_crtc *);
+static int step_vblank_get(struct drm_crtc *);
+#define drm_crtc_handle_vblank handle_vblank_then
+#define drm_crtc_vblank_get step_vblank_get
 #include "driver.h"
+#undef drm_crtc_handle_vblank
+#undef drm_crtc_vblank_get
 
 static struct drm_vblank_crtc vblank;
 static struct dmfc_channel fifos[2];
@@ -595,10 +639,11 @@ static struct drm_device drm = { .dev = &dev, .vblank = &vblank, .num_crtcs = 1,
 static const struct drm_crtc_funcs funcs = {
 	.enable_vblank = ipu_enable_vblank,
 	.disable_vblank = ipu_disable_vblank,
+	.get_vblank_timestamp = ipu_get_vblank_timestamp,
 };
 static struct ipu_crtc crtc = { .dev = &dev, .base = { .dev = &drm, .primary = &planes[0].base, .funcs = &funcs },
 				.plane = { &planes[0], &planes[1] } };
-static struct ipuv3_channel channels[4] = { { 23 }, { 27 }, { 51 }, { 31 } };
+static struct ipuv3_channel channels[4] = { { &ipu, 23 }, { &ipu, 27 }, { &ipu, 51 }, { &ipu, 31 } };
 static struct ipu_plane_state plane_states[2][2], *next_state;
 static void *kmalloc(size_t size, int flags)
 {
@@ -621,8 +666,39 @@ static u32 rnd(u32 n)
 /* The users */
 static struct drm_pending_vblank_event flip, asked;
 static bool flip_done, waiting;
+static bool told_late;		/* only with the frame after the next */
+static u64 flushed;		/* the frames up to the flip */
 static u64 asked_for;
-static ktime_t last_frame;
+static ktime_t last_frame;	/* its end, true to the ns */
+static u64 frames;		/* what the frame counter has to say */
+static bool new_mode;		/* no interrupt since the screen came on */
+static ktime_t turned_on;	/* the screen */
+static ktime_t irq_delay, thread_delay;	/* ns */
+static ktime_t late;		/* that the counter's time may be */
+static unsigned int rest;	/* frames since the last interrupt */
+static bool lags;		/* and then stays one behind, until the next interrupt */
+static bool behind;		/* asked right after a frame that the counter had not seen */
+
+/* Whoever asks is told how many frames there have been, and when the last one ended */
+static void counted(void)
+{
+	ktime_t time, since = time_now - last_frame;
+	u64 count = drm_vblank_count_and_time(&drm, 0, &time);
+	ktime_t off = late + rest * (drift < 0 ? -drift : drift);
+
+	/* Around the end of a frame, the old and the new number are both right */
+	if (count < frames ? frames - count > lags + (since <= off || irq_comes || thread_comes) :
+	    count > frames && (count > frames + 1 || FRAME - since > off))
+		FAIL("after %llu frames the counter is at %llu", (unsigned long long)frames, (unsigned long long)count);
+	lags = count < frames;
+	if (new_mode)
+		CHECK(time == (unknown_length ? 0 : turned_on - FRAME / 2));
+	else if (!unknown_length && count == frames && (time < last_frame - off || time > last_frame + off))
+		FAIL("the last frame ended at %lld, the counter says %lld", (long long)last_frame, (long long)time);
+	if (time > time_now)
+		FAIL("the counter knows of a frame that is to come");
+}
+
 static void drm_send_event_timestamp_locked(struct drm_device *d, struct drm_pending_event *e, ktime_t time)
 {
 	assert_spin_locked(&d->event_lock);
@@ -632,26 +708,34 @@ static void drm_send_event_timestamp_locked(struct drm_device *d, struct drm_pen
 	} else {
 		CHECK(e == &asked.base && waiting);
 		waiting = false;
-		if (screen && vblank.enabled && asked.event.vbl.sequence != asked_for)
+		if (screen && vblank.enabled && asked.event.vbl.sequence != asked_for &&
+		    asked.event.vbl.sequence != asked_for + behind)
 			FAIL("asked for frame %llu, told at %u", (unsigned long long)asked_for, asked.event.vbl.sequence);
 	}
 }
 
 /* Ask for an event after some frames, as drm_queue_vblank_event() does */
-static void ask(unsigned int frames)
+static void ask(unsigned int later)
 {
-	u64 count = vblank.count.counter;
-
 	if (waiting || !crtc.base.state->active)
 		return;
 	CHECK(!drm_crtc_vblank_get(&crtc.base));
-	if (vblank.count.counter != count)
-		FAIL("asking takes the frame counter from %llu to %llu", (unsigned long long)count,
-		     (unsigned long long)vblank.count.counter);
+	counted();
 	asked = (struct drm_pending_vblank_event){ .event.base.type = DRM_EVENT_VBLANK };
-	asked_for = asked.sequence = vblank.count.counter + frames;
+	asked_for = asked.sequence = vblank.count.counter + later;
+	behind = vblank.count.counter + 1 == frames;
 	waiting = true;
 	list_add_tail(&asked.base.link, &drm.vblank_event_list);
+}
+
+/* Read the counter, as drm_crtc_get_sequence_ioctl() does */
+static void peek(void)
+{
+	if (!crtc.base.state->active)
+		return;
+	CHECK(!drm_crtc_vblank_get(&crtc.base));
+	counted();
+	drm_crtc_vblank_put(&crtc.base);
 }
 
 static u32 field(struct ipuv3_channel *ch, u32 which)
@@ -1077,12 +1161,15 @@ static void overlay_is_over(void)
 }
 
 static void frame_ends(void);
+static void first_half(void);
+static void second_half(void);
 /* Time goes by, with all that happens in it */
 static void pass(ktime_t ns)
 {
 	static const struct { ktime_t *when; void (*what)(void); } events[] = {
 		{ &starts, frame_starts }, { &overlay_starts, overlay_begins },
-		{ &overlay_ends, overlay_is_over }, { &ends, frame_ends } };
+		{ &overlay_ends, overlay_is_over }, { &ends, frame_ends },
+		{ &irq_comes, first_half }, { &thread_comes, second_half } };
 	ktime_t then = time_now + ns;
 
 	for (;;) {
@@ -1111,21 +1198,94 @@ static void usleep_range(unsigned long least, unsigned long most)
 	pass(least);
 }
 
-static void handle_irq_event(struct irq_desc *desc)
+static bool starved;	/* the thread gets no processor time */
+static bool run_thread;	/* once more */
+static bool begun;
+static void (*before_told)(void);	/* so early in the interrupt, on another processor */
+static bool synchronize_hardirq(int irq)
 {
-	desc->istate &= ~IRQS_PENDING;
-	raw_spin_unlock(&desc->lock);
-	ipu_irq_handler(0, &crtc);
-	raw_spin_lock(&desc->lock);
+	if (begun) {
+		begun = false;
+		CHECK(ipu_irq_time(0, &crtc) == IRQ_WAKE_THREAD);
+	}
+	return true;
 }
 
-static u64 count_before;
+static void handle_irq_event(struct irq_desc *desc)
+{
+	void (*what)(void) = before_told;
+
+	desc->istate &= ~IRQS_PENDING;
+	raw_spin_unlock(&desc->lock);
+	begun = true;
+	before_told = NULL;
+	if (what)
+		what();
+	synchronize_hardirq(0);
+	irqs++;
+	raw_spin_lock(&desc->lock);
+	desc->threads_oneshot = 1;
+	thread_comes = time_now + thread_delay;
+	run_thread = true;
+}
+
+/* The second half of the interrupt, and what irq_finalize_oneshot() does after it */
+static void irq_thread(void)
+{
+	while (run_thread) {
+		run_thread = false;
+		thread_comes = 0;
+		CHECK(ipu_irq_handler(0, &crtc) == IRQ_HANDLED);
+		raw_spin_lock(&end_of_frame.lock);
+		if (!run_thread) {
+			end_of_frame.threads_oneshot = 0;
+			if (!irqd_irq_disabled(&end_of_frame.irq_data) && irqd_irq_masked(&end_of_frame.irq_data))
+				unmask_irq(&end_of_frame);
+		}
+		raw_spin_unlock(&end_of_frame.lock);
+	}
+}
+
+static void first_half(void)
+{
+	bool wanted = vblank.enabled && cm_registers[IPU_INT_STAT(0) / 4] & BIT(END_OF_FRAME) &&
+		      !irqd_irq_masked(&end_of_frame.irq_data) && !held_off;
+	unsigned int before = irqs;
+
+	interrupts();
+	if (irqs - before != wanted)
+		FAIL("%u interrupts for a frame that %s waits for", irqs - before, wanted ? "someone" : "nobody");
+}
+
+static void second_half(void)
+{
+	u64 count = vblank.count.counter;
+
+	if (starved || !run_thread)
+		return;
+	irq_thread();
+	if (new_mode && vblank.count.counter != count) {	/* it may take more than a frame to come on */
+		CHECK(vblank.count.counter >= frames && vblank.count.counter <= frames + 3);
+		frames = vblank.count.counter;
+		new_mode = false;
+	}
+	lags = false;
+	if (vblank.count.counter != count) {	/* or the counter knew of this frame, and keeps its time */
+		late = irq_delay;
+		rest = 0;
+	} else {
+		late = max(late, irq_delay);
+	}
+	if (vblank.count.counter != frames)
+		FAIL("the counter is at %llu after %llu frames", (unsigned long long)vblank.count.counter,
+		     (unsigned long long)frames);
+}
+
 /* After the end of a picture, the panel is between two frames for a while. */
 static void frame_ends(void)
 {
-	u64 count = vblank.count.counter;
-	bool counts = screen && !end_of_frame.depth;
-
+	last_frame = time_now;
+	rest++;
 	if (screen) {
 		starts = time_now + BLANK;
 		ends = time_now + PERIOD;
@@ -1133,30 +1293,75 @@ static void frame_ends(void)
 		if (!turn_at_start)
 			turn(0);
 		cm_registers[IPU_INT_STAT(0) / 4] |= BIT(END_OF_FRAME) | OTHERS;
+		frames++;
 	}
-	if (counts)
-		last_frame = time_now;
-	interrupts();
-	CHECK(vblank.count.counter == count + counts);
-	count_before += counts;
-	if (vblank.disable_timer.armed && jiffies >= vblank.disable_timer.expires) {
-		vblank.disable_timer.armed = false;
-		vblank_disable_fn(&vblank.disable_timer);
+	irq_comes = time_now + irq_delay;
+}
+
+/* The end of a frame while a commit or the thread is at work */
+static void frame_ends_now(void)
+{
+	bool before = starved;
+
+	starved = elsewhere = true;
+	pass(ends - time_now);
+	starved = before;
+	elsewhere = false;
+}
+
+static int end_in;		/* so many steps */
+static void step(void)
+{
+	if (end_in && !--end_in) {
+		frame_ends_now();
+		if (!locks)	/* the thread has to wait for them */
+			second_half();
 	}
 }
 
-/* Up to the end of the next picture */
+static int step_vblank_get(struct drm_crtc *c)
+{
+	int ret;
+
+	step();
+	ret = drm_crtc_vblank_get(c);
+	step();
+	return ret;
+}
+
+static void (*meanwhile)(void);	/* on another processor */
+static bool handle_vblank_then(struct drm_crtc *c)
+{
+	bool ret = drm_crtc_handle_vblank(c);
+	void (*what)(void) = meanwhile;
+
+	meanwhile = NULL;
+	if (what)
+		what();
+	return ret;
+}
+
+/* Up to the end of the next picture, with all that it brings */
 static void frame(void)
 {
-	pass(screen ? ends - time_now : PERIOD);
+	pass((screen ? ends - time_now : PERIOD) + irq_delay + thread_delay);
 	if (!screen)
 		frame_ends();
 }
 
 static void drm_atomic_helper_commit_modeset_disables(struct drm_device *d, struct drm_atomic_state *state)
 {
-	if (state->old_crtc_state->active && drm_atomic_crtc_needs_modeset(state->new_crtc_state))
+	if (state->old_crtc_state->active && drm_atomic_crtc_needs_modeset(state->new_crtc_state)) {
 		ipu_crtc_atomic_disable(&crtc.base, state);
+		if (vblank.count.counter > frames + 1 || vblank.count.counter + 1 < frames)
+			FAIL("after %llu frames the screen goes off with the counter at %llu", (unsigned long long)frames,
+			     (unsigned long long)vblank.count.counter);
+		frames = vblank.count.counter;
+	}
+	if (drm_atomic_crtc_needs_modeset(state->new_crtc_state)) {
+		line_ns = vblank.linedur_ns = next_line;	/* drm_atomic_helper_calc_timestamping_constants() */
+		vblank.framedur_ns = unknown_length ? 0 : FRAME;
+	}
 	if (!screen) {
 		starts = overlay_starts = overlay_ends = ends = 0;
 		overlay_reads = false;
@@ -1171,6 +1376,11 @@ static void drm_atomic_helper_commit_planes(struct drm_device *d, struct drm_ato
 	CHECK(flags == (DRM_PLANE_COMMIT_ACTIVE_ONLY | DRM_PLANE_COMMIT_NO_DISABLE_AFTER_MODESET));
 	if (!state->new_crtc_state->active)
 		return;
+	if (modeset) {	/* counts as a frame */
+		frames++;
+		new_mode = true;
+		turned_on = time_now;
+	}
 	ipu_crtc_atomic_begin(&crtc.base, state);
 	for (int i = 0; i < 2; i++) {
 		struct drm_plane *plane = state->planes[i].ptr;
@@ -1182,6 +1392,7 @@ static void drm_atomic_helper_commit_planes(struct drm_device *d, struct drm_ato
 		else if (state->planes[i].old_state->crtc && !modeset)
 			ipu_plane_atomic_disable(plane, state);
 	}
+	flushed = frames;
 	ipu_crtc_atomic_flush(&crtc.base, state);
 	set_up = commits;
 	s = &setups[set_up % ARRAY_SIZE(setups)];
@@ -1196,34 +1407,39 @@ static void drm_atomic_helper_commit_planes(struct drm_device *d, struct drm_ato
 		if (modeset || !state->planes[i].old_state->fb)
 			sure[i] = set_up;
 	}
+	step();
+	held_off = false;
+	interrupts();
 }
 
 static void drm_atomic_helper_commit_modeset_enables(struct drm_device *d, struct drm_atomic_state *state)
 {
 	if (state->new_crtc_state->active && drm_atomic_crtc_needs_modeset(state->new_crtc_state))
 		ipu_crtc_atomic_enable(&crtc.base, state);
+	if (starved) {
+		starved = false;
+		irq_thread();
+	}
 	if (screen && drm_atomic_crtc_needs_modeset(state->new_crtc_state)) {
 		starts = time_now + BLANK;
 		ends = time_now + PERIOD;
 	}
 }
 
-static bool modeset_now;
 static void drm_atomic_helper_wait_for_flip_done(struct drm_device *d, struct drm_atomic_state *state)
 {
-	ktime_t time;
-	u64 count = drm_vblank_count_and_time(d, 0, &time);
-
+	if (!thread_comes)
+		second_half();
 	/* What an app reads between its flip and the next frame */
-	if (state->new_crtc_state->active) {
-		if (count != count_before + modeset_now)
-			FAIL("the commit took the frame counter from %llu to %llu", (unsigned long long)count_before,
-			     (unsigned long long)count);
-		if (!modeset_now && time != last_frame)
-			FAIL("the last frame's time reads %lld after the commit", (long long)time);
-	}
-	if (state->new_crtc_state->active && flip_done)
+	if (state->new_crtc_state->active)
+		counted();
+	if (state->new_crtc_state->active && flip_done && !turn_at_start && channels[0].ready[!channels[0].current])
 		FAIL("the app hears of its picture before it is on the panel");
+	if (!flip_done && (irq_comes || thread_comes))	/* of the last frame, which had ended */
+		pass((irq_comes ? irq_comes : thread_comes) + thread_delay - time_now);
+	if (state->new_crtc_state->active && flip_done && frames == flushed)
+		FAIL("the app hears of its picture without a new frame");
+	told_late = !flip_done;
 	if (!flip_done)
 		frame();
 	CHECK(flip_done);
@@ -1274,6 +1490,7 @@ static bool tints_nothing(const struct tint *t)
 	return true;
 }
 
+static bool at_once;	/* the next commit doesn't wait before it begins */
 /* One commit, as drm_atomic_commit() with the driver's own checks and tail; false if they refuse it */
 static bool commit(bool active, u32 primary, u32 overlay)
 {
@@ -1287,7 +1504,8 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	ktime_t most;
 
 	/* At once after the last one, a bit later but before the next frame, when that has just started, or later */
-	pass(pause == 0 ? 0 : pause == 1 ? rnd(BLANK) : pause == 2 ? BLANK + rnd(10 * LINE) : rnd(PERIOD));
+	pass(at_once || pause == 0 ? 0 : pause == 1 ? rnd(BLANK) : pause == 2 ? BLANK + rnd(10 * LINE) : rnd(PERIOD));
+	at_once = false;
 	*new = (struct drm_crtc_state){ .crtc = &crtc.base, .enable = true, .active = active };
 	new->mode_changed = mode_change || !old->enable;
 	new->connectors_changed = connector_change;
@@ -1382,8 +1600,6 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	flip_done = !active && !old->active;
 	new->event = flip_done ? NULL : &flip;
 	crtc.base.state = new;
-	modeset_now = all;
-	count_before = vblank.count.counter;
 	for (int k = 0; k < 2; k++) {
 		struct drm_plane_state *base = k ? state.planes[0].new_state : state.planes[0].old_state;
 		struct drm_plane_state *over = k ? state.planes[1].new_state : state.planes[1].old_state;
@@ -1414,9 +1630,10 @@ static bool commit(bool active, u32 primary, u32 overlay)
 		FAIL("a commit waits for %lld us", (long long)waited / 1000);
 	mode_change = connector_change = false;
 	CHECK(!new->event && !crtc.event);
-	CHECK(vblank.refcount.counter == waiting + vblank.inmodeset);
+	CHECK(vblank.refcount.counter == waiting + stays + vblank.inmodeset);
+	CHECK(vblank.enabled == (active && (waiting || stays)));
 	if (active)
-		CHECK(flip.event.vbl.sequence == vblank.count.counter);
+		CHECK(flip.event.vbl.sequence == frames && vblank.count.counter == frames);
 	return true;
 }
 
@@ -1431,14 +1648,22 @@ static void start(void)
 	memset(curves, 0, sizeof(curves));
 	memset(&curve, 0, sizeof(curve));
 	memset(keys, 0, sizeof(keys));
-	vblank = (struct drm_vblank_crtc){ .dev = &drm, .linedur_ns = 31744,
+	line_ns = next_line = 32000;
+	vblank = (struct drm_vblank_crtc){ .dev = &drm, .linedur_ns = LINE,
 					   .hwmode = { .crtc_vdisplay = 480, .crtc_vtotal = 525 } };
 	INIT_LIST_HEAD(&vblank.pending_work);
 	INIT_LIST_HEAD(&drm.vblank_event_list);
 	memset(dp_taken, 0, sizeof(dp_taken));
-	time_now = 5000000000;
-	last_frame = starts = overlay_starts = overlay_ends = ends = copies = 0;
+	time_now = last_frame = 5000000000;
+	starts = overlay_starts = overlay_ends = ends = irq_comes = thread_comes = copies = 0;
 	set_up = sure[0] = sure[1] = 0;
+	vblank.framedur_ns = FRAME;
+	stays = unknown_length = false;
+	drift = irq_delay = thread_delay = late = 0;
+	frames = 0;
+	new_mode = true;
+	starved = run_thread = lags = false;
+	rest = 0;
 	commits = next_address = from_x = from_y = 0;
 	to_x = 40;
 	to_y = 60;
@@ -1453,6 +1678,10 @@ static void start(void)
 	memset(chips, 0, sizeof(chips));
 	end_of_frame = (struct irq_desc){ .action = true, .depth = 1 };	/* requested, but not switched on */
 	CHECK(!ipu_irq_init(&ipu));
+	{
+		struct ipu_crtc *ipu_crtc = &crtc;
+#include "request.h"
+	}
 	chips[0].chip_types[0].mask_cache = &chips[0].mask_cache;
 	end_of_frame.irq_data = (struct irq_data){ .mask = BIT(END_OF_FRAME), .disabled = true, .masked = true,
 						   .chip = &chips[0].chip_types[0].chip, .generic = &chips[0] };
@@ -1467,9 +1696,11 @@ static void start(void)
 		planes[i].base.state = &plane_states[i][0].base;
 	}
 	for (int i = 0; i < 4; i++)
-		channels[i] = (struct ipuv3_channel){ .num = channels[i].num };
+		channels[i] = (struct ipuv3_channel){ .ipu = &ipu, .num = channels[i].num };
 	the_crtc = &crtc.base;
 	crtc.event = NULL;
+	crtc.frame_time.counter = 0;
+	crtc.ended.counter = 0x7ffffffa;	/* it may wrap at any time */
 	crtc.base.state = &crtc_states[0];
 	drm_crtc_vblank_reset(&crtc.base);
 }
@@ -1479,13 +1710,13 @@ static void flips(void)
 	commit(true, DRM_FORMAT_RGB565, seed_now & 1 ? OFF : DRM_FORMAT_ARGB8888);
 	sleeps = 0;
 	for (int i = 0; i < 300; i++) {
-		u64 count = vblank.count.counter;
+		unsigned int before = irqs;
 
 		commit(true, DRM_FORMAT_RGB565, i % 3 ? SAME : seed_now & 1 ? OFF : DRM_FORMAT_ARGB8888);
-		CHECK(vblank.count.counter == count + 1);
 		CHECK(!sleeps);		/* new pictures alone wait for nothing */
 		if (i % 7 == 0)
 			frame();
+		CHECK(irqs == before + 1);
 	}
 }
 
@@ -1521,13 +1752,25 @@ static void restarts(void)
 	}
 }
 
-/* Rests long enough for the interrupt to be switched off */
+/* Rests, short and long, and the next flip at any moment of a frame */
 static void rests(void)
 {
-	for (int i = 0; i < 12; i++) {
+	static const int lengths[] = { 0, 1, 2, 5, 60, 700 };
+	static const ktime_t moments[] = { 0, 1000, 5000000, 16000000 };
+
+	for (int i = 0; i < 6 * 4 * 4 * 3; i++) {
+		drift = i / 96 == 1 ? 50 : i / 96 == 2 ? -50 : 0;
+		irq_delay = i / 96 * 20000;
 		commit(true, DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888);
-		for (int k = 0; k < 296 + i; k++)
+		for (int k = 0; k < lengths[i % 6]; k++)
 			frame();
+		pass(moments[i / 4 % 4]);
+		if (i % 5 == 0)
+			peek();
+		if (i % 10 == 0) {
+			frame();
+			pass(moments[i / 4 % 4]);
+		}
 		if (i % 4 == 0)
 			commit(true, DRM_FORMAT_XRGB8888, SAME);
 		if (i % 4 == 1)
@@ -1536,6 +1779,289 @@ static void rests(void)
 			ask(1);
 		if (i % 4 == 3)
 			commit(false, SAME, SAME);
+	}
+}
+
+/* The interrupt's thread comes late, by less than a frame or by several */
+/* Modes with other frame lengths, with and without somebody who waits all along */
+static void modes(void)
+{
+	static const int lines[] = { 32000, 63492, 15238, 38095 };
+
+	for (int i = 0; i < 48; i++) {
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		if (i / 4 & 1) {
+			CHECK(!drm_crtc_vblank_get(&crtc.base));
+			stays = true;
+		}
+		for (int k = 0; k < i % 7; k++)
+			frame();
+		peek();
+		next_line = lines[i % 4];
+		if (i & 8) {
+			mode_change = true;
+		} else {
+			commit(false, SAME, SAME);
+			time_now += i * 1000000;
+		}
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		for (int k = 0; k < 3; k++) {
+			u32 before = flip.event.vbl.sequence;
+
+			commit(true, DRM_FORMAT_RGB565, SAME);
+			CHECK(flip.event.vbl.sequence == before + 1);
+			counted();
+		}
+		for (int k = 0; k < i % 5; k++)
+			frame();
+		peek();
+		if (stays) {
+			stays = false;
+			drm_crtc_vblank_put(&crtc.base);
+		}
+	}
+	/* Nothing is known of the time: each interrupt counts as one frame */
+	unknown_length = true;
+	for (int i = 0; i < 4; i++) {
+		commit(false, SAME, SAME);
+		for (int k = 0; k < 5; k++)
+			commit(true, DRM_FORMAT_RGB565, SAME);
+	}
+}
+
+static void late_threads(void)
+{
+	for (int i = 0; i < 200; i++) {
+		irq_delay = i % 3 * 50000;
+		thread_delay = i % 9 * 1000000;
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		if (i % 5 == 0)
+			frame();
+	}
+	/* The first frame's thread can be more than half a frame late */
+	for (int i = 0; i < 14; i++) {
+		commit(false, SAME, SAME);
+		thread_delay = i * 1000000;
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		counted();
+		if (i & 1)
+			thread_delay = 0;
+		for (int k = 0; k < 3; k++) {
+			u32 before = flip.event.vbl.sequence;
+
+			commit(true, DRM_FORMAT_RGB565, SAME);
+			CHECK(flip.event.vbl.sequence > before);
+			counted();
+		}
+	}
+	thread_delay = 0;
+	commit(false, SAME, SAME);
+	commit(true, SAME, SAME);
+	/* A new mode or a flip, before the thread has got to the last frame */
+	for (int i = 0; i < 12; i++) {
+		ask(5);
+		starved = true;
+		frame();
+		mode_change = i % 3 == 0;
+		connector_change = i % 3 == 1;
+		commit(true, SAME, SAME);
+	}
+	commit(false, SAME, SAME);
+	for (int i = 0; i < 40; i++) {
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		ask(20);
+		frame();
+		starved = true;
+		for (int k = 0; k <= i % 5; k++)
+			frame();
+		pass(i % 8 * 2000000);
+		starved = false;
+		irq_thread();
+		interrupts();	/* the frames that ended meanwhile, as one */
+		irq_thread();
+		frame();
+		CHECK(waiting);
+		for (int k = 0; k < 20; k++)
+			frame();
+		CHECK(!waiting);
+	}
+	/* The thread is more than a frame late, and meanwhile the last user goes and the next one comes */
+	for (int i = 0; i < 10; i++) {
+		while (waiting)
+			frame();
+		CHECK(!drm_crtc_vblank_get(&crtc.base));
+		starved = true;
+		frame();
+		frame();
+		drm_crtc_vblank_put(&crtc.base);
+		CHECK(!drm_crtc_vblank_get(&crtc.base));
+		starved = false;
+		second_half();
+		interrupts();
+		second_half();
+		frame();
+		counted();
+		drm_crtc_vblank_put(&crtc.base);
+		commit(true, SAME, SAME);
+	}
+}
+
+/* Two processors: one reads the clock while the other notes the end of a frame */
+static void races(void)
+{
+	irq_delay = 5000;
+	commit(true, DRM_FORMAT_RGB565, OFF);
+	for (int i = 0; i < 100; i++) {
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		for (int k = 0; k < i % 4; k++)
+			frame();
+		/* the counter is asked just after a frame, whose interrupt comes sooner than the last one did */
+		pass(ends + irq_delay + 900 - time_now);
+		CHECK(!drm_crtc_vblank_get(&crtc.base));
+		counted();
+		time_now -= 4000 + i;
+		cm_registers[IPU_INT_STAT(0) / 4] |= BIT(END_OF_FRAME);
+		interrupts();
+		irq_thread();
+		CHECK(vblank.count.counter == frames);
+		drm_crtc_vblank_put(&crtc.base);
+		CHECK(vblank.count.counter == frames);
+		time_now = last_frame + irq_delay;
+	}
+}
+
+/* While the thread is still at work, another processor sets up a flip, and the next frame ends */
+static bool frame_too;
+static void flip_meanwhile(void)
+{
+	CHECK(flip_done && !locks);
+	flip_done = false;
+	flip = (struct drm_pending_vblank_event){ .event.base.type = DRM_EVENT_FLIP_COMPLETE };
+	crtc.base.state->event = &flip;
+	ipu_crtc_atomic_flush(&crtc.base, NULL);
+	if (frame_too) {
+		frame_ends_now();
+		CHECK(run_thread);
+		frame_too = false;
+	}
+}
+
+static void twice(void)
+{
+	commit(true, DRM_FORMAT_RGB565, OFF);
+	for (int i = 0; i < 30; i++) {
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		frame_too = i & 1;
+		ask(1);
+		meanwhile = flip_meanwhile;
+		frame_ends_now();
+		second_half();
+		if (flip_done != (i & 1))
+			FAIL(flip_done ? "the app hears of a flip before a frame has ended" : "the app doesn't hear of its flip");
+		CHECK(!flip_done || flip.event.vbl.sequence == frames);
+		frame();
+		CHECK(flip.event.vbl.sequence == frames - (i & 1));
+		CHECK(flip_done && !crtc.event && !vblank.refcount.counter && !vblank.enabled);
+	}
+}
+
+/* A frame ends at each step of a commit, with and without somebody who waits for it */
+static void close_calls(void)
+{
+	commit(true, DRM_FORMAT_RGB565, OFF);
+	for (int i = 0; i < 40; i++) {
+		if (i & 1)
+			ask(1 + i % 3);
+		end_in = 1 + i / 2 % 4;		/* the picture is set up; the interrupt's switch-on; after it; the end */
+		if (starts)
+			pass(starts - time_now);
+		at_once = true;
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		CHECK(!end_in);
+		if (told_late != (i / 2 % 4 == 0 || i % 8 == 2))
+			FAIL("a frame that ends at step %d is told %s", i / 2 % 4, told_late ? "late" : "at once");
+		while (waiting)
+			frame();
+	}
+}
+
+static int set_then;
+
+static void frame_and_look(void)
+{
+	held_off = true;	/* the processor that switches it on takes no interrupts yet */
+	frame_ends_now();
+	set_then = ipu_frames_ended(&crtc);
+	held_off = false;
+}
+
+static void last_one_goes(void)
+{
+	drm_crtc_vblank_put(&crtc.base);
+	flip_meanwhile();
+}
+
+/* Somebody waits, a frame has ended, and the interrupt has not told of it when a flip is set up */
+static void untold(void)
+{
+	commit(true, DRM_FORMAT_RGB565, OFF);
+	for (int i = 0; i < 50; i++) {
+		ask(2);
+		at_once = true;
+		if (i % 5 == 0) {		/* another processor has the interrupt off */
+			held_off = true;
+			frame_ends_now();
+			commit(true, DRM_FORMAT_RGB565, SAME);
+			CHECK(told_late);
+		} else if (i % 5 == 1) {	/* it has just begun with it */
+			commit(true, DRM_FORMAT_RGB565, SAME);
+			ask(1);
+			before_told = flip_meanwhile;
+			frame_ends_now();
+			second_half();
+			CHECK(!flip_done);
+			frame();
+			CHECK(flip_done);
+		} else if (i % 5 == 2) {	/* the thread took so long that the interrupt is still off */
+			frame_ends_now();
+			frame_ends_now();
+			commit(true, DRM_FORMAT_RGB565, SAME);
+			CHECK(told_late);
+		} else if (i % 5 == 3) {	/* and at that moment nobody else waits any more */
+			while (waiting)
+				frame();
+			commit(true, DRM_FORMAT_RGB565, SAME);
+			CHECK(!drm_crtc_vblank_get(&crtc.base));
+			before_told = last_one_goes;
+			frame_ends_now();
+			second_half();
+			CHECK(!flip_done);
+			frame();
+			CHECK(flip_done);
+		} else {			/* nobody waits: the frames before are nothing */
+			while (waiting)
+				frame();
+			CHECK(!drm_crtc_vblank_get(&crtc.base));
+			drm_crtc_vblank_put(&crtc.base);
+			frame();
+			commit(true, DRM_FORMAT_RGB565, SAME);
+		}
+		while (waiting)
+			frame();
+	}
+	/* Somebody switches it on, and a frame ends before DRM knows: a flip that is set up then must wait for the next */
+	for (int i = 0; i < 10; i++) {
+		while (waiting)
+			frame();
+		commit(true, DRM_FORMAT_RGB565, SAME);
+		CHECK(!vblank.enabled);
+		switched_on = frame_and_look;
+		CHECK(!drm_crtc_vblank_get(&crtc.base) && !switched_on);
+		if (crtc.ended.counter - set_then > 0)
+			FAIL("a flip counts from before a frame that has ended");
+		second_half();
+		drm_crtc_vblank_put(&crtc.base);
+		frame();
 	}
 }
 
@@ -1917,6 +2443,10 @@ static void anything(void)
 	static const u32 back[] = { DRM_FORMAT_RGB565, DRM_FORMAT_ARGB8888, DRM_FORMAT_NV12 };
 	u32 front = OFF;
 
+	drift = (int)rnd(101) - 50;
+	irq_delay = rnd(200000);
+	thread_delay = rnd(8000000);
+
 	commit(true, back[rnd(3)], OFF);
 	for (int i = 0; i < 60; i++) {
 		bool on = crtc.base.state->active;
@@ -1964,7 +2494,11 @@ static void anything(void)
 			commit(on, SAME, SAME);
 			break;
 		case 4:
-			ask(1 + rnd(5));
+			if (rnd(3))
+				ask(1 + rnd(5));
+			else
+				peek();
+			pass(rnd(PERIOD));
 			break;
 		case 5:
 			for (int k = rnd(4) ? rnd(6) : rnd(700); k--;)
@@ -1979,7 +2513,8 @@ static void anything(void)
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } cases[] = {
-		{ "flips", flips }, { "ask", asks }, { "restart", restarts }, { "rest", rests },
+		{ "flips", flips }, { "ask", asks }, { "restart", restarts }, { "rest", rests }, { "mode", modes },
+		{ "late", late_threads }, { "race", races }, { "twice", twice }, { "close", close_calls }, { "told", untold },
 		{ "alpha", alphas },		{ "blend", blends }, { "move", moves }, { "pan", pans },
 		{ "size", resizes }, { "edge", edges }, { "blind", blinds }, { "colour", colours }, { "formats", every_format },
 		{ "matrix", matrices },		{ "tint", tinting }, { "curve", bending }, { "key", keying },

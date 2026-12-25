@@ -229,7 +229,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -339,7 +339,7 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
+@@ -341,7 +341,7 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool en
  void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix);
  int ipu_dp_set_window_pos(struct ipu_dp *, u16 x_pos, u16 y_pos);
  int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable, u8 alpha,

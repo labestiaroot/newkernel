@@ -36,7 +36,7 @@ ahead of its new picture. If only its place changes, it is not.
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c
-@@ -238,9 +238,35 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
+@@ -290,11 +290,36 @@ static int ipu_crtc_atomic_check(struct drm_crtc *crtc
  	return 0;
  }
  
@@ -67,19 +67,26 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
  				  struct drm_atomic_state *state)
  {
+ 	/* Switch the interrupt off as soon as nobody waits for a frame */
+ 	static const struct drm_vblank_crtc_config config = { .offdelay_ms = -1 };
 +	struct ipu_crtc *ipu_crtc = to_ipu_crtc(crtc);
-+
+ 
  	/*
  	 * Only after the CRTC was off: every call adds one to the frame
- 	 * counter and clears its time stamp. It can't wait for atomic_enable,
-@@ -248,15 +274,20 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
- 	 */
- 	if (drm_atomic_crtc_needs_modeset(crtc->state))
- 		drm_crtc_vblank_on(crtc);
-+	else if (ipu_crtc->plane[0]->dp)
+@@ -305,9 +330,10 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crt
+ 		int frame = drm_crtc_vblank_crtc(crtc)->framedur_ns;
+ 
+ 		/* Half a frame back, so that the first one counts whenever it ends */
+-		atomic64_set(&to_ipu_crtc(crtc)->frame_time, frame / 2 - ktime_get());
++		atomic64_set(&ipu_crtc->frame_time, frame / 2 - ktime_get());
+ 		drm_crtc_vblank_on_config(crtc, &config);
+-	}
++	} else if (ipu_crtc->plane[0]->dp)
 +		ipu_crtc_hold_blender(ipu_crtc, state);
  }
  
+ /* The frames that have ended. The interrupt may still have to tell of the last. */
+@@ -335,10 +361,13 @@ static void ipu_crtc_atomic_flush(struct drm_crtc *crt
  static void ipu_crtc_atomic_flush(struct drm_crtc *crtc,
  				  struct drm_atomic_state *state)
  {
@@ -92,9 +99,9 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  	if (crtc->state->event) {
 -		struct ipu_crtc *ipu_crtc = to_ipu_crtc(crtc);
 -
- 		WARN_ON(drm_crtc_vblank_get(crtc));
+ 		/* A frame that ends as soon as the interrupt is on counts */
+ 		ipu_crtc->event_set = ipu_frames_ended(ipu_crtc);
  		ipu_crtc->event = crtc->state->event;
- 		crtc->state->event = NULL;
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
@@ -347,7 +354,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-prv.h b/drivers/gpu/ipu-v3/ipu-prv.h
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -330,6 +330,8 @@ void ipu_dp_disable(struct ipu_soc *ipu);
+@@ -332,6 +332,8 @@ void ipu_dp_disable(struct ipu_soc *ipu);
  int ipu_dp_enable_channel(struct ipu_dp *dp);
  void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync);
  void ipu_dp_disable(struct ipu_soc *ipu);

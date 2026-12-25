@@ -12,9 +12,30 @@ Build it with a hard-float ARM compiler:
 make -C bootmenu-app/hw-check CROSS_COMPILE=arm-linux-gnueabihf-
 ```
 
-Copy `app.ini`, `run.sh` and the built `hw-check` to `apps/hw-check` of the
-session folder. [Starting an app](../README.md#starting-an-app) explains how to
+Copy `app.ini`, `run.sh`, `splash.bmp` and the built `hw-check` to
+`apps/hw-check` of the session folder. [Starting an app](../README.md#starting-an-app) explains how to
 start it with `launch-kernel.sh --app hw-check`.
+
+## Choosing the tests
+
+The app runs every test by default, the same as with `--all`. To run only some,
+add their names to `app.ini`. No rebuild is needed:
+
+```ini
+args=audio midi
+```
+
+| Name | Test |
+| --- | --- |
+| `lamps`, `controls` | Lamps, then buttons, pads and knobs (DJS-1000) |
+| `screen`, `strip` | Screen, touch strip |
+| `audio` | Clock rate, then the tones and the input level (DJS-1000) |
+| `stability` | One minute of audio |
+| `midi`, `network`, `usb-b` | Each port |
+| `stick` | Write test on the volume |
+
+The tests keep their usual order. A wrong name runs nothing on the unit's screen
+and is written in `report.txt`.
 
 ## What it checks
 

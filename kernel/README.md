@@ -13,7 +13,7 @@ The build makes one zImage and appends each board's tree to it: `zImage-sp16-dtb
 Its [DJS-1000 tree](dts/imx6q-djs1000-peripherals.dts) enables the screen, touch strip, audio, Ethernet, USB and DIN MIDI.
 A guided check ran on it on one unit.
 The [DJS-1000 diagnostic boot](../docs/01-bringup/DJS1000-DIAGNOSTIC.md) runs in QEMU.
-The DJS launcher allows preflight only.
+The [launcher](../bootmenu-app/README.md#djs-1000) starts them from a bundle built for the unit.
 
 The [shared include](dts/imx6q-pioneer-sampler.dtsi) describes matching pin assignments
 and bus settings. Each board enables its own controllers. Keep power, DMA policy, clock

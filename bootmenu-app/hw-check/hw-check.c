@@ -780,7 +780,7 @@ static double decibels(double level)
 }
 
 /* Tones need the panel and the OUTPUT 2 mute, to let sound out and stop it. */
-static void check_audio(int with_tones)
+static void check_audio(int with_rate, int with_tones, int with_stability)
 {
 	static const struct { const char *what; unsigned int tone[2][2]; } tones[] = {
 		{ "PHONES left", { { 440, 0 }, { 0, 0 } } },
@@ -807,6 +807,8 @@ static void check_audio(int with_tones)
 		sine[i] = (int32_t)(sin(2 * M_PI * i / RATE) * 838860);
 	a.input = pcm_open(card, 0, 1);
 
+	if (!with_rate)
+		goto stability;
 	show("Measuring the sample rate, still muted.");
 	a.seconds = 10;
 	audio_run(&a, "rate, muted");
@@ -864,6 +866,8 @@ static void check_audio(int with_tones)
 	}
 
 stability:
+	if (!with_stability)
+		goto out;
 	title("AUDIO STABILITY");
 	show("One minute, 64-frame periods. Silent.");
 	memset(a.tone, 0, sizeof(a.tone));
@@ -911,14 +915,56 @@ static void check_midi(const char *path)
 	close(fd);
 }
 
+/* ---- tests to run -------------------------------------------------------- */
+
+/* run.sh does the last three, and asks for them with the same names. */
+static const char *const tests[] = {
+	"lamps", "screen", "controls", "strip", "audio", "stability", "midi",
+	"stick", "network", "usb-b",
+};
+static unsigned int chosen;
+
+/* No name, or --all, means every test. */
+static int choose_tests(char **names, int count)
+{
+	unsigned int i;
+
+	chosen = count ? 0 : ~0u;
+	for (; count > 0; count--, names++) {
+		if (strcmp(*names, "--all") == 0) {
+			chosen = ~0u;
+			continue;
+		}
+		for (i = 0; i < ARRAY_LEN(tests) && strcmp(*names, tests[i]) != 0; i++)
+			;
+		if (i == ARRAY_LEN(tests)) {
+			fprintf(stderr, "No test named %s\n", *names);
+			return -1;
+		}
+		chosen |= 1u << i;
+	}
+	return 0;
+}
+
+static int wanted(const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_LEN(tests); i++)
+		if (strcmp(name, tests[i]) == 0)
+			return chosen >> i & 1;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	pthread_t thread;
 	char *name;
 	int with_panel;
 
-	if (argc != 4) {
-		fprintf(stderr, "Usage: %s sp16|djs1000 REPORT MIDI_DEVICE\n", argv[0]);
+	if (argc < 4 || choose_tests(argv + 4, argc - 4) < 0) {
+		fprintf(stderr, "Usage: %s sp16|djs1000 REPORT MIDI_DEVICE [--all | TEST...]\n",
+			argv[0]);
 		return 2;
 	}
 	report = fopen(argv[2], "a");
@@ -939,23 +985,26 @@ int main(int argc, char **argv)
 	} else {
 		result("panel: no check for this unit yet");
 	}
-	if (with_panel) {
+	if (with_panel && wanted("lamps"))
 		check_lamps();
+	if (wanted("screen"))
 		check_screen();
+	if (with_panel && wanted("controls"))
 		check_controls();
-	} else {
-		check_screen();
-	}
-	check_strip();
-	check_audio(with_panel);
-	check_midi(argv[3]);
+	if (wanted("strip"))
+		check_strip();
+	if (wanted("audio") || wanted("stability"))
+		check_audio(wanted("audio"), with_panel, wanted("stability"));
+	if (wanted("midi"))
+		check_midi(argv[3]);
 	/* run.sh tests the network and USB-B while this page stays up. */
 	name = strrchr(argv[2], '/');
 	if (name)
 		*name = '\0';
 	name = strrchr(argv[2], '/');
 	title("LAST CHECKS");
-	show("Connect a computer to USB-B now.");
+	if (wanted("usb-b"))
+		show("Connect a computer to USB-B now.");
 	show("The unit restarts in about a minute.");
 	show("Do not cut the power before that.");
 	show("Results: %s", name ? name + 1 : argv[2]);
