@@ -1,0 +1,198 @@
+Subject: ALSA: pcm: put the fields of every period together
+
+A transfer and a period interrupt use about 30 fields of struct snd_pcm_runtime
+and eight of struct snd_pcm_substream. They were spread over eleven lines of 32
+bytes in the first and five in the second, for each stream.
+
+Put them first: those that both sides read, then those of a transfer, then those
+that only the interrupt uses. A transfer now touches three lines of the runtime,
+an interrupt four, and both two of the substream. Only the order of the fields
+changes.
+
+---
+--- a/include/sound/pcm.h
++++ b/include/sound/pcm.h
+@@ -370,48 +370,75 @@
+ #endif
+ 
+ struct snd_pcm_runtime {
+-	/* -- Status -- */
++	/*
++	 * What transfers and period interrupts use comes first, so that they
++	 * touch few cache lines: 128 bytes in all, or four of a Cortex-A9's.
++	 */
++
++	/* -- read in both -- */
+ 	snd_pcm_state_t state;		/* stream state */
+-	snd_pcm_state_t suspended_state; /* suspended stream state */
+-	struct snd_pcm_substream *trigger_master;
+-	struct timespec64 trigger_tstamp;	/* trigger timestamp */
+-	bool trigger_tstamp_latched;     /* trigger timestamp latched in low-level driver/hardware */
+-	int overrange;
++	snd_pcm_access_t access;	/* access mode */
++	struct snd_pcm_mmap_status *status;
++	struct snd_pcm_mmap_control *control;
++	snd_pcm_uframes_t buffer_size;	/* buffer size */
++	snd_pcm_uframes_t boundary;
++	unsigned int frame_bits;
++	unsigned char *dma_area;	/* DMA area */
++	unsigned int info;
++	int tstamp_mode;
++	snd_pcm_uframes_t stop_threshold;
++	unsigned int no_period_wakeup: 1;
++	unsigned int hw_ptr_by_period: 1; /* position moves only with a period interrupt */
++#ifdef SND_PCM_OLD_STATUS_PAGE
++	struct __snd_pcm_mmap_status *old_status; /* see snd_pcm_mmap_old_status() */
++#endif
++#if BITS_PER_LONG == 32
++	/* Exact application offset for the configured ring length. */
++	snd_pcm_uframes_t xfer_buffer_size;
++	struct reciprocal_value xfer_recip;
++#endif
++
++	/* -- mostly for transfers and wake-ups -- */
++	snd_pcm_uframes_t twake; 	/* do transfer (!poll) wakeup if non-zero */
++	atomic_t buffer_accessing;	/* >0: in r/w operation, <0: blocked */
+ 	snd_pcm_uframes_t avail_max;
++	wait_queue_head_t sleep;	/* poll sleep */
++	unsigned long hw_ptr_jiffies;	/* Time when hw_ptr is updated */
++	void *private_data;
++
++	/* -- period interrupts only -- */
+ 	snd_pcm_uframes_t hw_ptr_base;	/* Position at buffer restart */
+ 	snd_pcm_uframes_t hw_ptr_interrupt; /* Position at interrupt time */
+-	unsigned long hw_ptr_jiffies;	/* Time when hw_ptr is updated */
+ 	unsigned long hw_ptr_buffer_jiffies; /* buffer time in jiffies */
+ 	snd_pcm_sframes_t delay;	/* extra delay; typically FIFO size */
++	snd_pcm_uframes_t period_size;	/* period size */
++	snd_pcm_uframes_t min_align;	/* Min alignment for the format */
++	snd_pcm_uframes_t silence_size;
++	struct snd_fasync *fasync;
++
++	/* -- Status -- */
++	snd_pcm_state_t suspended_state; /* suspended stream state */
++	struct snd_pcm_substream *trigger_master;
++	struct timespec64 trigger_tstamp;	/* trigger timestamp */
++	bool trigger_tstamp_latched;     /* trigger timestamp latched in low-level driver/hardware */
++	int overrange;
+ 	u64 hw_ptr_wrap;                /* offset for hw_ptr due to boundary wrap-around */
+ 
+ 	/* -- HW params -- */
+-	snd_pcm_access_t access;	/* access mode */
+ 	snd_pcm_format_t format;	/* SNDRV_PCM_FORMAT_* */
+ 	snd_pcm_subformat_t subformat;	/* subformat */
+ 	unsigned int rate;		/* rate in Hz */
+ 	unsigned int channels;		/* channels */
+-	snd_pcm_uframes_t period_size;	/* period size */
+ 	unsigned int periods;		/* periods */
+-	snd_pcm_uframes_t buffer_size;	/* buffer size */
+-	snd_pcm_uframes_t min_align;	/* Min alignment for the format */
+ 	size_t byte_align;
+-	unsigned int frame_bits;
+ 	unsigned int sample_bits;
+-	unsigned int info;
+ 	unsigned int rate_num;
+ 	unsigned int rate_den;
+-	unsigned int no_period_wakeup: 1;
+-	unsigned int hw_ptr_by_period: 1; /* position moves only with a period interrupt */
+ 
+ 	/* -- SW params; see struct snd_pcm_sw_params for comments -- */
+-	int tstamp_mode;
+   	unsigned int period_step;
+ 	snd_pcm_uframes_t start_threshold;
+-	snd_pcm_uframes_t stop_threshold;
+ 	snd_pcm_uframes_t silence_threshold;
+-	snd_pcm_uframes_t silence_size;
+-	snd_pcm_uframes_t boundary;
+ 
+ 	/* internal data of auto-silencer */
+ 	snd_pcm_uframes_t silence_start; /* starting pointer to silence area */
+@@ -419,25 +446,13 @@
+ 
+ 	bool std_sync_id;		/* hardware synchronization - standard per card ID */
+ 
+-	/* -- mmap -- */
+-	struct snd_pcm_mmap_status *status;
+-#ifdef SND_PCM_OLD_STATUS_PAGE
+-	struct __snd_pcm_mmap_status *old_status; /* see snd_pcm_mmap_old_status() */
+-#endif
+-	struct snd_pcm_mmap_control *control;
+-
+ 	/* -- locking / scheduling -- */
+-	snd_pcm_uframes_t twake; 	/* do transfer (!poll) wakeup if non-zero */
+-	wait_queue_head_t sleep;	/* poll sleep */
+ 	wait_queue_head_t tsleep;	/* transfer sleep */
+ 	struct snd_refcount refcnt;	/* refcount for draining, etc */
+-	struct snd_fasync *fasync;
+ 	bool stop_operating;		/* sync_stop will be called */
+ 	struct mutex buffer_mutex;	/* protect for buffer changes */
+-	atomic_t buffer_accessing;	/* >0: in r/w operation, <0: blocked */
+ 
+ 	/* -- private section -- */
+-	void *private_data;
+ 	void (*private_free)(struct snd_pcm_runtime *runtime);
+ 
+ 	/* -- hardware description -- */
+@@ -448,8 +463,7 @@
+ 	unsigned int timer_resolution;	/* timer resolution */
+ 	int tstamp_type;		/* timestamp type */
+ 
+-	/* -- DMA -- */           
+-	unsigned char *dma_area;	/* DMA area */
++	/* -- DMA -- */
+ 	dma_addr_t dma_addr;		/* physical bus address (not accessible from main CPU) */
+ 	size_t dma_bytes;		/* size of DMA area */
+ 
+@@ -466,9 +480,6 @@
+ 	struct snd_pcm_oss_runtime oss;
+ #endif
+ #if BITS_PER_LONG == 32
+-	/* Exact application offset for the configured ring length. */
+-	snd_pcm_uframes_t xfer_buffer_size;
+-	struct reciprocal_value xfer_recip;
+ 	snd_pcm_uframes_t irq_period_size;
+ 	struct reciprocal_value irq_period_recip;
+ #endif
+@@ -484,34 +495,34 @@
+ struct pid;
+ 
+ struct snd_pcm_substream {
++	/* What every transfer and every period uses comes first. */
+ 	struct snd_pcm *pcm;
+ 	struct snd_pcm_str *pstr;
+ 	void *private_data;		/* copied from pcm->private_data */
++	int stream;			/* stream (direction) */
++	const struct snd_pcm_ops *ops;
++	struct snd_pcm_runtime *runtime;
++	unsigned timer_running: 1;	/* time is running */
++	unsigned int f_flags;
++	struct snd_pcm_group self_group;	/* fake group for non linked substream (with substream lock inside) */
++
+ 	int number;
+ 	char name[32];			/* substream name */
+-	int stream;			/* stream (direction) */
+ 	struct pm_qos_request latency_pm_qos_req; /* pm_qos request */
+ 	size_t buffer_bytes_max;	/* limit ring buffer size */
+ 	struct snd_dma_buffer dma_buffer;
+ 	size_t dma_max;
+-	/* -- hardware operations -- */
+-	const struct snd_pcm_ops *ops;
+-	/* -- runtime information -- */
+-	struct snd_pcm_runtime *runtime;
+         /* -- timer section -- */
+ 	struct snd_timer *timer;		/* timer */
+-	unsigned timer_running: 1;	/* time is running */
+ 	long wait_time;	/* time in ms for R/W to wait for avail */
+ 	/* -- next substream -- */
+ 	struct snd_pcm_substream *next;
+ 	/* -- linked substreams -- */
+ 	struct list_head link_list;	/* linked list member */
+-	struct snd_pcm_group self_group;	/* fake group for non linked substream (with substream lock inside) */
+ 	struct snd_pcm_group *group;		/* pointer to current group */
+ 	/* -- assigned files -- */
+ 	int ref_count;
+ 	atomic_t mmap_count;
+-	unsigned int f_flags;
+ 	void (*pcm_release)(struct snd_pcm_substream *);
+ 	struct pid *pid;
+ #if IS_ENABLED(CONFIG_SND_PCM_OSS)

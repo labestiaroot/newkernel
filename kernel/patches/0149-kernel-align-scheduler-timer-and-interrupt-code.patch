@@ -1,0 +1,141 @@
+Subject: kernel: start scheduler, timer, futex, interrupt and lock functions on a cache line
+
+A thread that sleeps and wakes others in every audio period runs about 200 kernel
+functions, most of them in the scheduler, timers, futexes, interrupts and locks.
+The compiler starts each at any multiple of 4 bytes. So a short function often
+reaches into a second cache line, which it shares with code that does not run.
+
+Start the C functions of those files on a line of the Cortex-A9, 32 bytes. That
+costs about 40 KB of padding in the code. Assembly code and the sound drivers are
+left as they are.
+
+---
+--- a/arch/arm/kernel/Makefile
++++ b/arch/arm/kernel/Makefile
+@@ -15,6 +15,10 @@
+ 
+ CFLAGS_REMOVE_return_address.o = -pg
+ 
++# Functions start on a cache line, see kernel/sched/Makefile.
++CFLAGS_smp.o += -falign-functions=32
++CFLAGS_smp_twd.o += -falign-functions=32
++
+ # Object file lists.
+ 
+ obj-y		:= elf.o entry-common.o irq.o opcodes.o \
+--- a/arch/arm/vfp/Makefile
++++ b/arch/arm/vfp/Makefile
+@@ -8,4 +8,7 @@
+ # ccflags-y := -DDEBUG
+ # asflags-y := -DDEBUG
+ 
++# Functions start on a cache line, see kernel/sched/Makefile.
++CFLAGS_vfpmodule.o += -falign-functions=32
++
+ obj-y		+= vfpmodule.o vfphw.o vfpsingle.o vfpdouble.o
+--- a/drivers/irqchip/Makefile
++++ b/drivers/irqchip/Makefile
+@@ -1,4 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
++# Functions start on a cache line, see kernel/sched/Makefile.
++CFLAGS_irq-gic.o += -falign-functions=32
++
+ obj-$(CONFIG_IRQCHIP)			+= irqchip.o
+ 
+ obj-$(CONFIG_AL_FIC)			+= irq-al-fic.o
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -16,6 +16,13 @@
+ obj-$(CONFIG_MULTIUSER) += groups.o
+ obj-$(CONFIG_VHOST_TASK) += vhost_task.o
+ 
++# Functions start on a cache line, see kernel/sched/Makefile.
++CFLAGS_context_tracking.o += -falign-functions=32
++CFLAGS_irq_work.o += -falign-functions=32
++CFLAGS_notifier.o += -falign-functions=32
++CFLAGS_smp.o += -falign-functions=32
++CFLAGS_softirq.o += -falign-functions=32
++
+ ifdef CONFIG_FUNCTION_TRACER
+ # Do not trace internal ftrace files
+ CFLAGS_REMOVE_irq_work.o = $(CC_FLAGS_FTRACE)
+--- a/kernel/futex/Makefile
++++ b/kernel/futex/Makefile
+@@ -1,3 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
++# Functions start on a cache line, see kernel/sched/Makefile.
++ccflags-y += -falign-functions=32
++
+ obj-y += core.o syscalls.o pi.o requeue.o waitwake.o
+--- a/kernel/irq/Makefile
++++ b/kernel/irq/Makefile
+@@ -1,5 +1,8 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
++# Functions start on a cache line, see kernel/sched/Makefile.
++ccflags-y += -falign-functions=32
++
+ obj-y := irqdesc.o handle.o manage.o spurious.o resend.o chip.o dummychip.o devres.o kexec.o
+ obj-$(CONFIG_IRQ_TIMINGS) += timings.o
+ ifeq ($(CONFIG_TEST_IRQ_TIMINGS),y)
+--- a/kernel/locking/Makefile
++++ b/kernel/locking/Makefile
+@@ -3,6 +3,9 @@
+ # and is generally not a function of system call inputs.
+ KCOV_INSTRUMENT		:= n
+ 
++# Functions start on a cache line, see kernel/sched/Makefile.
++ccflags-y += -falign-functions=32
++
+ obj-y += mutex.o semaphore.o rwsem.o percpu-rwsem.o
+ 
+ # Avoid recursion lockdep -> sanitizer -> ... -> lockdep.
+--- a/kernel/rcu/Makefile
++++ b/kernel/rcu/Makefile
+@@ -1,4 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
++# Functions start on a cache line, see kernel/sched/Makefile.
++ccflags-y += -falign-functions=32
++
+ # Any varying coverage in these files is non-deterministic
+ # and is generally not a function of system call inputs.
+ KCOV_INSTRUMENT := n
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -1,5 +1,9 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
++# Much of the scheduler, timer, futex, interrupt and lock code runs in every audio
++# period. Start each function on a cache line, so that a short one needs only one.
++ccflags-y += -falign-functions=32
++
+ # The compilers are complaining about unused variables inside an if(0) scope
+ # block. This is daft, shut them up.
+ ccflags-y += $(call cc-disable-warning, unused-but-set-variable)
+--- a/kernel/time/Makefile
++++ b/kernel/time/Makefile
+@@ -1,4 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
++# Functions start on a cache line, see kernel/sched/Makefile.
++ccflags-y += -falign-functions=32
++
+ obj-y += time.o timer.o hrtimer.o
+ obj-y += timekeeping.o ntp.o clocksource.o jiffies.o timer_list.o
+ obj-y += timeconv.o timecounter.o alarmtimer.o
+--- a/lib/Makefile
++++ b/lib/Makefile
+@@ -16,6 +16,13 @@
+ KCOV_INSTRUMENT_fault-inject.o := n
+ KCOV_INSTRUMENT_find_bit.o := n
+ 
++# Functions start on a cache line, see kernel/sched/Makefile.
++CFLAGS_find_bit.o += -falign-functions=32
++CFLAGS_llist.o += -falign-functions=32
++CFLAGS_plist.o += -falign-functions=32
++CFLAGS_rbtree.o += -falign-functions=32
++CFLAGS_timerqueue.o += -falign-functions=32
++
+ # string.o implements standard library functions like memset/memcpy etc.
+ # Use -ffreestanding to ensure that the compiler does not try to "optimize"
+ # them into calls to themselves.

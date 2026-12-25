@@ -67,6 +67,8 @@ Production SP-16 PCBs have no exposed UART header. Every stage paints an `800x48
 | **`5`** | **Green** | Userspace ready (Dropbear SSH listening when bundled) |
 | **`ERR`** | **Red** | Fatal preflight / mount / init failure (preserved in `ramoops`, `WDOG1` recovers) |
 
+An app start shows no bands, so the user does not see debug output. `launch-kernel.sh --bands` shows the loader's bands again.
+
 ---
 
 ## Safety & Clean-Room Invariants
