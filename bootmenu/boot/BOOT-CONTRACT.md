@@ -1,4 +1,4 @@
-# SP-16 shared boot contract (draft 0.4, 2026-12-22)
+# SP-16 shared boot contract (draft 0.5, 2026-12-25)
 
 What a boot menu does and what an app can rely on, so that any SP-16 app (EMBER16, SP16:LIVE, DriftOS) works with any
 menu that follows it. MUST, SHOULD and MAY are used as in RFC 2119. Changes since 0.1 are listed at the end; what is
@@ -55,6 +55,13 @@ still open is in section 9.
 | USB stick | the stick's root, `/media/usb1/sda1` | `usb` |
 | internal | `/mnt/emmc/sp16boot` | `emmc` |
 
+A menu that runs from the internal storage MAY also start the apps of a stick that is in. The stick is then **that app's** session
+folder: everything this contract says about `<session folder>` for the app (`BOOTMENU_STICK`, `data`, `<id>.conf`, `kernel/`,
+`k612.boots`, `bootmenu.next`, `sp16_source=usb`) means the stick, so the app cannot tell which menu started it. The menu keeps its own
+files (`bootmenu.conf`, `bootmenu.last`, `bootmenu.log`) in its own session folder, writes such a choice as `<id>@usb`, and:
+- after `<id>@usb` it reads `bootmenu.next` from the stick too;
+- when the stick is pulled, it ends the app (as in section 5: stock only with SIGKILL), undoes the bind and shows the menu.
+
 ### 2.3 Quitting to the menu, and `bootmenu.next`
 - **Every app SHOULD quit to the menu on SHIFT + BACK held for 2 seconds** (asking to save first if the project
   changed). The same combo in every app makes switching feel the same whatever runs.
@@ -84,10 +91,25 @@ still open is in section 9.
     app.ini               the manifest (section 4)
     <exe>                 the app's program
   data/<id>/              the app's data, unless app.ini says otherwise
+  Plugins/                plug-ins (CLAP, LV2) shared by every app that uses them (optional, 3.1)
 ```
 
 **App ids:** `<id>` is the folder name and MUST match `^[a-z0-9_-]{1,32}$`. A menu MUST skip a folder whose name
 doesn't match, and 6.12's startup MUST check `sp16_app=` against the same pattern before it touches any path.
+
+### 3.1 Shared plug-ins
+- `Plugins/` belongs to the player, not to an app. An app MUST NOT delete or replace what is in it without asking.
+- Plug-ins run from the stick and MAY be installed on the internal storage too (`/mnt/emmc/sp16boot/Plugins/`), by the menu.
+- An app that uses plug-ins SHOULD look in the `Plugins/` of its own session folder first, then in the other storage's.
+
+### 3.2 What the player makes
+- Projects, samples and renders that other programs should find go in `<session folder>/PIONEER DJ SAMPLER/`. On the stick that is
+  stock's own folder, which stock and the apps share. An app MAY add files there and MUST NOT replace or delete one unasked. This is
+  the one exception to 1.3 and 6.5.
+- On the internal storage it is `/mnt/emmc/sp16boot/PIONEER DJ SAMPLER/`. Stock's folder there, `/mnt/emmc/PIONEER DJ SAMPLER/`, is
+  never written.
+- An app that can save on either storage SHOULD let the player choose, and SHOULD NOT change to the other one without saying so.
+- A menu never touches these folders: installing, updating or removing an app leaves them as they are.
 
 ## 4. `app.ini`
 
@@ -303,6 +325,11 @@ Decided in 0.2:
 
 Still open:
 1. **Switching between 6.12 apps without a restart** (6.6, later).
+
+## Changes since 0.4
+- 2.2: a menu on the internal storage may start the stick's apps, with the stick as their session folder.
+- 3, 3.1: `Plugins/`, shared by the apps, on the stick and on the internal storage.
+- 3.2: where the player's projects, samples and renders go on either storage.
 
 ## Changes since 0.2
 - 5.1: the power-off handoff (`BOOTMENU_STANDBY_READY`, status 76), and POWER in the menu. (0.3 = the menu on 6.12.)
