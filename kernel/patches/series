@@ -149,3 +149,6 @@
 0159-spi-imx-access-the-fifos-without-barriers.patch
 0160-spi-go-back-to-four-chip-selects-per-device.patch
 0161-net-fec-copy-packets-into-uncached-send-buffers.patch
+
+# Thumb-2 kernel
+0097-arm-imx-enter-secondary-cpus-in-arm-state.patch

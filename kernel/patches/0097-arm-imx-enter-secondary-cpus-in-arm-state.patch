@@ -1,0 +1,36 @@
+From: hdslave <111106843+hdslave@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 18:20:00 -0600
+Subject: [PATCH] ARM: imx: enter secondary CPUs in ARM state
+
+imx_set_cpu_jump() writes the address of v7_secondary_startup to SRC_GPR
+and the boot ROM jumps to it. In a Thumb-2 kernel that address has bit 0
+set, which is only right if the ROM uses an interworking branch. That is
+not checked on the SP-16. Do not depend on it: keep the entry in ARM state
+and switch right after it, as secondary_startup_arm does.
+
+An ARM kernel builds to the same instructions as before.
+
+Signed-off-by: hdslave <111106843+hdslave@users.noreply.github.com>
+---
+ arch/arm/mach-imx/headsmp.S | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+--- a/arch/arm/mach-imx/headsmp.S
++++ b/arch/arm/mach-imx/headsmp.S
+@@ -21,7 +21,16 @@
+ 	mcr	p15, 0, r0, c15, c0, 1	@ write diagnostic register
+ 	.endm
+ 
++	/*
++	 * The boot ROM jumps here with the address from SRC_GPR. Keep the entry
++	 * in ARM state, so bit 0 of that address stays clear in a Thumb-2 kernel.
++	 */
++	.arm
+ ENTRY(v7_secondary_startup)
++ THUMB(	badr	r9, 1f		)	@ Kernel is entered in ARM.
++ THUMB(	bx	r9		)	@ If this is a Thumb-2 kernel,
++ THUMB(	.thumb			)	@ switch to Thumb now.
++ THUMB(1:			)
+ ARM_BE8(setend be)			@ go BE8 if entered LE
+ 	mrc	p15, 0, r0, c0, c0, 0
+ 	lsl	r0, r0, #16
