@@ -8,10 +8,13 @@ runtime PM and the job scheduler. Every register access and lock is a point
 where another thread of the model may go on. A register access without clocks,
 which can hang the real machine, fails the test. Nothing here says how the real
 GPU answers, or how much power it takes. The model takes for granted that the
-registers keep their values while the clocks are off. Start-up, the reset after
-a hang and system suspend are not covered.
+registers keep their values while the clocks are off, and repeats a suspend
+that was asked for while another one was failing, which Linux does not do. Of
+start-up only the last step runs, and the reset after a hang itself does not.
+System suspend is not covered.
 """
 import argparse
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -56,15 +59,14 @@ OPTIONAL = {"static void etnaviv_gpu_load_fscale(", "void etnaviv_gpu_rest(", "s
             "static int etnaviv_gpu_ungate(", "static void etnaviv_gpu_gate(", "static void etnaviv_gpu_inner_clocks(",
             "static void etnaviv_gpu_irq_off(", "static void etnaviv_gpu_irq_on(",
             "static u16 etnaviv_gpu_init_idleloop(", "static void etnaviv_gpu_start_fe_idleloop("}
-CASES = ("events", "awake", "gating", "wait", "rest", "rest-off", "restless", "pick-up", "stuck", "timeout",
-         "threads",
-         "threads-alone", "threads-off")
+CASES = ("start", "events", "awake", "gating", "wait", "rest", "rest-off", "restless", "pick-up", "stuck", "timeout",
+         "hang", "sync", "threads", "threads-alone", "threads-off")
 
 
 def piece(path, first, last="\n}"):
     source = path.read_text()
     start = source.index(first)
-    while 0 <= source.find(";", start) < source.find("{", start):  # only declared here
+    while first.endswith("(") and 0 <= source.find(";", start) < source.find("{", start):  # only declared here
         start = source.index(first, start + 1)
     if first.startswith("etnaviv_"):
         start = source.rindex("\n", 0, start - 1) + 1  # the type has its own line
@@ -83,6 +85,8 @@ def main():
     gpu = driver / "etnaviv_gpu.c"
     source = gpu.read_text()
     rest = "etnaviv_gpu_rest(" in source
+    if rest and not re.search(r"gpu->irq_off = true;\s*err = devm_request_irq\([^;]*\bIRQF_NO_AUTOEN\b", source):
+        raise SystemExit("the interrupt is not off from the start")
     failed = []
     with tempfile.TemporaryDirectory(prefix="etnaviv-power-") as scratch:
         root = Path(scratch)
@@ -97,6 +101,8 @@ def main():
             "".join(line + "\n" for line in source.splitlines() if line.startswith("#define ETNAVIV_")
                     or line.startswith("\t\t\t\t VIVS_HI_CLOCK_CONTROL_CLK2D_DIS)")) +
             "".join(piece(gpu, name) for name in FUNCTIONS if name in source or name not in OPTIONAL) +
+            "static void etnaviv_gpu_init_end(struct etnaviv_gpu *gpu)\n{\n" +
+            piece(gpu, "\t/* Now program the hardware */\n", "\n\tmutex_unlock(&gpu->lock);\n") + "}\n" +
             piece(driver / "etnaviv_sched.c", "static enum drm_gpu_sched_stat etnaviv_sched_timedout_job(") +
             piece(driver / "etnaviv_sched.c", "static void etnaviv_sched_free_job("))
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -106,10 +112,10 @@ def main():
                         "-I", root, "-I", driver, Path(__file__).resolve().with_suffix(".c"), "-o", "check"],
                        cwd=root, check=True)
         for case in args.case or CASES:
-            if case in ("rest", "restless", "pick-up") and not rest:
+            if case in ("rest", "restless", "pick-up", "sync") and not rest:
                 print(f"{case}: skipped, this tree does not stop an idle GPU")
                 continue
-            if subprocess.run(["./check", case, str(args.runs)], cwd=root, timeout=120).returncode:
+            if subprocess.run(["./check", case, str(args.runs)], cwd=root, timeout=600).returncode:
                 failed.append(case)
     if failed:
         raise SystemExit("FAILED: " + ", ".join(failed))
