@@ -118,6 +118,8 @@
 
 &ak4452_b {
 	sound-name-prefix = "Master";
+	/* The board crosses left and right after this DAC. */
+	pioneer,swap-outputs;
 };
 
 &ssi2 {
