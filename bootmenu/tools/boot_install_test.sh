@@ -14,8 +14,8 @@ mkdir -p "$W"; W=$(cd "$W" && pwd)
 B=$2
 if [ -z "$B" ]; then
   SAN=${SAN:--fsanitize=address,undefined}
-  cc -O1 -g $SAN -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function -DE16_HOST -I/opt/homebrew/include/freetype2 \
-     -o "$W/ember16boot_host" boot/ember16boot.c boot/e16install.c src/gfx.c src/png.c src/text.c -L/opt/homebrew/lib -lfreetype -lz
+  cc -O1 -g $SAN -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function -DE16_HOST -I/opt/homebrew/include/freetype2 -I/usr/include/freetype2 \
+     -o "$W/ember16boot_host" boot/ember16boot.c boot/e16install.c src/gfx.c src/png.c src/text.c -L/opt/homebrew/lib -lfreetype -lz -lm
   B=$W/ember16boot_host
 fi
 PASS=0; FAILS=0
