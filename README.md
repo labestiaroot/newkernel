@@ -106,6 +106,7 @@ An app start shows no bands, so the user does not see debug output. `launch-kern
 | [`stock-kbuild/`](stock-kbuild/README.md) | Stock `3.0.101` `Module.symvers` (`5,099` symbols), Kbuild prep, and `hello_probe.ko` |
 | [`loader/`](loader/README.md) & [`stub/`](stub/README.md) | `kexec_ram.ko` (`L1`/`L2` ABI, `WDOG1`, `ramoops`), C99 validator, and `<= 4 KiB` ARMv7 stub |
 | [`kernel/`](kernel/README.md) & [`initramfs/`](initramfs/README.md) | Pinned `6.12.120` LTS config, `imx6q-toraiz-sp16.dts`, `/init`, `fb_postcode`, `ramoops`, `rt_audio` |
+| [`userspace/`](userspace/README.md) | For apps on 6.12: drawing with the 2D core, colours of the whole screen |
 | [`toolchain/`](toolchain/README.md) & [`tools/`](tools/AGENTS.md) | Digest-pinned Dockerfiles, clean-room/changelog/link gates, and `stage-usb.ps1` |
 | [`tests/`](tests/README.md) | Forensic test suites (`Wave 0`–`Wave 6` + `qemu-smoke.sh`) |
 
