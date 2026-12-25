@@ -69,7 +69,7 @@ static const struct snd_rawmidi_ops *ops[2];
 static uint32_t seed = 1;
 static bool power;				/* the serial port is open */
 static void power_changed(void);
-static long nulls, lengths, old, gaps, lost, stalls, leftover;	/* faults */
+static long nulls, lengths, old, gaps, lost, stalls, leftover, during;	/* faults */
 static long received, sent, opens;
 
 static void other_side(void);
@@ -104,6 +104,7 @@ static bool test_and_set_bit(int bit, unsigned long *p)
 
 /* The work runs later. Cancelling it waits until it has ended. */
 static bool queued, working, waiting;
+static bool writing, wanted;		/* inside a write; the UART will ask for more */
 #define schedule_work(w) ((void)(w), queued = true)
 #define kthread_queue_work(k, w) ((void)(k), (void)(w), queued = true)
 #define cancel_work_sync(w) ((void)(w), queued = false, waiting |= working)
@@ -122,8 +123,9 @@ static int serdev_device_open(struct serdev_device *s)
 }
 static void serdev_device_close(struct serdev_device *s)
 {
+	during += writing && !waiting;	/* the port would go in the middle of a write */
 	other_side();	/* the UART still asks for more */
-	power = false;
+	power = wanted = false;
 	power_changed();
 }
 static unsigned int serdev_device_set_baudrate(struct serdev_device *s, unsigned int baud)
@@ -143,7 +145,10 @@ static __attribute__((unused)) void serdev_device_wait_until_sent(struct serdev_
 
 static int serdev_device_write_buf(struct serdev_device *s, const char *buf, size_t count)
 {
+	wanted |= power;
+	writing = power;
 	other_side();
+	writing = false;
 	if (count > 256) {
 		lengths++;
 		return 0;
@@ -299,7 +304,10 @@ static void port_acts(void)
 		}
 	} else if (power && !waiting) {
 		uart -= rnd() % (uart + 1);
-		snd_serial_generic_serdev_device_ops.write_wakeup(&device);
+		if (wanted) {	/* only after a write */
+			wanted = false;
+			snd_serial_generic_serdev_device_ops.write_wakeup(&device);
+		}
 	}
 	if (queued && !working && rnd() % 4) {	/* or a little later */
 		queued = false;
@@ -399,8 +407,9 @@ int main(void)
 		before = taken;
 	}
 	printf("Serial MIDI: %ld opens, %ld bytes received, %ld sent; faults: %ld NULL, %ld bad lengths, "
-	       "%ld old bytes, %ld wrong, %ld lost, %ld stalls, %ld left after the close\n",
-	       opens, received, sent, nulls, lengths, old, gaps, lost, stalls, leftover);
-	return flags != 7 || nulls || lengths || old || gaps || lost || stalls || leftover ||
+	       "%ld old bytes, %ld wrong, %ld lost, %ld stalls, "
+	       "%ld left after the close, %ld closed during a write\n",
+	       opens, received, sent, nulls, lengths, old, gaps, lost, stalls, leftover, during);
+	return flags != 7 || nulls || lengths || old || gaps || lost || stalls || leftover || during ||
 	       !opens || !received || !sent;
 }
