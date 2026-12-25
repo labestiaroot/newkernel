@@ -120,6 +120,10 @@ check "eMMC mounted after the stick: waited for it, eMMC first" 'logs "eMMC firs
 fresh 400; install_emmc 0; stock panel; plug; settle 10
 check "late hot plug, no session: the stick at once" '[ "$(started)" = "$F" ] && logs "long over"'
 
+# 7b. a stick that takes no log (write-protected, or damaged and read-only): its menu all the same
+fresh; mkdir "$F/bootmenu.log"; plug; settle 25
+check "no log can be written on the stick: its session all the same" '[ "$(started)" = "$F" ] && [ -f "$T/bootmenu.log" ]'
+
 # 8. a session already running: nothing at all
 fresh; install_emmc 0; emmc_session 0; sleep 1; plug; settle 5
 check "a session runs: the stick does nothing" '[ "$(started)" = emmc ] && logs "a session is running" && [ ! -d $T/bootmenu.stick ]'

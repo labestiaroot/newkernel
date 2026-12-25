@@ -15,8 +15,8 @@ options() { top $1 | cut -d' ' -f4; }
 CHANGED=""; GONE=""
 away() {   # unmounts what is seen at $1; noted, for back()
   l=$(top $1); $DO umount "$1" 2>/dev/null || return 1
-  GONE="$(echo "$l" | cut -d' ' -f1-4)
-$GONE"
+  GONE="$(echo "$l" | cut -d' ' -f1-4 | sed 's/codepage=cp/codepage=/')
+$GONE"      # the kernel shows codepage=cp437 and takes only 437
 }
 back() {   # undo, newest first, then give up. Writable first: what comes back after that goes over it
   for m in $CHANGED; do $DO mount -o remount,rw "$m" && say "$m writable again"; done

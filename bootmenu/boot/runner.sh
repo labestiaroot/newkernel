@@ -51,7 +51,8 @@ restore_stock() {   # after every redirect is undone; once per session end (lock
   mkdir $S/restore.lock 2>/dev/null || return 0
   $S/bin/ember16boot screen-off 2>/dev/null           # never leave our picture over the official software
   say "stock: starting the official software"
-  out=$LOG; [ -f $S/log_moved ] && out=/dev/null     # USB STOP: the stick may be read-only, our log is in RAM
+  # it says a lot: into the log on the drive only, never into RAM (USB STOP, a pulled or write-protected stick)
+  out=/dev/null; [ -f $S/log_moved ] || case "$LOG" in "$F"/*) out=$LOG;; esac
   ( cd /root/pdj && exec setsid $STOCK < /dev/null >> "$out" 2>&1 ) &
   $S/bin/ember16boot cursor-off 25 >> "$out" 2>&1 &   # no X pointer cross over it (its own start-up never shows one)
   sleep 1; rmdir $S/restore.lock 2>/dev/null; sync
@@ -71,10 +72,19 @@ undo_mounts() {
 bind_data() {   # $1 = data folder name in the app's session folder, or none. No other place instead: RAM would lose what the player saves
   [ "$1" = none ] && { DATA_DIR=$S; return 0; }
   DATA_DIR="$AF/$1"
-  if mkdir -p "$DATA_DIR" && mount --bind "$DATA_DIR" /root/data; then echo /root/data >> $S/mounts; return 0; fi
   w="THE STICK"; [ "$AF" = /mnt/emmc/sp16boot ] && w="THE INTERNAL STORAGE"
+  if ! drive_in; then MSG="$E16_NAME NOT STARTED: $w IS NOT THERE"; say "the drive of $AF is not mounted: not starting $E16_ID"; return 1; fi
+  if mkdir -p "$DATA_DIR" && mount --bind "$DATA_DIR" /root/data; then
+    echo /root/data >> $S/mounts && return 0
+    umount /root/data; MSG="$E16_NAME NOT STARTED: NO ROOM IN RAM"      # not noted, it would stay over the official software's data
+    say "cannot write $S/mounts: not starting $E16_ID"; return 1
+  fi
   MSG="$E16_NAME NOT STARTED: $w IS FULL OR WRITE-PROTECTED"
   say "cannot make or bind $DATA_DIR: not starting $E16_ID"; return 1
+}
+
+drive_in() {   # is the drive of the app's session folder mounted? Without it the folder would be made in the unit's own flash
+  case "$AF" in /mnt/emmc/*) [ -n "$(mount_dev /mnt/emmc)" ];; *) [ -z "$dev" ] || [ -n "$(mount_dev "$AF")" ];; esac   # $dev: watch_stick
 }
 
 # ---- the USB stick watcher (only when the session folder is its own mount) ----

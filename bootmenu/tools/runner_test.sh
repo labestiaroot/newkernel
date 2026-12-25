@@ -68,13 +68,13 @@ M
   printf '#!/bin/sh\necho off >> "%s/standby.args"\necho "NOT SWITCHED OFF: A TEST" > "%s/standby.msg"\nexit 1\n' "$W" "$S" > "$S/standby.sh"
   chmod 755 "$W/bin/mount" "$W/bin/umount" "$W/bin/awk" "$W/EP085_Main_R" "$S/bin/ember16boot"
   sed -e "s#/tmp/bootmenu#$S#g; s#/proc/mounts#$W/mounts#g; s#/proc/uptime#$W/uptime#g; s#/root/data#$RD#g; s#/root/pdj#$W/pdj#g; s#/dev/shm#$W/shm#g" \
-      -e "s#/mnt/emmc/sp16boot#$I#g; s#/media/usb1/sda1#$U#g" boot/runner.sh > "$S/runner.sh"
+      -e "s#/mnt/emmc/sp16boot#$I#g; s#/mnt/emmc#$W/emmc#g; s#/media/usb1/sda1#$U#g" boot/runner.sh > "$S/runner.sh"
   sed -e "s#/tmp/bootmenu#$S#g; s#/dev/shm#$W/shm#g; s#/mnt/emmc/sp16boot#$I#g; s#/media/usb1/sda1#$U#g" boot/ctl.sh > "$S/ctl.sh"
   SESSION=$I; [ "$1" = stick ] && SESSION=$U; echo "$SESSION" > "$S/usb.path"
 }
 go() {   # the script's lines; the session starts
   for l; do echo "$l"; done > "$W/script"
-  T_OUT=$W T_I=$I T_U=$U PATH=$W/bin:$PATH $SHELL_ "$S/runner.sh" "$W/log" "$SESSION" > "$W/log" 2>&1 &
+  T_OUT=$W T_I=$I T_U=$U PATH=$W/bin:$PATH $SHELL_ "$S/runner.sh" "${LOGTO:-$W/log}" "$SESSION" > "$W/log" 2>&1 &
   RUNNER=$!
 }
 stop() { touch "$W/end"; kill -9 "$(cat "$S/watcher.pid" 2>/dev/null)" 2>/dev/null; c=$(cat "$S/child.pid" 2>/dev/null); kill -9 $RUNNER 2>/dev/null; [ -n "$c" ] && kill -9 "$c" 2>/dev/null; kill -9 $(cat "$W/kid" "$W/kid2" 2>/dev/null) 2>/dev/null; wait 2>/dev/null; }
@@ -157,6 +157,20 @@ stop
 fresh internal; mkdir -p "$U/data/out"; chmod 555 "$U" "$U/data"; go out; wait_for running
 check "a data folder that is there on a write-protected stick: started" 'running && grep -q -- "--bind $U/data/out $RD" "$W/mount.args"'
 chmod 755 "$U" "$U/data"; stop
+fresh internal; grep -v " $W/emmc " "$W/mounts" > "$W/mounts.p"; mv "$W/mounts.p" "$W/mounts"; go in; wait_for at_menu
+check "the internal storage is not mounted: nothing is made in the folder that is there instead" '[ ! -s "$W/env" ] && [ ! -e "$I/data" ] && tail -1 "$W/menu.args" | grep -q "in NOT STARTED: THE INTERNAL STORAGE IS NOT THERE"'
+stop
+fresh internal; mkdir "$S/mounts"; go in; wait_for at_menu
+check "the bind cannot be noted: undone at once, not started" '[ ! -s "$W/env" ] && grep -q "^umount $RD$" "$W/mount.args" && tail -1 "$W/menu.args" | grep -q "in NOT STARTED: NO ROOM IN RAM"'
+stop
+# the official software says a lot: into the log on the drive, never into one in RAM
+noisy() { mkdir -p "$W/pdj"; printf '#!/bin/sh\necho NOISE; : > "%s/stock"\n' "$W" > "$W/pdj/EP085_Main_R"; chmod 755 "$W/pdj/EP085_Main_R"; }
+fresh internal; noisy; LOGTO=$I/bootmenu.log; go none; wait_for '[ -f "$W/stock" ]'
+check "the official software's output: in the log on the drive" 'grep -q NOISE "$I/bootmenu.log"'
+stop; LOGTO=""
+fresh stick; noisy; go; wait_for at_menu; pull; wait_for '[ -f "$W/stock" ]'
+check "... the stick pulled: not in the log in RAM" '[ -f "$W/stock" ] && [ -f "$S/end.log" ] && ! grep -q NOISE "$S/end.log" "$W/log"'
+stop
 # 9. the stick: one failed look is no pulled stick; what a .sh started ends with it
 fresh internal; go out; wait_for running; : > "$W/blink"; wait_for '[ ! -f "$W/blink" ]'; sleep 2.5
 check "one look at the mounts fails: the program goes on" '! at_menu && [ ! -f "$S/app_stick_gone" ] && [ -f "$S/child.pid" ]'

@@ -41,6 +41,8 @@ check "both drives read-only before the panel is asked" 'closed && [ "$(grep -c 
 check "the panel does not answer: it says so, both writable again" 'said "THE FRONT PANEL DID NOT ANSWER" && back'
 fresh "$E" "$U1"; echo "mount -o remount,ro /media/usb1/sda1" > "$W/no"; run
 check "read-only refused: unmounted, and mounted again after" 'closed && ! grep -q usb1 "$W/at_off" && back'
+fresh "/dev/mmcblk0p1 /mnt/emmc vfat rw,relatime,codepage=cp437,iocharset=utf8 0 0"; echo "mount -o remount,ro /mnt/emmc" > "$W/no"; run
+check "... with the code page as mount takes it" 'closed && grep -q "^mount -t vfat -o rw,relatime,codepage=437,iocharset=utf8 /dev/mmcblk0p1 /mnt/emmc$" "$W/do.log"'
 fresh "$E" "$U1"; printf '%s\n' "mount -o remount,ro /media/usb1/sda1" "umount /media/usb1/sda1" > "$W/no"; run
 check "the stick cannot be closed: stays on, the internal drive writable again" '! asked && said "THE USB STICK IS STILL IN USE" && back'
 fresh "$E" "$U1"; mkdir -p "$W/proc/77/fd" "$W/proc/78/fd"; ln -s /media/usb1/sda1/song.wav "$W/proc/77/fd/3"; ln -s /tmp/other "$W/proc/78/fd/3"; run
