@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Keep the boot picture until the init draws (opt-in, `kernel/patches/0090`-`0092`, `initramfs/`):** with `imx_ipu_v3.boot_display_hold_ms=N` on the command line, the display the previous kernel left running stays on until the init's first frame (or N ms). `sp16-splash --release` and `sp16-app-init.sh` end the hold. Default 0: nothing changes. On an SP-16 (2026-12-20, min config, on the main of that day) there was no black gap and the init's splash was on at 0.68 s instead of 1.85 s; a short colour flash and a backlight jump remained.
 
 ### Changed
+- A MIDI port no longer sends wrong bytes when a program writes while the port is still sending (patch `0166`). `tests/rawmidi-write.py` runs the kernel's code against a driver that takes data at the worst moment.
 - The DIN MIDI port drops bytes that come in while no program listens (patch `0168`). Before, they arrived with the first byte after the next open. The driver also no longer uses a NULL pointer when a byte comes in while a program opens or closes the port.
 - The DIN MIDI port sends all bytes before it closes (patch `0167`). Before, it discarded what the UART had not sent yet, so a last "all notes off" could be lost. `tests/qemu-midi-close.py` checks it in QEMU.
 - The SPI driver no longer drains the buffers of the L2 cache for every word it sends. A panel exchange did that 39 times and now does it 7 times (patch `0159`).
