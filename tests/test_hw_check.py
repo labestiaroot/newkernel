@@ -258,6 +258,7 @@ static int fake_nanosleep(const struct timespec *wait, struct timespec *left)
 static int fake_open(const char *path, int flags, ...)
 {
     (void)flags;
+    printf("OPEN %s\n", path);
     if (strncmp(path, "/dev/snd/pcm", 12) == 0) {
         pcm_opens++;
         return strstr(path, "D0p") ? PHONES : strstr(path, "D1p") ? PHONES + 1 : PHONES + 2;
@@ -379,15 +380,19 @@ int main(int argc, char **argv)
     int rc;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (argc != 6)
+    if (argc < 6)
         return 9;
     gpio_how = argv[5];
     bad_run = atoi(argv[3]);
     bad_how = argv[4];
     {
-        char *run[] = { argv[0], argv[1], argv[2], "none", NULL };
+        /* Arguments after the fifth are the names of the tests. */
+        char *run[16] = { argv[0], argv[1], argv[2], "none" };
+        int count = 4, i;
 
-        rc = hw_check_main(4, run);
+        for (i = 6; i < argc && count < 15; i++)
+            run[count++] = argv[i];
+        rc = hw_check_main(count, run);
     }
     printf("END unmuted=%d out2=%d\n", panel.unmute, line_value);
     return rc;
@@ -422,7 +427,8 @@ class TestHwCheckAudio(unittest.TestCase):
         if built.returncode:
             raise AssertionError(built.stdout + built.stderr)
 
-    def flow(self, bad_run: int = 0, how: str = "none", unit: str = "djs1000", gpio: str = "ok"):
+    def flow(self, bad_run: int = 0, how: str = "none", unit: str = "djs1000", gpio: str = "ok",
+             tests: tuple[str, ...] = ()):
         """Run the check. Returns its audio runs, report lines and screen lines.
 
         OUTPUT 2's mute line has to follow the panel mute at every run and at the end.
@@ -431,7 +437,8 @@ class TestHwCheckAudio(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         folder = Path(temp.name) / "report-7"
         folder.mkdir()
-        proc = POSIX.run(["timeout", "60", self.binary, unit, posix(folder / "report.txt"), str(bad_run), how, gpio])
+        proc = POSIX.run(["timeout", "60", self.binary, unit, posix(folder / "report.txt"), str(bad_run), how, gpio,
+                          *tests])
         self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr)
         lines = proc.stdout.splitlines()
         self.requests = [line for line in lines if line.startswith("REQUEST ")]
@@ -519,13 +526,60 @@ class TestHwCheckAudio(unittest.TestCase):
                                       "Do not cut the power before that.", "Results: report-7"])
         self.assertIn("== LAST CHECKS", report)
 
+    def headings(self, report: list[str]) -> list[str]:
+        return [line.strip("= ") for line in report if line.startswith("== ")]
+
+    def test_no_name_and_all_run_the_same_full_check(self) -> None:
+        _, report, shown = self.flow()
+        for tests in (("--all",), ("audio", "--all")):
+            with self.subTest(tests=tests):
+                runs, again, screen = self.flow(tests=tests)
+                self.assertEqual(runs, [MUTED, *TONES, INPUT, STABILITY])
+                self.assertEqual(self.headings(again), self.headings(report))
+                self.assertEqual(screen, shown)
+
+    def test_audio_alone_is_everything_but_the_stability_minute(self) -> None:
+        runs, report, shown = self.flow(tests=("audio",))
+        self.assertEqual(runs, [MUTED, *TONES, INPUT])
+        self.assertEqual(self.headings(report), ["AUDIO", "AUDIO TONES", *(
+            f"{out} {side}" for out in ("PHONES", "MASTER") for side in ("left", "right")),
+            "INPUT", "LAST CHECKS"])
+        self.assertNotIn("Connect a computer to USB-B now.", shown)
+
+    def test_stability_alone_never_unmutes(self) -> None:
+        runs, report, _ = self.flow(tests=("stability",))
+        self.assertEqual(runs, [STABILITY])
+        self.assertEqual(self.headings(report), ["AUDIO", "AUDIO STABILITY", "LAST CHECKS"])
+        self.assertEqual(self.questions(report), [])
+
+    def test_audio_alone_still_gives_no_tone_after_an_unclean_muted_run(self) -> None:
+        for how in ("xrun", "2-percent-slow", "error"):
+            with self.subTest(how=how):
+                runs, report, _ = self.flow(1, how, tests=("audio",))
+                self.assertEqual(runs, [MUTED])
+                self.assertEqual(self.questions(report), [])
+
+    def test_an_unknown_name_opens_nothing(self) -> None:
+        for tests in (("audoi",), ("audio", "audoi"), ("--all", "audoi")):
+            with self.subTest(tests=tests):
+                temp = tempfile.TemporaryDirectory(dir=self.root)
+                self.addCleanup(temp.cleanup)
+                report = Path(temp.name) / "report.txt"
+                proc = POSIX.run(["timeout", "60", self.binary, "djs1000", posix(report), "0", "none", "ok",
+                                  *tests])
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("No test named audoi", proc.stderr)
+                self.assertFalse(report.exists())
+                self.assertEqual([line for line in proc.stdout.splitlines() if not line.startswith("END ")], [])
+
 
 FAKE_HW_CHECK = """
     printf '%s\\n' "$@" > "$HW_SEEN"
     ls "${2%/*}" > "$HW_SEEN.files"
-    cp "${2%/*}/usb.txt" "$HW_SEEN.usb"
+    [ ! -f "${2%/*}/usb.txt" ] || cp "${2%/*}/usb.txt" "$HW_SEEN.usb"
     echo "hw-check" >> "$FAKE_LOG"
     echo "fake result" >> "$2"
+    [ -z "$HW_ERR" ] || echo "$HW_ERR" >&2
     exit "$HW_CODE"
     """
 
@@ -671,13 +725,13 @@ class Unit:
         self.put(f"sys/class/udc/{UDC}/state", state + "\n")
         (self.sys / "kernel" / "config" / "usb_gadget").mkdir(parents=True, exist_ok=True)
 
-    def run(self, **env: str):
+    def run(self, *args: str, **env: str):
         values = {
             "PATH": f"{posix(self.bin)}:/usr/sbin:/usr/bin:/sbin:/bin",
             "BOOTMENU_APP_DIR": posix(self.app), "BOOTMENU_UNIT": "djs1000", "HOME": posix(self.home),
             "HW_CHECK_SYS": posix(self.sys), "HW_CHECK_PROC": posix(self.proc),
             "FAKE_LOG": posix(self.log), "FAKE_DMESG": posix(self.root / "dmesg"), "FAKE_ROUTE": "",
-            "FAKE_PING": "", "FAKE_MOUNT": "", "HW_SEEN": posix(self.seen), "HW_CODE": "0", **env,
+            "FAKE_PING": "", "FAKE_MOUNT": "", "HW_SEEN": posix(self.seen), "HW_CODE": "0", "HW_ERR": "", **env,
         }
         # By path: a test's own PATH may hold a BusyBox "sh".
         argv = ["/bin/sh"]
@@ -686,7 +740,7 @@ class Unit:
             prelude = "".join(f'{fake.name}() {{ "{posix(fake)}" "$@"; }}\n'
                               for fake in sorted(self.bin.iterdir()))
             argv = ["busybox", "sh", "-c", prelude + '. "$0"']
-        return POSIX.run([*argv, posix(self.app / "run.sh")], env_vars=values)
+        return POSIX.run([*argv, posix(self.app / "run.sh"), *args], env_vars=values)
 
     def calls(self) -> list[str]:
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -912,6 +966,35 @@ class TestHwCheckRun(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (unit.home / "report-1").iterdir()), REPORT)
         self.assertIn("no USB device controller", unit.report("usb.txt"))
         self.assertEqual(unit.seen.read_text().splitlines()[2], "none")
+
+    def test_its_own_three_parts_run_when_chosen(self) -> None:
+        every = {"stick", "network", "usb-b"}
+        for args, parts in (((), every), (("--all",), every), (("audio", "midi"), set()),
+                            (("stick",), {"stick"}), (("network",), {"network"}), (("usb-b",), {"usb-b"}),
+                            (("audio", "usb-b", "stick"), {"stick", "usb-b"})):
+            with self.subTest(args=args):
+                unit = self.fresh()
+                unit.controller("configured")
+                unit.put("sys/class/net/eth0/statistics/rx_packets", "41\n")
+                proc = unit.run(*args, FAKE_ROUTE="198.51.100.1")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                calls = {c.split()[0] for c in unit.calls()}
+                self.assertEqual(("dd" in calls, "ping" in calls), ("stick" in parts, "network" in parts))
+                folder = unit.home / "report-1"
+                self.assertEqual((folder / "network.txt").exists(), "network" in parts)
+                usb = unit.report("usb.txt") if (folder / "usb.txt").exists() else ""
+                self.assertEqual(("==== stick write" in usb, "==== usb-b" in usb),
+                                 ("stick" in parts, "usb-b" in parts))
+                self.assertIn("hw-check", calls)
+
+    def test_the_names_reach_hw_check_and_its_error_is_in_the_report(self) -> None:
+        unit = self.fresh()
+        proc = unit.run("audio", "audoi", HW_CODE="2", HW_ERR="No test named audoi")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(unit.seen.read_text().splitlines()[3:], ["audio", "audoi"])
+        self.assertEqual(unit.report("report.txt").splitlines(),
+                         ["fake result", "No test named audoi", "hw-check ended with 2"])
+        self.assertFalse((unit.home / "report-1" / "error.tmp").exists())
 
 
 class TestHwCheckRunBusyBox(TestHwCheckRun):
