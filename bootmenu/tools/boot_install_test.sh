@@ -5,7 +5,8 @@
 # Without a binary it builds the Mac menu (with the sanitizers). Covers: install, update, same version, rollback,
 # remove (with cancel), out of space, a corrupt copy (bad .sha256 and a byte flipped after the copy), power loss mid-copy
 # / mid-swap / mid-rollback (start-up recovery), a folder without app.ini left alone, the shared kernel copy, the
-# countdown never firing on an action screen, touch and pads, and nothing outside apps/<id>, kernel/, .install/ changed.
+# countdown never firing on an action screen, touch and pads, the stick's programs in an internal session, and nothing outside
+# apps/<id>, kernel/, .install/ changed.
 set -e
 cd "$(dirname "$0")/.."
 W=${1:?usage: tools/boot_install_test.sh <scratch> [binary]}
@@ -90,14 +91,14 @@ cp -R "$I/apps/ember" "$W/ember-1.1.2"
 # 6. ROLLBACK from the internal session (actions RUN / ROLLBACK / REMOVE / BACK)
 emmc --keys "push" || true
 check "internal app: RUN / ROLLBACK / REMOVE / BACK" 'grep -q "ember@stick: actions RUN / ROLLBACK / REMOVE / BACK" $W/m.err'
-check "internal session lists the stick apps (install only)" '"$B" list --folder $I --internal $I --usb $U 2>/dev/null | grep -q "^k612@usb	"'
+check "internal session lists the stick apps" '"$B" list --folder $I --internal $I --usb $U 2>/dev/null | grep -q "^k612@usb	"'
 emmc --keys "push,down,push" || true
 check "rollback: 1.1.1 back in place, 1.1.2 is the backup" 'same $W/ember-1.1.1 $I/apps/ember && same $W/ember-1.1.2 $I/.install/ember.prev && grep -q "result: ROLLED BACK" $W/m.err'
 emmc --keys "push,down,push" || true
 check "rollback again: back to 1.1.2" 'same $W/ember-1.1.2 $I/apps/ember && same $W/ember-1.1.1 $I/.install/ember.prev'
 # 7. the internal session sees the stick: same version -> info, nothing to do
 emmc --keys "down,push" || true
-check "internal session: the stick's copy, same version: info, no RUN" 'grep -q "ember@usb: actions BACK | THE SAME VERSION IS INSTALLED: 1.1.2" $W/m.err'
+check "internal session: the stick's copy, same version: RUN FROM USB and the info" 'grep -q "ember@usb: actions RUN FROM USB / BACK | THE SAME VERSION IS INSTALLED: 1.1.2" $W/m.err'
 emmc --keys "play" || true
 check "PLAY starts the internal app at once" '[ "$(chosen)" = ember ]'
 stick --keys "down,down,play" || true   # rows: EMBER16 (stick), EMBER16 (internal), K612 APP
@@ -210,7 +211,61 @@ check "countdown interrupted, then an action screen: no auto-start, no choice" '
 rm -f "$U/bootmenu.last" "$U/bootmenu.conf"
 check "without --internal: PUSH starts at once (as before)" '"$B" menu --folder "$U" --choice "$W/m.sh" --always-menu --keys "push" 2>/dev/null; [ "$(chosen)" = ember ]'
 
-# 18. nothing outside apps/<id>, kernel/, .install/ changed
+# 18. an internal session starts the programs on the stick: the stick is their session folder
+var() { sed -n "s/^$1='\(.*\)'$/\1/p" "$W/m.sh" 2>/dev/null; }
+S2=$W/s2; rm -rf "$S2"; mkdir -p "$S2/usb/apps" "$S2/emmc/sp16boot/apps"
+U0=$U; I0=$I; U=$S2/usb; I=$S2/emmc/sp16boot
+elf "$U/apps/both/both"; printf 'name=BOTH\nversion=2\n' > "$U/apps/both/app.ini"
+elf "$I/apps/both/both"; printf 'name=BOTH\nversion=1\n' > "$I/apps/both/app.ini"
+elf "$U/apps/only/only"; printf 'name=ONLY\nversion=1\n' > "$U/apps/only/app.ini"
+mkdir -p "$U/apps/k612"; echo '#!/bin/sh' > "$U/apps/k612/run.sh"; printf 'name=K612 APP\nkernel=6.12\nexe=run.sh\n' > "$U/apps/k612/app.ini"
+mkdir -p "$U/only-data"                                     # an older menu's data folder, on the stick only
+res() { rm -f "$W/m.sh"; "$B" resolve --no-last --folder "$1" --internal "$I" --usb "$U" --choice "$W/m.sh" "$2" 2>/dev/null; }
+cold() { rm -f "$W/m.sh"; "$B" menu --folder "$I" --internal "$I" --usb "$U" --choice "$W/m.sh" "$@" 2> "$W/m.err"; }   # power-on
+# rows: BOTH (internal), BOTH (stick), K612 APP (stick), ONLY (stick)
+emmc --keys "down,down,down,push" || true
+check "a stick-only app offers RUN FROM USB, then INSTALL" 'grep -q "only@usb: actions RUN FROM USB / INSTALL TO INTERNAL / BACK" $W/m.err'
+emmc --keys "down,down,down,push,push" || true
+check "RUN FROM USB: chosen, the stick is its session folder" '[ "$(chosen)" = only ] && [ "$(var E16_SOURCE)" = usb ] && [ "$(var E16_FOLDER)" = "$U" ] && [ "$(var E16_DIR)" = "$U/apps/only" ]'
+check "its data folder is looked up on the stick" '[ "$(var E16_DATA)" = only-data ]'
+check "the last choice is kept on the internal storage, with its source" '[ "$(cat $I/bootmenu.last)" = only@usb ] && [ ! -e $U/bootmenu.last ]'
+emmc --keys "down,play" || true
+check "PLAY starts a stick app at once" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ]'
+res "$I" both; check "both have it: the internal copy, in its own folder" '[ "$(var E16_SOURCE)" = stick ] && [ "$(var E16_FOLDER)" = "$I" ]'
+res "$I" both@usb; check "both have it: @usb names the stick's" '[ "$(var E16_DIR)" = "$U/apps/both" ]'
+res "$I" only; check "only the stick has it: found without a source" '[ "$(var E16_SOURCE)" = usb ]'
+check "a stick session never starts an internal app" '! res "$U" both@internal && res "$U" both && [ "$(var E16_FOLDER)" = "$U" ]'
+# the next power-on
+echo only@usb > "$I/bootmenu.last"; cold || true
+check "power-on: the stick app that ran last starts again" '[ "$(chosen)" = only ] && [ "$(var E16_SOURCE)" = usb ]'
+printf 'default=both@usb\n' > "$I/bootmenu.conf"; cold || true
+check "default=<id>@usb starts the stick's copy" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ]'; rm -f "$I/bootmenu.conf"
+echo only@usb > "$I/bootmenu.last"; mv "$U" "$U.away"; cold --keys "up" || true
+check "power-on without the stick: the menu, with the reason" 'grep -q "only@usb is on the USB stick: waiting" $W/m.err && grep -q "no USB stick in" $W/m.err && [ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = stick ]'
+echo only@usb > "$I/bootmenu.last"; ( sleep 1; mv "$U.away" "$U" ) & E16_TEST_USB_WAIT_MS=8000 cold || true; wait
+check "power-on, the stick is mounted a second later: it starts" 'grep -q "the USB stick is in after" $W/m.err && [ "$(chosen)" = only ]'
+echo both@stick > "$I/bootmenu.last"; mv "$U" "$U.away"; cold || true; mv "$U.away" "$U"
+check "power-on, the last app is inside: no wait for a stick" '! grep -q "waiting for the stick" $W/m.err && [ "$(chosen)" = both ]'
+# the stick pulled and put in again while the list is on the screen
+emmc --keys "down,down,down,usb:out,play" || true; [ -d "$U.out" ] && mv "$U.out" "$U"
+check "the stick pulled at the list: its programs go, the cursor stays on a program that is there" 'grep -q "the USB stick is out: the list again" $W/m.err && [ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = stick ]'
+emmc --keys "usb:out,usb:in,down,down,down,play" || true; [ -d "$U.out" ] && mv "$U.out" "$U"
+check "put in again: listed again" 'grep -q "the USB stick is in: the list again" $W/m.err && [ "$(chosen)" = only ]'
+# Linux 6.12 had the stick as its session folder: the counter and its requests are on the stick
+echo 2 > "$U/k612.boots"; echo 1 > "$I/k612.boots"
+emmc --keys "down,down,play" || true
+check "a 6.12 app from the stick: its own counter reset, the internal one untouched" '[ "$(chosen)" = k612 ] && [ "$(cat $U/k612.boots)" = 0 ] && [ "$(cat $I/k612.boots)" = 1 ]'
+echo k612@usb > "$I/bootmenu.last"; echo 2 > "$U/k612.boots"; cold || true
+check "its automatic start is counted on the stick" '[ "$(cat $U/k612.boots)" = 3 ] && [ "$(cat $I/k612.boots)" = 1 ]'
+echo k612@usb > "$I/bootmenu.last"; echo menu > "$U/bootmenu.next"; : > "$U/bootmenu.stay"; cold --keys "down,play" || true
+check "a quit on 6.12 to the menu (bootmenu.next + .stay on the stick): the menu waits" 'grep -q "after a deliberate quit" $W/m.err && [ ! -e $U/bootmenu.next ] && [ ! -e $U/bootmenu.stay ]'
+echo k612@usb > "$I/bootmenu.last"; echo both > "$U/bootmenu.next"; cold || true
+check "an app asked for on 6.12: the stick's copy" '[ "$(chosen)" = both ] && [ "$(var E16_SOURCE)" = usb ] && [ ! -e $U/bootmenu.next ]'
+echo both@stick > "$I/bootmenu.last"; echo only > "$U/bootmenu.next"; cold || true
+check "a request on some stick is not followed when the last app was inside" '[ "$(chosen)" = both ] && [ -f $U/bootmenu.next ]'
+U=$U0; I=$I0
+
+# 19. nothing outside apps/<id>, kernel/, .install/ changed
 check "user data, other apps, PIONEER DJ SAMPLER untouched" '[ "$(outside)" = "$BEFORE" ]'
 
 echo "boot_install_test: $PASS passed, $FAILS failed"

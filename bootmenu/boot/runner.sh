@@ -10,6 +10,7 @@
 # kernel=6.12 apps (app.ini) are not run here: launch612.sh restarts the unit into Linux 6.12 by kexec (BOOT_SPEC 14).
 LOG=$1; F=$2
 S=/tmp/bootmenu
+PLACES="--internal /mnt/emmc/sp16boot --usb /media/usb1/sda1"
 STOCK=/root/pdj/EP085_Main_R
 echo $$ > $S/runner.pid
 say() { echo "[runner $(date '+%H:%M:%S')] $*"; }
@@ -22,7 +23,7 @@ state() { echo "$*" > $S/state; }
 # output to RAM and answer with log_moved / log_moved.watch. The official software started later in such a session
 # writes nowhere (it is chatty, and the RAM log must stay small).
 RAMLOG=$S/run/session.log
-rm -f $S/release_log $S/log_moved $S/log_moved.watch $S/watcher.pid
+rm -f $S/release_log $S/log_moved $S/log_moved.watch $S/watcher.pid $S/app_stick_gone
 echo release-log > $S/runner.caps
 log_to_ram() {   # $1 = the acknowledgement file ($S/run is the RAM disk run_app mounted before the app started)
   exec >> $RAMLOG 2>&1
@@ -62,14 +63,14 @@ undo_mounts() {
   mv -f $S/mounts $S/mounts.undo 2>/dev/null || return 0   # whoever renames first undoes (never twice)
   while read -r m; do
     [ -n "$m" ] || continue
-    if [ -f $S/stick_gone ]; then umount -l "$m" 2>/dev/null; else umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null; fi
+    if [ -f $S/stick_gone ] || [ -f $S/app_stick_gone ]; then umount -l "$m" 2>/dev/null; else umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null; fi
     say "undid $m"
   done < $S/mounts.undo
   rm -f $S/mounts.undo
 }
-bind_data() {   # $1 = data folder name, or none
+bind_data() {   # $1 = data folder name in the app's session folder, or none
   [ "$1" = none ] && { DATA_DIR=$S; return 0; }
-  DATA_DIR="$F/$1"
+  DATA_DIR="$AF/$1"
   mkdir -p "$DATA_DIR" 2>/dev/null || { DATA_DIR=$S/data/$E16_ID; mkdir -p "$DATA_DIR"; say "WARNING: data in RAM only ($DATA_DIR)"; }
   if mount --bind "$DATA_DIR" /root/data; then echo /root/data >> $S/mounts
   elif mount -t tmpfs -o size=16m tmpfs /root/data; then echo /root/data >> $S/mounts; say "WARNING: /root/data is a 16 MB RAM disk"
@@ -77,19 +78,24 @@ bind_data() {   # $1 = data folder name, or none
 }
 
 # ---- the USB stick watcher (only when the session folder is its own mount) ----
+mount_dev() { awk -v f="$1" '$2 == f { print $1 }' /proc/mounts | head -1; }   # the device mounted at $1
+stick_out() {   # is the stick $1 (device), mounted at $2, gone?
+  [ ! -e "$1" ] || ! awk -v f="$2" '$2 == f { found = 1 } END { exit !found }' /proc/mounts
+}
+end_child() {   # $1 = a program whose stick is gone: 3 s to end by itself; stock: SIGKILL only
+  if [ "$(cat /proc/$1/comm 2>/dev/null)" = EP085_Main_R ]; then kill -9 $1 2>/dev/null
+  else kill $1 2>/dev/null; i=0; while kill -0 $1 2>/dev/null && [ $i -lt 3 ]; do sleep 1; i=$((i+1)); done; kill -9 $1 2>/dev/null; fi
+}
 watch_stick() {
-  dev=$(awk -v f="$F" '$2 == f { print $1 }' /proc/mounts | head -1)
+  dev=$(mount_dev "$F")
   [ -n "$dev" ] || { say "session folder is not a mount point: no stick watcher"; return; }
   ( while [ ! -f $S/done ]; do
       [ -f $S/release_log ] && [ ! -f $S/log_moved.watch ] && log_to_ram $S/log_moved.watch
-      if [ ! -e "$dev" ] || ! awk -v f="$F" '$2 == f { found = 1 } END { exit !found }' /proc/mounts; then
+      if stick_out "$dev" "$F"; then
         touch $S/stick_gone
         { echo "[watch] the stick is gone"
           c=$(cat $S/child.pid 2>/dev/null)
-          if [ -n "$c" ]; then
-            if [ "$(cat /proc/$c/comm 2>/dev/null)" = EP085_Main_R ]; then kill -9 $c 2>/dev/null
-            else kill $c 2>/dev/null; i=0; while kill -0 $c 2>/dev/null && [ $i -lt 3 ]; do sleep 1; i=$((i+1)); done; kill -9 $c 2>/dev/null; fi
-          fi
+          [ -n "$c" ] && end_child $c
           LOG=$S/end.log; undo_mounts; restore_stock; } >> $S/end.log 2>&1
         exit 0
       fi
@@ -101,7 +107,7 @@ watch_stick() {
 # ---- the app ----
 ram_copy() {   # run_from=ram: /tmp/bootmenu/run/<id>.bin, reused while size+mtime match
   grep -q " $S/run tmpfs" /proc/mounts || mount -t tmpfs -o size=128m,mode=0755 tmpfs $S/run 2>/dev/null
-  stamp="$E16_SIZE $E16_MTIME"
+  stamp="$E16_SIZE $E16_MTIME $E16_EXE"   # the path too: the stick and the internal storage can both have this app
   if [ "$(cat $S/run/$E16_ID.bin.stamp 2>/dev/null)" = "$stamp" ] && [ -x $S/run/$E16_ID.bin ]; then EXE=$S/run/$E16_ID.bin; return; fi
   rm -f $S/run/*.bin $S/run/*.stamp
   if cp "$E16_EXE" $S/run/$E16_ID.bin.tmp 2>/dev/null && mv -f $S/run/$E16_ID.bin.tmp $S/run/$E16_ID.bin; then
@@ -109,6 +115,13 @@ ram_copy() {   # run_from=ram: /tmp/bootmenu/run/<id>.bin, reused while size+mti
   else rm -f $S/run/$E16_ID.bin.tmp; EXE=$E16_EXE; say "no room in RAM: running $E16_ID from the folder"; fi
 }
 run_app() {
+  # a program on the stick in an internal session: the stick is its session folder ($AF). Nothing else watches that stick, so the loop
+  # below does: pulled, only this program ends, and the menu comes back
+  USB_DEV=""; rm -f $S/app_stick_gone
+  if [ "$AF" != "$F" ]; then
+    USB_DEV=$(mount_dev "$AF")
+    [ -n "$USB_DEV" ] || { MSG="$E16_NAME IS ON THE USB STICK, AND THE STICK IS NOT IN"; say "$E16_ID@$E16_SOURCE: nothing is mounted at $AF"; return 1; }
+  fi
   stop_stock
   bind_data "$E16_DATA" || return 1
   EXE=$E16_EXE
@@ -123,22 +136,22 @@ run_app() {
   state "app $E16_ID"
   (
     cd "$E16_DIR" 2>/dev/null || cd /tmp
-    export BOOTMENU_STICK="$F" BOOTMENU_APP_ID="$E16_ID" BOOTMENU_APP_DIR="$E16_DIR" BOOTMENU_UNIT=sp16 HOME="$DATA_DIR"
+    export BOOTMENU_STICK="$AF" BOOTMENU_APP_ID="$E16_ID" BOOTMENU_APP_DIR="$E16_DIR" BOOTMENU_UNIT=sp16 HOME="$DATA_DIR"
     [ -n "$DISPLAY" ] || export DISPLAY=:0
     # the power-off handoff: an app that cannot cut the power itself saves, creates this file and exits with 76
     unset BOOTMENU_STANDBY_KEEP_TIMER; export BOOTMENU_STANDBY_READY="$READY"
-    # <id>.conf in the session folder: key=value -> <PREFIX><KEY>
-    if [ -f "$F/$E16_CONF" ]; then
+    # <id>.conf in the app's session folder: key=value -> <PREFIX><KEY>
+    if [ -f "$AF/$E16_CONF" ]; then
       while IFS='=' read -r k v; do
         case "$k" in ''|\#*) continue;; *[!a-z0-9_]*) continue;; esac
         export "$E16_PREFIX$(echo "$k" | tr a-z A-Z)=$v"
-      done < "$F/$E16_CONF"
+      done < "$AF/$E16_CONF"
     fi
     # env= lines from app.ini; ${STICK} / ${APP_DIR} replaced
     if [ -n "$E16_ENV" ]; then
       echo "$E16_ENV" | while IFS= read -r l; do echo "$l"; done > $S/env.$$
       while IFS= read -r l; do
-        l=$(echo "$l" | sed "s#\${STICK}#$F#g; s#\${APP_DIR}#$E16_DIR#g")
+        l=$(echo "$l" | sed "s#\${STICK}#$AF#g; s#\${APP_DIR}#$E16_DIR#g")
         case "$l" in *=*) export "$l";; esac
       done < $S/env.$$; rm -f $S/env.$$
     fi
@@ -158,6 +171,9 @@ run_app() {
     if [ -f $S/release_log ] && [ ! -f $S/log_moved ]; then
       log_to_ram $S/log_moved; say "USB STOP: this log is in RAM now ($RAMLOG), the stick can go read-only"
     fi
+    if [ -n "$USB_DEV" ] && [ ! -f $S/app_stick_gone ] && stick_out "$USB_DEV" "$AF"; then
+      touch $S/app_stick_gone; say "the USB stick is gone: ending $E16_ID"; end_child $c
+    fi
     sleep 1
   done
   wait $c; rc=$?
@@ -172,6 +188,10 @@ run_app() {
     return 0
   fi
   rm -rf $S/power.$$
+  if [ -f $S/app_stick_gone ]; then
+    rm -f $S/app_stick_gone; echo 0 > $S/crashes; NEXT=menu_list
+    MSG="THE USB STICK WAS PULLED: $E16_NAME WAS STOPPED"; return 0
+  fi
   # crash on start: counted; 3 in a row -> the official software (user 2026-12-08)
   if [ $rc -ne 0 ] && [ $secs -lt 10 ]; then
     n=$(( $(cat $S/crashes 2>/dev/null || echo 0) + 1 )); echo $n > $S/crashes
@@ -193,7 +213,7 @@ run_k612() {
   exec >> $KR/runner.log 2>&1
   w=$(cat $S/watcher.pid 2>/dev/null)
   [ -n "$w" ] && { kill -9 "$w" 2>/dev/null; rm -f $S/watcher.pid; }
-  sh $S/launch612.sh --folder "$F" --app "$E16_ID" --dir "$E16_DIR" --image "$E16_IMAGE" --cmdline "$E16_CMDLINE" \
+  sh $S/launch612.sh --folder "$AF" --app "$E16_ID" --dir "$E16_DIR" --image "$E16_IMAGE" --cmdline "$E16_CMDLINE" \
      --splash "$E16_SPLASH" --log "$SESSION_LOG"
   rc=$?
   # still here: the launch was called off (and undone); back to the session log and the menu
@@ -241,6 +261,7 @@ take_request() {
 }
 
 next_for_choice() {   # after sourcing choice.sh
+  AF=${E16_FOLDER:-$F}                                # the app's session folder: $F, or the stick for <id>@usb
   if [ "$E16_KIND" = official ]; then NEXT=official
   elif [ "$E16_KERNEL" = 6.12 ]; then NEXT=k612
   else NEXT=app; fi
@@ -272,9 +293,9 @@ while :; do
       state menu
       rm -f $S/choice.sh
       extra=""; [ "$NEXT" = menu_list ] && extra=--always-menu
-      # --internal / --usb: INSTALL TO INTERNAL, UPDATE FROM USB, ROLLBACK, REMOVE (user 2026-12-19). The menu writes only
+      # --internal / --usb: the stick's programs in an internal session, INSTALL TO INTERNAL, UPDATE FROM USB, ROLLBACK, REMOVE (user 2026-12-19). The menu writes only
       # inside /mnt/emmc/sp16boot/{apps/<id>,kernel,.install}, and only when /mnt/emmc is a mounted vfat volume.
-      $S/bin/ember16boot menu --folder "$F" --embedded $S/apps --internal /mnt/emmc/sp16boot --usb /media/usb1/sda1 \
+      $S/bin/ember16boot menu --folder "$F" --embedded $S/apps $PLACES \
         --choice $S/choice.sh $extra ${MSG:+--message "$MSG"} &
       echo $! > $S/child.pid; wait $!; mrc=$?; rm -f $S/child.pid; MSG=""
       [ $mrc -eq 6 ] && { touch $S/stick_gone; break; }
@@ -285,7 +306,7 @@ while :; do
       ;;
     run)
       state run
-      if $S/bin/ember16boot resolve --folder "$F" --embedded $S/apps --choice $S/choice.sh "$SPEC"; then
+      if $S/bin/ember16boot resolve --folder "$F" --embedded $S/apps $PLACES --choice $S/choice.sh "$SPEC"; then
         . $S/choice.sh; next_for_choice
       else say "run $SPEC: not found"; NEXT=idle; fi
       ;;

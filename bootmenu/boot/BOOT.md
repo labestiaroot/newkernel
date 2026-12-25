@@ -44,11 +44,21 @@ The session folder is the stick's root or `/mnt/emmc/sp16boot` (the "folder" bel
       ...               anything else the app needs
 ```
 
+**The stick's programs in an internal session.** With the menu on the internal storage and a stick in, the list also has the
+programs in the stick's `apps/`, tagged USB STICK. They run from the stick (RUN FROM USB, or PLAY) with the stick as their
+session folder: `BOOTMENU_STICK`, the data folder, `<id>.conf`, `kernel/`, `k612.boots` and `bootmenu.next` are the stick's, exactly as
+when the stick's own menu starts them. So nothing has to be installed to be used, and nothing is written to the internal storage
+except the menu's own log and `bootmenu.last`, which then reads `<id>@usb`. INSTALL TO INTERNAL stays a choice.
+- At power-on after `<id>@usb`, the menu gives the stick up to 6 seconds to be mounted. Without it the list comes up and says so.
+- A stick put in or pulled while the list is on the screen: the list follows.
+- The stick pulled while one of its programs runs: that program is ended and the list comes back. The internal session goes on.
+- A program that is in both places is listed twice. `<id>` alone means the internal copy, `<id>@usb` the stick's.
+
 `bootmenu.conf` (one `key=value` per line, `#` comments):
 
 | Key | Meaning |
 |---|---|
-| `default` | The app to start when MODE is not held (`<id>`, or `none` for "always show the menu"). |
+| `default` | The app to start when MODE is not held (`<id>`, `<id>@usb` for the copy on the stick, or `none` for "always show the menu"). |
 | `show_official` (`show_stock`) | `1` lists the stock software in the menu, `0` hides it. |
 
 ## 3. `app.ini`
@@ -75,7 +85,7 @@ folder). When the app exits, the menu comes back.
 ## 4. Control over the network
 
 `ctl` (in `/tmp/bootmenu/bin`) talks to the running session:
-`ctl status | menu | run ID[@stick|@embedded] | start | official | stop | update [ID] < BIN | list | log [N] | follow`.
+`ctl status | menu | run ID[@stick|@usb|@embedded] | start | official | stop | update [ID] < BIN | list | log [N] | follow`.
 
 ## 5. Building the image
 
