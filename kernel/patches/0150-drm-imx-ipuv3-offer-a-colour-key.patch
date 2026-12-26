@@ -177,7 +177,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.h b/drivers/gpu/drm/imx/ipuv3
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -304,8 +304,9 @@ static void ipu_dp_update(struct ipu_flow *flow, bool sync)
+@@ -327,8 +327,9 @@ static void ipu_dp_update(struct ipu_flow *flow, bool sync)
  		ipu_srm_dp_update(flow->priv->ipu, sync);
  }
  
@@ -188,7 +188,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  {
  	struct ipu_flow *flow = to_flow(dp);
  	struct ipu_dp_priv *priv = flow->priv;
-@@ -313,18 +314,21 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable,
+@@ -336,18 +337,21 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable,
  
  	mutex_lock(&priv->mutex);
  
@@ -216,7 +216,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	writel(reg, flow->base + DP_COM_CONF);
  
  	ipu_dp_update(flow, true);
-@@ -596,7 +600,8 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
+@@ -619,7 +623,8 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
  	if (csc == DP_COM_CONF_CSC_DEF_BOTH || csc == DP_COM_CONF_CSC_DEF_BG)
  		reg |= DP_COM_CONF_CSC_DEF_BG;
  
@@ -229,7 +229,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -345,7 +345,7 @@ int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *ctm, u32 matrix[6]);
+@@ -347,7 +347,7 @@ int ipu_dp_ctm_to_matrix(const struct drm_color_ctm *ctm, u32 matrix[6]);
  void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix);
  int ipu_dp_set_window_pos(struct ipu_dp *, u16 x_pos, u16 y_pos);
  int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable, u8 alpha,

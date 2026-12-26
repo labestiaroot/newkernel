@@ -42,7 +42,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -191,10 +191,23 @@ static int ipu_dp_turn_now(struct ipuv3_channel *channel, dma_addr_t picture)
+@@ -214,10 +214,21 @@ static int ipu_dp_turn_now(struct ipuv3_channel *channel, dma_addr_t picture)
  
  	ipu_cpmem_set_buffer(channel, buffer, picture);
  	ipu_idmac_select_buffer(channel, buffer);
@@ -57,9 +57,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 + */
 +bool ipu_dp_turns_late(struct ipuv3_channel *channel)
 +{
-+	int buffer = !ipu_idmac_get_current_buffer(channel);
-+
-+	return channel->late && ipu_idmac_buffer_is_ready(channel, buffer);
++	return channel->late && ipu_dp_has_to_turn(channel);
 +}
 +EXPORT_SYMBOL_GPL(ipu_dp_turns_late);
 +
@@ -80,7 +78,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-prv.h b/drivers/gpu/ipu-v3/ipu-prv.h
 diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
 --- a/include/video/imx-ipu-v3.h
 +++ b/include/video/imx-ipu-v3.h
-@@ -338,6 +338,7 @@ void ipu_dp_wait_until_turned(struct ipuv3_channel *channel);
+@@ -340,6 +340,7 @@ void ipu_dp_wait_until_turned(struct ipuv3_channel *channel, int step);
  void ipu_dp_turn(struct ipu_dp *dp, struct ipuv3_channel *channel,
  		 dma_addr_t picture);
  void ipu_dp_start(struct ipu_dp *dp, struct ipuv3_channel *channel);
