@@ -167,11 +167,12 @@ struct usb_gadget {
 #include "s1r72v27_udc.c"
 
 enum who { PROGRAM, IRQ, TIMER, COMPUTER, SWITCH, SIDES };
-enum { CRASHED, FREED, NO_REQUEST, TWO, WRONG, STUCK, LEFT, FAULTS };
+enum { CRASHED, FREED, NO_REQUEST, TWO, WRONG, STUCK, LATE, LEFT, FAULTS };
 static const char *const faults[] = {
 	"crashed", "used a request that was freed", "took something else for a request",
 	"selected two FIFOs at once", "sent or delivered wrong bytes",
-	"stood still", "left something behind",
+	"stood still", "gave a request back while the next one was not in the chip yet",
+	"left something behind",
 };
 static long count[FAULTS], requests, bytes, offs;
 static uint32_t seed = 1;
@@ -392,6 +393,17 @@ static int usb_ep_queue(struct usb_ep *ep, struct usb_request *req)
 	other_side(2);
 	return on ? ep->ops->queue(ep, req, 0) : -ESHUTDOWN;
 }
+/* What is under way when the port goes off may be lost. */
+static bool on, off, plugged, over, wait_for_all;
+/* The first request of this endpoint is one to send, and the chip has nothing of it. */
+static bool waits(struct usb_ep *ep)
+{
+	struct list_head *queue = &container_of(ep, S1R72XXX_USBC_EP, ep)->queue;
+	struct usb_request *req = &list_entry(queue->next, S1R72XXX_USBC_REQ, queue)->req;
+
+	return ep->desc && ep->desc->bEndpointAddress & USB_DIR_IN && !list_empty(queue)
+	    && req->length && !req->actual;
+}
 static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *req)
 {
 	struct block *b = known(req);
@@ -399,6 +411,8 @@ static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *r
 	other_side(2);
 	if (b->freed)
 		fault(FREED);
+	if (!req->status && !off && waits(ep))
+		fault(LATE);
 	requests++;
 	b->completes = now;
 	other_side(2);
@@ -420,8 +434,6 @@ static struct usb_endpoint_descriptor desc[] = {
 	[FROM] = { 7, USB_DT_ENDPOINT, USB_DIR_OUT | FROM, USB_ENDPOINT_XFER_BULK, 512 },
 	[AUDIO] = { 9, USB_DT_ENDPOINT, USB_DIR_IN | AUDIO, USB_ENDPOINT_XFER_ISOC, 1024 },
 };
-/* What is under way when the port goes off may be lost. */
-static bool on, off, plugged, over, wait_for_all;
 static spinlock_t transmit_lock;
 static struct usb_request *to[REQUESTS], *audio[REQUESTS];
 static int next, written, sent, arrived, posted, delivered;
