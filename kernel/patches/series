@@ -149,3 +149,6 @@
 0159-spi-imx-access-the-fifos-without-barriers.patch
 0160-spi-go-back-to-four-chip-selects-per-device.patch
 0161-net-fec-copy-packets-into-uncached-send-buffers.patch
+0173-usb-gadget-s1r72v27-fix-races-when-other-cpus-send-or.patch
+0174-usb-gadget-s1r72v27-refill-the-fifo-before-giving-a.patch
+0177-usb-gadget-s1r72v27-access-the-registers-less-often.patch
