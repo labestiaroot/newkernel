@@ -3,7 +3,7 @@
 """Switch USB-B off while it is in use, with the driver of a trusted Linux 6.12.120 tree.
 
 Usage: python3 tests/usb-b-switch-off.py [--arm] [--rounds N] PATH/TO/linux-6.12.120
-The tree needs this repository's patches up to 0174. The complete driver runs
+The tree needs this repository's patches up to 0179. The complete driver runs
 unchanged, on a model of its chip. A program sends and cancels, a computer reads
 and writes, and at any step the cable is pulled or a program switches the port off.
 """

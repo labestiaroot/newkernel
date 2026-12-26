@@ -168,11 +168,12 @@ struct usb_gadget {
 #include "s1r72v27_udc.c"
 
 enum who { PROGRAM, IRQ, TIMER, COMPUTER, SWITCH, SIDES };
-enum { CRASHED, FREED, NO_REQUEST, TWO, WRONG, STUCK, LATE, LEFT, FAULTS };
+enum { CRASHED, FREED, NO_REQUEST, TWO, WRONG, STUCK, LATE, ORDER, LEFT, FAULTS };
 static const char *const faults[] = {
 	"crashed", "used a request that was freed", "took something else for a request",
 	"selected two FIFOs at once", "sent or delivered wrong bytes",
 	"stood still", "gave a request back while the next one was not in the chip yet",
+	"served an endpoint before audio, or twice before it looked at the cable and the bus",
 	"left something behind",
 };
 static long count[FAULTS], requests, bytes, offs, cancels;
@@ -241,6 +242,9 @@ static void kfree(const void *p)
 	b->freed = true;
 }
 
+/* The endpoints of the gadget */
+enum { TO = 1, FROM = 2, AUDIO = 3, FILES = 4, REQUESTS = 3 };
+
 /* The chip: one FIFO for each endpoint, and the registers that do something */
 static u8 reg[0x140];
 static struct { u8 data[1024]; int count; } fifo[S1R72_MAX_ENDPOINT];
@@ -249,6 +253,9 @@ static struct { u8 data[1024]; int count; } fifo[S1R72_MAX_ENDPOINT];
 /* The endpoint whose packet is on its way to the computer, and a ForceNAK that waits for its end */
 static int on_its_way;
 static bool nak_waits;
+/* How often the interrupt has served each endpoint since it last looked at the cable and the bus */
+static int turns[S1R72_MAX_ENDPOINT];
+static u8 waiting;	/* which ones it has seen waiting */
 #define SENDS (rcD_S1R72_EPaIntStat - 1)
 #define ENABLES (rcD_S1R72_EPaIntEnb - 1)
 
@@ -307,6 +314,10 @@ static u16 readw_relaxed(const void *p)
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
 	status();
+	if (at == rcMainIntStat && now == IRQ)
+		memset(turns, 0, sizeof(turns));
+	if (at == rcD_S1R72_EPrIntStat && now == IRQ)
+		waiting = reg[at];
 	switch (at) {
 	case rsFIFO_Rd:
 		n = joined(S1R72_JoinCPU_Rd);
@@ -336,6 +347,9 @@ static void write_reg(int at, u8 value)
 	switch (at) {
 	case rcMainIntStat: case rcDeviceIntStat: case rcD_S1R72_SIE_IntStat: case rcD_S1R72_BulkIntStat:
 	case rcD_S1R72_EP0IntStat: case rcD_S1R72_EPaIntStat ... rcD_S1R72_EPeIntStat:
+		if (at > SENDS && now == IRQ && !off && reg[at] & value & (S1R72_IN_TranACK | S1R72_OUT_TranACK)
+		    && (++turns[at - SENDS] > 1 || (!turns[AUDIO] && at != SENDS + AUDIO && waiting >> (AUDIO - 1) & 1)))
+			fault(ORDER);
 		reg[at] &= ~value;	/* a one clears */
 		return;
 	case rcAREAnFIFO_clr:
@@ -449,7 +463,6 @@ static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *r
  * whose requests are also cancelled: audio packets (as in u_audio.c), and bulk data of no
  * to three packets
  */
-enum { TO = 1, FROM = 2, AUDIO = 3, FILES = 4, REQUESTS = 3 };
 #define EP(n) (&dev->usbc_ep[n].ep)
 static struct usb_endpoint_descriptor desc[] = {
 	[TO] = { 7, USB_DT_ENDPOINT, USB_DIR_IN | TO, USB_ENDPOINT_XFER_BULK, 512 },
