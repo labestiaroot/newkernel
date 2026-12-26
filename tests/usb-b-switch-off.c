@@ -203,14 +203,21 @@ static void fault(int kind)
 }
 static void on_signal(int signal) { fault(CRASHED); }
 
+static void look_at_endpoints(spinlock_t *, bool);
 static void spin_lock(spinlock_t *l)
 {
 	other_side(4);
 	while (l->held)
 		yield();
 	l->held = true;
+	look_at_endpoints(l, false);
 }
-static void spin_unlock(spinlock_t *l) { l->held = false; other_side(4); }
+static void spin_unlock(spinlock_t *l)
+{
+	look_at_endpoints(l, true);
+	l->held = false;
+	other_side(4);
+}
 
 /* Freed memory keeps its content, and nobody gets it again. */
 static struct block { S1R72XXX_USBC_REQ req; bool freed; enum who completes; u8 data[2048]; } block[64];
@@ -564,6 +571,8 @@ static void from_complete(struct usb_ep *ep, struct usb_request *req)
 	for (unsigned int i = 0; i < req->actual; i++)
 		if (((u8 *)req->buf)[i] != pattern(~delivered++) && !off)
 			fault(WRONG);
+	for (int steps = rnd() % 32 || now == SIDES ? 0 : rnd() % 1000; steps; steps--)
+		yield();	/* The port can be switched off meanwhile. */
 	if (slow_program && !req->status && !off) {
 		late[lates++] = req;
 		if (!quiet && rnd() & 1)
@@ -1006,6 +1015,19 @@ static void play_round(void)
 		if (!list_empty(&dev->usbc_ep[n].queue) || dev->usbc_ep[n].ep_state != S1R72_GD_EP_INIT
 		    || dev->usbc_ep[n].ep_desc)
 			fault(LEFT);
+}
+
+/* Nobody goes on with an endpoint that was switched off while the lock was open. */
+static void look_at_endpoints(spinlock_t *l, bool leaves)
+{
+	static int before[S1R72_MAX_ENDPOINT];
+	for (int n = 1; dev && l == &dev->lock && n < S1R72_MAX_ENDPOINT; n++) {
+		int state = dev->usbc_ep[n].ep_state;
+		if (!leaves)
+			before[n] = state;
+		else if (!dev->usbc_ep[n].ep_desc && state != before[n] && state != S1R72_GD_EP_INIT)
+			fault(LEFT);
+	}
 }
 
 int main(int argc, char **argv)

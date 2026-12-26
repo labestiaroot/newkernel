@@ -86,7 +86,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		 * - 3.3. Change state:
  		 *  - change driver state, and changes hardware to SLEEP.
 +		 *  - a chip that falls asleep loses what is written to it. So serve
-+		 *    the packets that went out before the pause first.
++		 *    what every endpoint did before the pause first.
  		 */
 +		usbc_irq_EP(usbc_dev);
  		usbc_dev->state =
