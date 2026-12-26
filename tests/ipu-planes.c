@@ -317,6 +317,7 @@ static bool dp_lost;		/* the last request came to nothing */
  * places can be a frame apart, as the driver has waited in vain for the end of an overlay that nobody reads.
  */
 static int dp_stale;
+static bool dp_left;		/* the screen went off before the blender took the last request */
 static ktime_t copies;		/* and is at it until then */
 /* What comes next, or 0: */
 static ktime_t starts;		/* the next frame, while the panel is between two */
@@ -388,7 +389,11 @@ static void ipu_dc_enable(struct ipu_soc *i) { controller = true; }
 static void ipu_dc_disable(struct ipu_soc *i) { controller = false; }
 #define ipu_dc_enable_channel(dc) CHECK(controller)
 #define ipu_dc_disable_channel(dc) CHECK(controller)
-static void ipu_di_disable(struct ipu_di *di) { screen = false; }
+static void ipu_di_disable(struct ipu_di *di)
+{
+	screen = false;
+	dp_left = dp_waiting || (dp_left && dp_stale == 2);
+}
 
 /* The report of a late memory has its own test, ipu-screen-data.py */
 struct delayed_work { int unused; };
@@ -1204,6 +1209,8 @@ static void frame_starts(void)
 
 	if (dp_lost && dp_forgets == 1)
 		FAIL("the blender doesn't know in the first frame what to do");
+	if (dp_stale == 2 && dp_taken[DP_COM_CONF / 4] & DP_COM_CONF_FG_EN && !dp_left)
+		FAIL("the blender still has an overlay from before the screen was off");
 	dp_deaf = false;
 	if (dp_stale == 1 || (dp_stale && dp_asked))
 		dp_stale--;
@@ -1826,6 +1833,7 @@ static void start(void)
 	same_moves = other_alpha = blind = commit_asked = false;
 	controller = screen = waiting = mode_change = connector_change = under = dp_open = dp_asked = dp_waiting = dp_deaf = dp_lost = overlay_reads = false;
 	dp_stale = 0;
+	dp_left = false;
 	encoding[0] = encoding[1] = DRM_COLOR_YCBCR_BT601;
 	ipu.dev = &dev;
 	CHECK(!ipu_dp_init(&ipu, &dev, 0));
