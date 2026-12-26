@@ -160,7 +160,7 @@ struct kthread_worker;
 /* The display objects */
 struct device { struct device *parent; void *data, *of_node; };
 static void *dev_get_drvdata(struct device *d) { return d->data; }
-struct drm_display_mode { int crtc_clock, crtc_vdisplay, crtc_vtotal; };
+struct drm_display_mode { int crtc_clock, crtc_vdisplay, crtc_vtotal; u32 flags; };
 struct drm_file;
 struct drm_pending_event { struct drm_event *event; struct drm_file *file_priv; struct list_head link; };
 struct drm_rect { int x1, y1, x2, y2; };
@@ -1113,8 +1113,8 @@ static void look(int i)
 	CHECK(ch->enabled && set_up - sure[i] < ARRAY_SIZE(setups));
 	if (unlucky)
 		return;
-	if (i && turn_at_start && withheld && locks && !turns)
-		return;		/* so small that nobody waits for it, and given its picture just now */
+	if (i && turn_at_start && withheld && locks && (!turns || blind))
+		return;		/* given its picture just now, and too small to wait for, or nobody could see it read */
 	seen = dp_taken;
 	for (unsigned int commit = set_up;; commit--) {
 		const struct setup *s = &setups[commit % ARRAY_SIZE(setups)];
@@ -1255,7 +1255,7 @@ static void usleep_range(unsigned long least, unsigned long most)
 {
 	sleeps++;
 	CHECK(!locks && least <= most);
-	least = least * 1000 + rnd((most - least) * 1000 + 1);
+	least = least * 1000 + rnd((most - least) * 1000 + 60000);	/* and until the thread runs */
 	waited += least;
 	pass(least);
 }
@@ -1433,10 +1433,13 @@ static void drm_atomic_helper_commit_modeset_disables(struct drm_device *d, stru
 	}
 }
 
+static bool calm;	/* nothing gets in the way of a commit */
 static void interrupted(void)
 {
 	ktime_t end = overlay_ends && !overlay_starts && rnd(2) ? overlay_ends : ends;
 
+	if (calm)
+		return;
 	if (withheld && !starts && end && !rnd(4))	/* just before a channel comes to its end */
 		pass(max(end - time_now - (s64)rnd(12000), 0));
 	else if (!rnd(8))
@@ -1455,7 +1458,7 @@ static void work(void)
 	if (!withheld)
 		return;
 	blind |= goes_blind;
-	pass(rnd(rnd(16) ? 40000 : 5000000));
+	pass(rnd(calm || rnd(16) ? 40000 : 5000000));
 	missed = !ipu_idmac_channel_busy(NULL, channel);
 }
 
@@ -1726,7 +1729,8 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	if (turns)
 		most = PERIOD - (drm_rect_height(&state.planes[1].new_state->dst) -
 				 fifo / drm_rect_width(&state.planes[1].new_state->dst)) * LINE;
-	if (waited > (all ? 0 : before + 400000 + (blind ? 50400000 : 0) +
+	/* Another picture alone is looked for once a millisecond, and a blind driver sleeps before it looks */
+	if (waited > (all ? 0 : before + 1000000 + (blind ? 50400000 + PERIOD : 0) +
 			     (blind && !goes_blind ? 0 : (missed + 1) * (most + 5 * LINE + 400000))))
 		FAIL("a commit waits for %lld us", (long long)waited / 1000);
 	mode_change = connector_change = false;
@@ -2216,7 +2220,78 @@ static void moves(void)
 			to_y = rnd(8) ? rnd(240) : 0;
 		under ^= i % 4 == 3;
 		commit(true, i % 5 ? DRM_FORMAT_RGB565 : SAME, i % 7 ? DRM_FORMAT_RGB565 : SAME);
+		if (i % 5 == 0) {	/* at once after it was switched on, when it may be read ahead of its first frame */
+			commit(true, SAME, OFF);
+			commit(true, SAME, DRM_FORMAT_RGB565);
+			at_once = true;
+		}
 	}
+}
+
+/*
+ * An app that commits as soon as it hears that the last picture is there gets the next one there a frame later, wherever
+ * the overlay is, and if it moves with each picture. That wakes the processor a few times, and not once per 200 us.
+ */
+static void soon(void)
+{
+	static const struct { int w, h; } sizes[] = { { 320, 20 }, { 320, 24 }, { 320, 48 }, { 320, 240 }, { 64, 64 }, { 8, 200 }, { 800, 20 } };
+	u32 format;
+
+	calm = true;
+	for (int i = 0; i < 2 * ARRAY_SIZE(sizes); i++) {
+		over_w = sizes[i / 2].w;
+		over_h = sizes[i / 2].h;
+		next_line = i % 2 ? 63000 : 32000;
+		mode_change = true;
+		format = i % 3 ? DRM_FORMAT_RGB565 : DRM_FORMAT_RGB565_A8;	/* one with an alpha of its own */
+		for (int y = 0; y + over_h <= 480; y += 12) {
+			bool moves = y % 24 && over_w < 600;
+
+			to_x = 0;
+			to_y = y;
+			commit(true, DRM_FORMAT_RGB565, format);
+			for (int j = 0; j < 12; j++) {
+				u64 before = frames;
+
+				if (moves)
+					to_x = j % 2 * 200;
+				sleeps = 0;
+				at_once = true;
+				commit(true, j % 3 ? SAME : DRM_FORMAT_RGB565, format);
+				if (j > 1 && frames - before > 1)
+					FAIL("%d x %d at line %d: %u frames", over_w, over_h, y, (unsigned int)(frames - before));
+				/* It may look in the blank lines, and while the FIFO could take the first lines */
+				if (sleeps > 10 + (BLANK + min(y, 1024 / over_w) * LINE) / 100000)
+					FAIL("%u looks for %d x %d at line %d", sleeps, over_w, over_h, y);
+			}
+		}
+	}
+	calm = false;
+}
+
+/* A cursor near the top is read so early and so quickly that it may be too late for the next frame. But not often. */
+static void cursor(void)
+{
+	int late = 0;
+
+	calm = true;
+	over_w = over_h = 16;
+	for (int i = 0; i < 600; i++) {
+		u64 before = frames;
+
+		if (i % 40 == 0) {
+			to_y = i / 40 * 4;
+			commit(true, DRM_FORMAT_RGB565, DRM_FORMAT_RGB565);
+		}
+		to_x = 40 + i % 2 * 200;
+		before = frames;
+		at_once = true;
+		commit(true, SAME, DRM_FORMAT_RGB565);
+		late += frames - before > 1;
+	}
+	calm = false;
+	if (late > 135)
+		FAIL("%d of 600 pictures of a cursor come late", late);
 }
 
 /* Another part of the same picture, or another alpha for it, at another place */
@@ -2239,7 +2314,7 @@ static void pans(void)
 
 /* Overlays of any size: a few lines, a cursor, one column and the whole panel. Each moves, with a new picture or without. */
 static const struct { int w, h; } sizes[] = { { 320, 240 }, { 800, 480 }, { 800, 2 }, { 320, 2 }, { 32, 2 }, { 16, 16 },
-	{ 40, 40 }, { 64, 64 }, { 8, 240 }, { 320, 10 }, { 320, 12 }, { 800, 8 }, { 800, 10 }, { 8, 2 } };
+	{ 40, 40 }, { 64, 64 }, { 64, 33 }, { 8, 240 }, { 320, 10 }, { 320, 12 }, { 800, 8 }, { 800, 10 }, { 8, 2 } };
 static void any_size(int i)
 {
 	over_w = sizes[i].w;
@@ -2626,7 +2701,7 @@ int main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } cases[] = {
 		{ "flips", flips }, { "ask", asks }, { "restart", restarts }, { "rest", rests }, { "mode", modes },
 		{ "late", late_threads }, { "race", races }, { "twice", twice }, { "close", close_calls }, { "told", untold },
-		{ "alpha", alphas },		{ "blend", blends }, { "move", moves }, { "pan", pans },
+		{ "alpha", alphas },		{ "blend", blends }, { "move", moves }, { "soon", soon }, { "cursor", cursor }, { "pan", pans },
 		{ "size", resizes }, { "edge", edges }, { "blind", blinds }, { "colour", colours }, { "formats", every_format },
 		{ "matrix", matrices },		{ "tint", tinting }, { "curve", bending }, { "key", keying },
 	};
