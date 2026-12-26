@@ -1,0 +1,269 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0177] usb: gadget: s1r72v27: Access the registers less often
+
+Around the data of an audio packet the driver made 30 single accesses to the
+chip, each a cycle of the slow external bus with interrupts off. Many repeated
+the one before. An audio packet now takes 17 of them, and sending a MIDI message
+8 instead of 13.
+
+- MainIntStat and DeviceIntStat are two bytes of one 16 bit word. Read it once.
+  The dummy read before it stays: it ends the chip's CPU_Cut mode.
+- ClrAREAnJoin_0 and _1 are write-only, and a 0 does nothing. Write the word
+  without reading it first. When a program switches the port off or asks for a
+  FIFO's level, that read had also ended CPU_Cut, so read PM_Control there.
+- The interrupt selects the FIFO and reads its free space, and handle_ep_in()
+  did both again. When the FIFO is empty the value can't change any more, so
+  pass it on. In every other case it is read again as before.
+- After the data the driver read the free space twice for debug output only.
+  The check of CacheRemain, which the chip's manual asks for, stays.
+- For a short packet, clearing ForceNAK and setting EnShortPkt read D_EPxControl
+  three times when ForceNAK was already clear. Read it once.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+
+---
+--- a/drivers/usb/gadget/udc/s1r72v27_udc-regs.h
++++ b/drivers/usb/gadget/udc/s1r72v27_udc-regs.h
+@@ -56,8 +56,11 @@
+ 	S1R72_EPFIFO_CLR(x, 0)
+ /** FIFO Join clear macro */
+ #define S1R72_EPJOINCPU_CLR(x)	\
+-	rcD_RegWrite8(x, rcD_S1R72_ClrAllEPnJoin , \
++	/* write-only: a 0 in either byte of the word does nothing */ \
++	rsD_RegWrite16(x, rcD_S1R72_ClrAllEPnJoin , \
+ 		(S1R72_ClrJoinCPU_Rd | S1R72_ClrJoinCPU_Wr))
++/** fill_ep_in() has to select the FIFO and read its free space itself */
++#define S1R72_FIFO_NOT_SELECTED	0xffffffff
+ /** epx interrupt enabling macro */
+ #define S1R72_EPINT_ENB(x)	(1 << ((x) - 1))
+ /** epx AREAxJoin_1 enabling macro */
+--- a/drivers/usb/gadget/udc/s1r72v27_udc.c
++++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
+@@ -380,6 +380,8 @@
+ static int usbc_irq_FPM(S1R72XXX_USBC_DEV *usbc_dev);
+ 
+ static int handle_ep_in(S1R72XXX_USBC_EP *ep, S1R72XXX_USBC_REQ *req);
++static int fill_ep_in(S1R72XXX_USBC_EP *ep, S1R72XXX_USBC_REQ *req,
++	unsigned int fifo_remain);
+ static int handle_ep_out(S1R72XXX_USBC_EP *ep, S1R72XXX_USBC_REQ *req);
+ static int change_ep0_state(S1R72XXX_USBC_EP *ep, unsigned char flag);
+ static int change_epx_state(S1R72XXX_USBC_EP *ep, unsigned char flag);
+@@ -920,6 +922,32 @@
+ 	}
+ }
+ 
++/* ========================================================================= */
++/*
++ * @brief	- let the chip send what is in the FIFO of IN endpoint x.
++ * @par		usage:
++ *				internal use only.
++ * @param	*usbc_dev;	device informations structure.
++ * @param	*ep;		endpoint informations structure.
++ * @param	is_short;	the packet is shorter than the endpoint's packets.
++ * @retval	none.
++ */
++/* ========================================================================= */
++static inline void send_epx_fifo(S1R72XXX_USBC_DEV *usbc_dev,
++	S1R72XXX_USBC_EP *ep, bool is_short)
++{
++	unsigned short	control;		/* word with D_EPxControl */
++
++	control = rsD_RegRead16(usbc_dev, ep->reg.epx.EPxControl);
++	if (control & S1R72_ForceNAK) {
++		clear_epx_force_nak(usbc_dev, ep);
++		control = rsD_RegRead16(usbc_dev, ep->reg.epx.EPxControl);
++	}
++	if (is_short && !(control & S1R72_EnShortPkt))
++		rsD_RegWrite16(usbc_dev, ep->reg.epx.EPxControl,
++			control | S1R72_EnShortPkt);
++}
++
+ /****************************************************
+  * Declarations of function exposed to other drivers *
+  ****************************************************/
+@@ -1746,6 +1774,7 @@
+ 	 *  - if direction is 'IN' then process 3.1 .
+ 	 *  - if direction is 'OUT' then process 3.2 .
+ 	 */
++	dummy = rcD_RegRead8(usbc_dev, rcPM_Control_1);	/* escape CPU_Cut */
+ 	S1R72_EPJOINCPU_CLR(usbc_dev);
+ 
+ 	if (ep->ep_subname == S1R72_GD_EP0) {
+@@ -1980,6 +2009,7 @@
+ 	unsigned char	irq_ct;			/* loop counter */
+ 	unsigned char	irq_done = S1R72_IRQ_NONE; /* irq done flag */
+ 	unsigned char	main_irq = 0;		/* irq flag */
++	unsigned short	status;			/* MainIntStat and DeviceIntStat */
+ 	unsigned long	flags;
+ 	unsigned char	dummy;
+ 
+@@ -2003,7 +2033,9 @@
+ 	 *  - continue this by loop, until all interrupt source cleared.
+ 	 */
+ 	dummy = rcD_RegRead8(usbc_dev, rcMainIntStat);
+-	main_irq = rcD_RegRead8(usbc_dev, rcMainIntStat) & (DevInt | FinishedPM);
++	/* Both are bytes of one 16 bit word: MainIntStat is the lower one. */
++	status = rsD_RegRead16(usbc_dev, rcMainIntStat);
++	main_irq = status & (DevInt | FinishedPM);
+ 
+ 	s1r72xxx_queue_log(S1R72_DEBUG_IRQ_S, rcMainIntStat, main_irq);
+ 	if (main_irq == S1R72_IRQ_NONE) {
+@@ -2030,8 +2062,8 @@
+ 		 *  - when D_EPIntStat    is set, call usbc_irq_EP().
+ 		 *  - when D_EPIntStat    is set, call usbc_irq_EP().
+ 		 */
+-		device_int = rcD_RegRead8(usbc_dev, rcDeviceIntStat);
+-		powmng_int = (rcD_RegRead8(usbc_dev, rcMainIntStat) & FinishedPM);
++		device_int = status >> 8;
++		powmng_int = status & FinishedPM;
+ 		s1r72xxx_queue_log(S1R72_DEBUG_IRQ_DEVINT, rcDeviceIntStat,device_int);
+ 		s1r72xxx_queue_log(S1R72_DEBUG_IRQ_POWINT, rcMainIntStat, powmng_int);
+ 		DEBUG_MSG("%s, dev_int=0x%02x fpm_int=0x%02x\n",
+@@ -2067,8 +2099,8 @@
+ 			spinlock_dmsg("%s, unlock_irqrestore\n", __func__);
+ 			return IRQ_NONE;
+ 		}
+-		main_irq = (rcD_RegRead8(usbc_dev, rcMainIntStat)
+-			& (DevInt | FinishedPM));
++		status = rsD_RegRead16(usbc_dev, rcMainIntStat);
++		main_irq = status & (DevInt | FinishedPM);
+ 
+ 		s1r72xxx_queue_log(S1R72_DEBUG_IRQ_DEVINT, rcDeviceIntStat,
+ 			rcD_RegRead8(usbc_dev, rcDeviceIntStat));
+@@ -3201,6 +3233,7 @@
+ 	unsigned char	chk_ret;
+ 	int		handle_ret;		/* handle_ep() return value */
+ 	unsigned short	dummy;
++	unsigned int	fifo_remain;		/* free space of the FIFO */
+ 
+ 	DEBUG_MSG("%s, enter\n", __FUNCTION__);
+ 
+@@ -3255,8 +3288,9 @@
+ 					S1R72_JoinCPU_Wr);
+ 				/* wait for coming */
+ 				dummy = rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
++				fifo_remain = rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
+ 				/* The request can be gone when its interrupt is handled. */
+-				if ((rsD_RegRead16(usbc_dev, rsFIFO_WrRemain) > 0)
++				if ((fifo_remain > 0)
+ 					&& (list_empty(&epx->queue) == S1R72_LIST_ISNOT_EMPTY)) {
+ 					/*
+ 					 * - 1.2.2.1. Check data remain in reqest queue:
+@@ -3291,7 +3325,8 @@
+ 							change_epx_state(epx, S1R72_GD_EP_IDLE);
+ 							if (list_empty(&epx->queue) == S1R72_LIST_ISNOT_EMPTY) {
+ 								change_epx_state(epx, S1R72_GD_EP_DIN);
+-								handle_ret = handle_ep_in(epx, NULL);
++								handle_ret = fill_ep_in(epx, NULL,
++									fifo_remain);
+ 							}
+ 							request_done(epx, queued_req, 0);
+ 						}
+@@ -3311,7 +3346,8 @@
+ 								atomic_inc(&s1r72_iso_rearm);
+ 							change_epx_state(epx, S1R72_GD_EP_DIN);
+ 						}
+-						handle_ret = handle_ep_in(epx, queued_req);
++						handle_ret = fill_ep_in(epx, queued_req,
++							fifo_remain);
+ 					}
+ 				} else if ((list_empty(&epx->queue) != S1R72_LIST_ISNOT_EMPTY)
+ 					&& (epx->ep_state == S1R72_GD_EP_DIN)) {
+@@ -3583,6 +3619,16 @@
+ /* ========================================================================= */
+ static int handle_ep_in(S1R72XXX_USBC_EP *ep, S1R72XXX_USBC_REQ *req)
+ {
++	return fill_ep_in(ep, req, S1R72_FIFO_NOT_SELECTED);
++}
++
++/*
++ * The interrupt has selected the FIFO and read its free space. It passes that on,
++ * and other callers pass S1R72_FIFO_NOT_SELECTED.
++ */
++static int fill_ep_in(S1R72XXX_USBC_EP *ep, S1R72XXX_USBC_REQ *req,
++	unsigned int fifo_remain)
++{
+ 	S1R72XXX_USBC_DEV	*usbc_dev;	/* USB hardware informations */
+ 	S1R72XXX_USBC_REQ	*queued_req;	/* request */
+ 	unsigned int	access_length = 0;	/* write or read data length */
+@@ -3590,7 +3636,6 @@
+ 	unsigned int	max_fifo;		/* max fifo size */
+ 	unsigned int	length_ct = 0;		/* write data length counter */
+ 	unsigned int	write_length;		/* write data length */
+-	unsigned int	fifo_remain = 0;	/* fifo remain */
+ 	unsigned short	*fifo_16;		/* fifo pointer for 16 bit access */
+ 	unsigned char	*fifo_8;		/* fifo pointer for 8 bit access */
+ 	int		ret_val = S1R72_QUEUE_REMAIN;	/* return value */
+@@ -3646,7 +3691,8 @@
+ 			rcD_RegSet8(usbc_dev, ep->reg.ep0.EP0Control, S1R72_EP0INxOUT_IN);
+ 			max_packet = S1R72_EP0_MAX_PKT;
+ 		} else {
+-			rcD_RegSet8(usbc_dev, ep->reg.epx.EPxJoin, S1R72_JoinCPU_Wr);
++			if (fifo_remain == S1R72_FIFO_NOT_SELECTED)
++				rcD_RegSet8(usbc_dev, ep->reg.epx.EPxJoin, S1R72_JoinCPU_Wr);
+ 			max_packet = ep->wMaxPacketSize;
+ 		}
+ 
+@@ -3658,10 +3704,13 @@
+ 		 */
+ 		/* FIFO data check */
+ 		max_fifo =epx_max_packet_tbl[ep->ep_subname];
+-		/* wait for coming */
+-		dummy = rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
+-		fifo_remain =
+-			(unsigned int)rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
++		/* An empty FIFO stays empty. Anything else is read again. */
++		if (fifo_remain != max_fifo) {
++			/* wait for coming */
++			dummy = rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
++			fifo_remain =
++				(unsigned int)rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
++		}
+ 		DEBUG_MSG("%s, fifo_remain=%d\n", __FUNCTION__, fifo_remain);
+ 
+ 		/* data length to be written */
+@@ -3756,12 +3805,6 @@
+ 				rcD_RegRead8(usbc_dev, rcCacheRemain));
+ 		}
+ 
+-		/* data size is smaller than FIFO size */
+-		dummy = rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
+-		fifo_remain =
+-			(unsigned int)rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
+-		s1r72xxx_queue_log(S1R72_DEBUG_REGISTER, rsFIFO_WrRemain, fifo_remain);
+-		DEBUG_MSG("%s, fifo_remain=%d\n", __FUNCTION__, fifo_remain);
+ 		DEBUG_MSG("%s, access_length=%d,max_packet=%d\n",
+ 			__FUNCTION__, access_length, max_packet);
+ 
+@@ -3778,10 +3821,10 @@
+ 			if (ep->ep_subname == S1R72_GD_EP0) {
+ 				/* clear ForceNAK bit and set EnShortPkt */
+ 				clear_ep0_in_force_nak(usbc_dev, ep);
++				set_ep_enshortpkt(usbc_dev, ep);
+ 			} else {
+-				clear_epx_force_nak(usbc_dev, ep);
++				send_epx_fifo(usbc_dev, ep, true);
+ 			}
+-			set_ep_enshortpkt(usbc_dev, ep);
+ 			queued_req->send_zero = S1R72_DONT_SEND_ZERO;
+ 			s1r72xxx_queue_log(S1R72_DEBUG_SHORT, ep->ep_subname,
+ 				access_length);
+@@ -3789,7 +3832,7 @@
+ 			if (ep->ep_subname == S1R72_GD_EP0) {
+ 				clear_ep0_in_force_nak(usbc_dev, ep);
+ 			} else {
+-				clear_epx_force_nak(usbc_dev, ep);
++				send_epx_fifo(usbc_dev, ep, false);
+ 			}
+ 		}
+ 		queued_req->req.actual += access_length;
+@@ -5226,6 +5269,9 @@
+ /* Detach from the bus and give back every request. Called with the lock held. */
+ static void s1r72xxx_detach_locked(S1R72XXX_USBC_DEV *usbc_dev)
+ {
++	unsigned char	dummy;
++
++	dummy = rcD_RegRead8(usbc_dev, rcPM_Control_1);	/* escape CPU_Cut */
+ 	usbc_dev->scount = 0;
+ 	end_all_requests(usbc_dev);
+ 	usb_disconnected(usbc_dev);

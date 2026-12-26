@@ -1,0 +1,152 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0179] usb: gadget: s1r72v27: Serve the endpoints in turn
+
+The interrupt served the endpoints for as long as one of them had something to
+do, the one with the lowest number first. If the computer has read a packet by the
+time the next one is written and the completion has run, the handler never leaves
+this loop. Requests longer than a packet and bursts of short packets get there.
+Other endpoints got no turn, and nobody looked at the 5 V, the bus or endpoint 0
+any more. Interrupts stayed off all the time.
+
+Give each endpoint at most one turn, and leave the loop. The caller already looks
+at everything again, up to 64 times. The interrupt is a level, so what is left
+after that raises it again. Let other interrupts and threads in after each of these
+rounds.
+
+Serve isochronous endpoints first. Only their packets have a fixed time, 125 us
+after the last one with bInterval 1.
+
+An endpoint whose byte count the chip doesn't give in time ended the loop at once.
+With isochronous endpoints first, it would keep the others from their turn, so go
+on with them and warn.
+
+After 64 rounds the driver warned about a flood of interrupts. A fast stream can
+now get there, and that is no fault, so don't warn when only packets came.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+
+---
+--- a/drivers/usb/gadget/udc/s1r72v27_udc.c
++++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
+@@ -2015,8 +2015,10 @@
+ 
+ 	while (main_irq != S1R72_IRQ_NONE) {
+ 		if (irq_budget-- == 0) {
+-			dev_warn_ratelimited(usbc_dev->dev,
+-					     "s1r72 IRQ budget exhausted, deferring remaining events\n");
++			/* Packets can come as fast as we serve them. */
++			if (device_int != D_EPrIntStat)
++				dev_warn_ratelimited(usbc_dev->dev,
++						     "s1r72 IRQ budget exhausted, deferring remaining events\n");
+ 			break;
+ 		}
+ 		/*
+@@ -2057,6 +2059,14 @@
+ 			irq_done = S1R72_IRQ_DONE;
+ 		}
+ 		/*
++		 * A stream can keep us here for long. Let in who waits for this
++		 * processor or for the lock, unless the chip can go to CPU_Cut below.
++		 */
++		if (retval != S1R72_PM_CHANGE_TO_SLEEP) {
++			spin_unlock_irqrestore(&usbc_dev->lock, flags);
++			spin_lock_irqsave(&usbc_dev->lock, flags);
++		}
++		/*
+ 		 * - 2.3. Interrupt source is not for this driver:
+ 		 *  - DeviceIntStat and FinishedPM.
+ 		 *  - when they are 0x00, return IRQ_NONE.
+@@ -3181,6 +3191,23 @@
+ 	return 0;
+ }
+ 
++/* Which endpoint is next? The computer asks for an isochronous packet at a fixed time. */
++static unsigned char next_ep_irq(S1R72XXX_USBC_DEV *usbc_dev, unsigned char epr_int)
++{
++	unsigned char	ep_num;
++	unsigned char	first = S1R72_MAX_ENDPOINT;
++
++	for (ep_num = S1R72_GD_EPA; ep_num < S1R72_MAX_ENDPOINT; ep_num++) {
++		if (!(epr_int & usbc_ep_irq_tbl[ep_num].irq_bit))
++			continue;
++		if (s1r72_ep_is_iso(&usbc_dev->usbc_ep[ep_num]))
++			return ep_num;
++		if (first == S1R72_MAX_ENDPOINT)
++			first = ep_num;
++	}
++	return first;
++}
++
+ /* ========================================================================= */
+ /*
+  * @brief	- process EPx interrupt.(except EP0)
+@@ -3196,6 +3223,7 @@
+ 	S1R72XXX_USBC_REQ	*queued_req;	/* request */
+ 	S1R72XXX_USBC_EP	*epx;		/* endpoint */
+ 	unsigned char	epr_int;		/* EPrIntStat */
++	unsigned char	served = 0;		/* endpoints that had their turn */
+ 	unsigned char	epx_int;		/* EPxIntStat */
+ 	unsigned char	ep_num;			/* endpoint number */
+ 	unsigned char	chk_ret;
+@@ -3207,7 +3235,7 @@
+ 	/*
+ 	 * - 1. Check current EPrInt state:
+ 	 *  - read D_EPrIntStat call handle_ep() that is set parameter related to
+-	 *    interrupt source. loop this routine until EPrInt != 0x00.
++	 *    interrupt source. each endpoint gets at most one turn.
+ 	 */
+ 	epr_int = rcD_RegRead8(usbc_dev, rcD_S1R72_EPrIntStat);
+ 	s1r72xxx_queue_log(S1R72_DEBUG_IRQ_EP, D_EPrIntStat, epr_int);
+@@ -3218,12 +3246,7 @@
+ 		/*
+ 		 * - 1.1. Search interrupt source:
+ 		 */
+-		for (ep_num = S1R72_GD_EPA; ep_num < S1R72_MAX_ENDPOINT; ep_num++) {
+-			if ((epr_int & usbc_ep_irq_tbl[ep_num].irq_bit)
+-				== usbc_ep_irq_tbl[ep_num].irq_bit) {
+-				break;
+-			}
+-		}
++		ep_num = next_ep_irq(usbc_dev, epr_int);
+ 		if (ep_num == S1R72_MAX_ENDPOINT) {
+ 			break;
+ 		}
+@@ -3346,7 +3369,7 @@
+ 				/* clear interrupt */
+ 				rcD_IntClr8(usbc_dev, epx->reg.epx.EPxIntStat, epx_int);
+ 				clear_epx_force_nak(usbc_dev, epx);
+-				return -EINVAL;
++				break;
+ 			}
+ 
+ 			rcD_RegSet8(usbc_dev, epx->reg.epx.EPxJoin, S1R72_JoinCPU_Rd);
+@@ -3357,7 +3380,11 @@
+ 				if (epx->last_is_short == S1R72_IRQ_IS_NOT_SHORT) {
+ 					clear_epx_force_nak(usbc_dev, epx);
+ 				}
+-				return 0;
++				/* It keeps its interrupt. The others get their turn. */
++				dev_warn_ratelimited(usbc_dev->dev,
++						     "endpoint %u: no byte count from the chip\n",
++						     ep_num);
++				break;
+ 			}
+ 
+ 			/*
+@@ -3399,9 +3426,14 @@
+ 
+ 		/*
+ 		 * - 2. Check interrupt source:
+-		 *  - to check interrupt.
++		 *  - look again only if another endpoint waits. The computer can read
++		 *    faster than we write, so none gets a second turn before our
++		 *    caller has looked at the cable, the bus and endpoint 0.
+ 		 */
+-		epr_int = rcD_RegRead8(usbc_dev, rcD_S1R72_EPrIntStat);
++		served |= usbc_ep_irq_tbl[ep_num].irq_bit;
++		epr_int &= ~served;
++		if (epr_int)
++			epr_int = rcD_RegRead8(usbc_dev, rcD_S1R72_EPrIntStat) & ~served;
+ 	}
+ 
+ 	return 0;
