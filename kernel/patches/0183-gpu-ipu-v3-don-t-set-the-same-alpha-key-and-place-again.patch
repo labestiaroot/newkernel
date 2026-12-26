@@ -2,9 +2,9 @@ From: sp16 <sp16@localhost>
 Subject: gpu: ipu-v3: don't set the same alpha, key and place again
 
 Every page flip sets the alpha, the colour key and which plane is in front,
-although it changes none of them. That is three reads over the slow
-peripheral bus and three writes for each picture. While an overlay is on, it
-sets the overlay's place as well, which is one read and two writes.
+although it changes none of them. That is three reads of slow registers
+and three writes for each picture. While an overlay is on, it sets the
+overlay's place as well, which is one read and two writes.
 
 Keep the last request of each, and do nothing if the next one is the same.
 Switching the overlay off clears the key and the place, so forget the
@@ -12,24 +12,24 @@ requests then.
 
 Until now the next flip also repeated a request that the display processor
 may have lost because the screen was still off. It is not known if that can
-happen, so ask once more when the screen is switched on.
+happen, or if it takes requests before the first frame has started. So ask
+once more when the screen is switched on, and let the next flip ask too.
 
 ---
 diff --git a/drivers/gpu/ipu-v3/ipu-di.c b/drivers/gpu/ipu-v3/ipu-di.c
 --- a/drivers/gpu/ipu-v3/ipu-di.c
 +++ b/drivers/gpu/ipu-v3/ipu-di.c
-@@ -649,6 +649,11 @@ int ipu_di_enable(struct ipu_di *di)
- 		return ret;
+@@ -650,6 +650,10 @@ int ipu_di_enable(struct ipu_di *di)
  
  	ipu_module_enable(di->ipu, di->module);
-+	/*
-+	 * Nobody knows if the display processor keeps a request from before the
-+	 * screen was on, and a commit that changes nothing there won't ask again.
-+	 */
-+	ipu_srm_dp_update(di->ipu, true);
  
++	/* Only the screen at the first interface has the display processor */
++	if (!di->id)
++		ipu_dp_screen_on(di->ipu);
++
  	return 0;
  }
+ EXPORT_SYMBOL_GPL(ipu_di_enable);
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
@@ -80,7 +80,30 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	ipu_dp_update(flow, true);
  
-@@ -702,12 +721,14 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
+@@ -389,6 +408,22 @@ int ipu_dp_set_window_pos(struct ipu_dp *dp, u16 x_pos, u16 y_pos)
+ }
+ EXPORT_SYMBOL_GPL(ipu_dp_set_window_pos);
+ 
++/*
++ * The panel is on again. It is not known if the processor keeps a request
++ * from before that, so ask again now. It may even take none before the first
++ * frame has started, so let the next flip ask once more.
++ */
++void ipu_dp_screen_on(struct ipu_soc *ipu)
++{
++	struct ipu_dp_priv *priv = ipu->dp_priv;
++	struct ipu_flow *flow = &priv->flow[IPU_DP_FLOW_SYNC_BG >> 1];
++
++	mutex_lock(&priv->mutex);
++	flow->front = 0;
++	ipu_dp_update(flow, true);
++	mutex_unlock(&priv->mutex);
++}
++
+ static void ipu_dp_csc_init(struct ipu_flow *flow,
+ 		enum drm_color_encoding ycbcr_enc,
+ 		enum drm_color_range range,
+@@ -702,12 +737,14 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
  	/* Without an overlay there is nothing behind a key. */
  	reg &= ~(DP_COM_CONF_FG_EN | DP_COM_CONF_GWCKE);
  	writel(reg, flow->base + DP_COM_CONF);
@@ -95,3 +118,14 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	ipu_dp_update(flow, sync);
  
  	mutex_unlock(&priv->mutex);
+diff --git a/drivers/gpu/ipu-v3/ipu-prv.h b/drivers/gpu/ipu-v3/ipu-prv.h
+--- a/drivers/gpu/ipu-v3/ipu-prv.h
++++ b/drivers/gpu/ipu-v3/ipu-prv.h
+@@ -248,6 +248,7 @@ void ipu_dmfc_exit(struct ipu_soc *ipu);
+ 
+ int ipu_dp_init(struct ipu_soc *ipu, struct device *dev, unsigned long base);
+ void ipu_dp_exit(struct ipu_soc *ipu);
++void ipu_dp_screen_on(struct ipu_soc *ipu);
+ 
+ int ipu_dc_init(struct ipu_soc *ipu, struct device *dev, unsigned long base,
+ 		unsigned long template_base);
