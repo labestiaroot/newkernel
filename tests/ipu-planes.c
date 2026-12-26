@@ -308,7 +308,15 @@ static bool commit_asked;	/* and it has asked for the take-over: too early for a
 static bool fills_early;	/* an overlay is read ahead as soon as its channel starts. The manual doesn't say. */
 static bool fills;		/* that has happened, but no frame has shown it */
 static bool dp_repeats;		/* every frame after that takes them over too: NXP's manual leaves that open */
-static bool dp_forgets;		/* what was asked for while the screen was off. Nobody knows if it does. */
+/* Nobody knows if it keeps what it was asked for while the screen was off (0) or not (1), or listens from the first frame on (2) */
+static int dp_forgets;
+static bool dp_deaf;		/* that frame has not started */
+static bool dp_lost;		/* the last request came to nothing */
+/*
+ * So the panel has what the blender did before the screen was off (2). In the first frame after that (1) pictures and
+ * places can be a frame apart, as the driver has waited in vain for the end of an overlay that nobody reads.
+ */
+static int dp_stale;
 static ktime_t copies;		/* and is at it until then */
 /* What comes next, or 0: */
 static ktime_t starts;		/* the next frame, while the panel is between two */
@@ -357,8 +365,12 @@ static void ipu_module_enable(struct ipu_soc *ipu, u32 bit)
 	}
 	CHECK(controller);
 	screen = true;
-	if (dp_forgets)
+	dp_deaf = dp_forgets == 2;
+	if (dp_forgets && dp_asked) {
+		dp_lost = true;
+		dp_stale = 2;
 		dp_asked = dp_waiting = false;
+	}
 }
 #define clk_prepare_enable(clk) ((void)(clk), 0)
 #define IS_ERR(pointer) ((void)(pointer), false)
@@ -476,7 +488,7 @@ static void passes(void);
 #define read_poll_timeout(op, val, cond, sleep_us, timeout_us, sleep_before, ...) ({ \
 	ktime_t last_ = time_now + (timeout_us) * 1000ll; \
 	while ((val) = op(__VA_ARGS__), !(cond)) { \
-		if (time_now > last_ && blind) \
+		if (time_now > last_ && (blind || dp_stale)) \
 			break; \
 		if (time_now > last_) \
 			FAIL("the driver waits in vain"); \
@@ -502,7 +514,11 @@ static void hand_over(u32 mode)
 		FAIL("a change that waits for the next frame is held back");
 	if (!mode && time_now < copies)
 		FAIL("registers are held back while the frame takes them over");
-	dp_asked = dp_waiting = mode == DP_S_SRM_MODE_NEXT_FRAME;
+	dp_asked = dp_waiting = mode == DP_S_SRM_MODE_NEXT_FRAME && !dp_deaf;
+	if (mode)
+		dp_lost = mode == DP_S_SRM_MODE_NEXT_FRAME && dp_deaf;
+	if (dp_lost)
+		dp_stale = 2;
 	withheld = !mode && in_commit;
 	commit_asked = dp_asked && in_commit;
 	if (mode)
@@ -1140,7 +1156,7 @@ static void look(int i)
 
 		state = &s->planes[i].base;
 		if (state->fb && ch->buffer[ch->current] == start_of(state, 0)) {
-			const char *now = planes[0].dp ? blender_fault(s) : NULL;
+			const char *now = planes[0].dp && !dp_stale ? blender_fault(s) : NULL;
 			bool whole = !ch->separate || alpha->buffer[alpha->current] == start_of(state, 1);
 
 			if (!whole)
@@ -1186,6 +1202,11 @@ static void frame_starts(void)
 {
 	int y, left;
 
+	if (dp_lost && dp_forgets == 1)
+		FAIL("the blender doesn't know in the first frame what to do");
+	dp_deaf = false;
+	if (dp_stale == 1 || (dp_stale && dp_asked))
+		dp_stale--;
 	if (dp_asked) {
 		memcpy(dp_taken, dp_registers, sizeof(dp_taken));
 		copies = time_now + 5 * LINE;
@@ -1214,6 +1235,8 @@ static void frame_starts(void)
 
 static void overlay_begins(void)
 {
+	if (dp_stale == 2 && !channels[1].enabled)	/* one from before the screen was off */
+		return;
 	overlay_reads = true;
 	if (turn_at_start && !fills)	/* else with the picture that it had when it started */
 		turn(1);
@@ -1609,6 +1632,7 @@ static bool tints_nothing(const struct tint *t)
 }
 
 static bool at_once;	/* the next commit doesn't wait before it begins */
+static bool unseen;	/* nobody sees an overlay read before this commit */
 /* One commit, as drm_atomic_commit() with the driver's own checks and tail; false if they refuse it */
 static bool commit(bool active, u32 primary, u32 overlay)
 {
@@ -1742,16 +1766,19 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	waited = missed = unlucky = 0;
 	commit_asked = given_late = false;
 	in_commit = !all;
+	unseen = dp_stale && !all;
 	imx_drm_atomic_commit_tail(&state);
 	in_commit = commit_asked = false;
+	if (dp_lost && screen && !all)
+		FAIL("a request that the blender has lost is not repeated");
 	/* At the most from the end of the overlay to its start in the next frame, or the blank lines */
 	most = BLANK;
 	if (turns)
 		most = PERIOD - (drm_rect_height(&state.planes[1].new_state->dst) -
 				 fifo / drm_rect_width(&state.planes[1].new_state->dst)) * LINE;
 	/* It may look once a millisecond, if no short overlay gets another picture. A blind driver sleeps before it looks. */
-	if (waited > (all ? 0 : before + 1000000 + (blind ? 50400000 + PERIOD : 0) +
-			     (blind && !goes_blind ? 0 : (missed + 1) * (most + 5 * LINE + (turns && (drm_rect_height(&state.planes[1].new_state->dst) - 1024 / drm_rect_width(&state.planes[1].new_state->dst)) * LINE < 4000000 ? 400000 : 1100000)))))
+	if (waited > (all ? 0 : before + 1000000 + (blind || unseen ? 50400000 + PERIOD : 0) +
+			     ((blind || unseen) && !goes_blind ? 0 : (missed + 1) * (most + 5 * LINE + (turns && (drm_rect_height(&state.planes[1].new_state->dst) - 1024 / drm_rect_width(&state.planes[1].new_state->dst)) * LINE < 4000000 ? 400000 : 1100000)))))
 		FAIL("a commit waits for %lld us", (long long)waited / 1000);
 	mode_change = connector_change = false;
 	CHECK(!new->event && !crtc.event);
@@ -1797,7 +1824,8 @@ static void start(void)
 	over_w = 320;
 	over_h = 240;
 	same_moves = other_alpha = blind = commit_asked = false;
-	controller = screen = waiting = mode_change = connector_change = under = dp_open = dp_asked = dp_waiting = overlay_reads = false;
+	controller = screen = waiting = mode_change = connector_change = under = dp_open = dp_asked = dp_waiting = dp_deaf = dp_lost = overlay_reads = false;
+	dp_stale = 0;
 	encoding[0] = encoding[1] = DRM_COLOR_YCBCR_BT601;
 	ipu.dev = &dev;
 	CHECK(!ipu_dp_init(&ipu, &dev, 0));
@@ -1825,6 +1853,7 @@ static void start(void)
 	for (int i = 0; i < 4; i++)
 		channels[i] = (struct ipuv3_channel){ .ipu = &ipu, .num = channels[i].num };
 	the_crtc = &crtc.base;
+	di.id = 0;
 	crtc.di = &di;
 	crtc.event = NULL;
 	crtc.frame_time.counter = 0;
@@ -2478,6 +2507,7 @@ static void every_format(void)
 	planes[0].dp_flow = -EINVAL;
 	planes[0].alpha_ch = NULL;
 	channels[0].num = IPUV3_CHANNEL_MEM_DC_SYNC;
+	di.id = 1;
 	for (int i = 0; i < ARRAY_SIZE(ipu_plane_rgb_formats); i++) {
 		commit(true, ipu_plane_rgb_formats[i], OFF);
 		commit(true, ipu_plane_rgb_formats[i], OFF);
@@ -2782,7 +2812,7 @@ int main(int argc, char **argv)
 			turn_at_start = seed_now & 4;
 			fills_early = seed_now & 64;
 			dp_repeats = seed_now & 8;
-			dp_forgets = seed_now & 16;
+			dp_forgets = (seed_now >> 7) % 3;
 			fifo = seed_now & 32 ? 512 : 1024;
 			start();
 			anything();
@@ -2799,7 +2829,7 @@ int main(int argc, char **argv)
 			turn_at_start = seed_now & 1;
 			fills_early = seed_now & 4;
 			dp_repeats = seed_now & 2;
-			dp_forgets = (seed_now ^ seed_now >> 1) & 1;
+			dp_forgets = seed_now * 2 % 3;
 			fifo = seed_now % 3 ? 512 : 1024;
 			start();
 			cases[i].run();
