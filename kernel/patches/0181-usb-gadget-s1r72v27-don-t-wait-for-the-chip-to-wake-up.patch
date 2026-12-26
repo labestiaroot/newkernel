@@ -1,0 +1,352 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0181] usb: gadget: s1r72v27: Don't wait for the chip to wake up
+
+When the cable is pulled, the bus goes idle first, and the chip falls asleep after
+3 ms. The driver then has to wake it up to take the port off the bus. It did that
+in a loop with interrupts off, for the whole wake-up time: 2 ms for the oscillator
+as the driver sets it, and about 250 us for the PLL.
+
+usb_gadget_disconnect() didn't wake the chip at all. A sleeping chip ignores these
+registers, so the port stayed on the bus. If the cable was replugged with no gadget
+there, or the port was switched off while the chip woke up, the driver lost track of
+the chip's state, and the next gadget got no connection.
+
+Give all orders to sleep or to wake up in one place, set_power(). While the chip is
+changing, the next order waits, and the interrupt that reports the end gives it.
+PM_State isn't read in between, because the manual rules that out.
+
+Take the port off the bus in one place, too, leave_bus(). If the chip sleeps, wake it
+up, and go on in the same interrupt.
+
+Tell the gadget driver before the port goes off the bus, as before. That gives up the
+lock, so look at the chip again afterwards.
+
+usb_gadget_wakeup() takes the lock now. Before a restart, wait for a change that is
+under way, for 20 ms at most.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+
+---
+--- a/drivers/usb/gadget/udc/s1r72v27_udc.c
++++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
+@@ -393,6 +393,8 @@
+ static unsigned char change_driver_state(S1R72XXX_USBC_DEV *usbc_dev,
+ 	unsigned char state, unsigned int event);
+ static void stop_activity(S1R72XXX_USBC_DEV *usbc_dev);
++static void set_power(S1R72XXX_USBC_DEV *usbc_dev, unsigned char power);
++static void leave_bus(S1R72XXX_USBC_DEV *usbc_dev);
+ static inline unsigned char check_fifo_remain(S1R72XXX_USBC_DEV *usbc_dev);
+ static inline unsigned char check_fifo_cache(S1R72XXX_USBC_DEV *usbc_dev);
+ static inline void usb_disconnected(S1R72XXX_USBC_DEV *usbc_dev);
+@@ -568,7 +570,8 @@
+ 	 * - 1. Clear USB bus speed:
+ 	 */
+ 	usbc_dev->gadget.speed = USB_SPEED_UNKNOWN;
+-	usb_gadget_set_state(&usbc_dev->gadget, USB_STATE_NOTATTACHED);
++	if (usbc_dev->gadget.state != USB_STATE_NOTATTACHED)
++		usb_gadget_set_state(&usbc_dev->gadget, USB_STATE_NOTATTACHED);
+ 
+ 	/*
+ 	 * - 2. Set interrupt enable to initial state:
+@@ -592,6 +595,7 @@
+ 	 */
+ 	rcD_RegWrite8(usbc_dev, rcD_S1R72_XcvrControl,
+ 		(S1R72_XcvrSelect | S1R72_OpMode_NonDriving));
++	usbc_dev->on_bus = 0;
+ }
+ 
+ /* ========================================================================= */
+@@ -1894,6 +1898,7 @@
+ static int s1r72xxx_usbc_wakeup(struct usb_gadget *_gadget)
+ {
+ 	S1R72XXX_USBC_DEV	*usbc_dev;	/* USB hardware informations */
++	unsigned long	flags;
+ 	unsigned char	dummy;
+ 
+ 	DEBUG_MSG("%s, enter\n", __FUNCTION__);
+@@ -1908,13 +1913,16 @@
+ 		return -EINVAL;
+ 	}
+ 	usbc_dev = container_of(_gadget, S1R72XXX_USBC_DEV, gadget);
+-	
++
++	spin_lock_irqsave(&usbc_dev->lock, flags);
+ 	if (usbc_dev->remote_wakeup_enb != S1R72_RT_WAKEUP_ENB) {
++		spin_unlock_irqrestore(&usbc_dev->lock, flags);
+ 		DEBUG_MSG("%s,remote wakeup is not enabled\n", __FUNCTION__);
+ 		return -EAGAIN;
+ 	}
+ 
+ 	if (usbc_dev->state != S1R72_GD_USBSUSPD) {
++		spin_unlock_irqrestore(&usbc_dev->lock, flags);
+ 		DEBUG_MSG("%s, state is not USB SUSPEND\n", __FUNCTION__);
+ 		return -EINVAL;
+ 	}
+@@ -1932,7 +1940,6 @@
+ 	 */
+ 	dummy = rcD_RegRead8(usbc_dev, rcMainIntEnb);	/* escape CPU_Cut */
+ 	rcD_RegSet8(usbc_dev, rcMainIntEnb, FinishedPM);
+-	rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
+ 	rcD_RegClear8(usbc_dev, rcD_S1R72_SIE_IntEnb, S1R72_EnNonJ);
+ 	rcD_IntClr8(usbc_dev, rcD_S1R72_SIE_IntStat, S1R72_NonJ);
+ 
+@@ -1941,6 +1948,7 @@
+ 	 */
+ 	usbc_dev->state =
+ 		change_driver_state(usbc_dev, usbc_dev->state, S1R72_GD_API_RESUME);
++	spin_unlock_irqrestore(&usbc_dev->lock, flags);
+ 
+ 	DEBUG_MSG("%s, exit\n", __FUNCTION__);
+ 
+@@ -2099,8 +2107,7 @@
+ 	 * - 3. Change device state to CPU_Cut:
+ 	 */
+ 	if ((retval == S1R72_PM_CHANGE_TO_SLEEP)
+-		&& ((rcD_RegRead8(usbc_dev, rcPM_Control_0) & PM_State_Mask)
+-			== S1R72_PM_State_SLEEP))
++		&& usbc_dev->asleep && !usbc_dev->changing)
+ 	{
+ 		rcD_RegWrite8(usbc_dev, rcPM_Control_0, GoCPU_Cut);
+ 	}
+@@ -2186,9 +2193,7 @@
+ /* ========================================================================= */
+ static int usbc_irq_VBUS(S1R72XXX_USBC_DEV *usbc_dev)
+ {
+-	unsigned char	ep_ct;		/* endpoint counter */
+ 	int	retval = 0;
+-	int	timeout_ct = 0;
+ 
+ 	DEBUG_MSG("%s, enter\n", __FUNCTION__);
+ 
+@@ -2205,7 +2210,6 @@
+ 		 * - 1.1. Enable interrupt:
+ 		 */
+ 		DEBUG_MSG("%s, VBUS = H\n", __FUNCTION__);
+-		rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
+ 		rcD_RegSet8(usbc_dev, rcMainIntEnb, FinishedPM);
+ 
+ 		/*
+@@ -2221,32 +2225,8 @@
+ 		 *  - clear ep structure, stop test mode, join settings.
+ 		 */
+ 		timer_delete(&usbc_dev->wait_j_timer);
+-		rcD_RegClear8(usbc_dev, rcMainIntEnb, FinishedPM);
+-
+-		if ((rcD_RegRead8(usbc_dev, rcPM_Control_0) & PM_State_Mask)
+-				!= S1R72_PM_State_ACT_DEVICE) {
+-			rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
+-			rcD_RegWrite8(usbc_dev, rcPM_Control_0, GoActive);
+-
+-			while ((rcD_RegRead8(usbc_dev, rcMainIntStat) & FinishedPM)
+-					!= FinishedPM) {
+-				timeout_ct++;
+-				if (timeout_ct > S1R72_PM_CHANGE_TIMEOUT) {
+-					break;
+-				}
+-			}
+-			rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
+-		}
+-
+-		stop_activity(usbc_dev);
+-		usb_disconnected(usbc_dev);
+-		usbc_ep_init(usbc_dev);
+-		rcD_RegWrite8(usbc_dev, rcD_S1R72_USB_Test, S1R72_REG_ALL_CLR);
+ 		usbc_dev->previous_state = S1R72_GD_DONT_CHG;
+-		for (ep_ct = S1R72_GD_EP0; ep_ct < S1R72_MAX_ENDPOINT; ep_ct++) {
+-			S1R72_AREAxJOIN_DIS(usbc_dev, ep_ct);
+-		}
+-		rcD_RegSet8(usbc_dev, rcMainIntEnb, FinishedPM);
++		leave_bus(usbc_dev);
+ 
+ 		/*
+ 		 * - 2.2. Change state:
+@@ -3506,7 +3486,20 @@
+ 	current_pmstate = rcD_RegRead8(usbc_dev, rcPM_Control_1) & PM_State_Mask;
+ 	rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
+ 	s1r72xxx_queue_log(S1R72_DEBUG_IRQ_FPM, rcPM_Control_1, current_pmstate);
++	if (usbc_dev->changing == GoActive)
++		usbc_dev->asleep = 0;
++	usbc_dev->changing = 0;
+ 
++	/* What was to be done meanwhile comes first. */
++	if (usbc_dev->leaving) {
++		leave_bus(usbc_dev);
++		return retval;
++	}
++	if (usbc_dev->power != (usbc_dev->asleep ? GoSleep : GoActive)) {
++		set_power(usbc_dev, usbc_dev->power);
++		return retval;
++	}
++
+ 	/*
+ 	 * - 1. Check current PM_Control_1:
+ 	 *  - read PM_Control_1 and process below.
+@@ -3534,7 +3527,6 @@
+ 		 * it goes on after a pause now. The chip has kept its settings,
+ 		 * and should have kept the packets that wait in its FIFOs.
+ 		 */
+-		usbc_dev->asleep = 0;
+ 		if (usbc_dev->gadget.speed != USB_SPEED_UNKNOWN)
+ 			start_queued(usbc_dev);
+ 		else
+@@ -4637,6 +4629,7 @@
+ 			 * - 2. Set termination settings:
+ 			 *  - set termination registers.
+ 			 */
++			usbc_dev->on_bus = 1;
+ 			rcD_RegWrite8(usbc_dev, rcD_USB_Status, S1R72_Status_FS);
+ 			rcD_RegWrite8(usbc_dev, rcD_S1R72_NegoControl,
+ 				(S1R72_ActiveUSB | S1R72_DisBusDetect));
+@@ -4697,6 +4690,60 @@
+ 	}
+ }
+ 
++/*
++ * Let the chip sleep or wake it up. Waking up takes it more than 2 ms. Until it reports
++ * FinishedPM, its manual allows no look at PM_State. So the next order waits until then,
++ * and usbc_irq_FPM() gives it. Called with the lock held.
++ */
++static void set_power(S1R72XXX_USBC_DEV *usbc_dev, unsigned char power)
++{
++	unsigned char	dummy;
++
++	usbc_dev->power = power;
++	if (usbc_dev->changing || power == (usbc_dev->asleep ? GoSleep : GoActive))
++		return;
++	usbc_dev->changing = power;
++	if (power == GoSleep)
++		usbc_dev->asleep = 1;
++	dummy = rcD_RegRead8(usbc_dev, rcPM_Control_1);	/* escape CPU_Cut */
++	rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
++	rcD_RegWrite8(usbc_dev, rcPM_Control_0, power);
++}
++
++/*
++ * Take the port off the bus, and let the chip sleep. It has to be awake for that. When it
++ * sleeps, usbc_irq_FPM() comes back here as soon as it is. Called with the lock held.
++ */
++static void leave_bus(S1R72XXX_USBC_DEV *usbc_dev)
++{
++	unsigned char	ep_ct;
++
++	usbc_dev->leaving = usbc_dev->on_bus && usbc_dev->asleep;
++	if (usbc_dev->leaving) {
++		set_power(usbc_dev, GoActive);
++		return;
++	}
++	if (usbc_dev->on_bus && usbc_dev->driver
++		&& (usbc_dev->gadget.speed != USB_SPEED_UNKNOWN)) {
++		/*
++		 * The cable was pulled, and the gadget does not know it yet. Telling it
++		 * gives up the lock. The port can be off by then, or the chip asleep.
++		 */
++		stop_activity(usbc_dev);
++		if (usbc_dev->on_bus)
++			leave_bus(usbc_dev);
++		return;
++	}
++	if (usbc_dev->on_bus) {
++		usbc_ep_init(usbc_dev);
++		usb_disconnected(usbc_dev);
++		rcD_RegWrite8(usbc_dev, rcD_S1R72_USB_Test, S1R72_REG_ALL_CLR);
++		for (ep_ct = S1R72_GD_EP0; ep_ct < S1R72_MAX_ENDPOINT; ep_ct++)
++			S1R72_AREAxJOIN_DIS(usbc_dev, ep_ct);
++	}
++	set_power(usbc_dev, GoSleep);
++}
++
+ /* ========================================================================= */
+ /*
+  * @brief	- change driver state.
+@@ -4714,7 +4761,6 @@
+ 	unsigned char	next_driver_state;
+ 	unsigned char	next_power_state;
+ 	unsigned char	ret_val;
+-	unsigned int	current_pmstate;	/* MainIntStat */
+ 
+ 	ret_val = state;
+ 
+@@ -4746,28 +4792,7 @@
+ 	/* hardware state check */
+ 	if (next_power_state != S1R72_GD_POWER_DONT_CHG) {
+ 		DEBUG_MSG("%s, next_p=%d\n", __FUNCTION__,next_power_state);
+-		current_pmstate = rcD_RegRead8(usbc_dev, rcPM_Control_1)
+-						& PM_State_Mask;
+-
+-		switch (current_pmstate) {
+-		case S1R72_PM_State_ACT_DEVICE:
+-			if (next_power_state == GoActive) {
+-				return ret_val;
+-			}
+-			break;
+-		case S1R72_PM_State_SLEEP:
+-			if (next_power_state == GoSleep) {
+-				return ret_val;
+-			}
+-			break;
+-		default:
+-			break;
+-		}
+-		rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
+-
+-		rcD_RegWrite8(usbc_dev, rcPM_Control_0, next_power_state);
+-		if (next_power_state == GoSleep)
+-			usbc_dev->asleep = 1;
++		set_power(usbc_dev, next_power_state);
+ 	}
+ 
+ 	return ret_val;
+@@ -5323,7 +5348,9 @@
+ {
+ 	usbc_dev->scount = 0;
+ 	end_all_requests(usbc_dev);
+-	usb_disconnected(usbc_dev);
++	if (usbc_dev->gadget.state != USB_STATE_NOTATTACHED)
++		usb_gadget_set_state(&usbc_dev->gadget, USB_STATE_NOTATTACHED);
++	leave_bus(usbc_dev);
+ }
+ 
+ static int s1r72xxx_usbc_pullup(struct usb_gadget *_gadget, int is_on)
+@@ -5511,6 +5538,9 @@
+ 	usbc_dev->remote_wakeup_enb = S1R72_RT_WAKEUP_DIS;
+ 	usbc_dev->state = S1R72_GD_INIT;
+ 	usbc_dev->previous_state = S1R72_GD_DONT_CHG;
++	/* The chip sleeps after its reset. */
++	usbc_dev->asleep = 1;
++	usbc_dev->power = GoSleep;
+ 
+ 	INIT_LIST_HEAD(&usbc_dev->gadget.ep_list);
+ 	usbc_dev->gadget.ep0 = &usbc_dev->usbc_ep[S1R72_GD_EP0].ep;
+@@ -5575,6 +5605,11 @@
+ static void s1r72xxx_usbc_quiesce(S1R72XXX_USBC_DEV *usbc_dev, unsigned int event)
+ {
+ 	unsigned long flags;
++	unsigned int tries;
++
++	/* The interrupt ends what the chip has begun. */
++	for (tries = 0; READ_ONCE(usbc_dev->changing) && tries < 100; tries++)
++		usleep_range(100, 200);
+ 
+ 	spin_lock_irqsave(&usbc_dev->lock, flags);
+ 	rcD_RegClear8(usbc_dev, rcMainIntEnb, (DevInt | FinishedPM));
+--- a/drivers/usb/gadget/udc/s1r72xxx_udc.h
++++ b/drivers/usb/gadget/udc/s1r72xxx_udc.h
+@@ -74,7 +74,6 @@
+ 
+ /* power management control */
+ #define S1R72_PM_CHANGE_TO_SLEEP	0x01		/* pm state changed to sleep */
+-#define S1R72_PM_CHANGE_TIMEOUT		0xBBCC		/* pm state change timeout counter */
+ 
+ /* irq */
+ #define	S1R72_SIE_INT_MAX		0x06		/* max sie interrupt source */
+@@ -431,6 +430,10 @@
+ 	unsigned char vbus_state;		/* VBUS state */
+ 	unsigned char softconnect;		/* gadget core asked for pull-up */
+ 	unsigned char asleep;			/* told to sleep, not active again yet */
++	unsigned char power;			/* what it shall do: GoSleep or GoActive */
++	unsigned char changing;			/* it was told to, and has not finished yet */
++	unsigned char on_bus;			/* the computer sees the port */
++	unsigned char leaving;			/* leave the bus when the chip is awake */
+ 	u16 scount;
+ 	unsigned int completing;		/* completions that run now */
+ 	struct s1r72xxx_platform_data *pdata;

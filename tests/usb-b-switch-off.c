@@ -82,6 +82,8 @@ static void list_del_init(struct list_head *n)
 #define mdelay(x) ((void)0)
 #define udelay(x) ((void)0)
 #define cpu_relax() yield()
+#define usleep_range(a, b) ((void)0)
+#define READ_ONCE(x) (x)
 #define timer_setup(t, f, flags) ((t)->fn = (f))
 #define mod_timer(t, when) ((t)->armed = true)
 #define timer_delete(t) ((t)->armed = false)
@@ -170,13 +172,15 @@ struct usb_gadget {
 #include "s1r72v27_udc.c"
 
 enum who { PROGRAM, IRQ, TIMER, COMPUTER, SWITCH, SIDES };
-enum { CRASHED, FREED, NO_REQUEST, TWO, WRONG, STUCK, LATE, ORDER, LEFT, FAULTS };
+enum { CRASHED, FREED, NO_REQUEST, TWO, WRONG, STUCK, LATE, ORDER, LEFT, DEAD, SEEN, WAITED, HURRY, FAULTS };
 static const char *const faults[] = {
 	"crashed", "used a request that was freed", "took something else for a request",
 	"selected two FIFOs at once", "sent or delivered wrong bytes",
 	"stood still", "gave a request back while the next one was not in the chip yet",
 	"served an endpoint before audio, or twice without a look at the cable, the bus and other interrupts",
-	"left something behind",
+	"left something behind", "did not connect to the computer",
+	"was still connected, or did not let the chip sleep", "held a processor until the chip was awake",
+	"told the chip to sleep or wake up before it had finished the last order",
 };
 static long count[FAULTS], requests, bytes, offs, cancels;
 static uint32_t seed = 1;
@@ -207,6 +211,7 @@ static void fault(int kind)
 static void on_signal(int signal) { fault(CRASHED); }
 
 static void look_at_endpoints(spinlock_t *, bool);
+static int waited;	/* how often the holder of the lock has looked at a chip that wakes up */
 static void spin_lock(spinlock_t *l)
 {
 	other_side(4);
@@ -214,6 +219,7 @@ static void spin_lock(spinlock_t *l)
 		yield();
 	l->held = true;
 	look_at_endpoints(l, false);
+	waited = 0;
 }
 static void spin_unlock(spinlock_t *l)
 {
@@ -359,11 +365,14 @@ static void push(int n, u8 byte)
 	fifo[n].data[fifo[n].count++] = byte;
 }
 
+static bool lock_held(void);
 static u16 readw_relaxed(const void *p)
 {
 	int at = ((const char *)p - chip) / 2, n;
 
 	other_side(16);
+	if (changing && next_state == ACTIVE && lock_held() && ++waited > 60)
+		fault(WAITED);
 	time_passes();
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
@@ -427,6 +436,8 @@ static void write_reg(int at, u8 value)
 		return;
 	case rcPM_Control_0:
 		if (value & (GoSleep | GoActive)) {
+			if (changing)
+				fault(HURRY);
 			next_state = value & GoActive ? ACTIVE : SLEEP;
 			changing = 1 + rnd() % (value & GoActive ? 300 : 80);
 		}
@@ -435,6 +446,9 @@ static void write_reg(int at, u8 value)
 		push(joined(S1R72_JoinCPU_Wr), value);
 		return;
 	case rcFIFO_ByteWr + 1: case rcD_S1R72_EPrIntStat: case rcRevisionNum:
+		return;
+	case rcD_USB_Status:
+		reg[at] = (reg[at] & ~S1R72_FSxHS) | (value & S1R72_FSxHS);
 		return;
 	}
 	reg[at] = (reg[at] & ~works(at)) | (value & works(at));
@@ -484,6 +498,7 @@ static int usb_ep_queue(struct usb_ep *ep, struct usb_request *req)
 	return on ? ep->ops->queue(ep, req, 0) : -ESHUTDOWN;
 }
 static S1R72XXX_USBC_DEV *dev;
+static bool lock_held(void) { return dev && dev->lock.held; }
 /* The first request of this endpoint is one to send, and the chip has nothing of it. */
 static bool waits(struct usb_ep *ep)
 {
@@ -688,8 +703,10 @@ static void turn_on(void)
 	}
 }
 
+static spinlock_t gadget_lock;	/* as in composite.c */
 static void turn_off(struct usb_gadget *gadget)
 {
+	spin_lock(&gadget_lock);
 	usb_ep_disable(EP(TO));
 	usb_ep_disable(EP(FROM));
 	spin_lock(&transmit_lock);
@@ -712,6 +729,7 @@ static void turn_off(struct usb_gadget *gadget)
 		spin_unlock(&s->lock);
 		usb_ep_disable(EP(n));
 	}
+	spin_unlock(&gadget_lock);
 }
 /* Takes one request back. Its completion queues it again as a new one, the last in line. */
 static void cancel(int n, int i)
@@ -982,9 +1000,16 @@ static void switches(void)
 		plugged = rnd() % 2;
 		reg[rcD_USB_Status] = 0;
 		reg[rcDeviceIntStat] |= D_VBUS_Changed;
-		for (long steps = 0; dev->gadget.state != USB_STATE_NOTATTACHED || dev->lock.held; steps++, yield())
+		if (rnd() & 1) {	/* A program switches the port off too. */
+			for (int steps = rnd() % 600; steps; steps--)
+				yield();
+			dev->gadget.ops->pullup(&dev->gadget, 0);
+			other_side(2);
+			gadget_driver.disconnect(&dev->gadget);
+		}
+		for (long steps = 0; dev->gadget.state != USB_STATE_NOTATTACHED || dev->lock.held || !asleep(); steps++, yield())
 			if (steps > 200000)
-				fault(STUCK);
+				fault(SEEN);
 	}
 	plugged = false;
 	for (int i = 0; i < 300; i++)
@@ -1001,6 +1026,28 @@ static void start(void)
 	running[now] = false;
 	for (;;)
 		yield();
+}
+
+/* Nobody else does anything now. Let the interrupt and the timer do what is left. */
+static void settle(int steps)
+{
+	for (int i = 0; i < steps; i++, time_passes()) {
+		status();
+		if (reg[rcMainIntStat] & reg[rcMainIntEnb])
+			handler(1, dev);
+		if (i % 100 == 99 && dev->vbus_timer.armed) {
+			dev->vbus_timer.armed = false;
+			dev->vbus_timer.fn(&dev->vbus_timer);
+		}
+	}
+}
+static bool connected(void) { return (reg[rcD_S1R72_XcvrControl] & 3) != S1R72_OpMode_NonDriving; }
+static void cable(bool in)
+{
+	reg[rcD_USB_Status] = in ? S1R72_VBUS | S1R72_LineState_J : 0;
+	reg[rcDeviceIntStat] |= D_VBUS_Changed;
+	for (int i = rnd() % 3 + 1; i; i--)
+		settle(600);
 }
 
 static void play_round(void)
@@ -1020,21 +1067,36 @@ static void play_round(void)
 	total = 1 + rnd() % 6000;
 	pace = 1 << rnd() % 8;
 	slow_program = rnd() % 4 == 0;
-	dev->gadget.ops->udc_start(&dev->gadget, &gadget_driver);
-	/* The chip has woken up, */
-	reg[rcPM_Control_0] = ACTIVE;
-	reg[rcMainIntEnb] |= FinishedPM;
-	reg[rcMainIntStat] |= FinishedPM;
-	handler(1, dev);
-	/* and the computer has set the port up. */
-	dev->state = S1R72_GD_RUN;
-	dev->gadget.speed = USB_SPEED_HIGH;
-	dev->gadget.state = USB_STATE_CONFIGURED;
-	dev->vbus_state = reg[rcD_USB_Status] = S1R72_VBUS;
-	dev->softconnect = 1;
-	reg[rcMainIntStat] = reg[rcD_S1R72_XcvrControl] = 0;
-	reg[rcD_S1R72_SIE_IntEnb] = S1R72_EnDetectRESET | S1R72_EnDetectSUSPEND;
+	/* The cable goes in and out before the gadget is there, and then it is in. */
 	now = SIDES;
+	for (int i = rnd() % 4; i; i--)
+		cable(i & 1);
+	cable(true);
+	dev->gadget.ops->udc_start(&dev->gadget, &gadget_driver);
+	dev->gadget.ops->pullup(&dev->gadget, 1);
+	if (rnd() & 1) {	/* A program changes its mind, now or while the chip wakes up. */
+		settle(rnd() % 1200);
+		dev->gadget.ops->pullup(&dev->gadget, 0);
+		if (rnd() & 1) {
+			settle(600);
+			if (connected() || !asleep())
+				fault(SEEN);
+		}
+		dev->gadget.ops->pullup(&dev->gadget, 1);
+	}
+	settle(600);
+	settle(600);
+	if (!connected() || asleep())
+		fault(DEAD);
+	/* The computer sets the port up. */
+	reg[rcD_USB_Status] = S1R72_VBUS;
+	reg[rcD_S1R72_SIE_IntStat] |= S1R72_ChirpCmp;
+	settle(600);
+	reg[rcD_S1R72_SIE_IntStat] |= S1R72_SetAddressCmp;
+	settle(600);
+	if (dev->state != S1R72_GD_RUN || dev->gadget.speed != USB_SPEED_HIGH)
+		fault(DEAD);
+	dev->gadget.state = USB_STATE_CONFIGURED;
 	for (int i = 0; i < SIDES; i++) {
 		getcontext(&side[i]);
 		side[i].uc_stack.ss_sp = stacks[i];
@@ -1056,6 +1118,9 @@ static void play_round(void)
 		if (!list_empty(&dev->usbc_ep[n].queue) || dev->usbc_ep[n].ep_state != S1R72_GD_EP_INIT
 		    || dev->usbc_ep[n].ep_desc)
 			fault(LEFT);
+	settle(600);
+	if (connected() || !asleep())
+		fault(SEEN);
 }
 
 /* Nobody goes on with an endpoint that was switched off while the lock was open. */
@@ -1085,7 +1150,9 @@ int main(int argc, char **argv)
 			memset(reg, 0, sizeof(reg));
 			reg[rcRevisionNum] = RevisionNum;
 			reg[rcCPUConfig] = LITTLE_ENDIAN | BE_MODE;
-			transmit_lock.held = false;
+			reg[rcD_S1R72_XcvrControl] = S1R72_OpMode_NonDriving;
+			changing = 0;
+			transmit_lock.held = gadget_lock.held = false;
 			on_its_way = 0;
 			nak_waits = false;
 			if (driver->probe(&pdev))

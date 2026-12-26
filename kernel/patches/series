@@ -154,3 +154,4 @@
 0178-usb-gadget-s1r72v27-go-on-after-the-computer-resumes.patch
 0179-usb-gadget-s1r72v27-serve-the-endpoints-in-turn.patch
 0180-usb-gadget-s1r72v27-leave-an-endpoint-alone-that-was-switched-off.patch
+0181-usb-gadget-s1r72v27-don-t-wait-for-the-chip-to-wake-up.patch
