@@ -13,20 +13,33 @@ driver emptied all FIFOs but kept its requests and the state of its endpoints:
 
 The chip keeps its registers while it sleeps, and the driver already relied on
 that for the settings of the endpoints. So keep the FIFOs as well, unless the
-port isn't set up yet, and send what was queued meanwhile.
+port isn't set up yet, and send what was queued meanwhile. The manual doesn't say
+that they keep their data, so this is still to be seen on a unit.
 
 A sleeping chip takes neither data nor orders. Remember from the write of GoSleep
 until the chip reports that it is active that nothing can be sent, and which
-FIFOs hold a packet that was cancelled meanwhile. Those are emptied on waking,
-before the next request is written. If such a packet had gone out just before the
-pause, its interrupt must not complete the next request, so it is ignored.
+FIFOs may hold a packet of a request that was cancelled, or of an endpoint that
+was disabled, meanwhile. Empty all of those on waking, before anything else is
+written. If such a packet had gone out just before the pause, its interrupt must
+not complete the next request, so it is ignored.
+
+What is written while the chip falls asleep is lost as well. So serve the packets
+that went out before the pause first, and let the chip sleep then.
 
 Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
 
 ---
 --- a/drivers/usb/gadget/udc/s1r72v27_udc.c
 +++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
-@@ -1368,9 +1368,11 @@
+@@ -1175,6 +1175,7 @@
+ 	 */
+ 	ep->ep_desc = NULL;
+ 	ep->fifo_data = 0;
++	ep->stale_fifo = usbc_dev->asleep;
+ 	DEBUG_MSG("%s, change_epx_state call\n", __FUNCTION__);
+ 	change_epx_state(ep, S1R72_GD_EP_INIT);
+ 	S1R72_AREAxJOIN_DIS(usbc_dev, ep->ep_subname);
+@@ -1368,9 +1369,11 @@
  	 * - 4. Check queue list:
  	 *  - if queue is empty, proceed to 4.1. or 4.2
  	 *  - if queue is not empty, proceed to 5.
@@ -40,7 +53,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		DEBUG_MSG("%s, ep=%x state=%x\n", __FUNCTION__, ep->ep_subname, ep->ep_state);
  
  		/*
-@@ -1539,12 +1541,14 @@
+@@ -1539,12 +1542,14 @@
  	/*
  	 * - 4.1. Leave the packet in the FIFO:
  	 *  - its interrupt sends the next request. Audio cancels all its
@@ -60,7 +73,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	in_fifo = sends && !goes_out && list_is_first(&req->queue, &ep->queue)
  		&& ((ep->ep_state == S1R72_GD_EP_DIN) || (req->req.actual != 0));
  	/* The chip sets this bit when no packet is on its way. */
-@@ -1834,6 +1838,7 @@
+@@ -1834,6 +1839,7 @@
  	ep->fifo_data = 0;
  
  	ep->fifo_addup = FIFO_ADDUP_CLR;
@@ -68,7 +81,18 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  }
  
  /* ========================================================================= */
-@@ -3246,6 +3251,9 @@
+@@ -2393,7 +2399,10 @@
+ 		/*
+ 		 * - 3.3. Change state:
+ 		 *  - change driver state, and changes hardware to SLEEP.
++		 *  - a chip that falls asleep loses what is written to it. So serve
++		 *    the packets that went out before the pause first.
+ 		 */
++		usbc_irq_EP(usbc_dev);
+ 		usbc_dev->state =
+ 			change_driver_state(usbc_dev, usbc_dev->state, S1R72_GD_H_W_SUSPEND);
+ 		if (usbc_dev->state == S1R72_GD_SYSSUSPD) {
+@@ -3246,6 +3255,9 @@
  				 */
  				rcD_IntClr8(usbc_dev, epx->reg.epx.EPxIntStat,
  					S1R72_IN_TranACK);
@@ -78,7 +102,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  				/*
  				 * - 1.2.2. Check data remain in FIFO:
-@@ -3407,6 +3415,37 @@
+@@ -3407,6 +3419,41 @@
  	return 0;
  }
  
@@ -101,6 +125,10 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +			rcD_IntClr8(usbc_dev, ep->reg.epx.EPxIntStat, S1R72_IN_TranACK);
 +			ep->fifo_addup = FIFO_ADDUP_CLR;
 +		}
++	}
++	/* Giving a request back opens the lock, and any FIFO can be filled then. */
++	for (ep_ct = S1R72_GD_EPA; ep_ct < S1R72_MAX_ENDPOINT; ep_ct++) {
++		ep = &usbc_dev->usbc_ep[ep_ct];
 +		if (!ep->ep_desc || list_empty(&ep->queue))
 +			continue;
 +		if ((ep->bEndpointAddress & USB_ENDPOINT_DIR_MASK) != USB_DIR_IN) {
@@ -116,15 +144,15 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  /* ========================================================================= */
  /*
   * @brief	- process FinishPM interrupt.
-@@ -3449,7 +3488,16 @@
+@@ -3449,7 +3496,16 @@
  		s1r72xxx_queue_log(S1R72_DEBUG_REGISTER, rcD_S1R72_XcvrControl,
  				rcD_RegRead8(usbc_dev, rcD_S1R72_XcvrControl));
  
 -		usbc_fifo_init(usbc_dev);
 +		/*
-+		 * The speed is known after the computer has set the port up. It
-+		 * now goes on after a pause. The chip has kept its settings and
-+		 * the packets that wait in its FIFOs.
++		 * The speed is known from the handshake with the computer on. So
++		 * it goes on after a pause now. The chip has kept its settings,
++		 * and should have kept the packets that wait in its FIFOs.
 +		 */
 +		usbc_dev->asleep = 0;
 +		if (usbc_dev->gadget.speed != USB_SPEED_UNKNOWN)
@@ -134,7 +162,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		rcD_IntClr8(usbc_dev, rcD_S1R72_SIE_IntStat,
  			(S1R72_NonJ | S1R72_EnDetectRESET | S1R72_EnDetectSUSPEND
  				| S1R72_EnChirpCmp | S1R72_EnRestoreCmp
-@@ -4674,6 +4722,8 @@
+@@ -4674,6 +4730,8 @@
  		rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
  
  		rcD_RegWrite8(usbc_dev, rcPM_Control_0, next_power_state);
@@ -143,7 +171,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	}
  
  	return ret_val;
-@@ -5202,6 +5252,7 @@
+@@ -5202,6 +5260,7 @@
  		 * - 2.2. Clear FIFO addup:
  		 */
  		dev->usbc_ep[ep_ct].fifo_addup = FIFO_ADDUP_CLR;

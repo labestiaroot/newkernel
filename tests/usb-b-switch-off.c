@@ -253,6 +253,16 @@ static bool nak_waits;
 static bool paused;
 static long pauses;
 static bool asleep(void) { return reg[rcPM_Control_0] == SLEEP; }
+/* Falling asleep and waking up take a while. PM_State shows the old state until then. */
+static int changing;
+static u8 next_state;
+static void time_passes(void)
+{
+	if (changing && !--changing) {
+		reg[rcPM_Control_0] = next_state;
+		reg[rcMainIntStat] |= FinishedPM;
+	}
+}
 /* The chip's manual, 2.3: a sleeping chip reads and writes only these bits. It keeps the others. */
 static u8 works(int at)
 {
@@ -322,6 +332,7 @@ static u16 readw_relaxed(const void *p)
 	int at = ((const char *)p - chip) / 2, n;
 
 	other_side(16);
+	time_passes();
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
 	status();
@@ -372,8 +383,8 @@ static void write_reg(int at, u8 value)
 		return;
 	case rcPM_Control_0:
 		if (value & (GoSleep | GoActive)) {
-			reg[at] = value & GoActive ? ACTIVE : SLEEP;
-			reg[rcMainIntStat] |= FinishedPM;
+			next_state = value & GoActive ? ACTIVE : SLEEP;
+			changing = 1 + rnd() % (value & GoActive ? 300 : 80);
 		}
 		return;
 	case rcFIFO_ByteWr:
@@ -390,6 +401,7 @@ static void writew_relaxed(u16 value, void *p)
 	int at = ((char *)p - chip) / 2;
 
 	other_side(16);
+	time_passes();
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
 	if (at == rsFIFO_Wr && !asleep()) {
@@ -437,8 +449,12 @@ static bool waits(struct usb_ep *ep)
 	return ep->desc && ep->desc->bEndpointAddress & USB_DIR_IN && !list_empty(queue)
 	    && req->length && !req->actual;
 }
-/* No packet and no interrupt of one is left that could make the driver go on. */
-static bool stands(int n) { return !asleep() && !fifo[n].count && !(reg[SENDS + n] & S1R72_IN_TranACK); }
+/* No packet and no interrupt is left that could make the driver go on, nor one under way. */
+static bool stands(int n)
+{
+	return !asleep() && !changing && !(reg[rcMainIntStat] & FinishedPM) && dev->completing < 2
+	    && !fifo[n].count && !(reg[SENDS + n] & S1R72_IN_TranACK);
+}
 static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *req)
 {
 	struct block *b = known(req);
@@ -452,7 +468,9 @@ static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *r
 
 		if (waits(ep) && stands(epx->ep_subname))
 			fault(LATE);
-		if (list_empty(&epx->queue) && epx->ep_subname && CONTROL(epx->ep_subname) & S1R72_ForceNAK)
+		/* An endpoint that receives refuses more while a packet waits. */
+		if (list_empty(&epx->queue) && ep->desc && ep->desc->bEndpointAddress & USB_DIR_IN
+		    && CONTROL(epx->ep_subname) & S1R72_ForceNAK)
 			fault(LEFT);
 	}
 	requests++;
@@ -536,12 +554,18 @@ static void to_complete(struct usb_ep *ep, struct usb_request *req)
 	transmit();
 }
 
+/* A slow program queues its requests for received data again only later. */
+static bool slow_program;
+static struct usb_request *late[REQUESTS];
+static int lates;
 static void from_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	for (unsigned int i = 0; i < req->actual; i++)
 		if (((u8 *)req->buf)[i] != pattern(~delivered++) && !off)
 			fault(WRONG);
-	if (req->status || usb_ep_queue(ep, req) < 0)
+	if (slow_program && !req->status && !off)
+		late[lates++] = req;
+	else if (req->status || usb_ep_queue(ep, req) < 0)
 		ep->ops->free_request(ep, req);
 }
 
@@ -583,12 +607,12 @@ static void stream_complete(struct usb_ep *ep, struct usb_request *req)
 		ep->ops->free_request(ep, req);
 		return;
 	}
-	if (req->status == -ESHUTDOWN)
-		return;
 	if (req->status) {
 		s->sent[(uintptr_t)req->context % 1024].cancelled = true;
 		cancels++;
 	}
+	if (req->status == -ESHUTDOWN)
+		return;
 	next_request(ep, req);
 }
 
@@ -651,6 +675,21 @@ static void cancel(int n, int i)
 	s->cancelling = NULL;
 	spin_unlock(&s->lock);
 }
+/* Switches the endpoint of a stream off and on again, with new requests */
+static void restart(int n)
+{
+	struct stream *s = &stream[n];
+
+	spin_lock(&s->lock);
+	if (s->on) {
+		usb_ep_disable(EP(n));
+		usb_ep_enable(EP(n));
+		for (int i = 0; i < REQUESTS; i++)
+			if (s->req[i])
+				next_request(EP(n), s->req[i]);
+	}
+	spin_unlock(&s->lock);
+}
 static struct usb_gadget_driver gadget_driver = { .disconnect = turn_off };
 
 /* The sides */
@@ -669,6 +708,12 @@ static void program(void)
 		}
 		if (rnd() % 8 == 0 && !quiet)
 			cancel(rnd() & 1 ? AUDIO : FILES, rnd() % REQUESTS);
+		if (lates && rnd() % 64 == 0) {
+			struct usb_request *req = late[--lates];
+
+			if (usb_ep_queue(EP(FROM), req) < 0)
+				EP(FROM)->ops->free_request(EP(FROM), req);
+		}
 		yield();
 	}
 }
@@ -679,6 +724,9 @@ static void irq(void)
 		status();
 		if (reg[rcMainIntStat] & reg[rcMainIntEnb])
 			handler(1, dev);
+		/* Not in a program, because no completion of this endpoint may run now. */
+		else if (asleep() && !changing && !off && !quiet && rnd() % 512 == 0)
+			restart(rnd() & 1 ? AUDIO : FILES);
 		yield();
 	}
 }
@@ -800,6 +848,8 @@ static void write_packet(void)
 /* The computer sleeps for a while. Nothing is lost by that, whoever sends or cancels meanwhile. */
 static void pause_bus(void)
 {
+	if (rnd() & 1)
+		write_packet();
 	paused = true;
 	pauses++;
 	reg[rcD_S1R72_NegoControl] |= S1R72_InSUSPEND;
@@ -904,13 +954,14 @@ static void play_round(void)
 
 	for (int n = 1; n < S1R72_MAX_ENDPOINT; n++)
 		fifo[n].count = 0;
-	blocks = next = written = sent = arrived = posted = delivered = 0;
+	blocks = next = written = sent = arrived = posted = delivered = lates = changing = 0;
 	memset(stream, 0, sizeof(stream));
 	over = on = off = quiet = paused = false;
 	plugged = true;
 	wait_for_all = rnd() % 4 == 0;
 	total = 1 + rnd() % 6000;
 	pace = 1 << rnd() % 8;
+	slow_program = rnd() % 4 == 0;
 	dev->gadget.ops->udc_start(&dev->gadget, &gadget_driver);
 	/* The chip has woken up, */
 	reg[rcPM_Control_0] = ACTIVE;
@@ -938,6 +989,7 @@ static void play_round(void)
 		for (int i = 0; i < SIDES; i++)
 			any |= running[i];
 		now = rnd() % SIDES;
+		time_passes();
 		if (running[now])
 			swapcontext(&scheduler, &side[now]);
 	}

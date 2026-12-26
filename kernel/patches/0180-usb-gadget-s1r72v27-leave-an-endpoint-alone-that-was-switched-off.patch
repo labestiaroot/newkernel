@@ -1,0 +1,26 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0180] usb: gadget: s1r72v27: Leave an endpoint alone that was switched off
+
+When a program queues a request and data for it already waits in the chip,
+usb_ep_queue() reads the data and gives the request back at once. The lock is
+open while the completion runs. If the computer resets the bus right then, the
+interrupt on another CPU disables the endpoint. handle_ep_out() went on and used
+the endpoint's descriptor, which is NULL by then.
+
+Stop there if the endpoint has no descriptor any more.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+
+---
+--- a/drivers/usb/gadget/udc/s1r72v27_udc.c
++++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
+@@ -4066,6 +4066,9 @@
+ 				s1r72xxx_queue_log(S1R72_DEBUG_HANDLE_EP,
+ 					queued_req->req.actual, queued_req->req.length);
+ 				request_done(ep, queued_req, 0);
++				/* It can be switched off meanwhile. */
++				if (ep->ep_subname != S1R72_GD_EP0 && !ep->ep_desc)
++					return S1R72_QUEUE_DONE;
+ 				fifo_remain = ep->fifo_data;
+ 
+ 				/* if queue exist, should not change state */

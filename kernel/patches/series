@@ -152,3 +152,4 @@
 0173-usb-gadget-s1r72v27-fix-races-when-other-cpus-send-or.patch
 0174-usb-gadget-s1r72v27-refill-the-fifo-before-giving-a.patch
 0178-usb-gadget-s1r72v27-go-on-after-the-computer-resumes.patch
+0180-usb-gadget-s1r72v27-leave-an-endpoint-alone-that-was-switched-off.patch
