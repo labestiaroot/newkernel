@@ -1,0 +1,24 @@
+Subject: drm/imx/ipuv3: refuse an overlay beside the screen
+
+DRM cuts off the part of a plane that is beside the screen. An overlay
+that is all left or right of it is left with a width of 0. This driver
+only looks at the height, so it takes such an overlay. It then divides by
+the width when it sets up the FIFO, which the kernel reports with a stack
+dump, and starts a channel for lines without pixels.
+
+An overlay above or below the screen is refused already. Refuse these too.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+@@ -464,7 +464,8 @@ static int ipu_plane_atomic_check(struct drm_plane *plane,
+ 		return -EINVAL;
+ 	}
+ 
+-	if (drm_rect_height(&new_state->dst) < 2)
++	/* An overlay beside the screen has a width of 0 here. */
++	if (!new_state->visible || drm_rect_height(&new_state->dst) < 2)
+ 		return -EINVAL;
+ 
+ 	/*

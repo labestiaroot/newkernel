@@ -1,0 +1,89 @@
+Subject: drm/imx/ipuv3: don't report an overlay's picture a frame early
+
+An overlay that ends in the middle of the screen has been read long before
+the frame ends. By NXP's manual, a channel turns to its next picture when
+it has read the last one to the end. So if the overlay gets a picture
+after that, the next frame still shows the old one. The driver reports the
+commit at the end of the current frame all the same. The framebuffer of
+the old picture is released, and the program may draw in it or free it,
+while the panel still reads it once more.
+
+Remember whether the channel read when it got its picture. If it did not,
+and the picture still waits for its turn at the end of the frame, report
+the commit a frame later. A program that always commits after the last
+line of its overlay then gets 30 pictures a second to the panel instead of
+60. Before, with two buffers, it drew each one while the panel read it.
+
+The manual leaves open that a channel turns only when it starts again.
+Then the next frame does show the new picture, and the report comes a
+frame later than it had to. That costs time, but does no harm. Which of
+the two is true can be measured on a unit. If it is this one, this patch
+isn't needed.
+
+The picture below an overlay needs none of this, because its channel reads
+up to the end of the frame. If the overlay has an alpha picture of its own,
+that one is looked at in the same way.
+
+---
+diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+--- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
++++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
+@@ -912,6 +912,11 @@ bool ipu_plane_atomic_update_pending(struct drm_plane *plane)
+ 	if (ipu_state->use_pre)
+ 		return ipu_prg_channel_configure_pending(ipu_plane->ipu_ch);
+ 
++	if (ipu_plane->dp_flow == IPU_DP_FLOW_SYNC_FG)
++		return ipu_dp_turns_late(ipu_plane->ipu_ch) ||
++		       (ipu_plane_separate_alpha(ipu_plane) &&
++			ipu_dp_turns_late(ipu_plane->alpha_ch));
++
+ 	/*
+ 	 * Pretend no update is pending in the non-PRE/PRG case. For this to
+ 	 * happen, an atomic update would have to be deferred until after the
+diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
+--- a/drivers/gpu/ipu-v3/ipu-dp.c
++++ b/drivers/gpu/ipu-v3/ipu-dp.c
+@@ -216,10 +216,21 @@ static int ipu_dp_turn_now(struct ipuv3_channel *channel, dma_addr_t picture)
+ 
+ 	ipu_cpmem_set_buffer(channel, buffer, picture);
+ 	ipu_idmac_select_buffer(channel, buffer);
++	channel->late = !ipu_idmac_channel_busy(channel->ipu, channel->num);
+ 
+ 	return buffer;
+ }
+ 
++/*
++ * An overlay can end long before the screen does. If it had when it got its
++ * picture, the next frame still shows the old one.
++ */
++bool ipu_dp_turns_late(struct ipuv3_channel *channel)
++{
++	return channel->late && ipu_dp_has_to_turn(channel);
++}
++EXPORT_SYMBOL_GPL(ipu_dp_turns_late);
++
+ static bool ipu_dp_has_turned(struct ipu_turn *turn)
+ {
+ 	return ipu_idmac_get_current_buffer(turn->channel) == turn->buffer;
+diff --git a/drivers/gpu/ipu-v3/ipu-prv.h b/drivers/gpu/ipu-v3/ipu-prv.h
+--- a/drivers/gpu/ipu-v3/ipu-prv.h
++++ b/drivers/gpu/ipu-v3/ipu-prv.h
+@@ -152,6 +152,7 @@ enum ipu_modules {
+ 
+ struct ipuv3_channel {
+ 	unsigned int num;
++	bool late;	/* got its picture after the end of the last one */
+ 	struct ipu_soc *ipu;
+ 	struct list_head list;
+ };
+diff --git a/include/video/imx-ipu-v3.h b/include/video/imx-ipu-v3.h
+--- a/include/video/imx-ipu-v3.h
++++ b/include/video/imx-ipu-v3.h
+@@ -340,6 +340,7 @@ void ipu_dp_wait_until_turned(struct ipuv3_channel *channel, int step);
+ void ipu_dp_turn(struct ipu_dp *dp, struct ipuv3_channel *channel,
+ 		 dma_addr_t picture);
+ void ipu_dp_start(struct ipu_dp *dp, struct ipuv3_channel *channel);
++bool ipu_dp_turns_late(struct ipuv3_channel *channel);
+ int ipu_dp_setup_channel(struct ipu_dp *dp,
+ 		enum drm_color_encoding ycbcr_enc, enum drm_color_range range,
+ 		enum ipu_color_space in, enum ipu_color_space out);

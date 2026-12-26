@@ -7,10 +7,10 @@ The driver's functions, the DRM layer's frame counter and Linux's handling of a
 level interrupt run unchanged against a model of the display controller: its
 picture channels, its overlay blender and its end-of-frame interrupt. The parts
 of the interrupt core around that are short stand-ins. After every frame the
-model checks the addresses, sizes, pixel layouts, colour conversion and
-blending that the driver has set up, and that the app hears of its picture
-neither early nor late. Nothing here says how the real controller answers.
-Not covered: bursts and FIFO sizes, panel and clock set-up, the tiling units of
+model checks the addresses, sizes, pixel layouts, colour conversion, colour
+matrix, colour key and blending that the driver has set up, and that the app
+hears of its picture neither early nor late. Nothing here says how the real controller answers.
+Not covered: bursts, how the FIFOs fill, panel and clock set-up, the tiling units of
 newer chips, most work on two processors at once, and system suspend.
 """
 import argparse
@@ -35,6 +35,7 @@ VBLANK = (
     "static bool\ndrm_crtc_get_last_vbltimestamp(",
     "static bool\ndrm_get_last_vbltimestamp(struct drm_device *dev, unsigned int pipe,\n\t\t\t  ktime_t *tvblank, bool in_vblank_irq)\n{",
     "static u64 drm_vblank_count_and_time(",
+    "u64 drm_crtc_vblank_count_and_time(",
     "static void send_vblank_event(",
     "void drm_crtc_send_vblank_event(",
     "static int __enable_vblank(",
@@ -53,9 +54,11 @@ VBLANK = (
 )
 PLANE = (
     "struct ipu_plane_state {",
-    "static inline struct ipu_plane_state *\nto_ipu_plane_state(",
+    "static struct drm_plane_state *\nipu_plane_duplicate_state(",
+    "static int ipu_plane_atomic_set_property(",
+    "static int ipu_plane_atomic_get_property(",
+    "static s32 ipu_plane_key(",
     "static unsigned int ipu_src_rect_width(",
-    "static inline struct ipu_plane *to_ipu_plane(",
     "static const uint32_t ipu_plane_all_formats[] = {",
     "static const uint32_t ipu_plane_rgb_formats[] = {",
     "static inline unsigned long\ndrm_plane_state_to_eba(",
@@ -70,6 +73,10 @@ PLANE = (
     "static int ipu_chan_assign_axi_id(",
     "static void ipu_calculate_bursts(",
     "static void ipu_plane_atomic_update(",
+    "bool ipu_plane_blends_alike(",
+    "void ipu_plane_settle(",
+    "bool ipu_plane_other_picture(",
+    "bool ipu_plane_turns(",
     "bool ipu_plane_atomic_update_pending(",
 )
 CRTC = (
@@ -84,6 +91,9 @@ CRTC = (
     "static irqreturn_t ipu_irq_time(",
     "static irqreturn_t ipu_irq_handler(",
     "static int ipu_crtc_atomic_check(",
+    "static void ipu_crtc_set_colours(",
+    "static int ipu_crtc_overlay_starts(", "static int ipu_crtc_time(",
+    "static void ipu_crtc_hold_blender(",
     "static void ipu_crtc_atomic_begin(",
     "static int ipu_frames_ended(", "static void ipu_crtc_atomic_flush(",
 )
@@ -97,7 +107,8 @@ CHIP = (
     "void irq_enable(",
     "void handle_level_irq(",
 )
-CASES = ("flips", "ask", "restart", "rest", "mode", "late", "race", "twice", "close", "told", "alpha", "blend", "colour", "formats", "random")
+CASES = ("flips", "ask", "restart", "rest", "mode", "late", "race", "twice", "close", "told", "alpha", "blend", "move", "soon", "looks", "cursor", "pan", "size", "edge",
+         "blind", "colour", "formats", "matrix", "tint", "curve", "key", "random")
 
 
 def piece(path, first, last=None):
@@ -138,6 +149,10 @@ def main():
         (root / "layer.h").write_text(
             piece(gpu / "drm/drm_fourcc.c", "const struct drm_format_info *__drm_format_info(") +
             piece(gpu / "drm/drm_fourcc.c", "const struct drm_format_info *drm_format_info(") +
+            piece(gpu / "drm/drm_rect.c", "static u32 clip_scaled(") +
+            piece(gpu / "drm/drm_rect.c", "bool drm_rect_clip_scaled(") +
+            piece(headers / "drm/drm_color_mgmt.h", "static inline int drm_color_lut_size(") +
+            piece(gpu / "drm/drm_color_mgmt.c", "int drm_color_lut_check(") +
             piece(gpu / "drm/drm_internal.h", "static inline bool drm_vblank_passed(") +
             "".join(piece(gpu / "drm/drm_vblank.c", name) for name in VBLANK) +
             piece(cpmem, "#define IPU_CPMEM_WORD(", "IPU_FIELD_DEC_SEL2\tIPU_CPMEM_WORD(1, 150, 1)") +
@@ -151,24 +166,36 @@ def main():
         (root / "irq.h").write_text(
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_CTRL(", "\n") +
             piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_INT_STAT(", "\n") +
-            piece(headers / "video/imx-ipu-v3.h", "enum ipu_channel_irq {", "\n};"))
+            piece(headers / "video/imx-ipu-v3.h", "enum ipu_channel_irq {", "\n};") +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_SRM_PRI2", "\n") +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define IPU_SRM_STAT", "\n") +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_STAT", "\n") +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_MODE_MASK", "DP_S_SRM_MODE_NOW\t\t(0x3 << 3)\n"[:-1]) +
+            piece(gpu / "ipu-v3/ipu-prv.h", "#define DP_S_SRM_MODE_NEXT_FRAME", "\n"))
         (root / "chip.h").write_text(
             "".join(piece(generic, f"void irq_gc_{name}(") for name in ("ack_set_bit", "mask_set_bit", "mask_clr_bit")) +
             "".join(piece(linux / "kernel/irq/chip.c", name) for name in CHIP) +
             piece(linux / "kernel/irq/resend.c", "int check_irq_resend(") +
             "".join(piece(common, name) for name in
-                    ("bool ipu_idmac_irq_pending(", "static void ipu_irq_handle(", "static void ipu_irq_enable(", "static int ipu_irq_init(")
+                    ("void ipu_srm_dp_update(", "void ipu_srm_dp_hold(", "bool ipu_idmac_irq_pending(",
+                     "static void ipu_irq_handle(", "static void ipu_irq_enable(", "static int ipu_irq_init(")
                     if name in common.read_text()))
         (root / "request.h").write_text(piece(driver / "ipuv3-crtc.c", "\tirq_set_status_flags(", "\n"))
         (root / "driver.h").write_text(
-            "".join(piece(driver / "ipuv3-plane.c", name) for name in PLANE) +
-            "".join(piece(driver / "ipuv3-crtc.c", name) for name in CRTC) +
+            piece(gpu / "ipu-v3/ipu-di.c", "struct ipu_di {") +
+            piece(gpu / "ipu-v3/ipu-di.c", "int ipu_di_enable(") +
+            piece(driver / "ipuv3-plane.c", "#define IPU_COLORKEY_ON", "\n") +
+            piece(driver / "ipuv3-plane.c", PLANE[0]) +
+            piece(driver / "ipuv3-plane.c", "static inline struct ipu_plane_state *\nto_ipu_plane_state(") +
+            piece(driver / "ipuv3-plane.c", "static inline struct ipu_plane *to_ipu_plane(") +
+            "".join(piece(driver / "ipuv3-plane.c", name) for name in PLANE[1:] if name in (driver / "ipuv3-plane.c").read_text()) +
+            "".join(piece(driver / "ipuv3-crtc.c", name) for name in CRTC if name in (driver / "ipuv3-crtc.c").read_text()) +
             piece(driver / "imx-drm-core.c", "static void imx_drm_atomic_commit_tail("))
         subprocess.run(["cc", "-std=gnu11", "-O1", "-g", "-fwrapv", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                         "-Wno-unused-function", "-Wno-sign-compare", "-Wno-missing-field-initializers",
                         "-Wno-unused-const-variable", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         "-I", root, "-I", linux / "include/uapi/drm",
-                        Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
+                        Path(__file__).resolve().with_suffix(".c"), "-o", "check", "-lm"], cwd=root, check=True)
         for case in args.case or CASES:
             if subprocess.run(["./check", case, str(args.runs)], cwd=root, timeout=120).returncode:
                 failed.append(case)
