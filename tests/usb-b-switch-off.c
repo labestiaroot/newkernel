@@ -74,7 +74,8 @@ static void list_del_init(struct list_head *n)
 	n->next->prev = n->prev;
 	INIT_LIST_HEAD(n);
 }
-#define jiffies 0
+static unsigned long jiffies;
+#define time_after(a, b) ((long)((b) - (a)) < 0)
 #define HZ 250
 #define msecs_to_jiffies(x) (x)
 #define ktime_get() ((ktime_t)0)
@@ -82,7 +83,8 @@ static void list_del_init(struct list_head *n)
 #define mdelay(x) ((void)0)
 #define udelay(x) ((void)0)
 #define cpu_relax() yield()
-#define usleep_range(a, b) ((void)0)
+#define usleep_range(a, b) settle(20)
+static void settle(int steps);
 #define READ_ONCE(x) (x)
 #define timer_setup(t, f, flags) ((t)->fn = (f))
 #define mod_timer(t, when) ((t)->armed = true)
@@ -270,22 +272,33 @@ static int on_its_way;
 static bool nak_waits;
 /* The computer has paused the bus, and the chip then sleeps until it goes on. */
 static bool paused;
+/* The port is going off the bus. */
+static bool leaves;
 static long pauses;
 static bool asleep(void) { return reg[rcPM_Control_0] == SLEEP; }
 /* Falling asleep and waking up take a while. PM_State shows the old state until then. */
 static int changing;
 static u8 next_state;
+static bool loses;	/* the next report of the end */
 static void time_passes(void)
 {
+	static int steps;
+
+	jiffies += !(++steps % 8);
 	if (changing && !--changing) {
 		reg[rcPM_Control_0] = next_state;
-		reg[rcMainIntStat] |= FinishedPM;
+		if (!loses)
+			reg[rcMainIntStat] |= FinishedPM;
+		loses = false;
 	}
 }
+/* In CPU_Cut the first access only wakes up the chip's side of the bus. */
+static bool cut;
+static bool deaf(void) { return asleep() || (changing && next_state == SLEEP); }
 /* The chip's manual, 2.3: a sleeping chip reads and writes only these bits. It keeps the others. */
 static u8 works(int at)
 {
-	if (!asleep())
+	if (!deaf())
 		return 0xff;
 	switch (at) {
 	case rcMainIntStat: case rcMainIntEnb: return DevInt | FinishedPM;
@@ -377,6 +390,10 @@ static u16 readw_relaxed(const void *p)
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
 	status();
+	if (cut || (at == rcPM_Control_0 && changing)) {
+		cut = false;
+		return rnd();
+	}
 	if (at == rcMainIntStat && now == IRQ)
 		memset(turns, 0, sizeof(turns)), audio_came = false;
 	if (at == rcD_S1R72_EPrIntStat && now == IRQ)
@@ -435,7 +452,11 @@ static void write_reg(int at, u8 value)
 			reg[rcAREA0Join_0 + 2 * n] &= ~value;
 		return;
 	case rcPM_Control_0:
-		if (value & (GoSleep | GoActive)) {
+		if (value & GoCPU_Cut) {
+			if (!asleep() || changing)
+				fault(HURRY);
+			cut = true;
+		} else if (value & (GoSleep | GoActive)) {
 			if (changing)
 				fault(HURRY);
 			next_state = value & GoActive ? ACTIVE : SLEEP;
@@ -462,7 +483,11 @@ static void writew_relaxed(u16 value, void *p)
 	time_passes();
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
-	if (at == rsFIFO_Wr && !asleep()) {
+	if (cut) {
+		cut = false;
+		return;
+	}
+	if (at == rsFIFO_Wr && !deaf()) {
 		int n = joined(S1R72_JoinCPU_Wr);
 
 		push(n, value);
@@ -536,6 +561,9 @@ static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *r
 	b->completes = now;
 	other_side(2);
 	gives_back += now == IRQ;
+	/* This processor can be slow while others go on. */
+	for (int steps = leaves && now != SIDES && rnd() % 8 == 0 ? rnd() % 300 : 0; steps; steps--)
+		yield();
 	req->complete(ep, req);
 	gives_back -= now == IRQ;
 	other_side(2);
@@ -704,8 +732,14 @@ static void turn_on(void)
 }
 
 static spinlock_t gadget_lock;	/* as in composite.c */
+static bool returns;	/* the 5 V come back while the gadget is told that they are gone */
 static void turn_off(struct usb_gadget *gadget)
 {
+	if (returns) {
+		reg[rcD_USB_Status] = S1R72_VBUS | S1R72_LineState_J;
+		reg[rcDeviceIntStat] |= D_VBUS_Changed;
+	}
+	returns = false;
 	spin_lock(&gadget_lock);
 	usb_ep_disable(EP(TO));
 	usb_ep_disable(EP(FROM));
@@ -761,6 +795,8 @@ static void restart(int n)
 static struct usb_gadget_driver gadget_driver = { .disconnect = turn_off };
 
 /* The sides */
+/* Only an awake computer has an endpoint switched on, so that never meets a wakeup. */
+static bool restarting, waking;
 static int total, pace;	/* pace: how slowly the computer asks */
 
 static void program(void)
@@ -774,9 +810,15 @@ static void program(void)
 			written += min(total - written, 1 + (int)(rnd() % 300));
 			transmit();
 		}
+		if (rnd() % 8 == 0 && !off && !restarting && dev->state == S1R72_GD_USBSUSPD) {
+			dev->remote_wakeup_enb = S1R72_RT_WAKEUP_ENB;
+			waking = true;
+			dev->gadget.ops->wakeup(&dev->gadget);
+			waking = false;
+		}
 		if (rnd() % 8 == 0 && !quiet)
 			cancel(rnd() & 1 ? AUDIO : FILES, rnd() % REQUESTS);
-		if (lates && rnd() % (asleep() ? 8 : 64) == 0) {
+		if (lates && known(late[lates - 1])->completes == SIDES && rnd() % (asleep() ? 8 : 64) == 0) {
 			struct usb_request *req = late[--lates];
 
 			if (usb_ep_queue(EP(FROM), req) < 0)
@@ -793,8 +835,8 @@ static void irq(void)
 		if (reg[rcMainIntStat] & reg[rcMainIntEnb])
 			handler(1, dev);
 		/* Not in a program, because no completion of this endpoint may run now. */
-		else if (asleep() && !changing && !off && !quiet && rnd() % 512 == 0)
-			restart(rnd() & 1 ? AUDIO : FILES);
+		else if (asleep() && !changing && !waking && !off && !quiet && rnd() % 512 == 0)
+			restarting = true, restart(rnd() & 1 ? AUDIO : FILES), restarting = false;
 		yield();
 	}
 }
@@ -802,7 +844,7 @@ static void irq(void)
 static void timers(void)
 {
 	while (!over) {
-		struct timer_list *t = &dev->vbus_timer;
+		struct timer_list *t = rnd() % 3 == 0 ? &dev->wait_j_timer : rnd() & 1 ? &dev->rm_wakeup_timer : &dev->vbus_timer;
 
 		if (t->armed) {
 			t->armed = false;
@@ -922,16 +964,21 @@ static void pause_bus(void)
 	pauses++;
 	reg[rcD_S1R72_NegoControl] |= S1R72_InSUSPEND;
 	reg[rcD_S1R72_SIE_IntStat] |= S1R72_DetectSUSPEND;
-	while (plugged && !over && !asleep())
+	while (plugged && !over && !asleep() && reg[rcD_S1R72_NegoControl] & S1R72_InSUSPEND)
 		yield();
 	for (int i = rnd() % 2000; i && plugged && !over; i--)
 		yield();
 	/* Until the driver has cleared this bit, the chip looks for nothing else on the bus. */
 	while (plugged && !over && reg[rcD_S1R72_NegoControl] & S1R72_InSUSPEND) {
-		if (reg[rcD_S1R72_SIE_IntEnb] & S1R72_NonJ)
+		if (reg[rcD_S1R72_SIE_IntEnb] & S1R72_NonJ && !restarting)
 			reg[rcD_S1R72_SIE_IntStat] |= S1R72_NonJ;
 		yield();
 	}
+	if (plugged && !over && !off && !asleep())
+		reg[rcD_S1R72_SIE_IntStat] |= S1R72_RestoreCmp;
+	/* The next pause is at least 3 ms away. */
+	while (plugged && !over && !off && reg[rcD_S1R72_SIE_IntStat] & S1R72_RestoreCmp)
+		yield();
 	paused = false;
 }
 
@@ -946,7 +993,7 @@ static void computer(void)
 		case 2: read_packet(FILES); break;
 		case 3: write_packet(); break;
 		}
-		if (rnd() % 1024 == 0 && !off)
+		if (rnd() % (leaves ? 64 : 1024) == 0 && (leaves || !off))
 			pause_bus();
 		status();
 		yield();
@@ -992,16 +1039,18 @@ static void switches(void)
 				fault(STUCK);
 		/* fall through */
 	case 1:	/* a program switches the port off, */
+		leaves = true;
 		dev->gadget.ops->pullup(&dev->gadget, 0);
 		other_side(2);
 		gadget_driver.disconnect(&dev->gadget);
 		break;
 	case 2:	/* or the cable is pulled. With only its 5 V gone, the computer goes on. */
 		plugged = rnd() % 2;
+		leaves = true;
 		reg[rcD_USB_Status] = 0;
 		reg[rcDeviceIntStat] |= D_VBUS_Changed;
 		if (rnd() & 1) {	/* A program switches the port off too. */
-			for (int steps = rnd() % 600; steps; steps--)
+			for (int steps = rnd() % (rnd() & 1 ? 30 : 600); steps; steps--)
 				yield();
 			dev->gadget.ops->pullup(&dev->gadget, 0);
 			other_side(2);
@@ -1028,16 +1077,24 @@ static void start(void)
 		yield();
 }
 
-/* Nobody else does anything now. Let the interrupt and the timer do what is left. */
+static void run_timer(struct timer_list *t)
+{
+	if (t->armed) {
+		t->armed = false;
+		t->fn(t);
+	}
+}
+/* Nobody else does anything now. Let the interrupt and the timers do what is left. */
 static void settle(int steps)
 {
 	for (int i = 0; i < steps; i++, time_passes()) {
 		status();
 		if (reg[rcMainIntStat] & reg[rcMainIntEnb])
 			handler(1, dev);
-		if (i % 100 == 99 && dev->vbus_timer.armed) {
-			dev->vbus_timer.armed = false;
-			dev->vbus_timer.fn(&dev->vbus_timer);
+		if (i % 100 == 99) {
+			run_timer(&dev->wait_j_timer);
+			run_timer(&dev->rm_wakeup_timer);
+			run_timer(&dev->vbus_timer);
 		}
 	}
 }
@@ -1048,6 +1105,35 @@ static void cable(bool in)
 	reg[rcDeviceIntStat] |= D_VBUS_Changed;
 	for (int i = rnd() % 3 + 1; i; i--)
 		settle(600);
+}
+
+/* The computer sets the port up. */
+static void set_up(void)
+{
+	settle(600);
+	settle(600);
+	if (!connected() || asleep())
+		fault(DEAD);
+	reg[rcD_USB_Status] = S1R72_VBUS;
+	reg[rcD_S1R72_SIE_IntStat] |= S1R72_ChirpCmp;
+	settle(600);
+	reg[rcD_S1R72_SIE_IntStat] |= S1R72_SetAddressCmp;
+	settle(600);
+	if (dev->state != S1R72_GD_RUN || dev->gadget.speed != USB_SPEED_HIGH)
+		fault(DEAD);
+}
+
+static struct platform_device pdev;
+static bool ended;
+static bool restarts(void)
+{
+	if (rnd() % 16)
+		return false;
+	driver->shutdown(&pdev);
+	settle(600);
+	if (connected() || !asleep())
+		fault(SEEN);
+	return ended = true;
 }
 
 static void play_round(void)
@@ -1061,7 +1147,7 @@ static void play_round(void)
 	gives_back = 0;
 	memset(irqs_are_off, 0, sizeof(irqs_are_off));
 	memset(held, 0, sizeof(held));
-	over = on = off = quiet = paused = false;
+	over = on = off = quiet = paused = leaves = restarting = waking = false;
 	plugged = true;
 	wait_for_all = rnd() % 4 == 0;
 	total = 1 + rnd() % 6000;
@@ -1071,6 +1157,12 @@ static void play_round(void)
 	now = SIDES;
 	for (int i = rnd() % 4; i; i--)
 		cable(i & 1);
+	if (rnd() % 8 == 0) {	/* The chip never says that it is awake. Another try must work. */
+		loses = true;
+		cable(true);
+		cable(false);
+		loses = false;
+	}
 	cable(true);
 	dev->gadget.ops->udc_start(&dev->gadget, &gadget_driver);
 	dev->gadget.ops->pullup(&dev->gadget, 1);
@@ -1084,18 +1176,27 @@ static void play_round(void)
 		}
 		dev->gadget.ops->pullup(&dev->gadget, 1);
 	}
-	settle(600);
-	settle(600);
-	if (!connected() || asleep())
-		fault(DEAD);
-	/* The computer sets the port up. */
-	reg[rcD_USB_Status] = S1R72_VBUS;
-	reg[rcD_S1R72_SIE_IntStat] |= S1R72_ChirpCmp;
-	settle(600);
-	reg[rcD_S1R72_SIE_IntStat] |= S1R72_SetAddressCmp;
-	settle(600);
-	if (dev->state != S1R72_GD_RUN || dev->gadget.speed != USB_SPEED_HIGH)
-		fault(DEAD);
+	settle(rnd() % 1200);
+	if (restarts())
+		return;
+	set_up();
+	if (rnd() % 8 == 0) {
+		returns = true;
+		cable(false);
+		settle(600);
+		set_up();
+	}
+	if (rnd() & 1) {	/* The computer sleeps. */
+		reg[rcD_S1R72_SIE_IntStat] |= S1R72_DetectSUSPEND;
+		settle(rnd() % 600);
+		if (restarts())
+			return;
+		settle(600);
+		reg[rcD_S1R72_SIE_IntStat] |= S1R72_NonJ;
+		settle(600);
+	}
+	if (restarts())
+		return;
 	dev->gadget.state = USB_STATE_CONFIGURED;
 	for (int i = 0; i < SIDES; i++) {
 		getcontext(&side[i]);
@@ -1138,7 +1239,6 @@ static void look_at_endpoints(spinlock_t *l, bool leaves)
 
 int main(int argc, char **argv)
 {
-	static struct platform_device pdev;
 	bool usable = false;
 	long bad = 0;
 
@@ -1152,6 +1252,8 @@ int main(int argc, char **argv)
 			reg[rcCPUConfig] = LITTLE_ENDIAN | BE_MODE;
 			reg[rcD_S1R72_XcvrControl] = S1R72_OpMode_NonDriving;
 			changing = 0;
+			cut = loses = returns = false;
+			dev = NULL;
 			transmit_lock.held = gadget_lock.held = false;
 			on_its_way = 0;
 			nak_waits = false;
@@ -1159,9 +1261,11 @@ int main(int argc, char **argv)
 				return printf("the driver did not start\n"), 1;
 			dev = pdev.data;
 		}
+		ended = false;
 		usable = !sigsetjmp(round_ends, 1);
 		if (usable)
 			play_round();
+		usable = usable && !ended;
 		now = SIDES;
 	}
 	printf("switched off %ld times, %ld pauses, %ld requests, %ld of them cancelled, %ld bytes of MIDI\n",
