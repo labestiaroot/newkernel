@@ -83,9 +83,10 @@ static unsigned long jiffies;
 #define mdelay(x) ((void)0)
 #define udelay(x) ((void)0)
 #define cpu_relax() yield()
-#define usleep_range(a, b) settle(20)
-static void settle(int steps);
-#define READ_ONCE(x) (x)
+#define usleep_range(a, b) sleeps()
+static void sleeps(void);
+#define READ_ONCE(x) (other_side(2), (x))
+static void other_side(int);
 #define timer_setup(t, f, flags) ((t)->fn = (f))
 #define mod_timer(t, when) ((t)->armed = true)
 #define timer_delete(t) ((t)->armed = false)
@@ -280,6 +281,7 @@ static bool asleep(void) { return reg[rcPM_Control_0] == SLEEP; }
 static int changing;
 static u8 next_state;
 static bool loses;	/* the next report of the end */
+static bool connected(void) { return (reg[rcD_S1R72_XcvrControl] & 3) != S1R72_OpMode_NonDriving; }
 static void time_passes(void)
 {
 	static int steps;
@@ -287,6 +289,9 @@ static void time_passes(void)
 	jiffies += !(++steps % 8);
 	if (changing && !--changing) {
 		reg[rcPM_Control_0] = next_state;
+		/* Off the bus, the line does not rest either. */
+		if (next_state == SLEEP && !connected())
+			reg[rcD_S1R72_SIE_IntStat] |= S1R72_NonJ;
 		if (!loses)
 			reg[rcMainIntStat] |= FinishedPM;
 		loses = false;
@@ -383,7 +388,7 @@ static u16 readw_relaxed(const void *p)
 {
 	int at = ((const char *)p - chip) / 2, n;
 
-	other_side(16);
+	other_side(leaves ? 3 : 16);
 	if (changing && next_state == ACTIVE && lock_held() && ++waited > 60)
 		fault(WAITED);
 	time_passes();
@@ -479,7 +484,7 @@ static void writew_relaxed(u16 value, void *p)
 {
 	int at = ((char *)p - chip) / 2;
 
-	other_side(16);
+	other_side(leaves ? 3 : 16);
 	time_passes();
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
@@ -1000,6 +1005,8 @@ static void computer(void)
 	}
 }
 
+static struct platform_device pdev;
+static bool ended;	/* The kernel ends. */
 static void switches(void)
 {
 	turn_on();
@@ -1028,7 +1035,7 @@ static void switches(void)
 	}
 	offs++;
 	off = true;
-	switch (rnd() % 3) {
+	switch (rnd() % 4) {
 	case 0:	/* the computer resets the bus, */
 		for (long steps = 0; paused; steps++, yield())
 			if (steps > 200000)
@@ -1059,6 +1066,19 @@ static void switches(void)
 		for (long steps = 0; dev->gadget.state != USB_STATE_NOTATTACHED || dev->lock.held || !asleep(); steps++, yield())
 			if (steps > 200000)
 				fault(SEEN);
+		break;
+	case 3:	/* The kernel ends, often just while the chip falls asleep. */
+		leaves = ended = true;
+		for (int steps = rnd() & 1 ? 4000 : 0; steps && !changing; steps--)
+			yield();
+		driver->shutdown(&pdev);
+		for (int steps = 400; steps; steps--)
+			yield();
+		if (connected() || !asleep())
+			fault(SEEN);
+		plugged = false;
+		over = true;
+		return;
 	}
 	plugged = false;
 	for (int i = 0; i < 300; i++)
@@ -1098,7 +1118,14 @@ static void settle(int steps)
 		}
 	}
 }
-static bool connected(void) { return (reg[rcD_S1R72_XcvrControl] & 3) != S1R72_OpMode_NonDriving; }
+static void sleeps(void)
+{
+	if (now == SIDES)
+		settle(20);
+	else
+		for (int i = rnd() % 20; i >= 0; i--)
+			yield();
+}
 static void cable(bool in)
 {
 	reg[rcD_USB_Status] = in ? S1R72_VBUS | S1R72_LineState_J : 0;
@@ -1123,8 +1150,6 @@ static void set_up(void)
 		fault(DEAD);
 }
 
-static struct platform_device pdev;
-static bool ended;
 static bool restarts(void)
 {
 	if (rnd() % 16)
@@ -1215,7 +1240,7 @@ static void play_round(void)
 			swapcontext(&scheduler, &side[now]);
 	}
 	now = SIDES;
-	for (int n = 1; n < S1R72_MAX_ENDPOINT; n++)
+	for (int n = 1; n < S1R72_MAX_ENDPOINT && !ended; n++)
 		if (!list_empty(&dev->usbc_ep[n].queue) || dev->usbc_ep[n].ep_state != S1R72_GD_EP_INIT
 		    || dev->usbc_ep[n].ep_desc)
 			fault(LEFT);
@@ -1253,6 +1278,7 @@ int main(int argc, char **argv)
 			reg[rcD_S1R72_XcvrControl] = S1R72_OpMode_NonDriving;
 			changing = 0;
 			cut = loses = returns = false;
+			memset(to, 0, sizeof(to));
 			dev = NULL;
 			transmit_lock.held = gadget_lock.held = false;
 			on_its_way = 0;

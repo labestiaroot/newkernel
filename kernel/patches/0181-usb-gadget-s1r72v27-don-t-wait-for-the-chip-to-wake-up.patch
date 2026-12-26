@@ -395,23 +395,24 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  	INIT_LIST_HEAD(&usbc_dev->gadget.ep_list);
  	usbc_dev->gadget.ep0 = &usbc_dev->usbc_ep[S1R72_GD_EP0].ep;
-@@ -5621,6 +5660,16 @@
+@@ -5621,8 +5660,17 @@
  static void s1r72xxx_usbc_quiesce(S1R72XXX_USBC_DEV *usbc_dev, unsigned int event)
  {
  	unsigned long flags;
 +	unsigned int tries;
-+
-+	spin_lock_irqsave(&usbc_dev->lock, flags);
-+	usbc_dev->softconnect = 0;
-+	s1r72xxx_detach_locked(usbc_dev);
-+	spin_unlock_irqrestore(&usbc_dev->lock, flags);
-+
-+	/* The interrupt ends what the chip has begun. */
-+	for (tries = 0; READ_ONCE(usbc_dev->changing) && tries < 100; tries++)
-+		usleep_range(100, 200);
  
++	s1r72xxx_usbc_pullup(&usbc_dev->gadget, 0);
++
++	/* The interrupt ends what the chip has begun, and may begin the next change. */
  	spin_lock_irqsave(&usbc_dev->lock, flags);
++	for (tries = 0; (usbc_dev->changing || usbc_dev->leaving) && tries < 100; tries++) {
++		spin_unlock_irqrestore(&usbc_dev->lock, flags);
++		usleep_range(100, 200);
++		spin_lock_irqsave(&usbc_dev->lock, flags);
++	}
  	rcD_RegClear8(usbc_dev, rcMainIntEnb, (DevInt | FinishedPM));
+ 	rcD_RegWrite8(usbc_dev, rcDeviceIntEnb, S1R72_REG_ALL_CLR);
+ 	usbc_dev->scount = 0;
 --- a/drivers/usb/gadget/udc/s1r72xxx_udc.h
 +++ b/drivers/usb/gadget/udc/s1r72xxx_udc.h
 @@ -74,7 +74,6 @@
