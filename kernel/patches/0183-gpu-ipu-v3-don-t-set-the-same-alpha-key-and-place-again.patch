@@ -1,0 +1,97 @@
+From: sp16 <sp16@localhost>
+Subject: gpu: ipu-v3: don't set the same alpha, key and place again
+
+Every page flip sets the alpha, the colour key and which plane is in front,
+although it changes none of them. That is three reads over the slow
+peripheral bus and three writes for each picture. While an overlay is on, it
+sets the overlay's place as well, which is one read and two writes.
+
+Keep the last request of each, and do nothing if the next one is the same.
+Switching the overlay off clears the key and the place, so forget the
+requests then.
+
+Until now the next flip also repeated a request that the display processor
+may have lost because the screen was still off. It is not known if that can
+happen, so ask once more when the screen is switched on.
+
+---
+diff --git a/drivers/gpu/ipu-v3/ipu-di.c b/drivers/gpu/ipu-v3/ipu-di.c
+--- a/drivers/gpu/ipu-v3/ipu-di.c
++++ b/drivers/gpu/ipu-v3/ipu-di.c
+@@ -649,6 +649,11 @@ int ipu_di_enable(struct ipu_di *di)
+ 		return ret;
+ 
+ 	ipu_module_enable(di->ipu, di->module);
++	/*
++	 * Nobody knows if the display processor keeps a request from before the
++	 * screen was on, and a commit that changes nothing there won't ask again.
++	 */
++	ipu_srm_dp_update(di->ipu, true);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
+--- a/drivers/gpu/ipu-v3/ipu-dp.c
++++ b/drivers/gpu/ipu-v3/ipu-dp.c
+@@ -74,6 +74,8 @@ struct ipu_flow {
+ 	int step;	/* between two looks at it, in microseconds */
+ 	int turns;
+ 	struct ipu_turn turn[4];	/* two planes, each with an alpha of its own */
++	u64 front;	/* the last request to ipu_dp_set_global_alpha() */
++	u64 place;	/* the same for ipu_dp_set_window_pos() */
+ 	bool has_matrix;
+ 	u32 matrix[6];
+ };
+@@ -348,10 +350,20 @@ int ipu_dp_set_global_alpha(struct ipu_dp *dp, bool enable,
+ {
+ 	struct ipu_flow *flow = to_flow(dp);
+ 	struct ipu_dp_priv *priv = flow->priv;
++	/* Bit 10 is always set, as 0 stands for no request yet */
++	u64 front = (u64)(u32)key << 32 | BIT(10) | enable << 9 |
++		    bg_chan << 8 | alpha;
+ 	u32 reg;
+ 
+ 	mutex_lock(&priv->mutex);
+ 
++	/* Every flip asks, mostly for the same, and registers are slow */
++	if (front == flow->front) {
++		mutex_unlock(&priv->mutex);
++		return 0;
++	}
++	flow->front = front;
++
+ 	reg = readl(flow->base + DP_GRAPH_WIND_CTRL);
+ 	if (enable)
+ 		reg = (reg & 0x00FFFFFFL) | ((u32) alpha << 24);
+@@ -380,8 +392,15 @@ EXPORT_SYMBOL_GPL(ipu_dp_set_global_alpha);
+ int ipu_dp_set_window_pos(struct ipu_dp *dp, u16 x_pos, u16 y_pos)
+ {
+ 	struct ipu_flow *flow = to_flow(dp);
++	u32 pos = (x_pos << 16) | y_pos;
++	/* Bit 32 is always set, as 0 stands for no request yet */
++	u64 place = BIT_ULL(32) | pos;
++
++	if (place == flow->place)
++		return 0;
++	flow->place = place;
+ 
+-	writel((x_pos << 16) | y_pos, flow->base + DP_FG_POS);
++	writel(pos, flow->base + DP_FG_POS);
+ 
+ 	ipu_dp_update(flow, true);
+ 
+@@ -702,12 +721,14 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
+ 	/* Without an overlay there is nothing behind a key. */
+ 	reg &= ~(DP_COM_CONF_FG_EN | DP_COM_CONF_GWCKE);
+ 	writel(reg, flow->base + DP_COM_CONF);
++	flow->front = 0;
+ 
+ 	/* A matrix can have waited for this plane's video to go. */
+ 	if (flow->has_matrix && csc == DP_COM_CONF_CSC_DEF_FG)
+ 		ipu_dp_csc_setup(flow);
+ 
+ 	writel(0, flow->base + DP_FG_POS);
++	flow->place = 0;
+ 	ipu_dp_update(flow, sync);
+ 
+ 	mutex_unlock(&priv->mutex);
