@@ -88,8 +88,10 @@ static void list_del_init(struct list_head *n)
 #define timer_delete_sync(t) ((t)->armed = false)
 #define from_timer(var, t, member) container_of(t, __typeof__(*var), member)
 #define spin_lock_init(l) ((l)->held = false)
-#define spin_lock_irqsave(l, f) ((f) = 0, spin_lock(l))
-#define spin_unlock_irqrestore(l, f) ((void)(f), spin_unlock(l))
+#define spin_lock_irqsave(l, f) ((f) = irqs_off(), spin_lock(l))
+#define spin_unlock_irqrestore(l, f) (spin_unlock(l), irqs_back(f))
+static unsigned long irqs_off(void);
+static void irqs_back(unsigned long);
 #define pr_err(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
@@ -168,11 +170,12 @@ struct usb_gadget {
 #include "s1r72v27_udc.c"
 
 enum who { PROGRAM, IRQ, TIMER, COMPUTER, SWITCH, SIDES };
-enum { CRASHED, FREED, NO_REQUEST, TWO, WRONG, STUCK, LATE, LEFT, FAULTS };
+enum { CRASHED, FREED, NO_REQUEST, TWO, WRONG, STUCK, LATE, ORDER, LEFT, FAULTS };
 static const char *const faults[] = {
 	"crashed", "used a request that was freed", "took something else for a request",
 	"selected two FIFOs at once", "sent or delivered wrong bytes",
 	"stood still", "gave a request back while the next one was not in the chip yet",
+	"served an endpoint before audio, or twice without a look at the cable, the bus and other interrupts",
 	"left something behind",
 };
 static long count[FAULTS], requests, bytes, offs, cancels;
@@ -248,6 +251,9 @@ static void kfree(const void *p)
 	b->freed = true;
 }
 
+/* The endpoints of the gadget */
+enum { TO = 1, FROM = 2, AUDIO = 3, FILES = 4, REQUESTS = 3 };
+
 /* The chip: one FIFO for each endpoint, and the registers that do something */
 static u8 reg[0x140];
 static struct { u8 data[1024]; int count; } fifo[S1R72_MAX_ENDPOINT];
@@ -284,6 +290,25 @@ static u8 works(int at)
 	}
 	return 0;
 }
+/* How often the interrupt has served each endpoint since it last looked at the cable and the bus */
+static int turns[S1R72_MAX_ENDPOINT];
+static u8 waiting;	/* which ones it has seen waiting */
+static bool audio_came;	/* during the last turn */
+static int held[S1R72_MAX_ENDPOINT];	/* turns since interrupts were on */
+static bool irqs_are_off[SIDES + 1];
+static unsigned long irqs_off(void)
+{
+	bool were = irqs_are_off[now];
+	irqs_are_off[now] = true;
+	return were;
+}
+static void irqs_back(unsigned long were)
+{
+	irqs_are_off[now] = were;
+	if (!were && now == IRQ)
+		memset(held, 0, sizeof(held));
+}
+static int gives_back;	/* it runs a completion, which can cancel others */
 #define SENDS (rcD_S1R72_EPaIntStat - 1)
 #define ENABLES (rcD_S1R72_EPaIntEnb - 1)
 
@@ -343,6 +368,10 @@ static u16 readw_relaxed(const void *p)
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
 	status();
+	if (at == rcMainIntStat && now == IRQ)
+		memset(turns, 0, sizeof(turns)), audio_came = false;
+	if (at == rcD_S1R72_EPrIntStat && now == IRQ)
+		waiting = works(at) ? reg[at] : 0;
 	switch (works(at) ? at : -1) {
 	case rsFIFO_Rd:
 		n = joined(S1R72_JoinCPU_Rd);
@@ -374,7 +403,15 @@ static void write_reg(int at, u8 value)
 	switch (at) {
 	case rcMainIntStat: case rcDeviceIntStat: case rcD_S1R72_SIE_IntStat: case rcD_S1R72_BulkIntStat:
 	case rcD_S1R72_EP0IntStat: case rcD_S1R72_EPaIntStat ... rcD_S1R72_EPeIntStat:
+		if (at > SENDS && now == IRQ && !gives_back && !off && reg[at] & value & (S1R72_IN_TranACK | S1R72_OUT_TranACK)
+		    && (++turns[at - SENDS] > 1 || ++held[at - SENDS] > 1
+			|| (!turns[AUDIO] && at != SENDS + AUDIO && (audio_came || waiting >> (AUDIO - 1) & 1))))
+			fault(ORDER);
 		reg[at] &= ~value;	/* a one clears */
+		if (at > SENDS && now == IRQ && value & (S1R72_IN_TranACK | S1R72_OUT_TranACK)) {
+			status();
+			audio_came = reg[rcD_S1R72_EPrIntStat] >> (AUDIO - 1) & 1;
+		}
 		return;
 	case rcAREAnFIFO_clr:
 		for (int n = 0; n < S1R72_MAX_ENDPOINT; n++)
@@ -483,7 +520,9 @@ static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *r
 	requests++;
 	b->completes = now;
 	other_side(2);
+	gives_back += now == IRQ;
 	req->complete(ep, req);
+	gives_back -= now == IRQ;
 	other_side(2);
 	b->completes = SIDES;
 	other_side(2);
@@ -494,7 +533,6 @@ static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *r
  * whose requests are also cancelled: audio packets (as in u_audio.c), and bulk data of no
  * to three packets
  */
-enum { TO = 1, FROM = 2, AUDIO = 3, FILES = 4, REQUESTS = 3 };
 #define EP(n) (&dev->usbc_ep[n].ep)
 static struct usb_endpoint_descriptor desc[] = {
 	[TO] = { 7, USB_DT_ENDPOINT, USB_DIR_IN | TO, USB_ENDPOINT_XFER_BULK, 512 },
@@ -973,6 +1011,9 @@ static void play_round(void)
 		fifo[n].count = 0;
 	blocks = next = written = sent = arrived = posted = delivered = lates = changing = 0;
 	memset(stream, 0, sizeof(stream));
+	gives_back = 0;
+	memset(irqs_are_off, 0, sizeof(irqs_are_off));
+	memset(held, 0, sizeof(held));
 	over = on = off = quiet = paused = false;
 	plugged = true;
 	wait_for_all = rnd() % 4 == 0;
