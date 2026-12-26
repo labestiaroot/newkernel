@@ -97,7 +97,7 @@ CHIP = (
     "void irq_enable(",
     "void handle_level_irq(",
 )
-CASES = ("flips", "ask", "restart", "rest", "mode", "late", "race", "twice", "close", "told", "alpha", "blend", "colour", "formats", "random")
+CASES = ("sources", "flips", "ask", "restart", "rest", "mode", "late", "race", "twice", "close", "told", "alpha", "blend", "colour", "formats", "random")
 
 
 def piece(path, first, last=None):
