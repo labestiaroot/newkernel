@@ -1,0 +1,172 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0173] usb: gadget: s1r72v27: Fix races when other CPUs send or switch off
+
+The driver gives a finished request back with its lock released, as it must.
+Three things can go wrong while another CPU uses the port:
+
+- The FIFO of the finished endpoint is still joined to the CPU then. A program
+  that sends on another endpoint at that moment joins a second one. The chip's
+  manual (Rev. 1.10, 1.5.5.5) allows one area at any given time. MIDI and audio
+  share the port, so this can happen while both run. End the join before the
+  lock is released. Whoever needs it next sets it again anyway.
+
+- usb_ep_queue() looks whether the endpoint is on, and then waits for the lock.
+  If the endpoint is switched off in between, the request still went on its
+  list. The function frees its requests after that, and the driver later gives
+  back freed memory. Refuse the request under the lock.
+
+- When a program switches the port off, or its 5 V goes away while the computer
+  goes on, the interrupt can be in a completion on another CPU. The functions
+  are told that the port is gone and free their requests, and the completion or
+  the driver goes on with them, or with an endpoint that has no descriptor any
+  more. Give every request back first and wait for the completion. It runs with
+  interrupts off.
+
+A packet can also be acknowledged when its request is gone, withdrawn or
+finished with an earlier packet. The check for an empty list compared the result
+of list_entry() with NULL, which is never true, and took the endpoint itself for
+a request.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+
+---
+--- a/drivers/usb/gadget/udc/s1r72v27_udc.c
++++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
+@@ -1341,7 +1341,9 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (!usbc_dev->driver || (usbc_dev->gadget.speed == USB_SPEED_UNKNOWN)) {
++	/* The endpoint can be switched off while the caller waits for the lock. */
++	if (!usbc_dev->driver || (usbc_dev->gadget.speed == USB_SPEED_UNKNOWN)
++		|| ((ep->ep_subname != S1R72_GD_EP0) && (ep->ep_desc == NULL))) {
+ 		spin_unlock_irqrestore(&usbc_dev->lock, flags);
+ 		spinlock_dmsg("%s, unlock_irqrestore\n", __func__);
+ 		return -ESHUTDOWN;
+@@ -3215,7 +3217,9 @@
+ 					S1R72_JoinCPU_Wr);
+ 				/* wait for coming */
+ 				dummy = rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
+-				if (rsD_RegRead16(usbc_dev, rsFIFO_WrRemain) > 0) {
++				/* The request can be gone when its interrupt is handled. */
++				if ((rsD_RegRead16(usbc_dev, rsFIFO_WrRemain) > 0)
++					&& (list_empty(&epx->queue) == S1R72_LIST_ISNOT_EMPTY)) {
+ 					/*
+ 					 * - 1.2.2.1. Check data remain in reqest queue:
+ 					 *  - if all data in one queue is send to host,
+@@ -3226,9 +3230,6 @@
+ 					/* get queue */
+ 					queued_req = list_entry(epx->queue.next,
+ 						S1R72XXX_USBC_REQ, queue);
+-					if (queued_req == NULL) {
+-						break;
+-					}
+ 					/* transfer completed */
+ 					if (queued_req->req.actual == queued_req->req.length) {
+ 						DEBUG_MSG("%s, complete\n", __FUNCTION__);
+@@ -4453,11 +4454,18 @@
+ 	s1r72xxx_queue_log(S1R72_DEBUG_COMP, ep->ep_subname, req->req.actual);
+ 	s1r72xxx_queue_log(S1R72_DEBUG_COMP_SN, ep->ep_subname, req->queue_seq_no);
+ 
++	/*
++	 * Another CPU can select its endpoint's FIFO while the lock is free, and the
++	 * chip allows one at a time. The caller selects its own again when it needs it.
++	 */
++	S1R72_EPJOINCPU_CLR(usbc_dev);
++	usbc_dev->completing++;
+ 	spin_unlock(&usbc_dev->lock);
+ 	spinlock_dmsg("%s (%s, %d), unlock\n", __func__, ep->ep.name, status);
+ 	usb_gadget_giveback_request(&ep->ep, &req->req);
+ 	spinlock_dmsg("%s, lock\n", __func__);
+ 	spin_lock(&usbc_dev->lock);
++	usbc_dev->completing--;
+ 
+ 	DEBUG_MSG("%s, complete\n", __FUNCTION__);
+ }
+@@ -4622,6 +4630,22 @@
+ 	return ret_val;
+ }
+ 
++/*
++ * Give back every request and take no new one, because the functions are told next
++ * that the port is gone, and free them. The interrupt can be in a completion on
++ * another CPU. Wait for it. It runs with interrupts off. Called with the lock held.
++ */
++static void end_all_requests(S1R72XXX_USBC_DEV *usbc_dev)
++{
++	usbc_dev->gadget.speed = USB_SPEED_UNKNOWN;
++	all_request_done(usbc_dev, -ESHUTDOWN);
++	while (usbc_dev->completing) {
++		spin_unlock(&usbc_dev->lock);
++		cpu_relax();
++		spin_lock(&usbc_dev->lock);
++	}
++}
++
+ /* ========================================================================= */
+ /*
+  * @brief	- flush all request and endpoint FIFO.
+@@ -4633,35 +4657,32 @@
+ /* ========================================================================= */
+ static void stop_activity(S1R72XXX_USBC_DEV *usbc_dev)
+ {
++	struct usb_gadget_driver *driver = usbc_dev->driver;
+ 	unsigned char	ep_counter;		/* endopoint loop counter */
+ 
+ 	DEBUG_MSG("%s, enter\n", __FUNCTION__);
+ 
+ 	/*
+-	 * - 1. Report disconnected to gadget driver:
++	 * - 1. Cancel all request, then report disconnected to gadget driver:
+ 	 */
+-	if (usbc_dev->driver == NULL) {
++	if (driver == NULL) {
+ 		return;
+ 	}
++	end_all_requests(usbc_dev);
+ 	spin_unlock(&usbc_dev->lock);
+ 	spinlock_dmsg("%s, unlock\n", __func__);
+-	usbc_dev->driver->disconnect(&usbc_dev->gadget);
++	driver->disconnect(&usbc_dev->gadget);
+ 	spinlock_dmsg("%s, lock\n", __func__);
+ 	spin_lock(&usbc_dev->lock);
+ 	usbc_dev->remote_wakeup_prc	= S1R72_RT_WAKEUP_NONE;
+ 
+ 	/*
+-	 * - 2. Cancel all request:
++	 * - 2. Clear FIFO on H/W:
+ 	 */
+-	all_request_done(usbc_dev, -ECONNRESET);
+-
+-	/*
+-	 * - 3. Clear FIFO on H/W:
+-	 */
+ 	for (ep_counter = S1R72_GD_EP0; ep_counter < S1R72_MAX_ENDPOINT; ep_counter++) {
+ 		S1R72_EPFIFO_CLR(usbc_dev, ep_counter);
+ 
+-		/* - 3.1. clear FIFO addup:
++		/* - 2.1. clear FIFO addup:
+ 		 */
+ 		usbc_dev->usbc_ep[ep_counter].fifo_addup = FIFO_ADDUP_CLR;
+ 	}
+@@ -5156,9 +5177,8 @@
+ /* Detach from the bus and give back every request. Called with the lock held. */
+ static void s1r72xxx_detach_locked(S1R72XXX_USBC_DEV *usbc_dev)
+ {
+-	usbc_dev->gadget.speed = USB_SPEED_UNKNOWN;
+ 	usbc_dev->scount = 0;
+-	all_request_done(usbc_dev, -ESHUTDOWN);
++	end_all_requests(usbc_dev);
+ 	usb_disconnected(usbc_dev);
+ }
+ 
+--- a/drivers/usb/gadget/udc/s1r72xxx_udc.h
++++ b/drivers/usb/gadget/udc/s1r72xxx_udc.h
+@@ -430,6 +430,7 @@
+ 	unsigned char vbus_state;		/* VBUS state */
+ 	unsigned char softconnect;		/* gadget core asked for pull-up */
+ 	u16 scount;
++	unsigned int completing;		/* completions that run now */
+ 	struct s1r72xxx_platform_data *pdata;
+ } S1R72XXX_USBC_DEV;
+ 
