@@ -96,6 +96,10 @@ static struct timespec64 ktime_to_timespec64(ktime_t t)
 }
 
 static int locks;	/* interrupts are off while one is held */
+static int missed;	/* so many times, the driver has to wait for the channel once more */
+static bool turned;	/* a channel, since interrupts are off */
+static int unlucky;	/* so many frames can show it without the rest */
+static bool withheld;	/* a commit keeps the registers from the panel until it has written all */
 static void interrupts(void);
 static void interrupted(void);
 static void spin_lock(spinlock_t *l) { CHECK(!l->held); l->held = true; locks++; }
@@ -112,8 +116,8 @@ static void spin_unlock(spinlock_t *l)
 #define spin_unlock_irq spin_unlock
 #define spin_lock_irqsave(l, f) do { (f) = 1; spin_lock(l); } while (0)
 /* Something may get in between just before */
-#define local_irq_save(f) do { (f) = 1; CHECK(!locks); interrupted(); locks++; } while (0)
-#define local_irq_restore(f) do { CHECK((f) && locks == 1); locks--; interrupts(); } while (0)
+#define local_irq_save(f) do { (f) = 1; CHECK(!locks); interrupted(); locks++; turned = false; } while (0)
+#define local_irq_restore(f) do { CHECK((f) && locks == 1); locks--; missed += withheld; interrupts(); } while (0)
 #define spin_unlock_irqrestore(l, f) do { CHECK((f) == 1); spin_unlock(l); } while (0)
 #define assert_spin_locked(l) CHECK((l)->held)
 static void mutex_init(struct mutex *m) { m->held = false; }
@@ -280,7 +284,7 @@ struct ipuv3_channel;
 struct ipuv3_channel {
 	struct ipu_soc *ipu;
 	int num;
-	bool enabled, separate, idle;
+	bool enabled, separate, idle, late;
 	u32 buffer[2];
 	int current;
 	bool ready[2], fresh[2];
@@ -288,7 +292,8 @@ struct ipuv3_channel {
 	unsigned int nfields;
 	struct { u32 field, value; } fields[32];
 };
-enum { IPUV3_CHANNEL_MEM_BG_SYNC = 23, IPUV3_CHANNEL_MEM_FG_SYNC = 27, IPUV3_CHANNEL_MEM_DC_SYNC = 28 };
+enum { IPUV3_CHANNEL_MEM_BG_SYNC = 23, IPUV3_CHANNEL_MEM_FG_SYNC = 27, IPUV3_CHANNEL_MEM_DC_SYNC = 28,
+       IPUV3_CHANNEL_MEM_FG_SYNC_ALPHA = 31 };
 enum { IPU_DP_FLOW_SYNC_BG = 0, IPU_DP_FLOW_SYNC_FG = 1 };
 static struct ipu_soc ipu;
 static u32 dp_registers[0x200];
@@ -298,7 +303,6 @@ static bool dp_open;		/* written, and not yet handed over to the next frame */
 static bool dp_asked;		/* the next frame takes the registers over, as they are then */
 static bool dp_waiting;		/* and has not started yet */
 static bool in_commit;		/* without a new mode, which is set with the panel off */
-static bool withheld;		/* and it keeps the registers from the panel until it has written all */
 static bool turns;		/* the overlay goes to another picture, and its channel counts */
 static bool commit_asked;	/* and it has asked for the take-over: too early for all that follows */
 static bool fills_early;	/* an overlay is read ahead as soon as its channel starts. The manual doesn't say. */
@@ -316,7 +320,8 @@ static int line_ns, next_line;	/* of this mode, and of the next one */
 static bool stays;		/* somebody waits, also over a mode set */
 static bool unknown_length;	/* the mode has no clock */
 #define LINE line_ns			/* ns */
-#define BLANK (45 * LINE)		/* from the end of a picture to the next frame */
+static int blank;	/* lines from the end of a picture to the next frame. The controller may start before the panel does */
+#define BLANK (blank * LINE)
 #define FRAME (525 * LINE)		/* by the panel's timing */
 static ktime_t drift;			/* that a frame really takes longer */
 #define PERIOD (FRAME + drift)
@@ -449,6 +454,7 @@ static void ipu_cm_write(struct ipu_soc *ipu, u32 value, unsigned int reg)
 }
 /* As the kernel's, but here everything that the driver waits for has to come, if the chip shows it */
 static bool blind;
+static void passes(void);
 #define read_poll_timeout(op, val, cond, sleep_us, timeout_us, sleep_before, ...) ({ \
 	ktime_t last_ = time_now + (timeout_us) * 1000ll; \
 	while ((val) = op(__VA_ARGS__), !(cond)) { \
@@ -462,8 +468,11 @@ static bool blind;
 /* A channel is busy from the start of its picture until it has read the end */
 static bool ipu_idmac_channel_busy(struct ipu_soc *ipu, unsigned int channel)
 {
-	CHECK(channel == IPUV3_CHANNEL_MEM_BG_SYNC || channel == IPUV3_CHANNEL_MEM_FG_SYNC);
-	return !blind && (channel == IPUV3_CHANNEL_MEM_FG_SYNC ? overlay_reads || fills : ends && !starts);
+	/* A screen without a blender is 28, and 31 and 51 are for alpha */
+	if (channel != 23 && channel != 27 && channel != 28 && channel != 31 && channel != 51)
+		FAIL("the driver looks at channel %u", channel);
+	passes();
+	return !blind && (channel == 27 || channel == 31 ? overlay_reads || fills : ends && !starts);
 }
 #include "chip.h"
 
@@ -557,19 +566,34 @@ static void ipu_ch_param_write_field(struct ipuv3_channel *ch, u32 field, u32 va
 }
 static void ipu_cpmem_set_buffer(struct ipuv3_channel *ch, int n, u32 address)
 {
+	passes();
 	CHECK(!ch->enabled || n != ch->current);	/* never the picture on the panel */
+	if (ch->enabled && ch->ready[n])
+		FAIL("a picture is replaced that waits: the channel could turn to it at that moment");
 	CHECK(!(address & 7));
 	ch->buffer[n] = address;
 	ch->fresh[n] = true;
 }
 static void step(void);
-static int ipu_idmac_get_current_buffer(struct ipuv3_channel *ch) { return ch->current; }
+static int ipu_idmac_get_current_buffer(struct ipuv3_channel *ch) { passes(); return ch->current; }
+static bool ipu_idmac_buffer_is_ready(struct ipuv3_channel *ch, u32 n) { passes(); return ch->ready[n]; }
+static bool given_late;		/* the overlay's picture, after the end of the last one */
 static void ipu_idmac_select_buffer(struct ipuv3_channel *ch, int n)
 {
+	passes();
 	CHECK(ch->fresh[n]);
 	ch->fresh[n] = false;
 	ch->ready[n] = true;
+	if (ch->num == 27 || ch->num == 31)
+		given_late |= blind || (!overlay_reads && !fills);
 	step();
+}
+static void ipu_idmac_clear_buffer(struct ipuv3_channel *ch, u32 n)
+{
+	passes();
+	ch->ready[n] = false;
+	if (turned)	/* two channels came to their end within these microseconds */
+		unlucky = 2;
 }
 static void ipu_idmac_enable_channel(struct ipuv3_channel *ch)
 {
@@ -677,8 +701,14 @@ static u32 rnd(u32 n)
 
 /* The users */
 static struct drm_pending_vblank_event flip, asked;
+/*
+ * A channel turns to its next picture when it has read one to the end, or when it starts again. NXP's manual
+ * leaves that open.
+ */
+static bool turn_at_start;
 static bool flip_done, waiting;
 static bool told_late;		/* only with the frame after the next */
+static bool told_later;		/* and only with the one after that */
 static u64 flushed;		/* the frames up to the flip */
 static u64 asked_for;
 static ktime_t last_frame;	/* its end, true to the ns */
@@ -687,6 +717,7 @@ static bool new_mode;		/* no interrupt since the screen came on */
 static ktime_t turned_on;	/* the screen */
 static ktime_t irq_delay, thread_delay;	/* ns */
 static ktime_t late;		/* that the counter's time may be */
+static bool held_up;		/* and some microseconds more: interrupts were off */
 static unsigned int rest;	/* frames since the last interrupt */
 static bool lags;		/* and then stays one behind, until the next interrupt */
 static bool behind;		/* asked right after a frame that the counter had not seen */
@@ -696,7 +727,7 @@ static void counted(void)
 {
 	ktime_t time, since = time_now - last_frame;
 	u64 count = drm_vblank_count_and_time(&drm, 0, &time);
-	ktime_t off = late + rest * (drift < 0 ? -drift : drift);
+	ktime_t off = late + held_up * 20000 + rest * (drift < 0 ? -drift : drift);
 
 	/* Around the end of a frame, the old and the new number are both right */
 	if (count < frames ? frames - count > lags + (since <= off || irq_comes || thread_comes) :
@@ -717,6 +748,12 @@ static void drm_send_event_timestamp_locked(struct drm_device *d, struct drm_pen
 	if (e == &flip.base) {
 		CHECK(!flip_done);
 		flip_done = true;
+		for (int i = 0; i < 4 && screen && !turn_at_start; i++) {
+			struct ipuv3_channel *ch = &channels[i];
+
+			if (ch->enabled && ch->ready[!ch->current] && ch->buffer[0] != ch->buffer[1])
+				FAIL("the app hears of its picture while channel %d still has to show the last one", ch->num);
+		}
 	} else {
 		CHECK(e == &asked.base && waiting);
 		waiting = false;
@@ -1074,6 +1111,10 @@ static void look(int i)
 	const char *fault = NULL;
 
 	CHECK(ch->enabled && set_up - sure[i] < ARRAY_SIZE(setups));
+	if (unlucky)
+		return;
+	if (i && turn_at_start && withheld && locks && !turns)
+		return;		/* so small that nobody waits for it, and given its picture just now */
 	seen = dp_taken;
 	for (unsigned int commit = set_up;; commit--) {
 		const struct setup *s = &setups[commit % ARRAY_SIZE(setups)];
@@ -1102,11 +1143,6 @@ static void look(int i)
 	CHECK(field(ch, IPU_FIELD_WID3) == 7);
 }
 
-/*
- * A channel turns to its next picture when it has read one to the end, or when it starts again. NXP's manual
- * leaves that open.
- */
-static bool turn_at_start;
 static void turn(int plane)
 {
 	for (int i = plane; i < 4; i += 2) {
@@ -1115,6 +1151,7 @@ static void turn(int plane)
 		if (ch->enabled && ch->ready[!ch->current]) {
 			ch->current = !ch->current;
 			ch->ready[ch->current] = false;
+			turned = true;
 		}
 	}
 }
@@ -1168,6 +1205,7 @@ static void overlay_begins(void)
 static void overlay_is_over(void)
 {
 	overlay_reads = false;
+	given_late |= withheld && locks;	/* before the driver could see it read */
 	sure[1] = set_up;
 	if (!turn_at_start)
 		turn(1);
@@ -1176,6 +1214,7 @@ static void overlay_is_over(void)
 static void frame_ends(void);
 static void first_half(void);
 static void second_half(void);
+static bool postponed;		/* an interrupt, while the driver hands its changes over */
 /* Time goes by, with all that happens in it */
 static void pass(ktime_t ns)
 {
@@ -1189,17 +1228,27 @@ static void pass(ktime_t ns)
 		int next = -1;
 
 		for (int i = 0; i < ARRAY_SIZE(events); i++)
-			if (*events[i].when && *events[i].when <= then &&
-			    (next < 0 || *events[i].when < *events[next].when))
-				next = i;
+			if (*events[i].when && *events[i].when <= then) {
+				if (i > 3 && locks && !elsewhere)
+					postponed = held_up = true;
+				else if (next < 0 || *events[i].when < *events[next].when)
+					next = i;
+			}
 		if (next < 0)
 			break;
-		time_now = *events[next].when;
+		time_now = max(time_now, *events[next].when);	/* an interrupt may have had to wait */
 		*events[next].when = 0;
 		events[next].what();
 	}
 	time_now = then;
 }
+/* No step of the driver takes no time at all, least of all while it hands the changes over */
+static void passes(void)
+{
+	if (withheld && locks == 1 && !elsewhere)
+		pass(rnd(1000));
+}
+
 static ktime_t waited;
 static unsigned int sleeps;
 static void usleep_range(unsigned long least, unsigned long most)
@@ -1265,6 +1314,8 @@ static void first_half(void)
 		      !irqd_irq_masked(&end_of_frame.irq_data) && !held_off;
 	unsigned int before = irqs;
 
+	held_up = postponed;
+	postponed = false;
 	interrupts();
 	if (irqs - before != wanted)
 		FAIL("%u interrupts for a frame that %s waits for", irqs - before, wanted ? "someone" : "nobody");
@@ -1299,6 +1350,7 @@ static void frame_ends(void)
 {
 	last_frame = time_now;
 	rest++;
+	unlucky -= unlucky && !withheld;	/* until the driver could give the other one its picture too */
 	if (screen) {
 		starts = time_now + BLANK;
 		ends = time_now + PERIOD;
@@ -1381,13 +1433,14 @@ static void drm_atomic_helper_commit_modeset_disables(struct drm_device *d, stru
 	}
 }
 
-static int missed;		/* the driver has to wait for the channel once more */
 static void interrupted(void)
 {
-	if (rnd(8))
-		return;
-	pass(rnd(3000000));
-	missed += !ipu_idmac_channel_busy(NULL, turns ? IPUV3_CHANNEL_MEM_FG_SYNC : IPUV3_CHANNEL_MEM_BG_SYNC);
+	ktime_t end = overlay_ends && !overlay_starts && rnd(2) ? overlay_ends : ends;
+
+	if (withheld && !starts && end && !rnd(4))	/* just before a channel comes to its end */
+		pass(max(end - time_now - (s64)rnd(12000), 0));
+	else if (!rnd(8))
+		pass(rnd(3000000));
 }
 
 /*
@@ -1474,14 +1527,15 @@ static void drm_atomic_helper_wait_for_flip_done(struct drm_device *d, struct dr
 	/* What an app reads between its flip and the next frame */
 	if (state->new_crtc_state->active)
 		counted();
-	if (state->new_crtc_state->active && flip_done && !turn_at_start && channels[0].ready[!channels[0].current])
-		FAIL("the app hears of its picture before it is on the panel");
 	if (!flip_done && (irq_comes || thread_comes))	/* of the last frame, which had ended */
 		pass((irq_comes ? irq_comes : thread_comes) + thread_delay - time_now);
 	if (state->new_crtc_state->active && flip_done && frames == flushed)
 		FAIL("the app hears of its picture without a new frame");
 	told_late = !flip_done;
 	if (!flip_done)
+		frame();
+	told_later = !flip_done && given_late;
+	if (told_later)			/* an overlay that had come to its end is a frame behind */
 		frame();
 	CHECK(flip_done);
 }
@@ -1542,7 +1596,7 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	struct drm_crtc_state *old = crtc.base.state, *new = &crtc_states[++commits & 1];
 	u32 wanted[2] = { primary, overlay };
 	bool all = false, both;
-	ktime_t most;
+	ktime_t most, before;
 
 	/* At once after the last one, a bit later but before the next frame, when that has just started, or later */
 	pass(at_once || pause == 0 ? 0 : pause == 1 ? rnd(BLANK) : pause == 2 ? BLANK + rnd(10 * LINE) : rnd(PERIOD));
@@ -1657,8 +1711,13 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	if (!all && state.planes[1].old_state->fb && state.planes[1].new_state->fb && !quick(state.planes[1].new_state))
 		for (int i = 0; i < state.planes[1].new_state->fb->format->num_planes; i++)
 			turns |= start_of(state.planes[1].old_state, i) != start_of(state.planes[1].new_state, i);
-	waited = missed = 0;
-	commit_asked = false;
+	/* It never replaces a picture that waits for the next frame, or for the overlay in it */
+	before = 0;
+	for (int i = 0; i < 4 && !all; i++)
+		if (channels[i].enabled && channels[i].ready[!channels[i].current])
+			before = i & 1 ? PERIOD + BLANK : max(before, BLANK);
+	waited = missed = unlucky = 0;
+	commit_asked = given_late = false;
 	in_commit = !all;
 	imx_drm_atomic_commit_tail(&state);
 	in_commit = commit_asked = false;
@@ -1667,7 +1726,7 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	if (turns)
 		most = PERIOD - (drm_rect_height(&state.planes[1].new_state->dst) -
 				 fifo / drm_rect_width(&state.planes[1].new_state->dst)) * LINE;
-	if (waited > (all ? 0 : (blind ? 50400000 : 0) +
+	if (waited > (all ? 0 : before + 400000 + (blind ? 50400000 : 0) +
 			     (blind && !goes_blind ? 0 : (missed + 1) * (most + 5 * LINE + 400000))))
 		FAIL("a commit waits for %lld us", (long long)waited / 1000);
 	mode_change = connector_change = false;
@@ -1704,7 +1763,8 @@ static void start(void)
 	drift = irq_delay = thread_delay = late = 0;
 	frames = 0;
 	new_mode = true;
-	starved = run_thread = lags = false;
+	starved = run_thread = lags = postponed = held_up = false;
+	blank = rnd(2) ? 45 : 20;
 	rest = 0;
 	commits = next_address = from_x = from_y = 0;
 	to_x = 40;
@@ -1755,10 +1815,10 @@ static void flips(void)
 		unsigned int before = irqs;
 
 		commit(true, DRM_FORMAT_RGB565, i % 3 ? SAME : seed_now & 1 ? OFF : DRM_FORMAT_ARGB8888);
-		CHECK(!sleeps);		/* new pictures alone wait for nothing */
+		CHECK(!sleeps || turn_at_start);	/* new pictures alone wait for nothing, if none waits */
 		if (i % 7 == 0)
 			frame();
-		CHECK(irqs == before + 1);
+		CHECK(irqs == before + 1 + told_later);
 	}
 }
 

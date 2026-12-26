@@ -74,6 +74,7 @@ PLANE = (
     "static void ipu_calculate_bursts(",
     "static void ipu_plane_atomic_update(",
     "bool ipu_plane_blends_alike(",
+    "void ipu_plane_settle(",
     "bool ipu_plane_turns(",
     "bool ipu_plane_atomic_update_pending(",
 )
