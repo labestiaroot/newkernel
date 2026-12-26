@@ -85,9 +85,9 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  EXPORT_SYMBOL_GPL(ipu_dp_set_window_pos);
  
 +/*
-+ * The panel is on again. It is not known if the processor keeps a request
-+ * from before that, so ask again now. It may even take none before the first
-+ * frame has started, so let the next flip ask once more.
++ * The panel is on. It is not known if the processor keeps a request from
++ * before that, so ask again now. It may even take none before the first frame
++ * has started, so let the next flip set the alpha and ask once more.
 + */
 +void ipu_dp_screen_on(struct ipu_soc *ipu)
 +{
