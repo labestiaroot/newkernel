@@ -127,6 +127,7 @@ static void list_del_init(struct list_head *n)
 static void spin_lock(spinlock_t *), spin_unlock(spinlock_t *), yield(void);
 static u16 readw_relaxed(const void *);
 static void writew_relaxed(u16, void *);
+static void writesl(void *, const void *, int);
 static void *kzalloc(size_t, gfp_t);
 static void kfree(const void *);
 static char chip[0x300];
@@ -368,6 +369,14 @@ static void writew_relaxed(u16 value, void *p)
 		write_reg(at + 1, value >> 8);
 	}
 	status();
+}
+/* The bus makes two cycles of each word, and the chip isn't connected to address bit 1. */
+static void writesl(void *p, const void *from, int words)
+{
+	for (const u8 *b = from; words--; b += 4) {
+		writew_relaxed(b[0] | b[1] << 8, p);
+		writew_relaxed(b[2] | b[3] << 8, p);
+	}
 }
 
 /* The USB core: whether an endpoint is on is looked up without a lock. */
