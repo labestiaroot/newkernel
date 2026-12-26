@@ -554,7 +554,8 @@ static void to_complete(struct usb_ep *ep, struct usb_request *req)
 	transmit();
 }
 
-/* A slow program queues its requests for received data again only later. */
+/* A slow program queues its requests for received data again only later, and may drop its answer. */
+static void cancel(int n, int i);
 static bool slow_program;
 static struct usb_request *late[REQUESTS];
 static int lates;
@@ -563,9 +564,11 @@ static void from_complete(struct usb_ep *ep, struct usb_request *req)
 	for (unsigned int i = 0; i < req->actual; i++)
 		if (((u8 *)req->buf)[i] != pattern(~delivered++) && !off)
 			fault(WRONG);
-	if (slow_program && !req->status && !off)
+	if (slow_program && !req->status && !off) {
 		late[lates++] = req;
-	else if (req->status || usb_ep_queue(ep, req) < 0)
+		if (!quiet && rnd() & 1)
+			cancel(rnd() & 1 ? AUDIO : FILES, rnd() % REQUESTS);
+	} else if (req->status || usb_ep_queue(ep, req) < 0)
 		ep->ops->free_request(ep, req);
 }
 
@@ -708,7 +711,7 @@ static void program(void)
 		}
 		if (rnd() % 8 == 0 && !quiet)
 			cancel(rnd() & 1 ? AUDIO : FILES, rnd() % REQUESTS);
-		if (lates && rnd() % 64 == 0) {
+		if (lates && rnd() % (asleep() ? 8 : 64) == 0) {
 			struct usb_request *req = late[--lates];
 
 			if (usb_ep_queue(EP(FROM), req) < 0)
@@ -893,8 +896,13 @@ static void switches(void)
 		for (long steps = 0; arrived < total; steps++, yield())
 			if (steps > 200000)
 				fault(STUCK);
-		/* The streams go on, whatever was cancelled. Another cancel could hide that one stands. */
+		/* All goes on, whatever was cancelled. Another cancel could hide that a stream stands. */
 		quiet = true;
+		int enough = delivered + 600;
+
+		for (long steps = 0; delivered < enough; steps++, yield())
+			if (steps > 200000)
+				fault(STUCK);
 		for (int n = AUDIO; n <= FILES; n++) {
 			uint32_t later = stream[n].expected + 2 * REQUESTS;
 
