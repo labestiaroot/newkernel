@@ -1,5 +1,5 @@
 From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
-Subject: [PATCH 0177] usb: gadget: s1r72v27: Access each register once per packet
+Subject: [PATCH 0177] usb: gadget: s1r72v27: Access the registers less often
 
 Around the data of an audio packet the driver made 30 single accesses to the
 chip, each a cycle of the slow external bus with interrupts off. Many repeated
@@ -9,14 +9,15 @@ the one before. An audio packet now takes 17 of them, and sending a MIDI message
 - MainIntStat and DeviceIntStat are two bytes of one 16 bit word. Read it once.
   The dummy read before it stays: it ends the chip's CPU_Cut mode.
 - ClrAREAnJoin_0 and _1 are write-only, and a 0 does nothing. Write the word
-  without reading it first.
+  without reading it first. When a program switches the port off or asks for a
+  FIFO's level, that read had also ended CPU_Cut, so read PM_Control there.
 - The interrupt selects the FIFO and reads its free space, and handle_ep_in()
   did both again. When the FIFO is empty the value can't change any more, so
   pass it on. In every other case it is read again as before.
 - After the data the driver read the free space twice for debug output only.
   The check of CacheRemain, which the chip's manual asks for, stays.
-- Clearing ForceNAK and setting EnShortPkt read D_EPxControl three times when
-  ForceNAK was already clear. Read it once.
+- For a short packet, clearing ForceNAK and setting EnShortPkt read D_EPxControl
+  three times when ForceNAK was already clear. Read it once.
 
 Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
 
@@ -80,7 +81,15 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  /****************************************************
   * Declarations of function exposed to other drivers *
   ****************************************************/
-@@ -1980,6 +2008,7 @@
+@@ -1746,6 +1774,7 @@
+ 	 *  - if direction is 'IN' then process 3.1 .
+ 	 *  - if direction is 'OUT' then process 3.2 .
+ 	 */
++	dummy = rcD_RegRead8(usbc_dev, rcPM_Control_1);	/* escape CPU_Cut */
+ 	S1R72_EPJOINCPU_CLR(usbc_dev);
+ 
+ 	if (ep->ep_subname == S1R72_GD_EP0) {
+@@ -1980,6 +2009,7 @@
  	unsigned char	irq_ct;			/* loop counter */
  	unsigned char	irq_done = S1R72_IRQ_NONE; /* irq done flag */
  	unsigned char	main_irq = 0;		/* irq flag */
@@ -88,7 +97,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	unsigned long	flags;
  	unsigned char	dummy;
  
-@@ -2003,7 +2032,9 @@
+@@ -2003,7 +2033,9 @@
  	 *  - continue this by loop, until all interrupt source cleared.
  	 */
  	dummy = rcD_RegRead8(usbc_dev, rcMainIntStat);
@@ -99,7 +108,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  	s1r72xxx_queue_log(S1R72_DEBUG_IRQ_S, rcMainIntStat, main_irq);
  	if (main_irq == S1R72_IRQ_NONE) {
-@@ -2030,8 +2061,8 @@
+@@ -2030,8 +2062,8 @@
  		 *  - when D_EPIntStat    is set, call usbc_irq_EP().
  		 *  - when D_EPIntStat    is set, call usbc_irq_EP().
  		 */
@@ -110,7 +119,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		s1r72xxx_queue_log(S1R72_DEBUG_IRQ_DEVINT, rcDeviceIntStat,device_int);
  		s1r72xxx_queue_log(S1R72_DEBUG_IRQ_POWINT, rcMainIntStat, powmng_int);
  		DEBUG_MSG("%s, dev_int=0x%02x fpm_int=0x%02x\n",
-@@ -2067,8 +2098,8 @@
+@@ -2067,8 +2099,8 @@
  			spinlock_dmsg("%s, unlock_irqrestore\n", __func__);
  			return IRQ_NONE;
  		}
@@ -121,7 +130,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  		s1r72xxx_queue_log(S1R72_DEBUG_IRQ_DEVINT, rcDeviceIntStat,
  			rcD_RegRead8(usbc_dev, rcDeviceIntStat));
-@@ -3201,6 +3232,7 @@
+@@ -3201,6 +3233,7 @@
  	unsigned char	chk_ret;
  	int		handle_ret;		/* handle_ep() return value */
  	unsigned short	dummy;
@@ -129,7 +138,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  	DEBUG_MSG("%s, enter\n", __FUNCTION__);
  
-@@ -3255,8 +3287,9 @@
+@@ -3255,8 +3288,9 @@
  					S1R72_JoinCPU_Wr);
  				/* wait for coming */
  				dummy = rsD_RegRead16(usbc_dev, rsFIFO_WrRemain);
@@ -140,7 +149,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  					&& (list_empty(&epx->queue) == S1R72_LIST_ISNOT_EMPTY)) {
  					/*
  					 * - 1.2.2.1. Check data remain in reqest queue:
-@@ -3291,7 +3324,8 @@
+@@ -3291,7 +3325,8 @@
  							change_epx_state(epx, S1R72_GD_EP_IDLE);
  							if (list_empty(&epx->queue) == S1R72_LIST_ISNOT_EMPTY) {
  								change_epx_state(epx, S1R72_GD_EP_DIN);
@@ -150,7 +159,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  							}
  							request_done(epx, queued_req, 0);
  						}
-@@ -3311,7 +3345,8 @@
+@@ -3311,7 +3346,8 @@
  								atomic_inc(&s1r72_iso_rearm);
  							change_epx_state(epx, S1R72_GD_EP_DIN);
  						}
@@ -160,7 +169,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  					}
  				} else if ((list_empty(&epx->queue) != S1R72_LIST_ISNOT_EMPTY)
  					&& (epx->ep_state == S1R72_GD_EP_DIN)) {
-@@ -3583,6 +3618,16 @@
+@@ -3583,6 +3619,16 @@
  /* ========================================================================= */
  static int handle_ep_in(S1R72XXX_USBC_EP *ep, S1R72XXX_USBC_REQ *req)
  {
@@ -177,7 +186,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	S1R72XXX_USBC_DEV	*usbc_dev;	/* USB hardware informations */
  	S1R72XXX_USBC_REQ	*queued_req;	/* request */
  	unsigned int	access_length = 0;	/* write or read data length */
-@@ -3590,7 +3635,6 @@
+@@ -3590,7 +3636,6 @@
  	unsigned int	max_fifo;		/* max fifo size */
  	unsigned int	length_ct = 0;		/* write data length counter */
  	unsigned int	write_length;		/* write data length */
@@ -185,7 +194,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	unsigned short	*fifo_16;		/* fifo pointer for 16 bit access */
  	unsigned char	*fifo_8;		/* fifo pointer for 8 bit access */
  	int		ret_val = S1R72_QUEUE_REMAIN;	/* return value */
-@@ -3646,7 +3690,8 @@
+@@ -3646,7 +3691,8 @@
  			rcD_RegSet8(usbc_dev, ep->reg.ep0.EP0Control, S1R72_EP0INxOUT_IN);
  			max_packet = S1R72_EP0_MAX_PKT;
  		} else {
@@ -195,7 +204,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  			max_packet = ep->wMaxPacketSize;
  		}
  
-@@ -3658,10 +3703,13 @@
+@@ -3658,10 +3704,13 @@
  		 */
  		/* FIFO data check */
  		max_fifo =epx_max_packet_tbl[ep->ep_subname];
@@ -213,7 +222,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		DEBUG_MSG("%s, fifo_remain=%d\n", __FUNCTION__, fifo_remain);
  
  		/* data length to be written */
-@@ -3756,12 +3804,6 @@
+@@ -3756,12 +3805,6 @@
  				rcD_RegRead8(usbc_dev, rcCacheRemain));
  		}
  
@@ -226,7 +235,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		DEBUG_MSG("%s, access_length=%d,max_packet=%d\n",
  			__FUNCTION__, access_length, max_packet);
  
-@@ -3778,10 +3820,10 @@
+@@ -3778,10 +3821,10 @@
  			if (ep->ep_subname == S1R72_GD_EP0) {
  				/* clear ForceNAK bit and set EnShortPkt */
  				clear_ep0_in_force_nak(usbc_dev, ep);
@@ -239,7 +248,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  			queued_req->send_zero = S1R72_DONT_SEND_ZERO;
  			s1r72xxx_queue_log(S1R72_DEBUG_SHORT, ep->ep_subname,
  				access_length);
-@@ -3789,7 +3831,7 @@
+@@ -3789,7 +3832,7 @@
  			if (ep->ep_subname == S1R72_GD_EP0) {
  				clear_ep0_in_force_nak(usbc_dev, ep);
  			} else {
@@ -248,3 +257,13 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  			}
  		}
  		queued_req->req.actual += access_length;
+@@ -5226,6 +5269,9 @@
+ /* Detach from the bus and give back every request. Called with the lock held. */
+ static void s1r72xxx_detach_locked(S1R72XXX_USBC_DEV *usbc_dev)
+ {
++	unsigned char	dummy;
++
++	dummy = rcD_RegRead8(usbc_dev, rcPM_Control_1);	/* escape CPU_Cut */
+ 	usbc_dev->scount = 0;
+ 	end_all_requests(usbc_dev);
+ 	usb_disconnected(usbc_dev);
