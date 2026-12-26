@@ -62,8 +62,8 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 +	ipu_dp_set_gamma(ipu_crtc->plane[0]->dp, lut ? gamma : NULL);
  }
  
- /*
-@@ -402,7 +415,7 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
+ /* The time in microseconds that so many lines take */
+@@ -403,7 +416,7 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
  	if (ipu_crtc->plane[0]->dp &&
  	    (crtc->state->color_mgmt_changed ||
  	     drm_atomic_crtc_needs_modeset(crtc->state)))
@@ -72,7 +72,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  }
  
  /* The frames that have ended. The interrupt may still have to tell of the last. */
-@@ -580,7 +593,7 @@ static int ipu_drm_bind(struct device *dev, struct device *master, void *data)
+@@ -581,7 +594,7 @@ static int ipu_drm_bind(struct device *dev, struct device *master, void *data)
  	crtc->port = pdata->of_node;
  	drm_crtc_helper_add(crtc, &ipu_helper_funcs);
  	if (dp >= 0)
@@ -100,7 +100,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  #define IPUV3_NUM_FLOWS		3
  
-@@ -564,6 +566,67 @@ void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix)
+@@ -566,6 +568,67 @@ void ipu_dp_set_matrix(struct ipu_dp *dp, const u32 *matrix)
  }
  EXPORT_SYMBOL_GPL(ipu_dp_set_matrix);
  

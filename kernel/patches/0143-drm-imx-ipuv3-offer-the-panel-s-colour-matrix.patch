@@ -76,19 +76,19 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 +		ipu_dp_set_matrix(ipu_crtc->plane[0]->dp, NULL);
 +}
 +
- /*
-  * So many microseconds after the start of a frame, the overlay is read at the
-  * earliest: with its first line, less what its FIFO takes at once.
-@@ -313,7 +342,7 @@ static void ipu_crtc_hold_blender(struct ipu_crtc *ipu_crtc,
- 	struct drm_plane_state *old_state, *new_state;
- 	struct drm_crtc *crtc = &ipu_crtc->base;
+ /* The time in microseconds that so many lines take */
+ static int ipu_crtc_time(struct ipu_crtc *ipu_crtc, int lines)
+ {
+@@ -310,7 +339,7 @@ static void ipu_crtc_hold_blender(struct ipu_crtc *ipu_crtc,
  	struct drm_plane *plane;
+ 	const struct drm_rect *dst;
+ 	int i, fifo, start = 0;
 -	bool alike = true;
 +	bool alike = !ipu_crtc->base.state->color_mgmt_changed;
- 	const struct drm_rect *dst = NULL;
  	bool turns = false;
  	int step = 1000;
-@@ -369,6 +398,11 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
+ 
+@@ -370,6 +399,11 @@ static void ipu_crtc_atomic_begin(struct drm_crtc *crtc,
  	} else {
  		ipu_crtc_hold_blender(ipu_crtc, state);
  	}
@@ -100,7 +100,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
  }
  
  /* The frames that have ended. The interrupt may still have to tell of the last. */
-@@ -545,6 +579,8 @@ static int ipu_drm_bind(struct device *dev, struct device *master, void *data)
+@@ -546,6 +580,8 @@ static int ipu_drm_bind(struct device *dev, struct device *master, void *data)
  	crtc = &ipu_crtc->base;
  	crtc->port = pdata->of_node;
  	drm_crtc_helper_add(crtc, &ipu_helper_funcs);
@@ -112,8 +112,8 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-crtc.c b/drivers/gpu/drm/imx/ipuv3/
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -71,6 +71,8 @@ struct ipu_flow {
- 	int channel;
+@@ -72,6 +72,8 @@ struct ipu_flow {
+ 	int step;	/* between two looks at it, in microseconds */
  	int turns;
  	struct ipu_turn turn[4];	/* two planes, each with an alpha of its own */
 +	bool has_matrix;
@@ -121,7 +121,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  };
  
  struct ipu_dp_priv {
-@@ -376,11 +378,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -378,11 +380,18 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  		u32 place)
  {
  	u32 reg;
@@ -140,7 +140,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  		writel(reg, flow->base + DP_COM_CONF);
  		return;
  	}
-@@ -421,24 +430,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
+@@ -423,24 +432,8 @@ static void ipu_dp_csc_init(struct ipu_flow *flow,
  	writel(reg, flow->base + DP_COM_CONF);
  }
  
@@ -166,7 +166,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  	if (flow->foreground.in_cs == flow->background.in_cs) {
  		/*
  		 * foreground and background are of same colorspace, put
-@@ -466,6 +459,27 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -468,6 +461,27 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  					flow->foreground.in_cs,
  					flow->out_cs, DP_COM_CONF_CSC_DEF_FG);
  	}
@@ -194,7 +194,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  
  	ipu_dp_update(flow, true);
  
-@@ -475,6 +489,77 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
+@@ -477,6 +491,77 @@ int ipu_dp_setup_channel(struct ipu_dp *dp,
  }
  EXPORT_SYMBOL_GPL(ipu_dp_setup_channel);
  
@@ -272,7 +272,7 @@ diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
  int ipu_dp_enable(struct ipu_soc *ipu)
  {
  	struct ipu_dp_priv *priv = ipu->dp_priv;
-@@ -537,6 +622,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
+@@ -539,6 +624,10 @@ void ipu_dp_disable_channel(struct ipu_dp *dp, bool sync)
  	reg &= ~DP_COM_CONF_FG_EN;
  	writel(reg, flow->base + DP_COM_CONF);
  

@@ -87,12 +87,13 @@
 0092-drm-imx-ldb-keep-boot-display.patch
 0164-drm-imx-ipuv3-take-one-interrupt-per-picture.patch
 0165-drm-imx-ipuv3-don-t-report-a-new-picture-for-an-old-frame.patch
+0152-drm-imx-ipuv3-refuse-an-overlay-beside-the-screen.patch
 0142-drm-imx-ipuv3-hand-over-blender-changes-together.patch
 0143-drm-imx-ipuv3-offer-the-panel-s-colour-matrix.patch
 0150-drm-imx-ipuv3-offer-a-colour-key.patch
 0151-drm-imx-ipuv3-offer-the-panel-s-gamma-curve.patch
-0152-drm-imx-ipuv3-refuse-an-overlay-beside-the-screen.patch
 0176-drm-imx-ipuv3-don-t-report-an-overlay-s-picture-a-frame-early.patch
+0183-gpu-ipu-v3-don-t-set-the-same-alpha-and-key-again.patch
 0120-drm-etnaviv-give-events-back-when-power-up-fails.patch
 0121-drm-etnaviv-cool-only-an-awake-gpu.patch
 0122-drm-etnaviv-hold-module-clocks-while-scaling.patch

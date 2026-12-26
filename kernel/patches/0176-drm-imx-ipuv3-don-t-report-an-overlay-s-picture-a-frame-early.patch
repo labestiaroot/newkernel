@@ -21,13 +21,14 @@ the two is true can be measured on a unit. If it is this one, this patch
 isn't needed.
 
 The picture below an overlay needs none of this, because its channel reads
-up to the end of the frame. An alpha picture of its own isn't looked at.
+up to the end of the frame. If the overlay has an alpha picture of its own,
+that one is looked at in the same way.
 
 ---
 diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
 --- a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
 +++ b/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c
-@@ -905,6 +905,11 @@ bool ipu_plane_atomic_update_pending(struct drm_plane *plane)
+@@ -912,6 +912,11 @@ bool ipu_plane_atomic_update_pending(struct drm_plane *plane)
  	if (ipu_state->use_pre)
  		return ipu_prg_channel_configure_pending(ipu_plane->ipu_ch);
  
@@ -42,7 +43,7 @@ diff --git a/drivers/gpu/drm/imx/ipuv3/ipuv3-plane.c b/drivers/gpu/drm/imx/ipuv3
 diff --git a/drivers/gpu/ipu-v3/ipu-dp.c b/drivers/gpu/ipu-v3/ipu-dp.c
 --- a/drivers/gpu/ipu-v3/ipu-dp.c
 +++ b/drivers/gpu/ipu-v3/ipu-dp.c
-@@ -214,10 +214,21 @@ static int ipu_dp_turn_now(struct ipuv3_channel *channel, dma_addr_t picture)
+@@ -216,10 +216,21 @@ static int ipu_dp_turn_now(struct ipuv3_channel *channel, dma_addr_t picture)
  
  	ipu_cpmem_set_buffer(channel, buffer, picture);
  	ipu_idmac_select_buffer(channel, buffer);
