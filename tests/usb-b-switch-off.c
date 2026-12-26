@@ -249,6 +249,24 @@ static struct { u8 data[1024]; int count; } fifo[S1R72_MAX_ENDPOINT];
 /* The endpoint whose packet is on its way to the computer, and a ForceNAK that waits for its end */
 static int on_its_way;
 static bool nak_waits;
+/* The computer has paused the bus, and the chip then sleeps until it goes on. */
+static bool paused;
+static long pauses;
+static bool asleep(void) { return reg[rcPM_Control_0] == SLEEP; }
+/* The chip's manual, 2.3: a sleeping chip reads and writes only these bits. It keeps the others. */
+static u8 works(int at)
+{
+	if (!asleep())
+		return 0xff;
+	switch (at) {
+	case rcMainIntStat: case rcMainIntEnb: return DevInt | FinishedPM;
+	case rcDeviceIntStat: case rcDeviceIntEnb: return D_VBUS_Changed | D_SIE_IntStat;
+	case rcD_S1R72_SIE_IntStat: case rcD_S1R72_SIE_IntEnb: return S1R72_NonJ;
+	case rcD_USB_Status: return S1R72_VBUS | S1R72_LineState;
+	case rcPM_Control_0: case rcRevisionNum: case rcChipReset: case rcCPUConfig: return 0xff;
+	}
+	return 0;
+}
 #define SENDS (rcD_S1R72_EPaIntStat - 1)
 #define ENABLES (rcD_S1R72_EPaIntEnb - 1)
 
@@ -307,7 +325,7 @@ static u16 readw_relaxed(const void *p)
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
 	status();
-	switch (at) {
+	switch (works(at) ? at : -1) {
 	case rsFIFO_Rd:
 		n = joined(S1R72_JoinCPU_Rd);
 		at = pop(n);
@@ -321,13 +339,15 @@ static u16 readw_relaxed(const void *p)
 		n = joined(S1R72_JoinCPU_Wr);
 		return n < 0 ? 0 : epx_max_packet_tbl[n] - fifo[n].count;
 	}
-	return reg[at] | reg[at + 1] << 8;
+	return (reg[at] & works(at)) | (reg[at + 1] & works(at + 1)) << 8;
 }
 
 /* What is under way when the port goes off may be lost. */
 static bool on, off, plugged, over, wait_for_all, quiet;
 static void write_reg(int at, u8 value)
 {
+	if (!works(at))
+		return;
 	/* The chip's manual: during a packet this bit is not set until the packet's end. */
 	if (on_its_way && at == rcD_S1R72_EPxControl(on_its_way - 1) && value & ~reg[at] & S1R72_ForceNAK) {
 		nak_waits = true;
@@ -362,7 +382,7 @@ static void write_reg(int at, u8 value)
 	case rcFIFO_ByteWr + 1: case rcD_S1R72_EPrIntStat: case rcRevisionNum:
 		return;
 	}
-	reg[at] = value;
+	reg[at] = (reg[at] & ~works(at)) | (value & works(at));
 }
 
 static void writew_relaxed(u16 value, void *p)
@@ -372,7 +392,7 @@ static void writew_relaxed(u16 value, void *p)
 	other_side(16);
 	if (at < 0 || at >= (int)sizeof(reg))
 		fault(CRASHED);
-	if (at == rsFIFO_Wr) {
+	if (at == rsFIFO_Wr && !asleep()) {
 		int n = joined(S1R72_JoinCPU_Wr);
 
 		push(n, value);
@@ -418,7 +438,7 @@ static bool waits(struct usb_ep *ep)
 	    && req->length && !req->actual;
 }
 /* No packet and no interrupt of one is left that could make the driver go on. */
-static bool stands(int n) { return !fifo[n].count && !(reg[SENDS + n] & S1R72_IN_TranACK); }
+static bool stands(int n) { return !asleep() && !fifo[n].count && !(reg[SENDS + n] & S1R72_IN_TranACK); }
 static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *req)
 {
 	struct block *b = known(req);
@@ -777,6 +797,26 @@ static void write_packet(void)
 	reg[SENDS + FROM] |= S1R72_OUT_TranACK | (size < 512 ? S1R72_OUT_ShortACK : 0);
 }
 
+/* The computer sleeps for a while. Nothing is lost by that, whoever sends or cancels meanwhile. */
+static void pause_bus(void)
+{
+	paused = true;
+	pauses++;
+	reg[rcD_S1R72_NegoControl] |= S1R72_InSUSPEND;
+	reg[rcD_S1R72_SIE_IntStat] |= S1R72_DetectSUSPEND;
+	while (plugged && !over && !asleep())
+		yield();
+	for (int i = rnd() % 2000; i && plugged && !over; i--)
+		yield();
+	/* Until the driver has cleared this bit, the chip looks for nothing else on the bus. */
+	while (plugged && !over && reg[rcD_S1R72_NegoControl] & S1R72_InSUSPEND) {
+		if (reg[rcD_S1R72_SIE_IntEnb] & S1R72_NonJ)
+			reg[rcD_S1R72_SIE_IntStat] |= S1R72_NonJ;
+		yield();
+	}
+	paused = false;
+}
+
 static void computer(void)
 {
 	while (!on)
@@ -788,6 +828,8 @@ static void computer(void)
 		case 2: read_packet(FILES); break;
 		case 3: write_packet(); break;
 		}
+		if (rnd() % 1024 == 0 && !off)
+			pause_bus();
 		status();
 		yield();
 	}
@@ -818,6 +860,9 @@ static void switches(void)
 	off = true;
 	switch (rnd() % 3) {
 	case 0:	/* the computer resets the bus, */
+		for (long steps = 0; paused; steps++, yield())
+			if (steps > 200000)
+				fault(STUCK);
 		reg[rcD_S1R72_SIE_IntStat] |= S1R72_DetectRESET;
 		for (long steps = 0; dev->gadget.state != USB_STATE_DEFAULT; steps++, yield())
 			if (steps > 200000)
@@ -861,21 +906,25 @@ static void play_round(void)
 		fifo[n].count = 0;
 	blocks = next = written = sent = arrived = posted = delivered = 0;
 	memset(stream, 0, sizeof(stream));
-	over = on = off = quiet = false;
+	over = on = off = quiet = paused = false;
 	plugged = true;
 	wait_for_all = rnd() % 4 == 0;
 	total = 1 + rnd() % 6000;
 	pace = 1 << rnd() % 8;
-	/* As after the computer has set the port up */
 	dev->gadget.ops->udc_start(&dev->gadget, &gadget_driver);
+	/* The chip has woken up, */
+	reg[rcPM_Control_0] = ACTIVE;
+	reg[rcMainIntEnb] |= FinishedPM;
+	reg[rcMainIntStat] |= FinishedPM;
+	handler(1, dev);
+	/* and the computer has set the port up. */
 	dev->state = S1R72_GD_RUN;
 	dev->gadget.speed = USB_SPEED_HIGH;
 	dev->gadget.state = USB_STATE_CONFIGURED;
 	dev->vbus_state = reg[rcD_USB_Status] = S1R72_VBUS;
 	dev->softconnect = 1;
-	reg[rcPM_Control_0] = ACTIVE;
 	reg[rcMainIntStat] = reg[rcD_S1R72_XcvrControl] = 0;
-	reg[rcD_S1R72_SIE_IntEnb] = S1R72_EnDetectRESET;
+	reg[rcD_S1R72_SIE_IntEnb] = S1R72_EnDetectRESET | S1R72_EnDetectSUSPEND;
 	now = SIDES;
 	for (int i = 0; i < SIDES; i++) {
 		getcontext(&side[i]);
@@ -925,8 +974,8 @@ int main(int argc, char **argv)
 			play_round();
 		now = SIDES;
 	}
-	printf("switched off %ld times, %ld requests, %ld of them cancelled, %ld bytes of MIDI\n",
-	       offs, requests, cancels, bytes);
+	printf("switched off %ld times, %ld pauses, %ld requests, %ld of them cancelled, %ld bytes of MIDI\n",
+	       offs, pauses, requests, cancels, bytes);
 	for (int i = 0; i < FAULTS; i++) {
 		bad += count[i];
 		if (count[i])

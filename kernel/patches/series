@@ -151,3 +151,4 @@
 0161-net-fec-copy-packets-into-uncached-send-buffers.patch
 0173-usb-gadget-s1r72v27-fix-races-when-other-cpus-send-or.patch
 0174-usb-gadget-s1r72v27-refill-the-fifo-before-giving-a.patch
+0178-usb-gadget-s1r72v27-go-on-after-the-computer-resumes.patch
