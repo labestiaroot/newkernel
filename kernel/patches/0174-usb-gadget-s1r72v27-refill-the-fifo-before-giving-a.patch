@@ -20,48 +20,66 @@ The next request is therefore in the chip while the completion runs, where a
 program on another CPU can cancel it. s1r72xxx_ep_dequeue() emptied the FIFO in
 that case and left the endpoint waiting for a packet that was gone: no interrupt
 came, and no later request was sent. That could already happen between two
-interrupts. Cancelling a request that is in the chip now waits until no packet
-is on its way (ForceNAK), forgets an acknowledge that came just before, and
-writes the next request.
+interrupts. Cancelling a bulk request that is in the chip now sets ForceNAK,
+which the chip does once no packet is on its way, empties the FIFO, forgets an
+acknowledge that came just before and writes the next request.
+
+An isochronous packet stays in the chip and is still sent; its interrupt then
+sends the next request. UAC2 cancels all its requests when a stream stops, and
+each of these would otherwise write one more packet that nobody needs. The FIFO
+of a sleeping chip is left alone as well: waiting for ForceNAK there could take
+as long as the driver's limit of 65,535 reads.
 
 Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
 
 ---
 --- a/drivers/usb/gadget/udc/s1r72v27_udc.c
 +++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
-@@ -1476,6 +1476,7 @@
+@@ -1476,6 +1476,9 @@
  	S1R72XXX_USBC_EP	*ep;		/* USB endpoint informations */
  	S1R72XXX_USBC_REQ	*req;		/* USB request */
  	unsigned long	flags;
-+	bool		in_fifo;	/* an IN endpoint's FIFO holds this request */
++	bool		sends;		/* an IN endpoint other than 0 */
++	bool		goes_out;	/* what is in its FIFO is still sent */
++	bool		in_fifo;	/* its FIFO holds this request */
  
  	DEBUG_MSG("%s, enter\n", __FUNCTION__);
  
-@@ -1528,7 +1529,14 @@
+@@ -1528,15 +1531,47 @@
  	 * - 4. Dequeue the remaining data:
  	 *  - delete queue from list.(calls request_done() with -ECONNRESET)
  	 */
 -	if (req->req.actual != 0) {
-+	in_fifo = (ep->ep_subname != S1R72_GD_EP0) && ep->ep_desc
-+		&& ((ep->bEndpointAddress & USB_ENDPOINT_DIR_MASK) == USB_DIR_IN)
-+		&& list_is_first(&req->queue, &ep->queue)
++	sends = (ep->ep_subname != S1R72_GD_EP0) && ep->ep_desc
++		&& ((ep->bEndpointAddress & USB_ENDPOINT_DIR_MASK) == USB_DIR_IN);
++	/*
++	 * - 4.1. Leave the packet in the FIFO:
++	 *  - its interrupt sends the next request. Audio cancels all its
++	 *    requests before it disables the endpoint. And a sleeping chip
++	 *    may never set ForceNAK.
++	 */
++	goes_out = sends && (s1r72_ep_is_iso(ep)
++		|| ((rcD_RegRead8(usbc_dev, rcPM_Control_1) & PM_State_Mask)
++			!= S1R72_PM_State_ACT_DEVICE));
++	in_fifo = sends && !goes_out && list_is_first(&req->queue, &ep->queue)
 +		&& ((ep->ep_state == S1R72_GD_EP_DIN) || (req->req.actual != 0));
 +	/* The chip sets this bit when no packet is on its way. */
 +	if (in_fifo)
 +		set_epx_force_nak(usbc_dev, ep);
-+	if (in_fifo || (req->req.actual != 0)) {
++	if (in_fifo || (!goes_out && (req->req.actual != 0))) {
  		S1R72_EPFIFO_CLR(usbc_dev, ep->ep_subname);
  		clear_ep_enshortpkt(usbc_dev, ep);
  
-@@ -1537,6 +1545,21 @@
+ 		/*
+-		 * - 4.1. clear FIFO addup:
++		 * - 4.2. clear FIFO addup:
  		 */
  		ep->fifo_addup = FIFO_ADDUP_CLR;
  	}
 +	/*
-+	 * - 4.2. Send the next request:
++	 * - 4.3. Send the next request:
 +	 *  - no interrupt comes for a cleared FIFO, so nothing else would.
 +	 *    A packet that went out just now must not count for the next one.
-+	 *    handle_ep_in() clears ForceNAK when it has written a packet.
 +	 */
 +	if (in_fifo) {
 +		rcD_IntClr8(usbc_dev, ep->reg.epx.EPxIntStat, S1R72_IN_TranACK);
@@ -70,12 +88,14 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 +		if (list_empty(&ep->queue) == S1R72_LIST_ISNOT_EMPTY) {
 +			change_epx_state(ep, S1R72_GD_EP_DIN);
 +			handle_ep_in(ep, NULL);
++		} else {
++			clear_epx_force_nak(usbc_dev, ep);
 +		}
 +	}
  	request_done(ep, req, -ECONNRESET);
  
  	/*
-@@ -3242,13 +3265,20 @@
+@@ -3242,13 +3277,20 @@
  						} else {
  							if (s1r72_ep_is_iso(epx))
  								s1r72_iso_completed();
@@ -99,3 +119,14 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  						}
  					/* FIFO is empty and data remain in queue to be send */
  					} else {
+@@ -3268,6 +3310,10 @@
+ 						}
+ 						handle_ret = handle_ep_in(epx, queued_req);
+ 					}
++				} else if ((list_empty(&epx->queue) != S1R72_LIST_ISNOT_EMPTY)
++					&& (epx->ep_state == S1R72_GD_EP_DIN)) {
++					/* The packet's request was cancelled, and none followed. */
++					epx->ep_state = S1R72_GD_EP_IDLE;
+ 				}
+ 				S1R72_EPJOINCPU_CLR(usbc_dev);
+ 			}
