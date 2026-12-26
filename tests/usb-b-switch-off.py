@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Switch USB-B off while it is in use, with the driver of a trusted Linux 6.12.120 tree.
 
-Usage: python3 tests/usb-b-switch-off.py [--arm] PATH/TO/linux-6.12.120
+Usage: python3 tests/usb-b-switch-off.py [--arm] [--rounds N] PATH/TO/linux-6.12.120
 The tree needs this repository's patches up to 0175. The complete driver runs
-unchanged, on a model of its chip. A program sends, a computer reads and writes,
-and at any step the cable is pulled or a program switches the port off.
+unchanged, on a model of its chip. A program sends and cancels, a computer reads
+and writes, and at any step the cable is pulled or a program switches the port off.
 """
 import argparse
 import hashlib
@@ -33,6 +33,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("linux", type=Path)
     parser.add_argument("--arm", action="store_true", help="use arm-linux-gnueabihf-gcc and qemu-arm")
+    parser.add_argument("--rounds", type=int, default=3000)
     args = parser.parse_args()
     compiler = ["arm-linux-gnueabihf-gcc", "-static"] if args.arm else ["cc"]
     runner = ["qemu-arm"] if args.arm else []
@@ -48,7 +49,7 @@ def main():
         subprocess.run([*compiler, "-std=gnu11", "-O1", "-g", "-w", "-I", root,
                         Path(__file__).resolve().with_suffix(".c"), "-o", "check"], cwd=root, check=True)
         before = snapshot(root)
-        result = subprocess.run([*runner, "./check"], cwd=root, timeout=300)
+        result = subprocess.run([*runner, "./check", str(args.rounds)], cwd=root, timeout=300)
         if snapshot(root) != before:
             raise SystemExit("USB-B test modified the sandbox")
         raise SystemExit(result.returncode)

@@ -2,24 +2,28 @@ From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
 Subject: [PATCH 0175] usb: gadget: s1r72v27: Write the FIFO in 32 bit words
 
 The driver writes a packet into the chip with one 16 bit store after another,
-with interrupts off. With 34 channels of 24 bit audio that is 306 stores every
-125 us, and each one has to pass the whole way from the CPU to the external bus.
+with interrupts off. With 34 channels of 24 bit audio that is up to 306 stores
+every 125 us, and each one travels from the CPU to the external bus.
 
-Store 32 bits at a time. The external bus controller makes two 16 bit cycles of
-each store, the lower half first. Their addresses differ in bit 1 only. The chip
-doesn't get that line: the board connects address lines 1 to 8 of the bus, which
-carry bits 2 to 9 of the CPU's address on a 16 bit port. That is also why the
-driver shifts register addresses left by one. So both cycles write FIFO_Wr.
+Store 32 bits at a time. The external bus controller should make two 16 bit
+cycles of each store, the lower half first, with addresses that differ in bit 1
+only. The chip doesn't get that line: the device tree uses address lines 1 to 8 of
+the bus, which carry bits 2 to 9 of the CPU's address on a 16 bit port. That is
+also why the driver shifts register addresses left by one. So both cycles write
+FIFO_Wr.
 
-The cycles themselves keep their timing. What is left of a packet after the last
-whole word is written as before.
+The bus settings stay as they are, but the two cycles of a store follow each other
+more closely than two stores do. Whether the chip select goes high between them,
+and how long the chip then gets to recover, has to be checked on a unit.
+
+What is left of a packet after the last whole word is written as before.
 
 Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
 
 ---
 --- a/drivers/usb/gadget/udc/s1r72v27_udc.c
 +++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
-@@ -3684,8 +3684,11 @@
+@@ -3707,8 +3707,11 @@
  		}
  		length_ct = access_length;
  		write_length = access_length;

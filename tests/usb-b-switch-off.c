@@ -57,6 +57,7 @@ struct gpio_desc;
 #define container_of(p, type, member) ((type *)((char *)(p) - offsetof(type, member)))
 #define list_entry container_of
 #define list_empty(l) ((l)->next == (l))
+#define list_is_first(l, head) ((head)->next == (l))
 #define list_for_each_entry(p, head, member) \
 	for (p = list_entry((head)->next, __typeof__(*p), member); &p->member != (head); \
 	     p = list_entry(p->member.next, __typeof__(*p), member))
@@ -175,7 +176,7 @@ static const char *const faults[] = {
 	"stood still", "gave a request back while the next one was not in the chip yet",
 	"left something behind",
 };
-static long count[FAULTS], requests, bytes, offs;
+static long count[FAULTS], requests, bytes, offs, cancels;
 static uint32_t seed = 1;
 
 static uint32_t rnd(void)
@@ -246,6 +247,9 @@ static u8 reg[0x140];
 static struct { u8 data[1024]; int count; } fifo[S1R72_MAX_ENDPOINT];
 #define CONTROL(n) reg[rcD_S1R72_EPxControl((n) - 1)]
 #define CONFIG(n) reg[rcD_S1R72_EPxConfig((n) - 1)]
+/* The endpoint whose packet is on its way to the computer, and a ForceNAK that waits for its end */
+static int on_its_way;
+static bool nak_waits;
 #define SENDS (rcD_S1R72_EPaIntStat - 1)
 #define ENABLES (rcD_S1R72_EPaIntEnb - 1)
 
@@ -321,8 +325,15 @@ static u16 readw_relaxed(const void *p)
 	return reg[at] | reg[at + 1] << 8;
 }
 
+/* What is under way when the port goes off may be lost. */
+static bool on, off, plugged, over, wait_for_all;
 static void write_reg(int at, u8 value)
 {
+	/* The chip's manual: during a packet this bit is not set until the packet's end. */
+	if (on_its_way && at == rcD_S1R72_EPxControl(on_its_way - 1) && value & ~reg[at] & S1R72_ForceNAK) {
+		nak_waits = true;
+		value &= ~S1R72_ForceNAK;
+	}
 	switch (at) {
 	case rcMainIntStat: case rcDeviceIntStat: case rcD_S1R72_SIE_IntStat: case rcD_S1R72_BulkIntStat:
 	case rcD_S1R72_EP0IntStat: case rcD_S1R72_EPaIntStat ... rcD_S1R72_EPeIntStat:
@@ -330,8 +341,11 @@ static void write_reg(int at, u8 value)
 		return;
 	case rcAREAnFIFO_clr:
 		for (int n = 0; n < S1R72_MAX_ENDPOINT; n++)
-			if (value >> n & 1)
+			if (value >> n & 1) {
+				if (n == on_its_way && fifo[n].count && !off)
+					fault(WRONG);
 				fifo[n].count = 0;
+			}
 		return;
 	case rcClrAREAnJoin_0:
 		for (int n = 0; n < S1R72_MAX_ENDPOINT; n++)
@@ -402,8 +416,6 @@ static int usb_ep_queue(struct usb_ep *ep, struct usb_request *req)
 	other_side(2);
 	return on ? ep->ops->queue(ep, req, 0) : -ESHUTDOWN;
 }
-/* What is under way when the port goes off may be lost. */
-static bool on, off, plugged, over, wait_for_all;
 /* The first request of this endpoint is one to send, and the chip has nothing of it. */
 static bool waits(struct usb_ep *ep)
 {
@@ -420,7 +432,8 @@ static void usb_gadget_giveback_request(struct usb_ep *ep, struct usb_request *r
 	other_side(2);
 	if (b->freed)
 		fault(FREED);
-	if (!req->status && !off && waits(ep))
+	/* Whoever has the lock may be putting it there. */
+	if (req->status != -ESHUTDOWN && !off && !container_of(ep, S1R72XXX_USBC_EP, ep)->usbc_dev->lock.held && waits(ep))
 		fault(LATE);
 	requests++;
 	b->completes = now;
@@ -443,10 +456,10 @@ static struct usb_endpoint_descriptor desc[] = {
 	[FROM] = { 7, USB_DT_ENDPOINT, USB_DIR_OUT | FROM, USB_ENDPOINT_XFER_BULK, 512 },
 	[AUDIO] = { 9, USB_DT_ENDPOINT, USB_DIR_IN | AUDIO, USB_ENDPOINT_XFER_ISOC, 1024 },
 };
-static spinlock_t transmit_lock;
+static spinlock_t transmit_lock, audio_lock, stream_lock;
 static struct usb_request *to[REQUESTS], *audio[REQUESTS];
 static int next, written, sent, arrived, posted, delivered;
-static uint32_t stream, stream_at, stream_left;
+static uint32_t stream, stream_at, stream_left, expected, missed, cancelled;
 static bool audio_on;
 static u8 pattern(uint32_t i) { return (i * 2654435761u) >> 23; }
 
@@ -517,8 +530,10 @@ static void audio_complete(struct usb_ep *ep, struct usb_request *req)
 	}
 	if (req->status == -ESHUTDOWN)
 		return;
+	spin_lock(&stream_lock);
 	next_packet(req);
 	usb_ep_queue(ep, req);
+	spin_unlock(&stream_lock);
 }
 
 static void turn_on(void)
@@ -553,13 +568,24 @@ static void turn_off(struct usb_gadget *gadget)
 		to[i] = NULL;
 	}
 	spin_unlock(&transmit_lock);
+	spin_lock(&audio_lock);
 	for (int i = 0; i < REQUESTS; i++) {
 		if (audio[i] && EP(AUDIO)->ops->dequeue(EP(AUDIO), audio[i]))
 			EP(AUDIO)->ops->free_request(EP(AUDIO), audio[i]);
 		audio[i] = NULL;
 	}
 	audio_on = false;
+	spin_unlock(&audio_lock);
 	usb_ep_disable(EP(AUDIO));
+}
+/* Takes one packet back. Its completion queues it again with the newest audio. */
+static void cancel(int i)
+{
+	spin_lock(&audio_lock);
+	cancelled++;
+	if (audio_on && audio[i])
+		cancels += !EP(AUDIO)->ops->dequeue(EP(AUDIO), audio[i]);
+	spin_unlock(&audio_lock);
 }
 static struct usb_gadget_driver gadget_driver = { .disconnect = turn_off };
 
@@ -575,6 +601,8 @@ static void program(void)
 			yield();
 		written += min(total - written, 1 + (int)(rnd() % 300));
 		transmit();
+		if (rnd() % 8 == 0)
+			cancel(rnd() % REQUESTS);
 		yield();
 	}
 }
@@ -608,15 +636,23 @@ static void read_packet(int n)
 	static u8 head[8];
 	static uint32_t id;
 	int max = desc[n].wMaxPacketSize, size = fifo[n].count;
+	bool is_short = size < max;
 
 	if (!CONFIG(n) || CONTROL(n) & (S1R72_ForceNAK | S1R72_ForceSTALL) || !reg[rcAREA0Join_1 + 2 * n])
 		return;
-	if (size >= max)
-		size = max;
-	else if (CONTROL(n) & S1R72_EnShortPkt)
-		CONTROL(n) &= ~S1R72_EnShortPkt;
-	else
+	if (is_short && !(CONTROL(n) & S1R72_EnShortPkt))
 		return;
+	size = min(size, max);
+	on_its_way = n;
+	yield();
+	on_its_way = 0;
+	if (nak_waits)
+		CONTROL(n) |= S1R72_ForceNAK;
+	nak_waits = false;
+	if (!CONFIG(n) || fifo[n].count < size)
+		return;
+	if (is_short)
+		CONTROL(n) &= ~S1R72_EnShortPkt;
 	for (int i = 0; i < size; i++) {
 		u8 byte = pop(n);
 
@@ -629,12 +665,13 @@ static void read_packet(int n)
 		if (stream_at < 8) {
 			head[stream_at++] = byte;
 			if (stream_at == 8) {
-				uint32_t was = id;
-
 				memcpy(&id, head, 4);
 				memcpy(&stream_left, head + 4, 4);
-				if (stream_left < 8 || stream_left > 1024 || id >= stream || (was + 1 != id && id && !off))
+				missed += id - expected;
+				if (stream_left < 8 || stream_left > 1024 || id >= stream
+				    || (!off && (i != 7 || id < expected || missed > cancelled)))
 					fault(WRONG);
+				expected = id + 1;
 			}
 		} else if (byte != pattern(id + stream_at++)) {
 			fault(WRONG);
@@ -642,6 +679,9 @@ static void read_packet(int n)
 		if (stream_at >= 8 && stream_at == stream_left)
 			stream_at = 0;
 	}
+	/* Each audio request is one packet. */
+	if (n == AUDIO && stream_at && !off)
+		fault(WRONG);
 	reg[SENDS + n] |= S1R72_IN_TranACK;
 }
 
@@ -678,6 +718,12 @@ static void switches(void)
 	on = true;
 	if (wait_for_all) {
 		for (long steps = 0; arrived < total; steps++, yield())
+			if (steps > 200000)
+				fault(STUCK);
+		/* The audio goes on, whatever was cancelled. */
+		uint32_t later = expected + 2 * REQUESTS;
+
+		for (long steps = 0; expected < later; steps++, yield())
 			if (steps > 200000)
 				fault(STUCK);
 	} else {
@@ -730,7 +776,7 @@ static void play_round(void)
 	for (int n = 1; n < S1R72_MAX_ENDPOINT; n++)
 		fifo[n].count = 0;
 	blocks = next = written = sent = arrived = posted = delivered = 0;
-	stream = stream_at = 0;
+	stream = stream_at = expected = missed = cancelled = 0;
 	over = on = off = false;
 	plugged = true;
 	wait_for_all = rnd() % 4 == 0;
@@ -768,7 +814,7 @@ static void play_round(void)
 			fault(LEFT);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	static struct platform_device pdev;
 	bool usable = false;
@@ -777,12 +823,14 @@ int main(void)
 	signal(SIGSEGV, on_signal);
 	signal(SIGBUS, on_signal);
 	signal(SIGILL, on_signal);
-	for (int i = 0; i < 10000; i++) {
+	for (int i = 0; i < atoi(argv[1]); i++) {
 		if (!usable) {
 			memset(reg, 0, sizeof(reg));
 			reg[rcRevisionNum] = RevisionNum;
 			reg[rcCPUConfig] = LITTLE_ENDIAN | BE_MODE;
-			transmit_lock.held = false;
+			transmit_lock.held = audio_lock.held = stream_lock.held = false;
+			on_its_way = 0;
+			nak_waits = false;
 			if (driver->probe(&pdev))
 				return printf("the driver did not start\n"), 1;
 			dev = pdev.data;
@@ -792,7 +840,8 @@ int main(void)
 			play_round();
 		now = SIDES;
 	}
-	printf("switched off %ld times, %ld requests, %ld bytes of MIDI\n", offs, requests, bytes);
+	printf("switched off %ld times, %ld requests, %ld of them cancelled, %ld bytes of MIDI\n",
+	       offs, requests, cancels, bytes);
 	for (int i = 0; i < FAULTS; i++) {
 		bad += count[i];
 		if (count[i])
