@@ -308,6 +308,7 @@ static bool commit_asked;	/* and it has asked for the take-over: too early for a
 static bool fills_early;	/* an overlay is read ahead as soon as its channel starts. The manual doesn't say. */
 static bool fills;		/* that has happened, but no frame has shown it */
 static bool dp_repeats;		/* every frame after that takes them over too: NXP's manual leaves that open */
+static bool dp_forgets;		/* what was asked for while the screen was off. Nobody knows if it does. */
 static ktime_t copies;		/* and is at it until then */
 /* What comes next, or 0: */
 static ktime_t starts;		/* the next frame, while the panel is between two */
@@ -327,13 +328,14 @@ static ktime_t drift;			/* that a frame really takes longer */
 #define PERIOD (FRAME + drift)
 static void check_within_commit(void);
 
-static unsigned int reads;	/* of the blender's registers, which are slow */
-static u32 readl(void *address) { reads++; return *(u32 *)address; }
+static unsigned int accesses;	/* to the blender's registers, which are slow */
+static u32 readl(void *address) { accesses++; return *(u32 *)address; }
 static void writel(u32 value, void *address)
 {
 	if (commit_asked && *(u32 *)address != value)
 		FAIL("a register changes after its commit has asked for the hand-over");
 	*(u32 *)address = value;
+	accesses++;
 	dp_open = true;
 	check_within_commit();
 }
@@ -346,7 +348,20 @@ static void *devm_kzalloc(struct device *d, size_t size, int flags)
 }
 #define devm_ioremap(dev, base, size) ((void *)dp_registers)
 #define IPU_CONF_DP_EN 0
-#define ipu_module_enable(ipu, bit) ((void)(blender = true))
+#define IPU_CONF_DI0_EN 1
+static void ipu_module_enable(struct ipu_soc *ipu, u32 bit)
+{
+	if (bit == IPU_CONF_DP_EN) {
+		blender = true;
+		return;
+	}
+	CHECK(controller);
+	screen = true;
+	if (dp_forgets)
+		dp_asked = dp_waiting = false;
+}
+#define clk_prepare_enable(clk) ((void)(clk), 0)
+#define IS_ERR(pointer) ((void)(pointer), false)
 #define ipu_module_disable(ipu, bit) ((void)(blender = false))
 #define ipu_prg_present(ipu) false
 #define ipu_prg_enable(ipu) ((void)0)
@@ -361,7 +376,6 @@ static void ipu_dc_enable(struct ipu_soc *i) { controller = true; }
 static void ipu_dc_disable(struct ipu_soc *i) { controller = false; }
 #define ipu_dc_enable_channel(dc) CHECK(controller)
 #define ipu_dc_disable_channel(dc) CHECK(controller)
-static void ipu_di_enable(struct ipu_di *di) { CHECK(controller); screen = true; }
 static void ipu_di_disable(struct ipu_di *di) { screen = false; }
 
 /* The report of a late memory has its own test, ipu-screen-data.py */
@@ -441,6 +455,7 @@ static unsigned int irqs;
 static void hand_over(u32 mode);
 static u32 ipu_cm_read(struct ipu_soc *ipu, unsigned int reg)
 {
+	accesses += reg == IPU_SRM_PRI2;
 	/* The blender's bit is the first; the others are of blocks that nobody asks for here */
 	return reg == IPU_SRM_STAT ? 0x3f6 | (time_now < copies) : cm_registers[reg / 4];
 }
@@ -450,8 +465,10 @@ static void ipu_cm_write(struct ipu_soc *ipu, u32 value, unsigned int reg)
 		cm_registers[reg / 4] &= ~value;
 	else
 		cm_registers[reg / 4] = value;
-	if (reg == IPU_SRM_PRI2)
+	if (reg == IPU_SRM_PRI2) {
+		accesses++;
 		hand_over(value);
+	}
 }
 /* As the kernel's, but here everything that the driver waits for has to come, if the chip shows it */
 static bool blind;
@@ -666,6 +683,7 @@ static int step_vblank_get(struct drm_crtc *);
 #define drm_crtc_handle_vblank handle_vblank_then
 #define drm_crtc_vblank_get step_vblank_get
 #include "driver.h"
+static struct ipu_di di = { .ipu = &ipu, .module = IPU_CONF_DI0_EN };
 #undef drm_crtc_handle_vblank
 #undef drm_crtc_vblank_get
 
@@ -1748,6 +1766,7 @@ static struct drm_property colorkeys[2];
 static void start(void)
 {
 	memset(dp_registers, 0, sizeof(dp_registers));
+	dp_registers[DP_FG_POS / 4] = 5 << 16 | 5;	/* left by whoever ran before */
 	memset(plane_states, 0, sizeof(plane_states));
 	memset(crtc_states, 0, sizeof(crtc_states));
 	memset(tints, 0, sizeof(tints));
@@ -1806,6 +1825,7 @@ static void start(void)
 	for (int i = 0; i < 4; i++)
 		channels[i] = (struct ipuv3_channel){ .ipu = &ipu, .num = channels[i].num };
 	the_crtc = &crtc.base;
+	crtc.di = &di;
 	crtc.event = NULL;
 	crtc.frame_time.counter = 0;
 	crtc.ended.counter = 0x7ffffffa;	/* it may wrap at any time */
@@ -2305,12 +2325,12 @@ static void looks(void)
 	}
 	tint.on = false;
 
-	/* Another picture alone is nothing to the blender */
+	/* Another picture alone is nothing to the blender, nor is one in the same place */
 	for (int i = 0; i < 60; i++) {
-		reads = 0;
+		accesses = 0;
 		commit(true, DRM_FORMAT_RGB565, i / 20 == 1 ? OFF : i / 20 ? DRM_FORMAT_RGB565 : SAME);
-		if (i % 20 > 1 && reads)
-			FAIL("%u reads of the blender's registers for a flip", reads);
+		if (i % 20 > 1 && accesses)
+			FAIL("%u accesses to the blender's registers for a flip", accesses);
 	}
 	calm = false;
 }
@@ -2762,6 +2782,7 @@ int main(int argc, char **argv)
 			turn_at_start = seed_now & 4;
 			fills_early = seed_now & 64;
 			dp_repeats = seed_now & 8;
+			dp_forgets = seed_now & 16;
 			fifo = seed_now & 32 ? 512 : 1024;
 			start();
 			anything();
@@ -2778,6 +2799,7 @@ int main(int argc, char **argv)
 			turn_at_start = seed_now & 1;
 			fills_early = seed_now & 4;
 			dp_repeats = seed_now & 2;
+			dp_forgets = (seed_now ^ seed_now >> 1) & 1;
 			fifo = seed_now % 3 ? 512 : 1024;
 			start();
 			cases[i].run();

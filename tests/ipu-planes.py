@@ -182,6 +182,8 @@ def main():
                     if name in common.read_text()))
         (root / "request.h").write_text(piece(driver / "ipuv3-crtc.c", "\tirq_set_status_flags(", "\n"))
         (root / "driver.h").write_text(
+            piece(gpu / "ipu-v3/ipu-di.c", "struct ipu_di {") +
+            piece(gpu / "ipu-v3/ipu-di.c", "int ipu_di_enable(") +
             piece(driver / "ipuv3-plane.c", "#define IPU_COLORKEY_ON", "\n") +
             piece(driver / "ipuv3-plane.c", PLANE[0]) +
             piece(driver / "ipuv3-plane.c", "static inline struct ipu_plane_state *\nto_ipu_plane_state(") +
