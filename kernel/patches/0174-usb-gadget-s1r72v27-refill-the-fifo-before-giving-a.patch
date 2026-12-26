@@ -8,11 +8,13 @@ over and wakes the program that waits for it. The computer asks for the next
 isochronous packet within 125 us, and it doesn't wait for any of this.
 
 Take the finished request off the list, write the next one, and give the finished
-one back after that. The interrupt does the same work as before in another order.
+one back after that. The work for each packet is the same, in another order. If
+the computer reads the next packet before the completion is over, the same run of
+the interrupt now handles that packet too.
 
 A completion that queues its request again now meets the endpoint as any other
 caller of usb_ep_queue() does: busy when another request is in the chip, idle
-when there was none. Then the request goes into the chip at once.
+when there was none or no room for it. Then the request goes into the chip at once.
 
 The next request is therefore in the chip while the completion runs, where a
 program on another CPU can cancel it. s1r72xxx_ep_dequeue() emptied the FIFO in
