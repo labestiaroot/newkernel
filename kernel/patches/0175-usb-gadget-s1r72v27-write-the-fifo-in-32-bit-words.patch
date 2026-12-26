@@ -23,7 +23,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 ---
 --- a/drivers/usb/gadget/udc/s1r72v27_udc.c
 +++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
-@@ -3723,8 +3723,11 @@
+@@ -3726,8 +3726,11 @@
  		}
  		length_ct = access_length;
  		write_length = access_length;

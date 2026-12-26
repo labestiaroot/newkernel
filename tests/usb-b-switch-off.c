@@ -326,7 +326,7 @@ static u16 readw_relaxed(const void *p)
 }
 
 /* What is under way when the port goes off may be lost. */
-static bool on, off, plugged, over, wait_for_all;
+static bool on, off, plugged, over, wait_for_all, quiet;
 static void write_reg(int at, u8 value)
 {
 	/* The chip's manual: during a packet this bit is not set until the packet's end. */
@@ -656,7 +656,7 @@ static void program(void)
 			written += min(total - written, 1 + (int)(rnd() % 300));
 			transmit();
 		}
-		if (rnd() % 8 == 0)
+		if (rnd() % 8 == 0 && !quiet)
 			cancel(rnd() & 1 ? AUDIO : FILES, rnd() % REQUESTS);
 		yield();
 	}
@@ -810,7 +810,8 @@ static void switches(void)
 		for (long steps = 0; arrived < total; steps++, yield())
 			if (steps > 200000)
 				fault(STUCK);
-		/* The streams go on, whatever was cancelled. */
+		/* The streams go on, whatever was cancelled. Another cancel could hide that one stands. */
+		quiet = true;
 		for (int n = AUDIO; n <= FILES; n++) {
 			uint32_t later = stream[n].expected + 2 * REQUESTS;
 
@@ -869,7 +870,7 @@ static void play_round(void)
 		fifo[n].count = 0;
 	blocks = next = written = sent = arrived = posted = delivered = 0;
 	memset(stream, 0, sizeof(stream));
-	over = on = off = false;
+	over = on = off = quiet = false;
 	plugged = true;
 	wait_for_all = rnd() % 4 == 0;
 	total = 1 + rnd() % 6000;
