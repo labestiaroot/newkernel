@@ -1157,15 +1157,15 @@ static void play_round(void)
 	now = SIDES;
 	for (int i = rnd() % 4; i; i--)
 		cable(i & 1);
-	if (rnd() % 8 == 0) {	/* The chip never says that it is awake. Another try must work. */
-		loses = true;
-		cable(true);
-		cable(false);
-		loses = false;
-	}
 	cable(true);
 	dev->gadget.ops->udc_start(&dev->gadget, &gadget_driver);
+	loses = rnd() % 8 == 0;
 	dev->gadget.ops->pullup(&dev->gadget, 1);
+	if (loses) {	/* The chip never says that it is awake. With the cable out and in it must work. */
+		settle(600);
+		cable(false);
+		cable(true);
+	}
 	if (rnd() & 1) {	/* A program changes its mind, now or while the chip wakes up. */
 		settle(rnd() % 1200);
 		dev->gadget.ops->pullup(&dev->gadget, 0);
