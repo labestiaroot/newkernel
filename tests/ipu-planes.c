@@ -327,7 +327,8 @@ static ktime_t drift;			/* that a frame really takes longer */
 #define PERIOD (FRAME + drift)
 static void check_within_commit(void);
 
-static u32 readl(void *address) { return *(u32 *)address; }
+static unsigned int reads;	/* of the blender's registers, which are slow */
+static u32 readl(void *address) { reads++; return *(u32 *)address; }
 static void writel(u32 value, void *address)
 {
 	if (commit_asked && *(u32 *)address != value)
@@ -1255,7 +1256,8 @@ static void usleep_range(unsigned long least, unsigned long most)
 {
 	sleeps++;
 	CHECK(!locks && least <= most);
-	least = least * 1000 + rnd((most - least) * 1000 + 60000);	/* and until the thread runs */
+	/* On a processor that rests the timer comes at the latest time. And then the thread has to run. */
+	least = (rnd(2) ? most : least + rnd(most - least + 1)) * 1000 + rnd(60000);
 	waited += least;
 	pass(least);
 }
@@ -1729,9 +1731,9 @@ static bool commit(bool active, u32 primary, u32 overlay)
 	if (turns)
 		most = PERIOD - (drm_rect_height(&state.planes[1].new_state->dst) -
 				 fifo / drm_rect_width(&state.planes[1].new_state->dst)) * LINE;
-	/* Another picture alone is looked for once a millisecond, and a blind driver sleeps before it looks */
+	/* It may look once a millisecond, if no short overlay gets another picture. A blind driver sleeps before it looks. */
 	if (waited > (all ? 0 : before + 1000000 + (blind ? 50400000 + PERIOD : 0) +
-			     (blind && !goes_blind ? 0 : (missed + 1) * (most + 5 * LINE + 400000))))
+			     (blind && !goes_blind ? 0 : (missed + 1) * (most + 5 * LINE + (turns && (drm_rect_height(&state.planes[1].new_state->dst) - 1024 / drm_rect_width(&state.planes[1].new_state->dst)) * LINE < 4000000 ? 400000 : 1100000)))))
 		FAIL("a commit waits for %lld us", (long long)waited / 1000);
 	mode_change = connector_change = false;
 	CHECK(!new->event && !crtc.event);
@@ -2234,7 +2236,7 @@ static void moves(void)
  */
 static void soon(void)
 {
-	static const struct { int w, h; } sizes[] = { { 320, 20 }, { 320, 24 }, { 320, 48 }, { 320, 240 }, { 64, 64 }, { 8, 200 }, { 800, 20 } };
+	static const struct { int w, h; } sizes[] = { { 320, 20 }, { 320, 24 }, { 320, 48 }, { 320, 240 }, { 64, 64 }, { 8, 200 }, { 8, 150 }, { 16, 90 }, { 800, 20 } };
 	u32 format;
 
 	calm = true;
@@ -2265,6 +2267,50 @@ static void soon(void)
 					FAIL("%u looks for %d x %d at line %d", sleeps, over_w, over_h, y);
 			}
 		}
+	}
+	calm = false;
+}
+
+/* Unless a short overlay gets another picture, the right time lasts long, so a few looks are enough */
+static void looks(void)
+{
+	static const struct { const char *what; int h; bool picture, place, colours; } kinds[] = {
+		{ "place", 64, false, true, false }, { "place at the top", 20, false, true, false }, { "colours", 64, false, false, true },
+		{ "tall overlay", 480, true, true, false }, { "half the screen", 240, true, true, false },
+	};
+
+	calm = true;
+	over_w = 320;
+	for (int i = 0; i < ARRAY_SIZE(kinds); i++) {
+		int all = 0;
+
+		over_h = kinds[i].h;
+		to_y = kinds[i].h == 64 ? 200 : 0;
+		commit(true, DRM_FORMAT_RGB565, DRM_FORMAT_RGB565);
+		for (int j = 0; j < 100; j++) {
+			u64 before = frames;
+
+			to_x = kinds[i].place ? j % 2 * 200 : 0;
+			tint = (struct tint){ .on = kinds[i].colours && j % 2 };
+			same_moves = kinds[i].place;
+			sleeps = 0;
+			at_once = true;
+			commit(true, SAME, kinds[i].picture ? DRM_FORMAT_RGB565 : SAME);
+			all += sleeps;
+			if (j > 1 && frames - before > 1)
+				FAIL("%s: %u frames", kinds[i].what, (unsigned int)(frames - before));
+		}
+		if (all > 100 * (2 + BLANK / 400000))
+			FAIL("%s: %d looks for 100 commits", kinds[i].what, all);
+	}
+	tint.on = false;
+
+	/* Another picture alone is nothing to the blender */
+	for (int i = 0; i < 60; i++) {
+		reads = 0;
+		commit(true, DRM_FORMAT_RGB565, i / 20 == 1 ? OFF : i / 20 ? DRM_FORMAT_RGB565 : SAME);
+		if (i % 20 > 1 && reads)
+			FAIL("%u reads of the blender's registers for a flip", reads);
 	}
 	calm = false;
 }
@@ -2701,7 +2747,7 @@ int main(int argc, char **argv)
 	static const struct { const char *name; void (*run)(void); } cases[] = {
 		{ "flips", flips }, { "ask", asks }, { "restart", restarts }, { "rest", rests }, { "mode", modes },
 		{ "late", late_threads }, { "race", races }, { "twice", twice }, { "close", close_calls }, { "told", untold },
-		{ "alpha", alphas },		{ "blend", blends }, { "move", moves }, { "soon", soon }, { "cursor", cursor }, { "pan", pans },
+		{ "alpha", alphas },		{ "blend", blends }, { "move", moves }, { "soon", soon }, { "looks", looks }, { "cursor", cursor }, { "pan", pans },
 		{ "size", resizes }, { "edge", edges }, { "blind", blinds }, { "colour", colours }, { "formats", every_format },
 		{ "matrix", matrices },		{ "tint", tinting }, { "curve", bending }, { "key", keying },
 	};

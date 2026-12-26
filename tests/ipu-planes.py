@@ -75,6 +75,7 @@ PLANE = (
     "static void ipu_plane_atomic_update(",
     "bool ipu_plane_blends_alike(",
     "void ipu_plane_settle(",
+    "bool ipu_plane_other_picture(",
     "bool ipu_plane_turns(",
     "bool ipu_plane_atomic_update_pending(",
 )
@@ -91,7 +92,7 @@ CRTC = (
     "static irqreturn_t ipu_irq_handler(",
     "static int ipu_crtc_atomic_check(",
     "static void ipu_crtc_set_colours(",
-    "static int ipu_crtc_overlay_starts(",
+    "static int ipu_crtc_overlay_starts(", "static int ipu_crtc_time(",
     "static void ipu_crtc_hold_blender(",
     "static void ipu_crtc_atomic_begin(",
     "static int ipu_frames_ended(", "static void ipu_crtc_atomic_flush(",
@@ -106,7 +107,7 @@ CHIP = (
     "void irq_enable(",
     "void handle_level_irq(",
 )
-CASES = ("flips", "ask", "restart", "rest", "mode", "late", "race", "twice", "close", "told", "alpha", "blend", "move", "soon", "cursor", "pan", "size", "edge",
+CASES = ("flips", "ask", "restart", "rest", "mode", "late", "race", "twice", "close", "told", "alpha", "blend", "move", "soon", "looks", "cursor", "pan", "size", "edge",
          "blind", "colour", "formats", "matrix", "tint", "curve", "key", "random")
 
 
