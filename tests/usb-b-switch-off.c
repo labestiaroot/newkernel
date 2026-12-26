@@ -98,7 +98,7 @@ static void list_del_init(struct list_head *n)
 #define dev_err_probe(d, e, ...) (e)
 #define IS_ERR(p) false
 #define PTR_ERR(p) 0
-#define DEVICE_ATTR_RW(x) static struct device_attribute dev_attr_##x
+#define DEVICE_ATTR_RW(x) struct device_attribute dev_attr_##x
 #define sysfs_emit(buf, ...) sprintf(buf, __VA_ARGS__)
 #define device_create_file(d, a) 0
 #define device_remove_file(d, a) ((void)0)
