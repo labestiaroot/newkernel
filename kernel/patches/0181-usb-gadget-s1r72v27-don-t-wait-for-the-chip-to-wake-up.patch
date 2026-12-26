@@ -29,7 +29,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
 ---
 --- a/drivers/usb/gadget/udc/s1r72v27_udc.c
 +++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
-@@ -393,6 +393,8 @@
+@@ -395,6 +395,8 @@
  static unsigned char change_driver_state(S1R72XXX_USBC_DEV *usbc_dev,
  	unsigned char state, unsigned int event);
  static void stop_activity(S1R72XXX_USBC_DEV *usbc_dev);
@@ -38,7 +38,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  static inline unsigned char check_fifo_remain(S1R72XXX_USBC_DEV *usbc_dev);
  static inline unsigned char check_fifo_cache(S1R72XXX_USBC_DEV *usbc_dev);
  static inline void usb_disconnected(S1R72XXX_USBC_DEV *usbc_dev);
-@@ -568,7 +570,8 @@
+@@ -570,7 +572,8 @@
  	 * - 1. Clear USB bus speed:
  	 */
  	usbc_dev->gadget.speed = USB_SPEED_UNKNOWN;
@@ -48,7 +48,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  	/*
  	 * - 2. Set interrupt enable to initial state:
-@@ -592,6 +595,7 @@
+@@ -594,6 +597,7 @@
  	 */
  	rcD_RegWrite8(usbc_dev, rcD_S1R72_XcvrControl,
  		(S1R72_XcvrSelect | S1R72_OpMode_NonDriving));
@@ -56,7 +56,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  }
  
  /* ========================================================================= */
-@@ -1894,6 +1898,7 @@
+@@ -1923,6 +1927,7 @@
  static int s1r72xxx_usbc_wakeup(struct usb_gadget *_gadget)
  {
  	S1R72XXX_USBC_DEV	*usbc_dev;	/* USB hardware informations */
@@ -64,7 +64,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	unsigned char	dummy;
  
  	DEBUG_MSG("%s, enter\n", __FUNCTION__);
-@@ -1908,13 +1913,16 @@
+@@ -1937,13 +1942,16 @@
  		return -EINVAL;
  	}
  	usbc_dev = container_of(_gadget, S1R72XXX_USBC_DEV, gadget);
@@ -82,7 +82,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		DEBUG_MSG("%s, state is not USB SUSPEND\n", __FUNCTION__);
  		return -EINVAL;
  	}
-@@ -1932,7 +1940,6 @@
+@@ -1961,7 +1969,6 @@
  	 */
  	dummy = rcD_RegRead8(usbc_dev, rcMainIntEnb);	/* escape CPU_Cut */
  	rcD_RegSet8(usbc_dev, rcMainIntEnb, FinishedPM);
@@ -90,7 +90,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	rcD_RegClear8(usbc_dev, rcD_S1R72_SIE_IntEnb, S1R72_EnNonJ);
  	rcD_IntClr8(usbc_dev, rcD_S1R72_SIE_IntStat, S1R72_NonJ);
  
-@@ -1941,6 +1948,7 @@
+@@ -1970,6 +1977,7 @@
  	 */
  	usbc_dev->state =
  		change_driver_state(usbc_dev, usbc_dev->state, S1R72_GD_API_RESUME);
@@ -98,7 +98,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  	DEBUG_MSG("%s, exit\n", __FUNCTION__);
  
-@@ -2099,8 +2107,7 @@
+@@ -2131,8 +2139,7 @@
  	 * - 3. Change device state to CPU_Cut:
  	 */
  	if ((retval == S1R72_PM_CHANGE_TO_SLEEP)
@@ -108,7 +108,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	{
  		rcD_RegWrite8(usbc_dev, rcPM_Control_0, GoCPU_Cut);
  	}
-@@ -2186,9 +2193,7 @@
+@@ -2218,9 +2225,7 @@
  /* ========================================================================= */
  static int usbc_irq_VBUS(S1R72XXX_USBC_DEV *usbc_dev)
  {
@@ -118,7 +118,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  	DEBUG_MSG("%s, enter\n", __FUNCTION__);
  
-@@ -2205,7 +2210,6 @@
+@@ -2237,7 +2242,6 @@
  		 * - 1.1. Enable interrupt:
  		 */
  		DEBUG_MSG("%s, VBUS = H\n", __FUNCTION__);
@@ -126,7 +126,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		rcD_RegSet8(usbc_dev, rcMainIntEnb, FinishedPM);
  
  		/*
-@@ -2221,32 +2225,8 @@
+@@ -2253,32 +2257,8 @@
  		 *  - clear ep structure, stop test mode, join settings.
  		 */
  		timer_delete(&usbc_dev->wait_j_timer);
@@ -160,7 +160,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  		/*
  		 * - 2.2. Change state:
-@@ -3506,7 +3486,20 @@
+@@ -3542,7 +3522,20 @@
  	current_pmstate = rcD_RegRead8(usbc_dev, rcPM_Control_1) & PM_State_Mask;
  	rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
  	s1r72xxx_queue_log(S1R72_DEBUG_IRQ_FPM, rcPM_Control_1, current_pmstate);
@@ -181,7 +181,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	/*
  	 * - 1. Check current PM_Control_1:
  	 *  - read PM_Control_1 and process below.
-@@ -3534,7 +3527,6 @@
+@@ -3570,7 +3563,6 @@
  		 * it goes on after a pause now. The chip has kept its settings,
  		 * and should have kept the packets that wait in its FIFOs.
  		 */
@@ -189,7 +189,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  		if (usbc_dev->gadget.speed != USB_SPEED_UNKNOWN)
  			start_queued(usbc_dev);
  		else
-@@ -4637,6 +4629,7 @@
+@@ -4680,6 +4672,7 @@
  			 * - 2. Set termination settings:
  			 *  - set termination registers.
  			 */
@@ -197,7 +197,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  			rcD_RegWrite8(usbc_dev, rcD_USB_Status, S1R72_Status_FS);
  			rcD_RegWrite8(usbc_dev, rcD_S1R72_NegoControl,
  				(S1R72_ActiveUSB | S1R72_DisBusDetect));
-@@ -4697,6 +4690,60 @@
+@@ -4740,6 +4733,60 @@
  	}
  }
  
@@ -258,7 +258,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  /* ========================================================================= */
  /*
   * @brief	- change driver state.
-@@ -4714,7 +4761,6 @@
+@@ -4757,7 +4804,6 @@
  	unsigned char	next_driver_state;
  	unsigned char	next_power_state;
  	unsigned char	ret_val;
@@ -266,7 +266,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  	ret_val = state;
  
-@@ -4746,28 +4792,7 @@
+@@ -4789,28 +4835,7 @@
  	/* hardware state check */
  	if (next_power_state != S1R72_GD_POWER_DONT_CHG) {
  		DEBUG_MSG("%s, next_p=%d\n", __FUNCTION__,next_power_state);
@@ -296,8 +296,8 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  	}
  
  	return ret_val;
-@@ -5323,7 +5348,9 @@
- {
+@@ -5369,7 +5394,9 @@
+ 	dummy = rcD_RegRead8(usbc_dev, rcPM_Control_1);	/* escape CPU_Cut */
  	usbc_dev->scount = 0;
  	end_all_requests(usbc_dev);
 -	usb_disconnected(usbc_dev);
@@ -307,7 +307,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  }
  
  static int s1r72xxx_usbc_pullup(struct usb_gadget *_gadget, int is_on)
-@@ -5511,6 +5538,9 @@
+@@ -5557,6 +5584,9 @@
  	usbc_dev->remote_wakeup_enb = S1R72_RT_WAKEUP_DIS;
  	usbc_dev->state = S1R72_GD_INIT;
  	usbc_dev->previous_state = S1R72_GD_DONT_CHG;
@@ -317,7 +317,7 @@ Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@loca
  
  	INIT_LIST_HEAD(&usbc_dev->gadget.ep_list);
  	usbc_dev->gadget.ep0 = &usbc_dev->usbc_ep[S1R72_GD_EP0].ep;
-@@ -5575,6 +5605,11 @@
+@@ -5621,6 +5651,11 @@
  static void s1r72xxx_usbc_quiesce(S1R72XXX_USBC_DEV *usbc_dev, unsigned int event)
  {
  	unsigned long flags;
