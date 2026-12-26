@@ -1,0 +1,55 @@
+From: sp16 <sp16@localhost>
+Subject: gpu: ipu-v3: read one register per interrupt
+
+The IPU has a status bit for each of its 480 interrupts, in 15 registers.
+At every interrupt the driver reads nine of these registers, and the nine
+that hold what is switched on: 18 reads over the peripheral bus, with
+interrupts off. The panel needs one bit, at the end of a frame.
+
+The generic interrupt chip keeps a copy of what is switched on, and once
+the driver runs, nobody else writes these registers. So use the copy, and
+skip a status register if nothing in it is switched on. One read is left
+for the panel's interrupt.
+
+The copy changes just before its register does. If an interrupt comes in
+between while another processor switches it off, the handler finds nothing
+to do. The register write that follows ends that.
+
+---
+diff --git a/drivers/gpu/ipu-v3/ipu-common.c b/drivers/gpu/ipu-v3/ipu-common.c
+--- a/drivers/gpu/ipu-v3/ipu-common.c
++++ b/drivers/gpu/ipu-v3/ipu-common.c
+@@ -1012,9 +1012,12 @@ static void ipu_irq_handle(struct ipu_soc *ipu, const int *regs, int num_regs)
+ 	int i, bit;
+ 
+ 	for (i = 0; i < num_regs; i++) {
++		/* Registers are slow, and most hold nothing that is switched on */
++		status = READ_ONCE(ipu->irq_chip[regs[i]]->mask_cache);
++		if (!status)
++			continue;
+ 
+-		status = ipu_cm_read(ipu, IPU_INT_STAT(regs[i]));
+-		status &= ipu_cm_read(ipu, IPU_INT_CTRL(regs[i]));
++		status &= ipu_cm_read(ipu, IPU_INT_STAT(regs[i]));
+ 
+ 		for_each_set_bit(bit, &status, 32)
+ 			generic_handle_domain_irq(ipu->domain,
+@@ -1258,6 +1261,7 @@ static int ipu_irq_init(struct ipu_soc *ipu)
+ 		gc = irq_get_domain_generic_chip(ipu->domain, i);
+ 		gc->reg_base = ipu->cm_reg;
+ 		gc->unused = unused[i / 32];
++		ipu->irq_chip[i / 32] = gc;
+ 		ct = gc->chip_types;
+ 		ct->chip.irq_ack = irq_gc_ack_set_bit;
+ 		ct->chip.irq_mask = irq_gc_mask_clr_bit;
+diff --git a/drivers/gpu/ipu-v3/ipu-prv.h b/drivers/gpu/ipu-v3/ipu-prv.h
+--- a/drivers/gpu/ipu-v3/ipu-prv.h
++++ b/drivers/gpu/ipu-v3/ipu-prv.h
+@@ -186,6 +186,7 @@ struct ipu_soc {
+ 	int			irq_sync;
+ 	int			irq_err;
+ 	struct irq_domain	*domain;
++	struct irq_chip_generic	*irq_chip[IPU_NUM_IRQS / 32];
+ 
+ 	struct ipu_cpmem	*cpmem_priv;
+ 	struct ipu_dc_priv	*dc_priv;
