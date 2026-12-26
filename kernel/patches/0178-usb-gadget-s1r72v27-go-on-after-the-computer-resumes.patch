@@ -1,0 +1,199 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0178] usb: gadget: s1r72v27: Go on after the computer resumes the bus
+
+The chip sleeps while the computer has suspended the bus. When it woke up, the
+driver emptied all FIFOs but kept its requests and the state of its endpoints:
+
+- An endpoint with a full packet in its FIFO waited for ever for the interrupt
+  of that packet. A short packet was lost, and an empty one was sent instead.
+- A request that was queued while the chip slept only waited in the list. The
+  next usb_ep_queue() would have sent it. f_midi queues no more once all its
+  requests wait, so MIDI to the computer stayed dead until the port was set up
+  again.
+
+The chip keeps its registers while it sleeps, and the driver already relied on
+that for the settings of the endpoints. So keep the FIFOs as well, unless the
+port isn't set up yet, and send what was queued meanwhile. The manual doesn't say
+that they keep their data, so this is still to be seen on a unit.
+
+A sleeping chip takes neither data nor orders. Remember from the write of GoSleep
+until the chip reports that it is active that nothing can be sent, and which
+FIFOs may hold a packet of a request that was cancelled, or of an endpoint that
+was disabled, meanwhile. Empty all of those on waking, before anything else is
+written. If such a packet had gone out just before the pause, its interrupt must
+not complete the next request, so it is ignored.
+
+What is written while the chip falls asleep is lost as well. So serve the packets
+that went out before the pause first, and let the chip sleep then.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+
+---
+--- a/drivers/usb/gadget/udc/s1r72v27_udc.c
++++ b/drivers/usb/gadget/udc/s1r72v27_udc.c
+@@ -1175,6 +1175,7 @@
+ 	 */
+ 	ep->ep_desc = NULL;
+ 	ep->fifo_data = 0;
++	ep->stale_fifo = usbc_dev->asleep;
+ 	DEBUG_MSG("%s, change_epx_state call\n", __FUNCTION__);
+ 	change_epx_state(ep, S1R72_GD_EP_INIT);
+ 	S1R72_AREAxJOIN_DIS(usbc_dev, ep->ep_subname);
+@@ -1368,9 +1369,11 @@
+ 	 * - 4. Check queue list:
+ 	 *  - if queue is empty, proceed to 4.1. or 4.2
+ 	 *  - if queue is not empty, proceed to 5.
++	 *  - a sleeping chip takes nothing. start_queued() goes on from here.
+ 	 */
+-	if ((list_empty(&ep->queue) != S1R72_LIST_ISNOT_EMPTY)
+-		|| (ep->is_stopped == S1R72_EP_ACTIVE)) {
++	if (((list_empty(&ep->queue) != S1R72_LIST_ISNOT_EMPTY)
++		|| (ep->is_stopped == S1R72_EP_ACTIVE))
++		&& (!usbc_dev->asleep || (ep->ep_subname == S1R72_GD_EP0))) {
+ 		DEBUG_MSG("%s, ep=%x state=%x\n", __FUNCTION__, ep->ep_subname, ep->ep_state);
+ 
+ 		/*
+@@ -1539,12 +1542,14 @@
+ 	/*
+ 	 * - 4.1. Leave the packet in the FIFO:
+ 	 *  - its interrupt sends the next request. Audio cancels all its
+-	 *    requests before it disables the endpoint. A sleeping chip may
+-	 *    never set ForceNAK, and waking it empties its FIFOs anyway.
++	 *    requests before it disables the endpoint. A sleeping chip can't
++	 *    be told anything. Its FIFO is emptied when it wakes up.
+ 	 */
+-	goes_out = sends && (s1r72_ep_is_iso(ep)
+-		|| ((rcD_RegRead8(usbc_dev, rcPM_Control_1) & PM_State_Mask)
+-			!= S1R72_PM_State_ACT_DEVICE));
++	goes_out = sends && (s1r72_ep_is_iso(ep) || usbc_dev->asleep);
++	if (sends && usbc_dev->asleep && list_is_first(&req->queue, &ep->queue)) {
++		ep->stale_fifo = 1;
++		ep->ep_state = S1R72_GD_EP_IDLE;
++	}
+ 	in_fifo = sends && !goes_out && list_is_first(&req->queue, &ep->queue)
+ 		&& ((ep->ep_state == S1R72_GD_EP_DIN) || (req->req.actual != 0));
+ 	/* The chip sets this bit when no packet is on its way. */
+@@ -1834,6 +1839,7 @@
+ 	ep->fifo_data = 0;
+ 
+ 	ep->fifo_addup = FIFO_ADDUP_CLR;
++	ep->stale_fifo = usbc_dev->asleep;
+ }
+ 
+ /* ========================================================================= */
+@@ -2393,7 +2399,10 @@
+ 		/*
+ 		 * - 3.3. Change state:
+ 		 *  - change driver state, and changes hardware to SLEEP.
++		 *  - a chip that falls asleep loses what is written to it. So serve
++		 *    what every endpoint did before the pause first.
+ 		 */
++		usbc_irq_EP(usbc_dev);
+ 		usbc_dev->state =
+ 			change_driver_state(usbc_dev, usbc_dev->state, S1R72_GD_H_W_SUSPEND);
+ 		if (usbc_dev->state == S1R72_GD_SYSSUSPD) {
+@@ -3246,6 +3255,9 @@
+ 				 */
+ 				rcD_IntClr8(usbc_dev, epx->reg.epx.EPxIntStat,
+ 					S1R72_IN_TranACK);
++				/* Its request is gone. start_queued() sends the next. */
++				if (epx->stale_fifo)
++					break;
+ 
+ 				/*
+ 				 * - 1.2.2. Check data remain in FIFO:
+@@ -3407,6 +3419,41 @@
+ 	return 0;
+ }
+ 
++/*
++ * Go on with what was queued and cancelled while the chip slept. No interrupt comes
++ * for it, and a function whose requests all wait queues no other.
++ */
++static void start_queued(S1R72XXX_USBC_DEV *usbc_dev)
++{
++	S1R72XXX_USBC_EP	*ep;
++	unsigned char	ep_ct;
++
++	for (ep_ct = S1R72_GD_EPA; ep_ct < S1R72_MAX_ENDPOINT; ep_ct++) {
++		ep = &usbc_dev->usbc_ep[ep_ct];
++		if (ep->stale_fifo) {
++			ep->stale_fifo = 0;
++			S1R72_EPFIFO_CLR(usbc_dev, ep_ct);
++			clear_ep_enshortpkt(usbc_dev, ep);
++			/* that packet may just have gone out */
++			rcD_IntClr8(usbc_dev, ep->reg.epx.EPxIntStat, S1R72_IN_TranACK);
++			ep->fifo_addup = FIFO_ADDUP_CLR;
++		}
++	}
++	/* Giving a request back opens the lock, and any FIFO can be filled then. */
++	for (ep_ct = S1R72_GD_EPA; ep_ct < S1R72_MAX_ENDPOINT; ep_ct++) {
++		ep = &usbc_dev->usbc_ep[ep_ct];
++		if (!ep->ep_desc || list_empty(&ep->queue))
++			continue;
++		if ((ep->bEndpointAddress & USB_ENDPOINT_DIR_MASK) != USB_DIR_IN) {
++			change_epx_state(ep, S1R72_GD_EP_DOUT);
++			handle_ep_out(ep, NULL);
++		} else if (ep->ep_state == S1R72_GD_EP_IDLE) {
++			change_epx_state(ep, S1R72_GD_EP_DIN);
++			handle_ep_in(ep, NULL);
++		}
++	}
++}
++
+ /* ========================================================================= */
+ /*
+  * @brief	- process FinishPM interrupt.
+@@ -3449,7 +3496,16 @@
+ 		s1r72xxx_queue_log(S1R72_DEBUG_REGISTER, rcD_S1R72_XcvrControl,
+ 				rcD_RegRead8(usbc_dev, rcD_S1R72_XcvrControl));
+ 
+-		usbc_fifo_init(usbc_dev);
++		/*
++		 * The speed is known from the handshake with the computer on. So
++		 * it goes on after a pause now. The chip has kept its settings,
++		 * and should have kept the packets that wait in its FIFOs.
++		 */
++		usbc_dev->asleep = 0;
++		if (usbc_dev->gadget.speed != USB_SPEED_UNKNOWN)
++			start_queued(usbc_dev);
++		else
++			usbc_fifo_init(usbc_dev);
+ 		rcD_IntClr8(usbc_dev, rcD_S1R72_SIE_IntStat,
+ 			(S1R72_NonJ | S1R72_EnDetectRESET | S1R72_EnDetectSUSPEND
+ 				| S1R72_EnChirpCmp | S1R72_EnRestoreCmp
+@@ -4674,6 +4730,8 @@
+ 		rcD_IntClr8(usbc_dev, rcMainIntStat, FinishedPM);
+ 
+ 		rcD_RegWrite8(usbc_dev, rcPM_Control_0, next_power_state);
++		if (next_power_state == GoSleep)
++			usbc_dev->asleep = 1;
+ 	}
+ 
+ 	return ret_val;
+@@ -5202,6 +5260,7 @@
+ 		 * - 2.2. Clear FIFO addup:
+ 		 */
+ 		dev->usbc_ep[ep_ct].fifo_addup = FIFO_ADDUP_CLR;
++		dev->usbc_ep[ep_ct].stale_fifo = 0;
+ 	}
+ }
+ 
+--- a/drivers/usb/gadget/udc/s1r72xxx_udc.h
++++ b/drivers/usb/gadget/udc/s1r72xxx_udc.h
+@@ -403,6 +403,7 @@
+ 	unsigned char intenb;			/* Interrupt occured or not */
+ 	unsigned char last_is_short;		/* short packet flag */
+ 	unsigned char is_stopped;		/* stalled or not */
++	unsigned char stale_fifo;		/* empty the FIFO when the chip wakes up */
+ 	S1R72XXX_EP_REGS reg;			/* endpoint registers */
+ } S1R72XXX_USBC_EP;
+ 
+@@ -429,6 +430,7 @@
+ 	S1R72XXX_USBC_EP usbc_ep[S1R72_MAX_ENDPOINT];
+ 	unsigned char vbus_state;		/* VBUS state */
+ 	unsigned char softconnect;		/* gadget core asked for pull-up */
++	unsigned char asleep;			/* told to sleep, not active again yet */
+ 	u16 scount;
+ 	unsigned int completing;		/* completions that run now */
+ 	struct s1r72xxx_platform_data *pdata;
