@@ -1,0 +1,246 @@
+From: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+Subject: [PATCH 0241] misc: add the SP-16 DIN MIDI THRU switch
+
+The stock kernel's /proc/midi_through connects DIN OUT to DIN IN. For THRU
+it makes the UART's transmit pin a GPIO, holds it low and raises MIDI_PASS,
+which switches a gate on the board. Programs can raise MIDI_PASS through
+gpio-cdev, but they cannot change what the transmit pin does.
+
+Add a small driver with the same file. It selects a second pin state of the
+UART and then the gate, in stock's order. MIDI input is not affected.
+Nothing changes until a program writes to the file. A write reports an
+error if the switch failed, for example with EBUSY while another program
+holds MIDI_PASS, and reading the file gives the present setting.
+
+Signed-off-by: Pioneer DJ TORAIZ SP-16 Mainline Kernel Project <sp16-kernel@local>
+---
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -609,6 +609,14 @@
+ 
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called mrvl_cn10k_dpi.
++
++config SP16_MIDI_THRU
++	bool "DIN MIDI THRU switch of the Pioneer DJ TORAIZ SP-16"
++	depends on ARM && OF && PINCTRL && GPIOLIB && PROC_FS
++	help
++	  Say Y here to let programs connect the DIN OUT socket of the Pioneer
++	  DJ TORAIZ SP-16 to its DIN IN socket (MIDI THRU) through
++	  /proc/midi_through, as with the stock kernel.
+ 
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,4 +71,5 @@
+ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_NSM)		+= nsm.o
+ obj-$(CONFIG_MARVELL_CN10K_DPI)	+= mrvl_cn10k_dpi.o
++obj-$(CONFIG_SP16_MIDI_THRU)	+= sp16-midi-thru.o
+ obj-y				+= keba/
+--- /dev/null
++++ b/drivers/misc/sp16-midi-thru.c
+@@ -0,0 +1,202 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * DIN MIDI THRU switch of the Pioneer DJ TORAIZ SP-16
++ *
++ * A gate on the board connects the DIN OUT socket to the transmit pin of the
++ * MIDI UART or, while its "pass" input is high, to the DIN IN socket. The
++ * stock kernel also makes the transmit pin a GPIO and holds it low during
++ * THRU, and gives it back to the UART afterwards. Do the same, in the same
++ * order: the transmit pin first, then the gate.
++ *
++ * /proc/midi_through is the stock kernel's interface, which programs use:
++ * write 1 for THRU, 0 for OUT. Reading it gives the present setting.
++ *
++ * The gate's line belongs to this driver only during THRU, so a program can
++ * still request it by name at other times.
++ */
++#include <linux/gpio/consumer.h>
++#include <linux/mod_devicetable.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/proc_fs.h>
++#include <linux/uaccess.h>
++
++struct midi_thru {
++	struct device *dev;
++	struct pinctrl *pins;		/* of the UART */
++	struct pinctrl_state *out;
++	struct pinctrl_state *thru;
++	struct gpio_desc *tx;		/* the transmit pin as a GPIO, always low */
++	struct gpio_desc *pass;		/* held during THRU only */
++	struct mutex lock;		/* serializes switching */
++};
++
++static int midi_thru_on(struct midi_thru *mt)
++{
++	struct gpio_desc *pass;
++	int ret;
++
++	if (mt->pass)
++		return 0;
++
++	pass = gpiod_get(mt->dev, "pass", GPIOD_OUT_LOW);
++	if (IS_ERR(pass))
++		return PTR_ERR(pass);
++
++	ret = pinctrl_select_state(mt->pins, mt->thru);
++	if (ret) {
++		pinctrl_select_state(mt->pins, mt->out);
++		gpiod_put(pass);
++		return ret;
++	}
++
++	gpiod_set_value_cansleep(pass, 1);
++	mt->pass = pass;
++
++	return 0;
++}
++
++static int midi_thru_off(struct midi_thru *mt)
++{
++	struct gpio_desc *pass = mt->pass;
++	int ret;
++
++	if (!pass) {
++		/* a program may have left the gate on THRU */
++		pass = gpiod_get(mt->dev, "pass", GPIOD_OUT_LOW);
++		if (IS_ERR(pass))
++			return PTR_ERR(pass);
++	}
++
++	ret = pinctrl_select_state(mt->pins, mt->out);
++	gpiod_set_value_cansleep(pass, 0);
++	/* the pin stays an output at 0 */
++	gpiod_put(pass);
++	mt->pass = NULL;
++
++	return ret;
++}
++
++static ssize_t midi_thru_read(struct file *file, char __user *buf, size_t count,
++			      loff_t *ppos)
++{
++	struct midi_thru *mt = pde_data(file_inode(file));
++	char text[2] = "0\n";
++
++	if (READ_ONCE(mt->pass))
++		text[0] = '1';
++
++	return simple_read_from_buffer(buf, count, ppos, text, sizeof(text));
++}
++
++static ssize_t midi_thru_write(struct file *file, const char __user *buf,
++			       size_t count, loff_t *ppos)
++{
++	struct midi_thru *mt = pde_data(file_inode(file));
++	char c;
++	int ret;
++
++	if (!count)
++		return 0;
++	if (get_user(c, buf))
++		return -EFAULT;
++	if (c != '0' && c != '1')
++		return -EINVAL;
++
++	ret = mutex_lock_interruptible(&mt->lock);
++	if (ret)
++		return ret;
++	ret = c == '1' ? midi_thru_on(mt) : midi_thru_off(mt);
++	mutex_unlock(&mt->lock);
++
++	return ret ? ret : count;
++}
++
++static const struct proc_ops midi_thru_proc_ops = {
++	.proc_read = midi_thru_read,
++	.proc_write = midi_thru_write,
++	.proc_lseek = default_llseek,
++};
++
++static void midi_thru_put_device(void *dev)
++{
++	put_device(dev);
++}
++
++static void midi_thru_put_pins(void *pins)
++{
++	pinctrl_put(pins);
++}
++
++static int midi_thru_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct platform_device *uart;
++	struct device_node *np;
++	struct midi_thru *mt;
++	int ret;
++
++	mt = devm_kzalloc(dev, sizeof(*mt), GFP_KERNEL);
++	if (!mt)
++		return -ENOMEM;
++	mt->dev = dev;
++	mutex_init(&mt->lock);
++
++	np = of_parse_phandle(dev->of_node, "pioneer,uart", 0);
++	if (!np)
++		return dev_err_probe(dev, -EINVAL, "no pioneer,uart\n");
++	uart = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!uart)
++		return dev_err_probe(dev, -EPROBE_DEFER, "no UART yet\n");
++	ret = devm_add_action_or_reset(dev, midi_thru_put_device, &uart->dev);
++	if (ret)
++		return ret;
++
++	/* the states are the UART's own: nobody else may switch its pins */
++	mt->pins = pinctrl_get(&uart->dev);
++	if (IS_ERR(mt->pins))
++		return dev_err_probe(dev, PTR_ERR(mt->pins), "no UART pins\n");
++	ret = devm_add_action_or_reset(dev, midi_thru_put_pins, mt->pins);
++	if (ret)
++		return ret;
++
++	mt->out = pinctrl_lookup_state(mt->pins, PINCTRL_STATE_DEFAULT);
++	if (IS_ERR(mt->out))
++		return dev_err_probe(dev, PTR_ERR(mt->out), "no default pins\n");
++	mt->thru = pinctrl_lookup_state(mt->pins, "thru");
++	if (IS_ERR(mt->thru))
++		return dev_err_probe(dev, PTR_ERR(mt->thru), "no thru pins\n");
++
++	/*
++	 * Only prepares the GPIO. The pin belongs to the UART until the thru
++	 * state is selected.
++	 */
++	mt->tx = devm_gpiod_get(dev, "tx", GPIOD_OUT_LOW);
++	if (IS_ERR(mt->tx))
++		return dev_err_probe(dev, PTR_ERR(mt->tx), "no transmit line\n");
++
++	if (!proc_create_data("midi_through", 0644, NULL, &midi_thru_proc_ops, mt))
++		return -ENOMEM;
++
++	return 0;
++}
++
++static const struct of_device_id midi_thru_of_match[] = {
++	{ .compatible = "pioneer,sp16-midi-thru" },
++	{ }
++};
++
++static struct platform_driver midi_thru_driver = {
++	.probe = midi_thru_probe,
++	.driver = {
++		.name = "sp16-midi-thru",
++		.of_match_table = midi_thru_of_match,
++		/* built in, and programs may hold the file open */
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(midi_thru_driver);

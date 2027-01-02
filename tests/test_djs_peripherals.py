@@ -556,11 +556,17 @@ class TestPeripheralsTree(CompiledTrees):
                 self.assertNotIn("watchdog0", tree.nodes["/aliases"].props)
 
     def test_every_pin_state_is_named_default(self) -> None:
+        # The SP-16's MIDI port has a second state, which only the midi-thru node selects.
+        uart = self.sp16.phandles[self.sp16.named("midi-thru").cells("pioneer,uart")[0]].path
+        more = {("sp16", uart): ["default", "thru"]}
         for board, tree in (("sp16", self.sp16), ("djs1000-peripherals", self.peripherals)):
             for node in tree.nodes.values():
                 if "pinctrl-0" in node.props:
                     with self.subTest(board=board, node=node.path):
-                        self.assertEqual(node.strings("pinctrl-names"), ["default"])
+                        names = more.get((board, node.path), ["default"])
+                        self.assertEqual(node.strings("pinctrl-names"), names)
+                        states = [p for p in node.props if re.fullmatch(r"pinctrl-\d+", p)]
+                        self.assertEqual(sorted(states), [f"pinctrl-{i}" for i in range(len(names))])
 
     def test_no_sp16_only_audio_or_front_panel_line_nodes(self) -> None:
         sp16_only = ("sound-ak4458", "codec-ak5386-dsf", "dac@10",

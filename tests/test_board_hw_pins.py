@@ -388,6 +388,22 @@ class TestSwitchableLinesDts(unittest.TestCase):
         self.assertEqual(listed[14], "USBPWR_OC")
         self.assertNotRegex(gpio4, r"gpios = <0x0?e ")
 
+    def test_midi_thru_changes_only_the_transmit_pin(self) -> None:
+        tree = self._compile_tree(DTS_PATH)
+        cells = {}
+        for group in ("uart2grp", "uart2thrugrp"):
+            pins = re.search(r"fsl,pins = <([^>]+)>;", extract_block(tree, group + " {"))
+            assert pins is not None
+            words = [int(word, 0) for word in pins.group(1).split()]
+            cells[group] = [words[i:i + 6] for i in range(0, len(words), 6)]
+        # mux register, pad register, input register, mux mode, input value, pad
+        self.assertEqual(cells["uart2grp"][0], [0x240, 0x610, 0, 4, 0, 0x1B0B1])
+        self.assertEqual(cells["uart2thrugrp"][0], [0x240, 0x610, 0, 5, 0, 0x1B0B1])
+        self.assertEqual(cells["uart2thrugrp"][1:], cells["uart2grp"][1:])
+        uart = extract_block(tree, "serial@21e8000 {")
+        self.assertIn('pinctrl-names = "default\\0thru";', uart.replace('", "', "\\0"))
+        self.assertIn('compatible = "pioneer,sp16-midi-thru";', extract_block(tree, "midi-thru {"))
+
 
 if __name__ == "__main__":
     unittest.main()

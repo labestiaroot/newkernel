@@ -44,7 +44,7 @@ When every changed file is a `.md` file or a `.txt` file under `docs/`, CI skips
 - [`test_hw_check.py`](test_hw_check.py) (63) — The guided hardware check app: `run.sh` under `sh` and BusyBox ash on a fake `/sys` and `/proc` and with only the commands the image has, the refusals of `hw-check`, when its guided flow (compiled with fake sound calls) lets sound out and drives the OUTPUT 2 mute, how it reads the pad words, the choice of its tests, the read test that leaves the internal storage as it was, its `app.ini` and splash picture and the panel frames of `initramfs/djs_panel.h`. Linux or WSL.
 - The remaining `test_*.py` files hold audio route, board, kernel config, thermal and timer checks (45).
 
-**Total:** 653 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
+**Total:** 655 tests (`python3 -m unittest discover -s tests -v`). Wave 7B silicon/handoff regressions are integrated across Waves 2/3/4/8.
 
 ## Sandbox Isolation & Clean-Room Rules
 

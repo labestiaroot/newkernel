@@ -26,7 +26,9 @@
 	 * pioneer,release-after-init).
 	 * Note: stock THRU ON also re-muxes the GPIO_7 pad (UART2 TX) to
 	 * GPIO1_IO07 and drives it low; THRU OFF muxes it back to UART2 TX.
-	 * That pad stays UART2 TX here (userspace cannot re-mux it).
+	 * Userspace cannot re-mux a pad: on the SP-16 /proc/midi_through does
+	 * all of it (midi-thru in imx6q-toraiz-sp16.dts). Requesting this line
+	 * alone leaves the pad on UART2 TX.
 	 * Userspace: never request this line as an input (H-05 output-only).
 	 */
 	midi-pass-init {

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- MIDI THRU on the DIN sockets works as on the stock kernel: a program writes `1` or `0` to `/proc/midi_through` (patch `0241`). Until now a program could raise the `MIDI_PASS` line, but not hold the transmit pin low as stock does. Not run on a unit yet.
 - `NO-SHELL.txt` comes with every kernel image built without BusyBox, also with the ones from CI and the release bundle. These images boot, but they cannot start apps. `README.md` and `USAGE.md` said that BusyBox is only for SSH, and the build steps for an image with BusyBox gave one without it.
 - DJS-1000 exit codes, supported firmware and the checks that need a unit (`docs/01-bringup/DJS1000-DIAGNOSTIC.md`).
 - A second DJS-1000 device tree enables the screen, the GPU, the touch strip, audio, Ethernet, USB, DIN MIDI and internal storage.

@@ -46,6 +46,17 @@
 		};
 	};
 
+	/*
+	 * DIN MIDI THRU as on stock (kernel/patches/0241): /proc/midi_through
+	 * holds the UART's transmit pin low and raises MIDI_PASS.
+	 */
+	midi-thru {
+		compatible = "pioneer,sp16-midi-thru";
+		pioneer,uart = <&uart2>;
+		tx-gpios = <&gpio1 7 GPIO_ACTIVE_HIGH>;
+		pass-gpios = <&gpio1 5 GPIO_ACTIVE_HIGH>;
+	};
+
 	reg_audio_dvdd: regulator-audio-dvdd {
 		compatible = "regulator-fixed";
 		regulator-name = "audio-dvdd-3v3";
@@ -457,6 +468,12 @@
 	status = "okay";
 };
 
+/* The midi-thru node above selects "thru". The UART itself uses "default". */
+&uart2 {
+	pinctrl-names = "default", "thru";
+	pinctrl-1 = <&pinctrl_uart2_thru>;
+};
+
 /*
  * IC502 TPS2557DRB USBPWR_OC is wired to GPIO4_IO14 (KEY_COL4 ALT5 GPIO),
  * which cannot mux to i.MX6Q USB_H1_OC (EIM_D30/GPIO_3 only). Use
@@ -580,6 +597,14 @@
 			MX6QDL_PAD_SD1_CMD__ECSPI5_MOSI		0x100b1
 			MX6QDL_PAD_SD1_DAT0__ECSPI5_MISO	0x100b1
 			MX6QDL_PAD_SD1_DAT1__GPIO1_IO17		0x1b0b0
+		>;
+	};
+
+	pinctrl_uart2_thru: uart2thrugrp {
+		fsl,pins = <
+			/* as pinctrl_uart2, but the transmit pin is a GPIO */
+			MX6QDL_PAD_GPIO_7__GPIO1_IO07		0x1b0b1
+			MX6QDL_PAD_GPIO_8__UART2_RX_DATA	0x1b0b1
 		>;
 	};
 
