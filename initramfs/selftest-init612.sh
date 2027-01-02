@@ -127,7 +127,7 @@ run_case() {
     env -i PATH="/usr/sbin:/usr/bin:/sbin:/bin" SP16_SANDBOX_MODE=1 SP16_PROC_ROOT="$C/proc" \
         SP16_SYS_ROOT="$C/sys" SP16_RUN_DIR="$C/run" SP16_MNT="$C/vol" SP16_FB_DEV="$C/fb0" \
         SP16_FB_TOOL="$C/bin/shim" SP16_SPLASH_TOOL="$C/bin/shim" SP16_IP_CMD="$C/bin/shim" \
-        SP16_DROPBEAR_BIN="$C/bin/shim" SP16_APP_GOOD_SEC=1 SP16_REBOOT_CMD="$C/bin/reboot" \
+        SP16_DROPBEAR_BIN="$C/bin/shim" SP16_REBOOT_CMD="$C/bin/reboot" \
         SP16_FSYNC_CMD="$C/bin/fsync" ${RUN_EXTRA:-} \
         sh "$APPINIT" > "$C/out.log" 2>&1
     echo $?
@@ -152,7 +152,9 @@ EOF
 sed -i.bak "s#\${SP16_TEST_RUN:-/run}#$C/run#" "$S/apps/demo/bin/run.sh" && rm -f "$S/apps/demo/bin/run.sh.bak"
 echo 2 > "$S/k612.boots"
 mkdir -p "$S/ssh"; echo "ssh-ed25519 AAAATEST k" > "$S/ssh/authorized_keys"
-rc=$(run_case)
+# The app runs for 2 s, so 1 s counts as running well here. The other cases
+# keep the real limit: a slow machine can take 1 s to notice a crash.
+rc=$(RUN_EXTRA=SP16_APP_GOOD_SEC=1 run_case)
 check "happy: exit" 0 "$rc"
 check "happy: args" "args=one two" "$(sed -n 1p "$S/env.out")"
 check "happy: cwd = app folder" "pwd=$S/apps/demo" "$(sed -n 2p "$S/env.out")"

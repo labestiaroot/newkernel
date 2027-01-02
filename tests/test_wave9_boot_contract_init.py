@@ -545,7 +545,6 @@ class Wave9AppSandboxMixin:
             "SP16_SPLASH_TOOL": POSIX.to_posix(b / "shim"),
             "SP16_IP_CMD": POSIX.to_posix(b / "shim"),
             "SP16_DROPBEAR_BIN": POSIX.to_posix(b / "shim"),
-            "SP16_APP_GOOD_SEC": "1",
             "SP16_REBOOT_CMD": POSIX.to_posix(b / "reboot") + " -f",
             "SP16_FSYNC_CMD": POSIX.to_posix(b / "fsync"),
         }
@@ -584,7 +583,8 @@ class TestWave9AppStart(Wave9AppSandboxMixin, unittest.TestCase):
             )
             s = c["session"]
             (s / "k612.boots").write_text("2\n", encoding="utf-8")
-            proc = self.run_init(c)
+            # the app runs for 2 s, so 1 s counts as running well here
+            proc = self.run_init(c, SP16_APP_GOOD_SEC="1")
             self.assertEqual(proc.returncode, 0, msg=_combined(proc))
             env_out = (s / "env.out").read_text(encoding="utf-8").splitlines()
             self.assertEqual(env_out[0], "args=one two")
