@@ -479,6 +479,27 @@ find_usb_disk() {   # the first USB disk's name (sda, ...)
     done
     return 1
 }
+# A stick can have more than one partition. A Mac that formats it with a GUID
+# Partition Map puts a small hidden FAT one in front of the one with the files.
+# Prints the partition that has the app's folder, else the first one that can be
+# mounted. They are only read here. One partition is taken without a look.
+find_partition() {   # DISK
+    fp_first=""
+    set -- "$SYS_ROOT/block/$1/$1"[0-9]*
+    for fp_p in "$@"; do
+        fp_dev=/dev/${fp_p##*/}
+        [ -e "$fp_p" ] || continue
+        [ -b "$fp_dev" ] || continue
+        if [ $# = 1 ]; then echo "$fp_dev"; return 0; fi
+        mount -t vfat -o ro,noatime,umask=022 "$fp_dev" "$MNT" 2>/dev/null || continue
+        fp_has=0
+        [ -d "$MNT/${FOLDER:+$FOLDER/}apps/$APP_ID" ] && fp_has=1
+        umount "$MNT" 2>/dev/null
+        if [ "$fp_has" = 1 ]; then echo "$fp_dev"; return 0; fi
+        [ -n "$fp_first" ] || fp_first=$fp_dev
+    done
+    [ -n "$fp_first" ] && echo "$fp_first"
+}
 mount_storage() {
     if [ "$SANDBOX" = 1 ]; then
         [ -d "$MNT" ] || return 1
@@ -490,7 +511,7 @@ mount_storage() {
     mkdir -p "$MNT"
     # 15 s: the eMMC is there at once, a stick needs USB enumeration. A USB
     # disk shows up before its partition table is read: the whole disk is only
-    # tried when no partition 1 has appeared 3 s after the disk.
+    # tried when no partition has appeared 3 s after the disk.
     ms_end=$(( $(now_s) + 15 ))
     ms_disk_at=""
     ms_last=""
@@ -500,8 +521,8 @@ mount_storage() {
             [ -b "$EMMC_DEV" ] && ms_dev=$EMMC_DEV
         elif ms_n=$(find_usb_disk); then
             [ -n "$ms_disk_at" ] || ms_disk_at=$(now_s)
-            if [ -e "$SYS_ROOT/block/$ms_n/${ms_n}1" ] && [ -b "/dev/${ms_n}1" ]; then
-                ms_dev=/dev/${ms_n}1
+            ms_dev=$(find_partition "$ms_n")
+            if [ -n "$ms_dev" ]; then :
             elif [ $(( $(now_s) - ms_disk_at )) -ge 3 ] && [ -b "/dev/$ms_n" ]; then
                 ms_dev=/dev/$ms_n
             fi
