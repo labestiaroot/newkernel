@@ -804,7 +804,7 @@ done
 if [ -f "@T@/app_on" ] && [ "${0##*/} $last" = "mount @T@/vol" ]; then
     case $before in
         "$(cat "@T@/app_on")") [ ! -d "@T@/hidden" ] || mv "@T@/hidden" "@T@/vol/sp16boot/apps" ;;
-        /dev/*) [ ! -d "@T@/vol/sp16boot/apps" ] || mv "@T@/vol/sp16boot/apps" "@T@/hidden" ;;
+        */dev/*) [ ! -d "@T@/vol/sp16boot/apps" ] || mv "@T@/vol/sp16boot/apps" "@T@/hidden" ;;
     esac
 fi
 case "${0##*/} $*" in "mount -o remount,ro "*|"umount "*) ;; *) exit 0 ;; esac
@@ -850,6 +850,11 @@ class TestWave9InternalStorage(Wave9AppSandboxMixin, unittest.TestCase):
         (root / "absent").write_text(f"{emmc_dev}\n" if absent == "emmc" else absent and f"{absent}\n", encoding="utf-8")
         if app_on:
             (root / "app_on").write_text(app_on, encoding="utf-8")
+        if parts:
+            # made-up names for a real block device, which is never opened
+            (root / "dev").mkdir()
+            for part in parts:
+                (root / "dev" / part).symlink_to(f"/dev/{self.disk}")
         for name in ("mount", "umount"):
             _write_shim(c["bin"] / name, FAKE_MOUNT.replace("@T@", t))
         if late_keeper:
@@ -868,6 +873,7 @@ class TestWave9InternalStorage(Wave9AppSandboxMixin, unittest.TestCase):
             "T": t,
             "DISK": disk or self.disk,
             "PARTS": " ".join(parts),
+            **({"SP16_DEV_ROOT": f"{t}/dev"} if parts else {}),
             "HOLD": f"{t}/emmc" if holder else "",
             "SP16_SANDBOX_MODE": "1" if sandbox else "0",
             "SP16_PROC_ROOT": f"{t}/proc",
@@ -918,26 +924,25 @@ class TestWave9InternalStorage(Wave9AppSandboxMixin, unittest.TestCase):
 
     def test_the_partition_with_the_app_is_taken(self) -> None:
         """A Mac's GUID Partition Map has a small FAT partition in front of the one with the files."""
-        found = run_bounded(["sh", "-c", 'for d in /dev/sd?; do set -- "$d"[0-9]*; [ -b "$1" ] && [ -b "${2:-}" ] && '
-                             'echo "${d##*/} ${1##*/} ${2##*/}" && break; done; true'], {"PATH": "/usr/bin:/bin"}).stdout.split()
-        if not found:
-            self.skipTest("no /dev/sd? with two partitions to stand for such a stick (they are never opened)")
-        disk, one, two = found
+        one, two = "sdz1", "sdz2"
         rw, ro = "mount -t vfat -o rw,noatime,umask=022", "mount -t vfat -o ro,noatime,umask=022"
         for name, app_on, absent, wanted in (
             ("the first", one, "", [f"{ro} /dev/{one}", "umount", f"{rw} /dev/{one}"]),
             ("the second", two, "", [f"{ro} /dev/{one}", "umount", f"{ro} /dev/{two}", "umount", f"{rw} /dev/{two}"]),
-            ("the first is no FAT", two, f"/dev/{one}", [f"{ro} /dev/{one}", f"{ro} /dev/{two}", "umount", f"{rw} /dev/{two}"]),
+            ("the first is no FAT", two, one, [f"{ro} /dev/{one}", f"{ro} /dev/{two}", "umount", f"{rw} /dev/{two}"]),
         ):
             with self.subTest(name), robust_tempdir() as root:
-                steps, out, n = self.run_unit(root, "usb", disk=disk, parts=(one, two), app_on=f"/dev/{app_on}", absent=absent)
-                self.assertEqual(steps[:len(wanted)], [f"{step} {n['vol']}" for step in wanted], msg=out)
+                dev = f"{POSIX.to_posix(root)}/dev"
+                steps, out, n = self.run_unit(root, "usb", disk="sdz", parts=(one, two), app_on=f"{dev}/{app_on}",
+                                              absent=absent and f"{dev}/{absent}")
+                self.assertEqual(steps[:len(wanted)], [f"{step} {n['vol']}".replace("/dev/", f"{dev}/") for step in wanted], msg=out)
                 self.assertIn("app folder", steps, msg=out)
-                self.assertIn(f"fsync /dev/{app_on}", steps, msg=out)
+                self.assertIn(f"fsync {dev}/{app_on}", steps, msg=out)
         # the app is on neither: the first one, so the log says what is missing there
         with robust_tempdir() as root:
-            steps, out, n = self.run_unit(root, "usb", disk=disk, parts=(one, two), app_on="/dev/none")
-            self.assertEqual(steps[4], f"{rw} /dev/{one} {n['vol']}", msg=out)
+            dev = f"{POSIX.to_posix(root)}/dev"
+            steps, out, n = self.run_unit(root, "usb", disk="sdz", parts=(one, two), app_on=f"{dev}/none")
+            self.assertEqual(steps[4], f"{rw} {dev}/{one} {n['vol']}", msg=out)
             self.assertNotIn("app folder", steps, msg=out)
             self.assertIn("no app folder apps/", out)
 

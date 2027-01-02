@@ -66,6 +66,7 @@ DROPBEAR_BIN=${SP16_DROPBEAR_BIN:-/usr/sbin/dropbear}
 DROPBEAR_KEYS=${SP16_DROPBEAR_KEYS:-/etc/dropbear/authorized_keys}
 UDHCPC_SCRIPT=${SP16_UDHCPC_SCRIPT:-$SELF_DIR/sp16-udhcpc.sh}
 CGI_SRC=${SP16_CGI_SRC:-$SELF_DIR/sp16-status.cgi}
+DEV_ROOT=${SP16_DEV_ROOT:-/dev}         # where the block devices are
 EMMC_DEV=${SP16_EMMC_DEV:-/dev/mmcblk0p1}
 EMMC_MNT=${SP16_EMMC_MNT:-/mnt/emmc}   # where stock mounts it, and apps look for it
 GOOD_SEC=${SP16_APP_GOOD_SEC:-10}
@@ -487,7 +488,7 @@ find_partition() {   # DISK
     fp_first=""
     set -- "$SYS_ROOT/block/$1/$1"[0-9]*
     for fp_p in "$@"; do
-        fp_dev=/dev/${fp_p##*/}
+        fp_dev=$DEV_ROOT/${fp_p##*/}
         [ -e "$fp_p" ] || continue
         [ -b "$fp_dev" ] || continue
         if [ $# = 1 ]; then echo "$fp_dev"; return 0; fi
@@ -523,8 +524,8 @@ mount_storage() {
             [ -n "$ms_disk_at" ] || ms_disk_at=$(now_s)
             ms_dev=$(find_partition "$ms_n")
             if [ -n "$ms_dev" ]; then :
-            elif [ $(( $(now_s) - ms_disk_at )) -ge 3 ] && [ -b "/dev/$ms_n" ]; then
-                ms_dev=/dev/$ms_n
+            elif [ $(( $(now_s) - ms_disk_at )) -ge 3 ] && [ -b "$DEV_ROOT/$ms_n" ]; then
+                ms_dev=$DEV_ROOT/$ms_n
             fi
         fi
         if [ -n "$ms_dev" ]; then
